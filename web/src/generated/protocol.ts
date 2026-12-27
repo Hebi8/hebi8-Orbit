@@ -189,16 +189,13 @@ export type InputPartKind = (typeof InputPartKindValues)[number];
 export const InputProvenanceKindValues = ["human_direct", "human_annotation", "agent_delegation", "child_result", "bus_wake", "bus_spawn", "schedule_trigger", "review_gate", "pa_dispatch", "system"] as const;
 export type InputProvenanceKind = (typeof InputProvenanceKindValues)[number];
 
-export const ContextDecisionChangeValues = ["set_focus", "preserve", "restrict", "replace", "release"] as const;
-export type ContextDecisionChange = (typeof ContextDecisionChangeValues)[number];
-
-export const ContextDecisionAuthorityValues = ["confirmed_human", "candidate_unverified"] as const;
-export type ContextDecisionAuthority = (typeof ContextDecisionAuthorityValues)[number];
+export const ContextInjectionKindValues = ["cross_adapter", "session_recovery", "hebi8_fold"] as const;
+export type ContextInjectionKind = (typeof ContextInjectionKindValues)[number];
 
 export const GoalStateValues = ["active", "parked", "done", "pivoted"] as const;
 export type GoalState = (typeof GoalStateValues)[number];
 
-export const GoalActionValues = ["start", "park", "resume", "finish", "pivot"] as const;
+export const GoalActionValues = ["start", "park", "resume", "finish", "pivot", "dismiss_proposal"] as const;
 export type GoalAction = (typeof GoalActionValues)[number];
 
 export const VoiceProviderModeValues = ["native", "external"] as const;
@@ -2404,6 +2401,14 @@ export interface WebhookMeta {
   spawn?: BusSpawnOptions | null;
 }
 
+export interface ContextInjectionMeta {
+  kind: ContextInjectionKind;
+  reason?: string;
+  targetAdapter?: Adapter;
+  units: number;
+  content: string;
+}
+
 export interface ContextInputPart {
   partId: string;
   kind: InputPartKind;
@@ -2429,57 +2434,6 @@ export interface ContextInputRecord {
   createdAt: number;
 }
 
-export interface ContextDecisionScope {
-  task?: string;
-  artifact?: string;
-  condition?: string;
-}
-
-export interface ContextDecisionEffect {
-  requirement?: string;
-  action?: string;
-  allowed?: boolean | null;
-  summary?: string;
-  why?: string;
-}
-
-export interface ContextDecisionQuote {
-  ref: string;
-  rangeBytes?: number[];
-  sha256?: string;
-  excerpt?: string;
-}
-
-export interface ContextDecision {
-  id: string;
-  taskId: string;
-  inputId?: string;
-  partId?: string;
-  ruleId: string;
-  scope: ContextDecisionScope;
-  change: ContextDecisionChange;
-  effect: ContextDecisionEffect;
-  replaces?: string[];
-  quote?: ContextDecisionQuote | null;
-  effectiveFrom?: string;
-  recordedSeq: number;
-  authority: ContextDecisionAuthority;
-  createdAt: number;
-}
-
-export interface RecordContextDecisionRequest {
-  inputId?: string;
-  partId?: string;
-  ruleId: string;
-  scope: ContextDecisionScope;
-  change: ContextDecisionChange;
-  effect: ContextDecisionEffect;
-  replaces?: string[];
-  quote?: ContextDecisionQuote | null;
-  effectiveFrom?: string;
-  authority?: ContextDecisionAuthority;
-}
-
 export interface TaskContinuityView {
   taskId: string;
   tier: ContinuityTier;
@@ -2494,37 +2448,9 @@ export interface TaskContinuityView {
   updatedAt: number;
 }
 
-export interface TaskContextDecisionsResponse {
-  taskId: string;
-  continuity: TaskContinuityView;
-  activeDecisions: ContextDecision[];
-  unverifiedGaps?: ContextDecision[];
-  history?: ContextDecision[];
-  supersededIds?: string[];
-}
-
 export interface TaskContextInputsResponse {
   taskId: string;
   inputs: ContextInputRecord[];
-}
-
-export interface WorkingViewSectionMetric {
-  name: string;
-  units: number;
-  budget: number;
-}
-
-export interface WorkingViewResponse {
-  taskId: string;
-  tier: ContinuityTier;
-  totalUnits: number;
-  taskUnits: number;
-  subjectUnits: number;
-  maxUnits: number;
-  subjectInjected: boolean;
-  subjectSkippedReason?: string;
-  sections: WorkingViewSectionMetric[];
-  rendered: string;
 }
 
 export interface GoalActiveInterval {
@@ -2546,9 +2472,19 @@ export interface GoalEntry {
   activeIntervals?: GoalActiveInterval[];
 }
 
+export interface GoalProposal {
+  id: string;
+  action: GoalAction;
+  title: string;
+  targetGoalId?: string;
+  proposedBy: ActorKind;
+  updatedAt: number;
+}
+
 export interface GoalTrailView {
   goalTrail: GoalEntry[];
   activeGoalId?: string;
+  pendingProposal?: GoalProposal | null;
 }
 
 export interface UpdateTaskGoalRequest {
@@ -2556,6 +2492,7 @@ export interface UpdateTaskGoalRequest {
   goalId?: string;
   title?: string;
   inputId?: string;
+  propose?: boolean;
 }
 
 export interface ChildReceiptTimelinePayload {

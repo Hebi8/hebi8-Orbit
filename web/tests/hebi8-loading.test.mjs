@@ -125,11 +125,7 @@ test('Hebi8 header omits the fold-suggestion nag button while manual fold stays 
 
   vi.spyOn(api, 'getHebi8Main').mockImplementation(async () => structuredClone(mainData));
   vi.spyOn(api, 'getHebi8Inbox').mockResolvedValue({ unreadCount: 0, maxEventSeq: 0, items: [] });
-  vi.spyOn(api, 'getHebi8Decisions').mockResolvedValue({
-    tier: 'hebi8', active: [], pending: [], history: [],
-  });
   vi.spyOn(api, 'getTaskGoals').mockResolvedValue({ goalTrail: [] });
-  vi.spyOn(api, 'getTaskWorkingView').mockResolvedValue({ adapter: 'agy', sections: [], totalChars: 0 });
   vi.spyOn(api, 'getTaskTimeline').mockImplementation(async () => streamTimeline({
     snapshotSeq: 50,
     task: makeTask({

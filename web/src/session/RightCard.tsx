@@ -11,7 +11,7 @@ import type {
   TaskTimelineResponse,
 } from '../generated/protocol';
 import { ContextSection } from '../components/ContextSection';
-import { DecisionSection } from '../components/DecisionSection';
+import { GoalTrailPanel } from '../components/GoalTrailPanel';
 import { ArtIcon, DiffIcon } from '../components/Icons';
 import { StatusMark } from '../components/StatusMark';
 import { SourceCopy, TaskSourceForm } from '../components/TaskSources';
@@ -251,6 +251,14 @@ export function RightCard({
 
   return (
     <aside className="fcard" aria-label={isChildSession ? '子会话上下文浮卡' : '会话上下文'}>
+      {!isChildSession && !isPA && (
+        <GoalTrailPanel
+          key={`goals:${taskId}`}
+          taskId={taskId}
+          displayOnly={displayOnly || !!tl.task.archivedAt}
+        />
+      )}
+
       {codeSummary?.available && (
         <ContextSection
           secKey="diff"
@@ -506,13 +514,6 @@ export function RightCard({
           </button>
         </ContextSection>
       )}
-
-      <DecisionSection
-        key={taskId}
-        taskId={taskId}
-        adapter={tl.task.preferredAdapter}
-        displayOnly={displayOnly || !!tl.task.archivedAt}
-      />
 
       {activeMcps.length > 0 && (
         <ContextSection

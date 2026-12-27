@@ -384,7 +384,7 @@ func TestDispatchFrameSwitchesSystemPromptPerAttemptPresence(t *testing.T) {
 			if tc.rawHasTP {
 				rawArg += "\n\n" + tc.existing
 			}
-			dfPre, _, _, _, _, err := srv.buildAttemptDispatchFrameWithMeta(ctx, paHuman2, paProj, protocol.ProjectAnchorConfig{}, attemptDispatchMeta{
+			dfPre, _, _, _, err := srv.buildAttemptDispatchFrameWithMeta(ctx, paHuman2, paProj, protocol.ProjectAnchorConfig{}, attemptDispatchMeta{
 				promptOverride:     decorated,
 				rawPrompt:          rawArg,
 				promptPreDecorated: true,
@@ -420,7 +420,7 @@ func TestDispatchFrameSwitchesSystemPromptPerAttemptPresence(t *testing.T) {
 		"<turn_presence> 是什么？",
 		`<turn_presence mode="human_present">example</turn_presence> 是什么？`,
 	} {
-		dfProse, _, _, _, _, err := srv.buildAttemptDispatchFrameWithMeta(ctx, *humanTask.Attempt, scratchProj, protocol.ProjectAnchorConfig{}, attemptDispatchMeta{
+		dfProse, _, _, _, err := srv.buildAttemptDispatchFrameWithMeta(ctx, *humanTask.Attempt, scratchProj, protocol.ProjectAnchorConfig{}, attemptDispatchMeta{
 			promptOverride: prosePrompt,
 			rawPrompt:      prosePrompt,
 		}, "", "")
@@ -430,7 +430,7 @@ func TestDispatchFrameSwitchesSystemPromptPerAttemptPresence(t *testing.T) {
 		if !strings.HasPrefix(dfProse.Prompt, prosePrompt+"\n\n<turn_presence mode=\"human_present\">") || !strings.HasSuffix(dfProse.Prompt, "</turn_presence>") {
 			t.Fatalf("expected trailing <turn_presence> after prose %q, got:\n%s", prosePrompt, dfProse.Prompt)
 		}
-		dfNoDup, _, _, _, _, err := srv.buildAttemptDispatchFrameWithMeta(ctx, *humanTask.Attempt, scratchProj, protocol.ProjectAnchorConfig{}, attemptDispatchMeta{
+		dfNoDup, _, _, _, err := srv.buildAttemptDispatchFrameWithMeta(ctx, *humanTask.Attempt, scratchProj, protocol.ProjectAnchorConfig{}, attemptDispatchMeta{
 			promptOverride:     dfProse.Prompt,
 			rawPrompt:          prosePrompt,
 			promptPreDecorated: true,

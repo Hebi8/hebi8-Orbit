@@ -468,7 +468,6 @@ function Hebi8MainView({
                 ) : (
                   <Hebi8LineDrawer
                     taskId={activeTaskId}
-                    adapter={tlq.data.task.preferredAdapter}
                     displayOnly={displayOnly}
                     nodes={nodes}
                     summary={lineSummary}

@@ -1,15 +1,17 @@
 # 上下文连续性架构契约（Context Continuity v1）
 
-本文档定义 `hebi8-Orbit` 跨长对话、多适配器切换与多机委派场景下的最小可行上下文连续性底座。设计坚持「边界清楚、结构最小、真源外置」原则：不引入平行的多表影子项目数据库，不在热路径递归让 LLM 重写祖先摘要，而是以四根支柱协同 `hebi8-spine`（`h8s`）与原片归档（`h8c`）完成零漂移交接。
+本文档定义 `hebi8-Orbit` 跨长对话、多适配器切换与多机委派场景下的最小可行上下文连续性底座。设计坚持「边界清楚、结构最小、真源外置」原则：不引入平行的多表影子项目数据库，不在热路径递归让 LLM 重写祖先摘要，而是以输入归属拆分、角色分层、事件溯源目标链、统一紧致工作视图与真值内联注入遥测协同 `hebi8-spine`（`h8s`）与原片归档（`h8c`）完成零漂移交接。
 
-## 1. 四根支柱总览
+> **已下线历史组件说明**：`context.decision` 决策账本、`<active_decisions>` 同适配器增量与右侧静态 `GET /api/tasks/{taskId}/context/working-view` 预览路由已全链路下线（保留 `EventContextDecision` 枚举常量及既有 SQLite 表结构/索引以确保旧库非破坏性解码，Outbox 侧安全忽略历史 `context.decision` 子事件）。
+
+## 1. 核心支柱总览
 
 | 支柱 | 核心职责 | 存储与协议真源 |
 |---|---|---|
 | **1. 可信输入归属与双向混排拆分** | 对每条入站输入在 Hub 侧写入不可伪造来源（`InputProvenanceKind`）并按精确 UTF-8 字节区间 `[startByte, endByte)` + `sha256` 拆分为 `human` 与机器/回执/增量分片 | `task_context_inputs` 表、`ContextInputRecord` / `ContextInputPart` |
 | **2. 角色分层与人类接管原子晋升** | Classifies tasks as `hebi8` / `interactive` / `worker` from trusted creation provenance; ordinary sessions rely on native adapter compaction + `hebi8-spine` hooks (global linear rollover is retired), and direct human followup/annotation/config takeover atomically promotes `worker` to `interactive` | `task_continuity_state` 表、`ContinuityTier` |
-| **3. 最小追加式 `context.decision` 账本** | 在既有 `events` 表内追加记录五类语义决策变更（`set_focus` / `preserve` / `restrict` / `replace` / `release`），由 Hub 强制校验 `confirmed_human` 原话引用与作用域级 `replaces` 净生效集合 | `events` 表（`kind = 'context.decision'` + 部分索引 `idx_events_task_context_decision`） |
-| **4. 统一紧致新实例工作视图（`<= 5,000` units）** | Deterministic assembler shared by **Hebi8 manual Fold**, **cross-adapter/new-session handoff**, and **uninitialized session recovery**; builds 6 task sections (`<= 3,200` units) plus optional `h8s` snapshot (`<= 1,800` / `<= 550` units) | `AssembleWorkingView`、`GET /api/tasks/{taskId}/context/working-view` |
+| **3. 事件溯源目标链（`context.goal`）与 `--propose`** | 顶层会话按 `seq` 回放 `GoalTrailView`（含可选 `pendingProposal`），支持人类及顶层 Agent 中文直更目标，重大歧义或破坏性转向可通过 `--propose` 提交待确认建议；子会话严格 403 禁止 | `events` 表（`kind = 'context.goal'`）、`GET/POST /api/tasks/{taskId}/context/goals`、`POST /api/runner/delegate/context-goal` |
+| **4. 统一紧致新实例工作视图（`<= 5,000` units）与真值内联注入遥测** | Deterministic internal assembler shared by **Hebi8 manual Fold**, **cross-adapter/new-session handoff**, and **session recovery** (`<= 3,200` task units across 5 sections + optional `h8s` snapshot `<= 1,800` / `<= 550` units); Runner attaches `ContextInjectionMeta` on `attempt.state_changed` strictly when an injection wrapper is actually dispatched to `drv.Prompt(...)` | `AssembleWorkingView`（内部结构）、`ContextInjectionMeta`（`attempt.state_changed` payload） |
 
 ---
 
@@ -22,7 +24,7 @@ Hub 在 `CreateTask`、`SubmitFollowupAtomic`、`EnqueuePendingInput`、`Dispatc
 - 可信人类来源：`human_direct`、`human_annotation`；
 - 非人类/机器来源：`agent_delegation`、`child_result`、`bus_wake`、`bus_spawn`、`schedule_trigger`、`review_gate`、`pa_dispatch`、`system`。
 
-非人类来源的输入无论正文内容如何，拆出的全部分片均严格标记 `trusted = false`、`kind != "human"`，永远不会冒充人类原话进入纯净原话槽或决策引用校验。
+非人类来源的输入无论正文内容如何，拆出的全部分片均严格标记 `trusted = false`、`kind != "human"`，永远不会冒充人类原话进入纯净原话槽。
 
 ### 2.2 双向混排拆分器（`SplitContextInputParts`）
 
@@ -57,65 +59,56 @@ Hub 在 `CreateTask`、`SubmitFollowupAtomic`、`EnqueuePendingInput`、`Dispatc
 
 ---
 
-## 4. 支柱三：最小追加式 `context.decision` 与作用域级 `replaces`
+## 4. 支柱三：事件溯源目标链（`context.goal`）与 `--propose` 确认
 
-### 4.1 事件结构与 Hub 权威校验
+### 4.1 纯事件回放（零新表）
 
-决策直接复用既有 `events` 表（`kind = "context.decision"`，`visibility = "audit"`），不新建冗余决策表，并通过部分索引 `idx_events_task_context_decision` 支持毫秒级回放。每条决策包含：
+目标链直接复用既有 `events` 表（`kind = "context.goal"`，`visibility = "timeline"`），在 `replayGoalTrailRowsTx` 中按 `seq` 回放为 `GoalTrailView{ goalTrail, activeGoalId?, pendingProposal? }`：
 
-- `ruleId`、`scope: { task, artifact, condition }`
-- `change`：`set_focus` | `preserve` | `restrict` | `replace` | `release`
-- `effect: { requirement, action, allowed, summary, why }`（含一行 `why` 动机）
-- `replaces`、`effectiveFrom`、`recordedSeq`、`authority`（`confirmed_human` | `candidate_unverified`）
-- 可选 `quote: { ref, rangeBytes: [start, end], sha256, excerpt }`
+- 支持动作：`start` | `park` | `resume` | `finish` | `pivot` | `dismiss_proposal`；
+- **`propose: true`**：仅支持 `start` 与 `pivot`（要求非空 `title`；`pivot` 要求当前存在活跃目标并绑定 `targetGoalId = activeGoalId`），写入 `view.PendingProposal`（含 `id`, `action`, `title`, `targetGoalId?`, `proposedBy`, `updatedAt`）而不改动 `goalTrail` 或 `activeGoalId`；
+- **`dismiss_proposal`**：清空 `view.PendingProposal = nil`；
+- 任意常规非建议变更（`start` / `pivot` / `park` / `resume` / `finish`）应用状态流转并同步清空 `view.PendingProposal = nil`；
+- 若尚无任何常规目标变更事件（含仅有建议或已忽略建议），继续回退展示创建任务时的初始目标 `goal_initial`。
 
-**Hub 侧权威门控**（忽略客户端声称的 `authority`）：
+### 4.2 权限边界与 Agent 自主中文更新
 
-1. 携带 `quote` 时，Hub 必须核验非空 `quote.ref` 严格指向目标 `inputId`（且目标记录已派发不可变，拒绝引用未消费的可变队列项；绑定 `inputId` 的决策强制 `effectiveFrom == inputId`），且规范原始 UTF-8 字节范围 `rangeBytes` 与 `sha256` 严格命中某条 `trusted = true` 的 `human` 分片；校验失败或指向机器回执分片时一律返回 `403 ERR_FORBIDDEN`。
-2. 经鉴权的人类 API/CLI 操作（`ActorHuman`）可直接确立 `confirmed_human`；通过 Runner 代理口（`POST /api/runner/delegate/context-decision`）、Runner Outbox 或携带 Runner/Agent 身份的 CLI 提交的提案若无已校验原话 `quote`，强制降级为 `candidate_unverified`，**不会进入生效规则集**且不可 `release` 已确认规则，仅在工作视图第 5 段作为显式 `[UNVERIFIED GAP · NOT ACTIVE]` 缺口提示；已结束 Attempt 的迟到 Outbox 决策帧（`late_arrival`）一律降级为仅审计的 `candidate_unverified`。
-
-### 4.2 作用域级 `replaces` 净生效解析（`ResolveContextDecisions`）
-
-- 仅 `confirmed_human` 决策进入 `activeDecisions` 并具备取代（supersede）旧决策的权限；
-- 被取代的旧决策从提示词活跃投影中彻底移除（消除新旧规则在上下文中互相打架），同时完整保留在 `events` 追加历史与 `supersededIds` 中供审计；
-- **作用域保护与按 `effectiveFrom` 排序**：解析优先按规范 `effectiveFrom`（已校验来源输入序/回合序）排序，仅在同一生效点下以 `recordedSeq` 破平；隐式取代严格要求四元组 `(task, artifact, condition, ruleId)` 完全匹配，绝不误伤兄弟 `ruleId` 或未触及的通用基线。
-- **引文确认与显式取代**：确认时引用较早回合，人类原话的 `effectiveFrom` 仍指向该输入。后记录的确认若用 `replaces` 明确指定作用域允许取代的已确认规则，回放时排在该目标之后。没有显式取代关系时，补录旧引文不能覆盖生效点更晚的规则。
-- **缺口处理**：同键确认或解除的生效点晚于候选，或其记录序号大于候选的记录序号，均会消除这条历史缺口。后续新提案仍可进入 `unverifiedGaps`，原始候选、引文和确认事件都保留在历史中。
+- 顶层会话（`parent_task_id == ""`）允许 `ActorHuman` 与 `ActorAgent` 更新 `GoalTrail`；子会话（`parent_task_id != ""`）在 `UpdateTaskGoalTrail` 与 `POST /api/runner/delegate/context-goal` 均返回 `403 ERR_FORBIDDEN`（`GET` 返回 `400`）。
+- 顶层 `SystemPromptAppend`（绝不注入委派子会话）指导 Agent 在阶段目标自然推进或明确转向时直接以简洁中文执行 `h8o context goal --action <start|pivot|park|resume|finish> --title "..."`，仅在存在明显歧义或将丢弃未完成工作的破坏性转向时附加 `--propose` 请人类在右侧面板确认或忽略。
 
 ---
 
-## 5. 支柱四：统一紧致新实例工作视图（`<= 5,000` units）
+## 5. 支柱四：统一紧致新实例工作视图（`<= 5,000` units）与真值内联注入遥测
 
 ### 5.1 统一计量与硬预算（`1 unit = ceil(UTF-8 bytes / 3)`）
 
-所有新实例开启路径共享同一个 `AssembleWorkingView` 拼装器，并执行硬上限预算：
+所有新实例开启路径共享内部 `AssembleWorkingView` 拼装器（不再暴露公共 `/context/working-view` 静态预览路由），并执行硬上限预算（已将原决策账本释放的 400 units 全额划归纯净人类原话）：
 
 | 分段 | 上限（units） | 衰减速度 / 真源策略 |
 |---|---:|---|
-| 1. `Current Focus & Immediate Why` | `<= 300` | 慢衰减：最新 `confirmed_human` 的 `set_focus` 或清洗后的任务目标/用户提示 |
-| 2. `Confirmed Active Boundaries & Overrides` | `<= 500` | 慢衰减：仅投影 Hub 确认的 `ResolveContextDecisions` 净生效规则（最新优先装包、内联展示短版已校验人类原话 `— [inputId]: "..."` 与 `[replaces=<ids>]` 溯源，超限时显式提示 `+N omitted active decisions`；绝不混入模型自撰的 `StateCard.LockedInvariants`） |
-| 3. `Pure Human Verbatim` | `<= 700`（空闲借用最高 `1,100`） | 中速衰减：仅从 `task_context_inputs` 读取已派发的 `trusted=true` 人类分片（严格排除未消费队列项）；基线配额 `700` units，当第 2 节实际占用 `< 500` units 时可动态借用第 2 节未用完的配额（最多借 `+400` units，上限 `1,100` units，整体仍严守任务小计 `<= 3,200` units）；按新→旧装包、按时间正序渲染 `[inputId]`；零机器回执；超长单条优先保留结尾限定/纠偏完整句并附显式 `[...bytes X..Y omitted from <inputId>...]` 省略标记 |
-| 4. `Live Working Set` | `<= 750` | 快衰减（旧工具输出归零）：只读重算 SQLite 实时状态（子任务、Review Gate、Wakeup Edge、WakeGate、待审批、Worktree）、优先探测任务实际隔离 Worktree 目录的 50ms 只读 `git --no-optional-locks status`、以及**严格只读 Bus Peek**（`HookCheck(peek=true)` / `PeekUnreadMessages` / `PullNews(Peek=true)`，**零游标推进**） |
-| 5. `Recent Outcomes & Evidence Gaps` | `<= 550` | Medium decay: recent deliveries and assistant conclusions, compact Hebi8 node index, `[UNVERIFIED GAP]` unverified candidate gaps, and `h8o hebi8 expand` / `h8o context decisions` / `h8o context inputs` / `h8c` addressing pointers |
-| 6. `Entrypoints & Conditions` | `<= 400` | 按角色过滤的高风险边界与入口提示（预算吃紧时最先收缩） |
-| **任务视图小计** | **`<= 3,200`** | 硬上限（按 Sec6→Sec4→Sec5→Sec2→Sec1→Sec3 顺序兜底裁剪，最后保护人类原话） |
+| 1. `Current Focus & Immediate Why` | `<= 300` | 慢衰减：当前活跃 `context.goal` 或清洗后的任务目标/用户提示 |
+| 2. `Pure Human Verbatim` | `<= 1,100` | 中速衰减：仅从 `task_context_inputs` 读取已派发的 `trusted=true` 人类分片（严格排除未消费队列项）；按新→旧装包、按时间正序渲染 `[inputId]`；零机器回执；超长单条优先保留结尾限定/纠偏完整句并附显式 `[...bytes X..Y omitted from <inputId>...]` 省略标记 |
+| 3. `Live Working Set` | `<= 750` | 快衰减（旧工具输出归零）：只读重算 SQLite 实时状态（子任务、Review Gate、Wakeup Edge、WakeGate、待审批、Worktree）、优先探测任务实际隔离 Worktree 目录的 50ms 只读 `git --no-optional-locks status`、以及**严格只读 Bus Peek**（`HookCheck(peek=true)` / `PeekUnreadMessages` / `PullNews(Peek=true)`，**零游标推进**） |
+| 4. `Recent Outcomes` | `<= 550` | Medium decay: recent deliveries and assistant conclusions, compact Hebi8 node index, and `h8o hebi8 expand` / `h8o context inputs` / `h8c` addressing pointers |
+| 5. `Entrypoints & Conditions` | `<= 400` | 按角色过滤的高风险边界与入口提示（预算吃紧时最先收缩） |
+| **任务视图小计** | **`<= 3,200`** | 硬上限（按 Sec5→Sec3→Sec4→Sec1→Sec2 顺序兜底裁剪，最后保护人类原话） |
 | **可选 `h8s` 主体快照** | **`<= 1,800`**（Interactive/Hebi8）<br>**`<= 550`**（Worker） | Injected only when the target adapter does not have a native SessionStart `h8s` hook enabled (for `agy`, checked via `~/.gemini/config/config.json` `plugins["hebi8-spine"]` and `~/.gemini/config/plugins/hebi8-spine/hooks.json` in addition to legacy settings) and the prompt does not already contain `<spine_context`; local warm snapshot preferred, CLI fallback strictly `< 15ms` fail-open; XML trim preserves closing `</spine_context>` |
 | **总计硬上限** | **`<= 5,000`** | 全场景永不突破 |
 
-### 5.2 新实例路径共享同一底座
+### 5.2 新实例路径共享同一底座与真值注入遥测
 
-1. **Hebi8 折叠换代**：`buildHebi8FoldOpeningForAttemptWithBudget` 直接调用 `AssembleWorkingView` 产出 `<hebi8_fold_opening>`，并将前置 `<hebi8_participated_inbox>` 一并纳入 `<= 5,000` units 整体预算（仅在驱动实际观测到 Prompt 输出/终态后按实际展示条目 ACK，排除预热 `acp.usage`）；前导 `/` 斜杠命令自动跳过且保留待投递折叠开场给下一条真实消息，显式 `/reset`（`fork_new_session`）则清空待投递折叠开场并推进 `delta_floor_attempt_no` / `delta_floor_event_seq`；`POST /api/hebi8/fold` 确定性写入 `linkedTaskIds` / `linkedDeliveryIds` / `humanInputIds` / `decisionIds`。
-2. **Cross-adapter / new-session handoff & same-adapter decision delta**: `buildCrossAdapterDeltaBlockWithMeta` calls `AssembleWorkingView` when opening a fresh underlying ACP session (honoring the `/reset` delta floor); when reusing an existing live session, it independently tracks `last_synced_decision_seq` (advancing only on turns where decisions are actually presented, skipping `/` slash commands), reserves dedicated budget for `<active_decisions>` (emitting explicit `status="empty"` when all decisions are released), and attaches `fallbackFreshPrompt` within the `<= 5,000`-unit total budget for Runner `LoadSession -> NewSession` cold fallback.
-3. **Uninitialized session recovery**: On a follow-up turn without a provider session ID, when post-floor execution, delivery, or decision history exists, Hub prepends `<session_recovery_opening task_id="..." reason="uninitialized_session_recovery" view="working_view_v1">` within the `<= 5,000`-unit total budget including leading decorations and trailing `<turn_presence>` (skipped when cross-adapter or Hebi8 opening is already present, on explicit reset, prepare-only failure history, or slash commands).
-4. **Session-Stable `SystemPromptAppend` & Trailing `<turn_presence>`**: `SystemPromptAppend` carries only session-stable contract sections (workspace identity, delegation/role framing, Session Bus overview, project instructions, and child `<group_shared_context>`), omitting per-attempt `Turn Presence` switches, per-turn voice guidance, and `attempt=<id>` suffixes so warm session prefixes stay cache-stable across turns. Per-turn presence mode, voice spoken directives, and the compact interactive UI surface cue are placed in the trailing `<turn_presence mode="...">...</turn_presence>` recency slot at the end of `Prompt` (and `FallbackFreshPrompt`), budgeted inside `WorkingViewMaxTotalUnits <= 5,000` and classified as untrusted `system_delta` by `SplitContextInputParts`.
+1. **Hebi8 折叠换代**：`buildHebi8FoldOpeningForAttemptWithBudget` 直接调用 `AssembleWorkingView` 产出 `<hebi8_fold_opening>`，并将前置 `<hebi8_participated_inbox>` 一并纳入 `<= 5,000` units 整体预算（仅在驱动实际观测到 Prompt 输出/终态后按实际展示条目 ACK，排除预热 `acp.usage`）；前导 `/` 斜杠命令自动跳过且保留待投递折叠开场给下一条真实消息，显式 `/reset`（`fork_new_session`）则清空待投递折叠开场并推进 `delta_floor_attempt_no` / `delta_floor_event_seq`；`POST /api/hebi8/fold` 确定性写入 `linkedTaskIds` / `linkedDeliveryIds` / `humanInputIds`（`decisionIds` 留空，历史节点 JSON 保持兼容可读）。
+2. **Cross-adapter / new-session handoff & cold fallback**: `buildCrossAdapterDeltaPrompt` calls `AssembleWorkingView` when opening a fresh underlying ACP session (honoring the `/reset` delta floor, keeping explicit user `@` `<referenced_conversations>` intact outside the `<= 5,000`-unit machine continuity envelope, and syncing `hebi8_inbox_ack_json` strictly to retained `<hebi8_participated_inbox>` items); when reusing an existing live session, Hub attaches `fallbackFreshPrompt` (`<session_recovery_opening reason="resume_fallback">`) within the `<= 5,000`-unit total budget for Runner `LoadSession -> NewSession` cold fallback, without sending redundant incremental overlays on warm resumes.
+3. **Uninitialized session recovery**: On a follow-up turn without a provider session ID, when post-floor prior turn history exists, Hub prepends `<session_recovery_opening task_id="..." reason="uninitialized_session_recovery" view="working_view_v1">` within the `<= 5,000`-unit total budget including leading decorations and trailing `<turn_presence>` (skipped when cross-adapter or Hebi8 opening is already present, on explicit reset, prepare-only failure history, or slash commands).
+4. **Runner Ground-Truth `ContextInjectionMeta` Telemetry**: Only after all pre-send checks (driver lookup, worktree snapshot, lease/cancel gate) pass and right before `drv.Prompt(...)` is invoked, Runner enters `running` and inspects the exact final `promptText` dispatched to `drv.Prompt(...)`. Strictly when `<hebi8_fold_opening>`, `<cross_adapter_delta>`, or `<session_recovery_opening>` is actually present (so warm resumes that never fell back to `FallbackFreshPrompt` and pre-send failures emit nothing), Runner attaches `contextInjection: { kind, reason?, targetAdapter?, units, content }` (inner content trimmed without outer XML tags, UTF-8 safely capped at `<= 16,384` bytes, `units = ceil(bytes/3)`). Primary timeline loads retain historical `attempt.state_changed` events carrying `contextInjection` past the 500-event page cap alongside pinned rollover/receipt events. The Web timeline renders a quiet collapsible single-line `ContextInjectionRail` at the top of the turn whenever present and zero DOM nodes when absent.
+5. **Session-Stable `SystemPromptAppend` & Trailing `<turn_presence>`**: `SystemPromptAppend` carries only session-stable contract sections (workspace identity, delegation/role framing, top-level GoalTrail guidance, Session Bus overview, project instructions, and child `<group_shared_context>`), omitting per-attempt `Turn Presence` switches, per-turn voice guidance, and `attempt=<id>` suffixes so warm session prefixes stay cache-stable across turns. Per-turn presence mode, voice spoken directives, and the compact interactive UI surface cue are placed in the trailing `<turn_presence mode="...">...</turn_presence>` recency slot at the end of `Prompt` (and `FallbackFreshPrompt`), budgeted inside `WorkingViewMaxTotalUnits <= 5,000` and classified as untrusted `system_delta` by `SplitContextInputParts`.
 
 ### 5.3 Session-Group Shared Context Projection (`<group_shared_context>`)
 
 To prevent delegated children (`researcher`, `worker`, `reviewer`, `arbiter`) from drifting away from the parent task's intent or triggering complexity ratchets, Hub deterministically projects a strictly read-only `<group_shared_context parent_task_id="...">...</group_shared_context>` block (`<= 800` context units via `EstimateContextUnits`) onto every child attempt's `SystemPromptAppend`, leaving `task_context_inputs` and the `<= 5,000`-unit `df.Prompt` Working View budget untouched:
 
 1. **Parent Motivation & Human Verbatim**: Parent's active `context.goal` (or cleaned `parentTask.Goal`) plus newest verified `trusted=true` human slices from `ListTaskVerifiedHumanSlices` (honoring parent's `delta_floor_attempt_no`, polarity-safe trimmed, zero machine receipts).
-2. **Confirmed Active Boundaries**: Parent's `confirmed_human` `ActiveDecisions` from `GetTaskContextDecisionsAfterResetFloor` (`candidate_unverified` proposals are never projected).
-3. **Assigned Slice Bounds**: The child's active `ReviewGate` slice contract (`allowedFiles` and immutable `closedDecisions`) when present, keeping scope boundaries aligned across Worker, Reviewer, and Arbiter without a separate shared message board.
+2. **Assigned Slice Bounds**: The child's active `ReviewGate` slice contract (`allowedFiles` and immutable `closedDecisions`) when present, keeping scope boundaries aligned across Worker, Reviewer, and Arbiter without a separate shared message board.
 
 Role-specific perspective guidance is appended alongside `Delegated Child Context` for `researcher` (read-only probes + Session Bus reporting), `worker` (contract-anchored execution + `<review_dispute>` short-circuit), `reviewer` (immutable `ClosedDecisions` + net simplification), and `arbiter` (1-shot independent read-only adjudication).
 
@@ -125,11 +118,7 @@ Role-specific perspective guidance is appended alongside `Delegated Child Contex
 
 Without expanding the 9 built-in child/Bus MCP tools, context continuity is exposed via the following Hub REST APIs and `h8o` CLI commands:
 
-- `GET /api/tasks/{taskId}/context/decisions`：读取任务分层状态、`activeDecisions`、`unverifiedGaps`、`supersededIds` 与追加 `history`。
-- `POST /api/tasks/{taskId}/context/decisions`：记录一条 `context.decision`（Hub 侧权威校验）。
 - `GET /api/tasks/{taskId}/context/inputs?limit=50`：查看带来源、分片字节偏移与 `sha256` 的输入列表。
-- `GET /api/tasks/{taskId}/context/working-view?adapter=...`：按只读方式预览当前紧致工作视图与各段 unit 统计。
-- `GET/POST /api/hebi8/decisions`：查看或记录 Hebi8 主会话的上下文决策。
-- `POST /api/runner/delegate/context-decision`：运行中 Agent 通过 Runner 鉴权提交决策提案（`ExplicitHumanAction = false`，无已校验人类原话引用时强制 `candidate_unverified`）。
-- `GET/POST /api/tasks/{taskId}/context/goals`：顶层会话多目标链（`GoalTrailView`）只读查询与人类显式流转（`start` / `park` / `resume` / `finish` / `pivot`），底层持久化为 `context.goal` 事件按 `seq` 回放；同一事务至多 1 个 `active` 目标（无则省略 `activeGoalId`），无显式目标事件时回退为创建会话时的初始任务目标。`AssembleWorkingView` 仅将当前 `active` 目标注入 Section 1（严格受既有 `300` units 上限与 `<= 5,000` units 总预算约束），折叠换代不会自动把活跃目标标为完成。
-- CLI 命令：`h8o context [decisions|decide|goals|goal|inputs|view] <taskId> ...`、`h8o hebi8 decisions`。
+- `GET/POST /api/tasks/{taskId}/context/goals`：顶层会话多目标链（`GoalTrailView`，含 `pendingProposal`）查询与显式流转（`start` / `park` / `resume` / `finish` / `pivot` / `dismiss_proposal`，支持 `propose: true`），底层持久化为 `context.goal` 事件按 `seq` 回放；同一事务至多 1 个 `active` 目标（无则省略 `activeGoalId`），无显式目标事件时回退为创建会话时的初始任务目标。`AssembleWorkingView` 仅将当前 `active` 目标注入 Section 1（严格受既有 `300` units 上限与 `<= 5,000` units 总预算约束），折叠换代不会自动把活跃目标标为完成。
+- `POST /api/runner/delegate/context-goal`：顶层运行中 Agent 通过 Runner 本地套接字（`/delegate/context-goal`，支持 MCP `X-Orbit-Delegate-Token` 或按工作树 CWD 唯一匹配的无令牌壳内解析，并拒绝跨任务写入）鉴权直更或 `--propose` 目标链（以 `ActorAgent` 写入并广播 `context.goal`；子会话返回 `403 ERR_FORBIDDEN`；直接 HTTP 路径对 `ActorAgent` 亦强制校验活跃 `X-Orbit-Attempt-Id` 归属目标顶层任务）。
+- CLI 命令：`h8o context [goals|goal|inputs] [taskId] ...`（缺省 `taskId` 时自动通过 Runner `/delegate/whoami` 或 `ORBIT_TASK_ID` 解析；`h8o context goal` 支持 `--propose` 及 `dismiss_proposal`，在活跃 Runner 会话内自动经由 `/delegate/context-goal` 代理）。

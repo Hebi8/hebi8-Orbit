@@ -45,6 +45,7 @@ export function GoalTrailPanel({
   const goalsQ = useTaskGoals(taskId, Boolean(taskId));
   const trail = goalsQ.data?.goalTrail ?? [];
   const activeGoalId = goalsQ.data?.activeGoalId;
+  const pendingProposal = goalsQ.data?.pendingProposal ?? null;
   const activeGoal = useMemo(
     () => trail.find((g) => g.id === activeGoalId && g.state === 'active') ?? trail.find((g) => g.state === 'active'),
     [trail, activeGoalId],
@@ -67,7 +68,6 @@ export function GoalTrailPanel({
     onSuccess: (next: GoalTrailView) => {
       if (taskId) {
         qc.setQueryData(['task-goals', taskId], next);
-        void qc.invalidateQueries({ queryKey: ['working-view', taskId] });
       }
       setMode('none');
       setPivotGoalId(null);
@@ -164,6 +164,43 @@ export function GoalTrailPanel({
           </button>
         </div>
       </div>
+
+      {pendingProposal && (
+        <div className="goal-trail-proposal" role="status" aria-label="待确认目标建议">
+          <div className="goal-trail-proposal-main">
+            <span className="goal-trail-proposal-tag">
+              {pendingProposal.action === 'pivot' ? '建议转向' : '建议新目标'}
+            </span>
+            <span className="goal-trail-proposal-title">{pendingProposal.title}</span>
+          </div>
+          <div className="goal-trail-proposal-acts">
+            <button
+              type="button"
+              className="btn sm"
+              disabled={resting || mut.isPending}
+              title={resting ? '休眠期间只读' : '确认应用该目标变更'}
+              onClick={() =>
+                mut.mutate({
+                  action: pendingProposal.action,
+                  ...(pendingProposal.targetGoalId ? { goalId: pendingProposal.targetGoalId } : {}),
+                  title: pendingProposal.title,
+                })
+              }
+            >
+              确认
+            </button>
+            <button
+              type="button"
+              className="btn ghost sm"
+              disabled={resting || mut.isPending}
+              title={resting ? '休眠期间只读' : '忽略该建议'}
+              onClick={() => mut.mutate({ action: 'dismiss_proposal' })}
+            >
+              忽略
+            </button>
+          </div>
+        </div>
+      )}
 
       {open && (
         <div className="goal-trail-body">

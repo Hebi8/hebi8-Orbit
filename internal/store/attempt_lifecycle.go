@@ -334,10 +334,9 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 	if att.PromptDispatched && att.WBSessionID != "" {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE agent_sessions
-			SET last_synced_attempt_no = MAX(last_synced_attempt_no, ?),
-			    last_synced_decision_seq = MAX(last_synced_decision_seq, ?)
+			SET last_synced_attempt_no = MAX(last_synced_attempt_no, ?)
 			WHERE wb_session_id = ?
-		`, att.AttemptNo, att.DispatchedDecisionSeq, att.WBSessionID); err != nil {
+		`, att.AttemptNo, att.WBSessionID); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -607,10 +606,9 @@ func expireAttemptWithDispositionInTx(
 	if deliveredBeforeExpiry && att.WBSessionID != "" {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE agent_sessions
-			SET last_synced_attempt_no = MAX(last_synced_attempt_no, ?),
-			    last_synced_decision_seq = MAX(last_synced_decision_seq, ?)
+			SET last_synced_attempt_no = MAX(last_synced_attempt_no, ?)
 			WHERE wb_session_id = ?
-		`, att.AttemptNo, att.DispatchedDecisionSeq, att.WBSessionID); err != nil {
+		`, att.AttemptNo, att.WBSessionID); err != nil {
 			return err
 		}
 	}
@@ -795,19 +793,7 @@ func (s *Store) TryBindAttemptDispatchedWithInboxAck(
 	attemptID, runnerInstanceID string,
 	hebi8InboxShownSeqs map[string]int64,
 ) (bool, error) {
-	return s.TryBindAttemptDispatchedWithMeta(ctx, attemptID, runnerInstanceID, hebi8InboxShownSeqs, 0)
-}
-
-// TryBindAttemptDispatchedWithMeta atomically binds runnerInstanceID, persists the exact
-// Hebi8 shown-inbox watermark map (taskId -> shownEventSeq), and records dispatchedDecisionSeq
-// onto attempts BEFORE attempt.dispatch is written to the wire.
-func (s *Store) TryBindAttemptDispatchedWithMeta(
-	ctx context.Context,
-	attemptID, runnerInstanceID string,
-	hebi8InboxShownSeqs map[string]int64,
-	dispatchedDecisionSeq int64,
-) (bool, error) {
-	bound, _, err := s.TryBindAttemptDispatchedWithLease(ctx, attemptID, runnerInstanceID, hebi8InboxShownSeqs, dispatchedDecisionSeq, time.Now().UnixMilli(), 45000)
+	bound, _, err := s.TryBindAttemptDispatchedWithLease(ctx, attemptID, runnerInstanceID, hebi8InboxShownSeqs, time.Now().UnixMilli(), 45000)
 	return bound, err
 }
 

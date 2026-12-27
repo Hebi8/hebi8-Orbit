@@ -288,7 +288,7 @@ func TestHebi8AutoFoldOnIdleWatermark(t *testing.T) {
 	}
 }
 
-func TestWorkingViewElasticVerbatimBorrowWithinCaps(t *testing.T) {
+func TestWorkingViewVerbatimCapAndHebi8InputsPointer(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -326,10 +326,13 @@ func TestWorkingViewElasticVerbatimBorrowWithinCaps(t *testing.T) {
 	if err != nil || !strings.Contains(wvPA.Rendered, "h8o context inputs "+paCreated.Task.TaskID) {
 		t.Fatalf("expected _pa WorkingView to include inputs retrieval pointer, err=%v:\n%s", err, wvPA.Rendered)
 	}
+	if strings.Contains(wvPA.Rendered, "h8o context decisions") {
+		t.Fatalf("_pa WorkingView leaked retired decisions pointer:\n%s", wvPA.Rendered)
+	}
 
 	created, err := st.CreateTask(ctx, store.CreateTaskParams{
 		ProjectID:       protocol.ScratchProjectID,
-		Title:           "Elastic Verbatim Borrow",
+		Title:           "Verbatim Cap Task",
 		Goal:            "Initial baseline goal",
 		MachineID:       "hub-node",
 		Adapter:         protocol.AdapterAgy,
@@ -343,8 +346,8 @@ func TestWorkingViewElasticVerbatimBorrowWithinCaps(t *testing.T) {
 	}
 	taskID := created.Task.TaskID
 
-	for i := 1; i <= 10; i++ {
-		msg := fmt.Sprintf("HUMAN_SLICE_%02d: %s", i, strings.Repeat("preserve user intent verbatim across context handoffs ", 5))
+	for i := 1; i <= 14; i++ {
+		msg := fmt.Sprintf("HUMAN_SLICE_%02d: %s", i, strings.Repeat("preserve user intent verbatim across context handoffs ", 6))
 		subRes, err := st.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
 			TaskID:          taskID,
 			Body:            msg,
@@ -365,59 +368,34 @@ func TestWorkingViewElasticVerbatimBorrowWithinCaps(t *testing.T) {
 		}
 	}
 
-	wvEmptySec2, err := srv.AssembleWorkingView(ctx, hub.WorkingViewRequest{
+	wv, err := srv.AssembleWorkingView(ctx, hub.WorkingViewRequest{
 		TaskID:        taskID,
 		TargetAdapter: protocol.AdapterAgy,
 		Purpose:       "inspect",
 	})
 	if err != nil {
-		t.Fatalf("AssembleWorkingView empty sec2: %v", err)
+		t.Fatalf("AssembleWorkingView: %v", err)
 	}
-
-	for i := 1; i <= 10; i++ {
-		if _, _, err := st.RecordContextDecision(ctx, store.RecordContextDecisionParams{
-			TaskID:              taskID,
-			ActorKind:           protocol.ActorHuman,
-			ActorID:             "human",
-			ExplicitHumanAction: true,
-			Request: protocol.RecordContextDecisionRequest{
-				RuleID: fmt.Sprintf("rule-%02d", i),
-				Scope:  protocol.ContextDecisionScope{Artifact: fmt.Sprintf("mod-%02d", i)},
-				Change: protocol.DecisionRestrict,
-				Effect: protocol.ContextDecisionEffect{
-					Summary: fmt.Sprintf("RULE_%02d: %s", i, strings.Repeat("strict boundary enforcement across modules ", 4)),
-					Why:     "Confirmed human rule",
-				},
-			},
-		}); err != nil {
-			t.Fatalf("RecordContextDecision %d: %v", i, err)
+	if wv.TaskUnits > hub.WorkingViewMaxTaskSubtotalUnits || wv.TotalUnits > hub.WorkingViewMaxTotalUnits {
+		t.Fatalf("WorkingView exceeded total caps: task=%d total=%d", wv.TaskUnits, wv.TotalUnits)
+	}
+	var verbatimSec *hub.WorkingViewSectionMetric
+	for i := range wv.Sections {
+		sec := &wv.Sections[i]
+		if sec.Units > sec.Budget {
+			t.Fatalf("section %s exceeded its budget: %d > %d", sec.Name, sec.Units, sec.Budget)
+		}
+		if sec.Name == "confirmed_decisions" {
+			t.Fatalf("retired confirmed_decisions section must not exist")
+		}
+		if sec.Name == "pure_human_verbatim" {
+			verbatimSec = sec
 		}
 	}
-
-	wvFullSec2, err := srv.AssembleWorkingView(ctx, hub.WorkingViewRequest{
-		TaskID:        taskID,
-		TargetAdapter: protocol.AdapterAgy,
-		Purpose:       "inspect",
-	})
-	if err != nil {
-		t.Fatalf("AssembleWorkingView full sec2: %v", err)
+	if verbatimSec == nil || verbatimSec.Budget != hub.WorkingViewSec2VerbatimCap {
+		t.Fatalf("expected pure_human_verbatim budget=%d, got %+v", hub.WorkingViewSec2VerbatimCap, verbatimSec)
 	}
-
-	sec3Units := func(wv protocol.WorkingViewResponse) int {
-		if wv.TaskUnits > hub.WorkingViewMaxTaskSubtotalUnits || wv.TotalUnits > hub.WorkingViewMaxTotalUnits {
-			t.Fatalf("WorkingView exceeded total caps: task=%d total=%d", wv.TaskUnits, wv.TotalUnits)
-		}
-		for _, sec := range wv.Sections {
-			if sec.Units > sec.Budget {
-				t.Fatalf("section %s exceeded its budget: %d > %d", sec.Name, sec.Units, sec.Budget)
-			}
-			if sec.Name == "pure_human_verbatim" {
-				return sec.Units
-			}
-		}
-		return 0
-	}
-	if emptyU, fullU := sec3Units(wvEmptySec2), sec3Units(wvFullSec2); emptyU <= fullU {
-		t.Fatalf("expected Section 3 to retain more verbatim text when Section 2 is empty: empty=%d full=%d", emptyU, fullU)
+	if verbatimSec.Units <= 700 {
+		t.Fatalf("expected expanded 1100-unit verbatim cap to retain >700 units under heavy human inputs, got %d", verbatimSec.Units)
 	}
 }

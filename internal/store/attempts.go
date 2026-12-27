@@ -20,10 +20,8 @@ type AttemptRecord struct {
 	ProviderSessionID            string
 	SessionCWD                   string
 	SessionLocked                bool
-	SessionLastSyncedAttemptNo   int
-	SessionLastSyncedDecisionSeq int64
-	DispatchedDecisionSeq        int64
-	PromptDispatched             bool
+	SessionLastSyncedAttemptNo int
+	PromptDispatched           bool
 	InputDeliveryID              string
 	PinnedInputDelivery          bool
 	TriggerPayloadJSON           string
@@ -953,9 +951,8 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	var attCfgJSON, attReqResJSON, attAnchorJSON sql.NullString
 	var provSID, sessCWD, taskCfgJSON, taskReqResJSON sql.NullString
 	var taskParentID, taskDelegatedByAttID, taskCreatedBy, taskGoal sql.NullString
-	var sessLocked, sessLastSynced, sessLastDecisionSeq sql.NullInt64
+	var sessLocked, sessLastSynced sql.NullInt64
 	var cancelRequested, promptDispatched int
-	var dispatchedDecisionSeq int64
 	var finishedAt sql.NullInt64
 
 	err := tx.QueryRowContext(ctx, `
@@ -964,14 +961,14 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		       a.wb_session_id, a.trigger_kind, a.trigger_payload_json, a.worktree_path,
 		       a.input_delivery_id, a.pinned_input_delivery, a.base_sha, a.output_delivery_id, a.target_env, a.deploy_phase,
 		       a.state, a.resume_state, a.completion_source, a.lease_token, a.lease_expires_at,
-		       a.last_acked_outbox, a.prompt_dispatched, a.dispatched_decision_seq, a.runner_instance_id, a.error_code, a.error_detail,
+		       a.last_acked_outbox, a.prompt_dispatched, a.runner_instance_id, a.error_code, a.error_detail,
 		       a.execution_disposition, a.late_terminal_state, a.late_completed_at, a.session_reset_reason,
 		       a.turn_presence_mode,
 		       a.dispatched_at, a.runner_received_at, a.last_renewed_at, a.pending_outbox_at, a.reconciled_at,
 		       a.started_at, a.finished_at,
 		       a.cancel_requested, a.cancel_reason_kind, a.steer_input_id, a.hebi8_inbox_ack_json,
 		       a.desired_config_json, a.required_resources_json, a.anchor_json,
-		       s.provider_session_id, s.cwd, s.locked, s.last_synced_attempt_no, s.last_synced_decision_seq,
+		       s.provider_session_id, s.cwd, s.locked, s.last_synced_attempt_no,
 		       t.desired_config_json, t.required_resources,
 		       t.parent_task_id, t.delegated_by_attempt_id, t.created_by, t.goal
 		FROM attempts a
@@ -984,14 +981,14 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		&wbSessID, &trigger, &a.TriggerPayloadJSON, &worktree,
 		&inputDlv, &a.PinnedInputDelivery, &baseSHA, &outDlv, &targetEnv, &deployPhase,
 		&state, &resumeState, &compSrc, &a.LeaseToken, &a.LeaseExpiresAt,
-		&a.LastAckedOutbox, &promptDispatched, &dispatchedDecisionSeq, &runnerInst, &errCode, &errDetail,
+		&a.LastAckedOutbox, &promptDispatched, &runnerInst, &errCode, &errDetail,
 		&execDisp, &lateTerm, &a.LateCompletedAt, &resetReason,
 		&turnPresenceMode,
 		&a.DispatchedAt, &a.RunnerReceivedAt, &a.LastRenewedAt, &a.PendingOutboxAt, &a.ReconciledAt,
 		&a.StartedAt, &finishedAt,
 		&cancelRequested, &cancelReasonKind, &steerInputID, &hebi8InboxAckJSON,
 		&attCfgJSON, &attReqResJSON, &attAnchorJSON,
-		&provSID, &sessCWD, &sessLocked, &sessLastSynced, &sessLastDecisionSeq,
+		&provSID, &sessCWD, &sessLocked, &sessLastSynced,
 		&taskCfgJSON, &taskReqResJSON,
 		&taskParentID, &taskDelegatedByAttID, &taskCreatedBy, &taskGoal,
 	)
@@ -1111,15 +1108,11 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		}
 	}
 	a.PromptDispatched = promptDispatched != 0
-	a.DispatchedDecisionSeq = dispatchedDecisionSeq
 	if sessLocked.Valid {
 		a.SessionLocked = sessLocked.Int64 != 0
 	}
 	if sessLastSynced.Valid {
 		a.SessionLastSyncedAttemptNo = int(sessLastSynced.Int64)
-	}
-	if sessLastDecisionSeq.Valid {
-		a.SessionLastSyncedDecisionSeq = sessLastDecisionSeq.Int64
 	}
 	a.DesiredConfig = map[string]string{}
 	if attCfgJSON.Valid && attCfgJSON.String != "" {

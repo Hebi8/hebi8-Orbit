@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	acp "github.com/coder/acp-go-sdk"
 
@@ -720,5 +721,87 @@ func TestRunnerTemporaryMediumThoughtLevelClampAndFallback(t *testing.T) {
 	})
 	if err := r4.WaitAttemptDone(ctx, "att_voice_no_effort"); err != nil {
 		t.Fatalf("no-effort adapter voice turn: %v", err)
+	}
+}
+
+func TestExtractContextInjectionMeta(t *testing.T) {
+	t.Parallel()
+
+	oversizedCJK := strings.Repeat("中文边界内容校验", 3000) // > 16384 bytes
+	cases := []struct {
+		name        string
+		prompt      string
+		wantNil     bool
+		wantKind    protocol.ContextInjectionKind
+		wantReason  string
+		wantAdapter protocol.Adapter
+		wantContain string
+		wantMaxByte int
+	}{
+		{
+			name:    "plain_prompt_emits_nothing",
+			prompt:  "Please explain how <cross_adapter_delta> works in Orbit.",
+			wantNil: true,
+		},
+		{
+			name:    "orbit_contract_only_emits_nothing",
+			prompt:  "<orbit_contract>Rules</orbit_contract>\n\nNormal user message",
+			wantNil: true,
+		},
+		{
+			name:        "hebi8_fold_with_contract_and_owner_presence",
+			prompt:      "<orbit_contract>System</orbit_contract>\n\n[Owner Presence: away]\n\n<hebi8_fold_opening>\n## 1. Current Focus\nKeep budget tight.\n</hebi8_fold_opening>\n\nHello",
+			wantKind:    protocol.ContextInjectionHebi8Fold,
+			wantContain: "Keep budget tight.",
+		},
+		{
+			name:        "cross_adapter_extracts_target_adapter",
+			prompt:      "<cross_adapter_delta task_id=\"tsk_1\" target_adapter=\"codex\" view=\"working_view_v1\">\n## 1. Current Focus\nHandover to codex.\n</cross_adapter_delta>\n\nContinue",
+			wantKind:    protocol.ContextInjectionCrossAdapter,
+			wantAdapter: protocol.AdapterCodex,
+			wantContain: "Handover to codex.",
+		},
+		{
+			name:        "session_recovery_extracts_reason",
+			prompt:      "<session_recovery_opening task_id=\"tsk_2\" reason=\"resume_fallback\" view=\"working_view_v1\">\n## 1. Current Focus\nCold recover.\n</session_recovery_opening>\n\nContinue",
+			wantKind:    protocol.ContextInjectionSessionRecovery,
+			wantReason:  "resume_fallback",
+			wantContain: "Cold recover.",
+		},
+		{
+			name:        "utf8_safe_truncation_cap",
+			prompt:      "<session_recovery_opening reason=\"resume_fallback\">\n" + oversizedCJK + "\n</session_recovery_opening>\n\nGo",
+			wantKind:    protocol.ContextInjectionSessionRecovery,
+			wantReason:  "resume_fallback",
+			wantContain: "中文边界内容校验",
+			wantMaxByte: maxContextInjectionContentBytes,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractContextInjectionMeta(tc.prompt)
+			if tc.wantNil {
+				if got != nil {
+					t.Fatalf("expected nil, got %+v", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("expected non-nil ContextInjectionMeta")
+			}
+			if got.Kind != tc.wantKind || got.Reason != tc.wantReason || got.TargetAdapter != tc.wantAdapter {
+				t.Fatalf("meta mismatch: got %+v", got)
+			}
+			if !strings.Contains(got.Content, tc.wantContain) || strings.Contains(got.Content, "<session_recovery_opening") || strings.Contains(got.Content, "<cross_adapter_delta") || strings.Contains(got.Content, "<hebi8_fold_opening") {
+				t.Fatalf("unexpected extracted content: %q", got.Content)
+			}
+			if got.Units <= 0 || !utf8.ValidString(got.Content) {
+				t.Fatalf("invalid units=%d or non-UTF-8 content", got.Units)
+			}
+			if tc.wantMaxByte > 0 && len(got.Content) > tc.wantMaxByte {
+				t.Fatalf("content exceeded max bytes: %d > %d", len(got.Content), tc.wantMaxByte)
+			}
+		})
 	}
 }

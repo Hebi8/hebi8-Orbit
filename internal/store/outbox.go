@@ -340,12 +340,8 @@ func applyLateHistoryItemTx(
 			subPayload["late_arrival"] = true
 			subActorKind := sub.ActorKind
 			if sub.Kind == protocol.EventContextDecision {
-				// Late outbox decision frames from an already-closed attempt are audit-only
-				// and MUST NEVER mutate active confirmed_human rules.
-				subPayload["authority"] = string(protocol.AuthorityCandidateUnverified)
-				if subActorKind == "" || subActorKind == protocol.ActorHuman {
-					subActorKind = protocol.ActorAgent
-				}
+				// Retired context.decision outbox frames from older runners are safely ignored.
+				continue
 			}
 			if rawUsage, ok := subPayload["tokenUsage"]; ok && rawUsage != nil {
 				var usage *protocol.TokenUsage
@@ -531,64 +527,8 @@ func applyActiveOutboxItemTx(
 					subID = fmt.Sprintf("%s:%d", item.EventID, idx)
 				}
 			}
-			// Route agent/runner outbox context.decision events strictly through Hub quote verification
-			// so unquoted claims are always downgraded to candidate_unverified and forged quotes are rejected.
 			if sub.Kind == protocol.EventContextDecision {
-				actorID := strings.TrimSpace(sub.ActorID)
-				if actorID == "" {
-					actorID = "agent:" + string(att.Adapter)
-				}
-				var decReq protocol.RecordContextDecisionRequest
-				decOK := false
-				if rawBytes, mErr := json.Marshal(sub.Payload); mErr == nil {
-					if uErr := json.Unmarshal(rawBytes, &decReq); uErr == nil {
-						decOK = true
-					}
-				}
-				if decOK {
-					_, ev, inserted, decErr := recordContextDecisionTx(ctx, tx, recordContextDecisionTxParams{
-						EventID:             subID,
-						TaskID:              att.TaskID,
-						AttemptID:           att.AttemptID,
-						ActorKind:           protocol.ActorAgent,
-						ActorID:             actorID,
-						ExplicitHumanAction: false,
-						Idempotent:          true,
-						CreatedAt:           sub.CreatedAt,
-						Request:             decReq,
-					})
-					if decErr == nil {
-						if inserted {
-							res.Events = append(res.Events, ev)
-						}
-						continue
-					}
-					// Rejected/forged quote or invalid payload: audit only, never store as context.decision or wedge outbox.
-					evAudit, insertedAudit, aErr := insertEventIdempotentTx(ctx, tx, eventInsert{
-						EventID:    subID + ":rejected",
-						StreamID:   "attempt:" + att.AttemptID,
-						ProjectID:  att.ProjectID,
-						TaskID:     att.TaskID,
-						AttemptID:  att.AttemptID,
-						ActorKind:  protocol.ActorSystem,
-						ActorID:    "outbox-verifier",
-						Kind:       protocol.EventAttemptStateChanged,
-						Visibility: protocol.VisibilityAudit,
-						Payload: map[string]any{
-							"rejected":     true,
-							"rejectedKind": string(protocol.EventContextDecision),
-							"reason":       decErr.Error(),
-						},
-						CreatedAt: ts,
-					})
-					if aErr != nil {
-						return aErr
-					}
-					if insertedAudit {
-						res.Events = append(res.Events, evAudit)
-					}
-					continue
-				}
+				// Retired context.decision outbox frames from older runners are safely dropped without error.
 				continue
 			}
 			streamID := sub.StreamID
@@ -905,10 +845,9 @@ func applyStateFrameTx(
 			        WHEN ? != '' AND ? != COALESCE(provider_session_id, '') THEN 0
 			        ELSE locked END,
 			    last_synced_attempt_no = CASE WHEN ? = 1 THEN MAX(last_synced_attempt_no, ?) ELSE last_synced_attempt_no END,
-			    last_synced_decision_seq = CASE WHEN ? = 1 THEN MAX(last_synced_decision_seq, ?) ELSE last_synced_decision_seq END,
 			    last_activity_at = ?
 			WHERE wb_session_id = ?
-		`, provSID, provSID, worktree, worktree, worktree, string(sessState), lockInt, provSID, provSID, advanceSyncInt, att.AttemptNo, advanceSyncInt, att.DispatchedDecisionSeq, ts, att.WBSessionID)
+		`, provSID, provSID, worktree, worktree, worktree, string(sessState), lockInt, provSID, provSID, advanceSyncInt, att.AttemptNo, ts, att.WBSessionID)
 		if err != nil {
 			return fmt.Errorf("update agent_session: %w", err)
 		}
@@ -920,13 +859,8 @@ func applyStateFrameTx(
 		if worktree != "" {
 			att.SessionCWD = worktree
 		}
-		if advanceSyncInt == 1 {
-			if att.AttemptNo > att.SessionLastSyncedAttemptNo {
-				att.SessionLastSyncedAttemptNo = att.AttemptNo
-			}
-			if att.DispatchedDecisionSeq > att.SessionLastSyncedDecisionSeq {
-				att.SessionLastSyncedDecisionSeq = att.DispatchedDecisionSeq
-			}
+		if advanceSyncInt == 1 && att.AttemptNo > att.SessionLastSyncedAttemptNo {
+			att.SessionLastSyncedAttemptNo = att.AttemptNo
 		}
 	}
 

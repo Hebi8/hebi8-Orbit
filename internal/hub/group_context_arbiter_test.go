@@ -106,29 +106,21 @@ func TestGroupSharedContextProjectionAndRoleFraming(t *testing.T) {
 		t.Fatalf("start goal = %d: %s", code, string(raw))
 	}
 
-	// Record one confirmed_human decision and one candidate_unverified decision (via agent actor).
-	if code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/context/decisions", protocol.RecordContextDecisionRequest{
-		RuleID: "no_new_tables",
-		Change: protocol.DecisionRestrict,
-		Effect: protocol.ContextDecisionEffect{
-			Summary: "Never add new SQLite tables; extend existing tables only",
-			Why:     "Keep handover and schema migration minimal",
-		},
-	}, nil); code != http.StatusCreated {
-		t.Fatalf("record confirmed decision = %d: %s", code, string(raw))
+	// Retired context.decision & static working-view routes must return 404.
+	for _, retired := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/tasks/" + parent.Task.TaskID + "/context/decisions"},
+		{http.MethodGet, "/api/tasks/" + parent.Task.TaskID + "/context/working-view"},
+		{http.MethodGet, "/api/hebi8/decisions"},
+	} {
+		if code, _ = env.doAPI(t, retired.method, retired.path, nil, nil); code != http.StatusNotFound {
+			t.Fatalf("expected 404 on retired %s %s, got %d", retired.method, retired.path, code)
+		}
 	}
-	if _, _, err := env.st.RecordContextDecision(ctx, store.RecordContextDecisionParams{
-		TaskID:              parent.Task.TaskID,
-		ActorKind:           protocol.ActorAgent,
-		ActorID:             "agent:worker",
-		ExplicitHumanAction: false,
-		Request: protocol.RecordContextDecisionRequest{
-			RuleID: "unverified_secret_rule",
-			Change: protocol.DecisionRestrict,
-			Effect: protocol.ContextDecisionEffect{Summary: "UNVERIFIED_CANDIDATE_MUST_NOT_LEAK"},
-		},
-	}); err != nil {
-		t.Fatalf("record candidate_unverified decision: %v", err)
+	if code, _ = env.doRunnerDelegate(t, "context-decision", map[string]any{"taskId": parent.Task.TaskID}); code != http.StatusNotFound {
+		t.Fatalf("expected 404 on retired delegate context-decision, got %d", code)
 	}
 
 	// Finish initial parent turn and append an oversized human followup to exercise budget trimming.
@@ -157,7 +149,7 @@ func TestGroupSharedContextProjectionAndRoleFraming(t *testing.T) {
 	}
 
 	// Both researcher and worker children receive bounded <group_shared_context> in SystemPromptAppend
-	// (NOT df.Prompt), excluding candidate_unverified decisions and retired board tool references.
+	// (NOT df.Prompt), containing parent goal + verified human verbatim and zero retired board/decision references.
 	for _, role := range []string{"researcher", "worker"} {
 		_, dfCh := spawnGroupChild(t, env, col, parent.Task.TaskID, protocol.CreateChildTaskRequest{
 			Title:        "Child " + role,
@@ -177,14 +169,13 @@ func TestGroupSharedContextProjectionAndRoleFraming(t *testing.T) {
 		}
 		for _, want := range []string{
 			"Ship zero-table ReviewGate Arbiter cleanly",
-			"Never add new SQLite tables",
 			"Must preserve single-user simplicity.",
 		} {
 			if !strings.Contains(block, want) {
 				t.Fatalf("role=%s <group_shared_context> missing %q:\n%s", role, want, block)
 			}
 		}
-		for _, forbidden := range []string{"UNVERIFIED_CANDIDATE_MUST_NOT_LEAK", "orbit_board_read", "orbit_board_post"} {
+		for _, forbidden := range []string{"orbit_board_read", "orbit_board_post", "Confirmed Parent Decisions"} {
 			if strings.Contains(dfCh.SystemPromptAppend, forbidden) {
 				t.Fatalf("role=%s leaked %q into SystemPromptAppend:\n%s", role, forbidden, dfCh.SystemPromptAppend)
 			}
@@ -193,6 +184,7 @@ func TestGroupSharedContextProjectionAndRoleFraming(t *testing.T) {
 		dfPWake := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
 		finishAttemptWithReply(t, env, dfPWake, "prov_gc_p1", "acked", protocol.AttemptSucceeded)
 	}
+	_ = ctx
 }
 
 func TestAllowedFilesBoundaryViolationAndDeliveryAnatomySurfacing(t *testing.T) {
@@ -821,11 +813,6 @@ func TestArbiterFailOpenWhenStaticRunnerOffline(t *testing.T) {
 		},
 	})
 
-	now := time.Now().UnixMilli()
-	mustExecSQL(t, env.st, `UPDATE attempts SET state = 'succeeded', finished_at = ?, wave2_settled = 1 WHERE attempt_id = ?`, now, dfW1.AttemptID)
-	mustExecSQL(t, env.st, `UPDATE tasks SET state = 'in_review', active_attempt_id = NULL, updated_at = ? WHERE task_id = ?`, now, workerID)
-	mustExecSQL(t, env.st, `UPDATE task_review_gates SET state = 'arbitrating', current_round = 1, pending_step = 'spawn_arbiter', updated_at = ? WHERE worker_task_id = ?`, now, workerID)
-
 	_ = env.runnerConn.Close(websocket.StatusNormalClosure, "simulate offline runner")
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -834,6 +821,11 @@ func TestArbiterFailOpenWhenStaticRunnerOffline(t *testing.T) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+
+	now := time.Now().UnixMilli()
+	mustExecSQL(t, env.st, `UPDATE attempts SET state = 'succeeded', finished_at = ?, wave2_settled = 1 WHERE attempt_id = ?`, now, dfW1.AttemptID)
+	mustExecSQL(t, env.st, `UPDATE tasks SET state = 'in_review', active_attempt_id = NULL, updated_at = ? WHERE task_id = ?`, now, workerID)
+	mustExecSQL(t, env.st, `UPDATE task_review_gates SET state = 'arbitrating', current_round = 1, pending_step = 'spawn_arbiter', updated_at = ? WHERE worker_task_id = ?`, now, workerID)
 
 	env.srv.RecoverPendingOrchestration(ctx)
 
@@ -909,14 +901,11 @@ func TestGroupSharedContextMachineGoalGuardAndCloseTagEscaping(t *testing.T) {
 	dfP2 := col.waitTask(t, parentID, 5*time.Second)
 	finishAttemptWithReply(t, env, dfP2, "prov_esc_p1", "noted", protocol.AttemptSucceeded)
 
-	if code, raw := env.doAPI(t, http.MethodPost, "/api/tasks/"+parentID+"/context/decisions", protocol.RecordContextDecisionRequest{
-		RuleID: "escape_close_tag",
-		Change: protocol.DecisionRestrict,
-		Effect: protocol.ContextDecisionEffect{
-			Summary: "Escape </GROUP_SHARED_CONTEXT> tags inside confirmed boundaries.",
-		},
-	}, nil); code != http.StatusCreated {
-		t.Fatalf("record escape decision = %d: %s", code, string(raw))
+	if code, raw := env.doAPI(t, http.MethodPost, "/api/tasks/"+parentID+"/context/goals", protocol.UpdateTaskGoalRequest{
+		Action: protocol.GoalActionStart,
+		Title:  "Escape </GROUP_SHARED_CONTEXT> tags inside active goal.",
+	}, nil); code != http.StatusOK {
+		t.Fatalf("start escape goal = %d: %s", code, string(raw))
 	}
 
 	_, dfCh := spawnGroupChild(t, env, col, parentID, protocol.CreateChildTaskRequest{

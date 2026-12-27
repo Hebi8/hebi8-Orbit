@@ -85,42 +85,30 @@ func (v InputProvenanceKind) IsTrustedHuman() bool {
 	return v == InputProvenanceHumanDirect || v == InputProvenanceHumanAnnotation
 }
 
-// ContextDecisionChange enumerates the 5 canonical append-only decision ledger operations.
-type ContextDecisionChange string
+// ContextInjectionKind classifies a ground-truth context injection block actually dispatched to the model.
+type ContextInjectionKind string
 
 const (
-	DecisionSetFocus ContextDecisionChange = "set_focus"
-	DecisionPreserve ContextDecisionChange = "preserve"
-	DecisionRestrict ContextDecisionChange = "restrict"
-	DecisionReplace  ContextDecisionChange = "replace"
-	DecisionRelease  ContextDecisionChange = "release"
+	ContextInjectionCrossAdapter    ContextInjectionKind = "cross_adapter"
+	ContextInjectionSessionRecovery ContextInjectionKind = "session_recovery"
+	ContextInjectionHebi8Fold       ContextInjectionKind = "hebi8_fold"
 )
 
-var AllContextDecisionChanges = []ContextDecisionChange{
-	DecisionSetFocus,
-	DecisionPreserve,
-	DecisionRestrict,
-	DecisionReplace,
-	DecisionRelease,
+var AllContextInjectionKinds = []ContextInjectionKind{
+	ContextInjectionCrossAdapter,
+	ContextInjectionSessionRecovery,
+	ContextInjectionHebi8Fold,
 }
 
-func (v ContextDecisionChange) IsValid() bool { return slices.Contains(AllContextDecisionChanges, v) }
+func (v ContextInjectionKind) IsValid() bool { return slices.Contains(AllContextInjectionKinds, v) }
 
-// ContextDecisionAuthority distinguishes Hub-verified human authority from unverified model candidates.
-type ContextDecisionAuthority string
-
-const (
-	AuthorityConfirmedHuman      ContextDecisionAuthority = "confirmed_human"
-	AuthorityCandidateUnverified ContextDecisionAuthority = "candidate_unverified"
-)
-
-var AllContextDecisionAuthorities = []ContextDecisionAuthority{
-	AuthorityConfirmedHuman,
-	AuthorityCandidateUnverified,
-}
-
-func (v ContextDecisionAuthority) IsValid() bool {
-	return slices.Contains(AllContextDecisionAuthorities, v)
+// ContextInjectionMeta records ground-truth context actually injected into an attempt's dispatched prompt.
+type ContextInjectionMeta struct {
+	Kind          ContextInjectionKind `json:"kind"`
+	Reason        string               `json:"reason,omitempty"`
+	TargetAdapter Adapter              `json:"targetAdapter,omitempty"`
+	Units         int                  `json:"units"`
+	Content       string               `json:"content"`
 }
 
 // ContextInputPart captures one attributed UTF-8 byte slice within an inbound task input.
@@ -150,63 +138,6 @@ type ContextInputRecord struct {
 	CreatedAt        int64               `json:"createdAt"`
 }
 
-// ContextDecisionScope defines the exact task/artifact/condition applicability of a decision rule.
-type ContextDecisionScope struct {
-	Task      string `json:"task,omitempty"`
-	Artifact  string `json:"artifact,omitempty"`
-	Condition string `json:"condition,omitempty"`
-}
-
-// ContextDecisionEffect describes the operational effect and 1-line rationale of a decision.
-type ContextDecisionEffect struct {
-	Requirement string `json:"requirement,omitempty"`
-	Action      string `json:"action,omitempty"`
-	Allowed     *bool  `json:"allowed,omitempty"`
-	Summary     string `json:"summary,omitempty"`
-	Why         string `json:"why,omitempty"`
-}
-
-// ContextDecisionQuote binds a decision to an exact UTF-8 byte slice + SHA-256 digest of a verified human input.
-type ContextDecisionQuote struct {
-	Ref        string `json:"ref"`
-	RangeBytes []int  `json:"rangeBytes,omitempty"`
-	SHA256     string `json:"sha256,omitempty"`
-	Excerpt    string `json:"excerpt,omitempty"`
-}
-
-// ContextDecision is the canonical logical view of an append-only context.decision event.
-type ContextDecision struct {
-	ID            string                   `json:"id"`
-	TaskID        string                   `json:"taskId"`
-	InputID       string                   `json:"inputId,omitempty"`
-	PartID        string                   `json:"partId,omitempty"`
-	RuleID        string                   `json:"ruleId"`
-	Scope         ContextDecisionScope     `json:"scope"`
-	Change        ContextDecisionChange    `json:"change"`
-	Effect        ContextDecisionEffect    `json:"effect"`
-	Replaces      []string                 `json:"replaces,omitempty"`
-	Quote         *ContextDecisionQuote    `json:"quote,omitempty"`
-	EffectiveFrom string                   `json:"effectiveFrom,omitempty"`
-	RecordedSeq   int64                    `json:"recordedSeq"`
-	Authority     ContextDecisionAuthority `json:"authority"`
-	CreatedAt     int64                    `json:"createdAt"`
-}
-
-// RecordContextDecisionRequest submits a context.decision event to the Hub.
-// Any client-supplied Authority is ignored by the Hub in favor of server-side verification.
-type RecordContextDecisionRequest struct {
-	InputID       string                   `json:"inputId,omitempty"`
-	PartID        string                   `json:"partId,omitempty"`
-	RuleID        string                   `json:"ruleId"`
-	Scope         ContextDecisionScope     `json:"scope"`
-	Change        ContextDecisionChange    `json:"change"`
-	Effect        ContextDecisionEffect    `json:"effect"`
-	Replaces      []string                 `json:"replaces,omitempty"`
-	Quote         *ContextDecisionQuote    `json:"quote,omitempty"`
-	EffectiveFrom string                   `json:"effectiveFrom,omitempty"`
-	Authority     ContextDecisionAuthority `json:"authority,omitempty"`
-}
-
 // TaskContinuityView exposes per-task continuity tier, policy revision, and promotion metadata.
 type TaskContinuityView struct {
 	TaskID            string              `json:"taskId"`
@@ -222,41 +153,10 @@ type TaskContinuityView struct {
 	UpdatedAt         int64               `json:"updatedAt"`
 }
 
-// TaskContextDecisionsResponse returns resolved net-active decisions, unverified gaps, and full audit history.
-type TaskContextDecisionsResponse struct {
-	TaskID          string             `json:"taskId"`
-	Continuity      TaskContinuityView `json:"continuity"`
-	ActiveDecisions []ContextDecision  `json:"activeDecisions"`
-	UnverifiedGaps  []ContextDecision  `json:"unverifiedGaps,omitempty"`
-	History         []ContextDecision  `json:"history,omitempty"`
-	SupersededIDs   []string           `json:"supersededIds,omitempty"`
-}
-
 // TaskContextInputsResponse returns attributed inputs for a task with exact human/machine split parts.
 type TaskContextInputsResponse struct {
 	TaskID string               `json:"taskId"`
 	Inputs []ContextInputRecord `json:"inputs"`
-}
-
-// WorkingViewSectionMetric reports unit usage against cap for one Working View section.
-type WorkingViewSectionMetric struct {
-	Name   string `json:"name"`
-	Units  int    `json:"units"`
-	Budget int    `json:"budget"`
-}
-
-// WorkingViewResponse returns the assembled compact fresh-instance Working View and budget telemetry.
-type WorkingViewResponse struct {
-	TaskID               string                     `json:"taskId"`
-	Tier                 ContinuityTier             `json:"tier"`
-	TotalUnits           int                        `json:"totalUnits"`
-	TaskUnits            int                        `json:"taskUnits"`
-	SubjectUnits         int                        `json:"subjectUnits"`
-	MaxUnits             int                        `json:"maxUnits"`
-	SubjectInjected      bool                       `json:"subjectInjected"`
-	SubjectSkippedReason string                     `json:"subjectSkippedReason,omitempty"`
-	Sections             []WorkingViewSectionMetric `json:"sections"`
-	Rendered             string                     `json:"rendered"`
 }
 
 const turnPresenceCloseTag = "</turn_presence>"

@@ -200,6 +200,16 @@ type localDelegateBusHookCheckInput struct {
 	TaskID string `json:"taskId,omitempty"`
 }
 
+type localDelegateContextGoalInput struct {
+	Action  protocol.GoalAction `json:"action"`
+	GoalID  string              `json:"goalId,omitempty"`
+	Title   string              `json:"title,omitempty"`
+	InputID string              `json:"inputId,omitempty"`
+	Propose bool                `json:"propose,omitempty"`
+	CWD     string              `json:"cwd,omitempty"`
+	TaskID  string              `json:"taskId,omitempty"`
+}
+
 type localDelegateWhoamiInput struct {
 	CWD    string `json:"cwd,omitempty"`
 	TaskID string `json:"task_id,omitempty"`
@@ -284,10 +294,13 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 	}
 	delegateToken = strings.TrimSpace(delegateToken)
 	if delegateToken == "" {
-		// Allow read-only PostToolUse hook probe without X-Orbit-Delegate-Token by matching
-		// the caller's working directory (or ORBIT_TASK_ID) to a unique active attempt in Runner memory.
-		if action == "bus-hook-check" {
+		// Allow tokenless calls from agent shell subprocesses that inherit ORBIT_RUNNER_SOCK
+		// without MCP-scoped ORBIT_DELEGATE_TOKEN.
+		switch action {
+		case "bus-hook-check":
 			return r.handleTokenlessBusHookCheck(ctx, rawBody)
+		case "context-goal":
+			return r.handleTokenlessContextGoal(ctx, rawBody)
 		}
 		return http.StatusUnauthorized, nil, errors.New("missing X-Orbit-Delegate-Token")
 	}
@@ -647,16 +660,25 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			CallerAttemptID: snap.AttemptID,
 			Peek:            in.Peek,
 		}
-	case "context-decision":
-		var in protocol.RecordContextDecisionRequest
+	case "context-goal":
+		var in localDelegateContextGoalInput
 		if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
-			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate context-decision JSON: %w", err)
+			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate context-goal JSON: %w", err)
+		}
+		if reqTaskID := strings.TrimSpace(in.TaskID); reqTaskID != "" && reqTaskID != snap.TaskID {
+			return http.StatusForbidden, nil, fmt.Errorf("cannot modify goal trail of another task (%s != %s)", reqTaskID, snap.TaskID)
 		}
 		noAutoRetry = true
 		upstreamPayload = map[string]any{
 			"taskId":    snap.TaskID,
 			"attemptId": snap.AttemptID,
-			"decision":  in,
+			"goal": protocol.UpdateTaskGoalRequest{
+				Action:  in.Action,
+				GoalID:  in.GoalID,
+				Title:   in.Title,
+				InputID: in.InputID,
+				Propose: in.Propose,
+			},
 		}
 	default:
 		return http.StatusNotFound, nil, fmt.Errorf("unknown delegate action %q", action)
@@ -999,6 +1021,58 @@ func (r *Runner) handleTokenlessBusHookCheck(ctx context.Context, rawBody []byte
 	return resp.StatusCode, respBytes, nil
 }
 
+// handleTokenlessContextGoal serves `h8o context goal` invocations from agent shell
+// subprocesses that inherit ORBIT_RUNNER_SOCK without MCP-scoped ORBIT_DELEGATE_TOKEN.
+// Identity is resolved strictly by unique worktree CWD (fail-closed) and cross-task writes
+// are rejected before forwarding to Hub /api/runner/delegate/context-goal.
+func (r *Runner) handleTokenlessContextGoal(ctx context.Context, rawBody []byte) (int, []byte, error) {
+	var in localDelegateContextGoalInput
+	if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
+		return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate context-goal JSON: %w", err)
+	}
+	if strings.TrimSpace(r.currentHubHTTPURL()) == "" {
+		return http.StatusServiceUnavailable, nil, errors.New("hub HTTP URL is not configured on runner")
+	}
+	att, taskID, attemptID, ok := r.findUniqueActiveAttemptByCWD(in.CWD)
+	if !ok {
+		return http.StatusForbidden, nil, errors.New("could not uniquely identify active session from working directory")
+	}
+	if reqTaskID := strings.TrimSpace(in.TaskID); reqTaskID != "" && reqTaskID != taskID {
+		return http.StatusForbidden, nil, fmt.Errorf("cannot modify goal trail of another task (%s != %s)", reqTaskID, taskID)
+	}
+	att.mu.Lock()
+	attActive := !att.finalized && slices.Contains(protocol.ActiveAttemptStates, att.state)
+	if attActive {
+		att.receivedOutputFrame = true
+	}
+	att.mu.Unlock()
+	if !attActive {
+		return http.StatusUnauthorized, nil, errors.New("session has no active attempt")
+	}
+	if r.checkAndMarkLeaseLost(att) {
+		return http.StatusConflict, nil, errors.New("attempt lease expired")
+	}
+	forwarded, err := json.Marshal(map[string]any{
+		"taskId":    taskID,
+		"attemptId": attemptID,
+		"goal": protocol.UpdateTaskGoalRequest{
+			Action:  in.Action,
+			GoalID:  in.GoalID,
+			Title:   in.Title,
+			InputID: in.InputID,
+			Propose: in.Propose,
+		},
+	})
+	if err != nil {
+		return http.StatusInternalServerError, nil, err
+	}
+	status, respBytes, postErr := r.postHubDelegate(ctx, "context-goal", forwarded, false, "")
+	if isTransientDelegateHubFailure(status, postErr) {
+		return http.StatusServiceUnavailable, hubUnreachableJSON(), nil
+	}
+	return status, respBytes, nil
+}
+
 // handleTokenlessWhoami serves read-only worktree/attempt identity resolution for hooks and CLI
 // commands running inside an Orbit worktree without X-Orbit-Delegate-Token.
 func (r *Runner) handleTokenlessWhoami(rawBody []byte) (int, []byte, error) {
@@ -1020,15 +1094,18 @@ func (r *Runner) handleTokenlessWhoami(rawBody []byte) (int, []byte, error) {
 	return http.StatusOK, body, nil
 }
 
-func (r *Runner) findUniqueActiveAttempt(rawCWD, rawTaskID string) (taskID, attemptID, projectID string, ok bool) {
-	type activeInfo struct {
-		taskID    string
-		attemptID string
-		projectID string
-		wt        string
-	}
+type activeAttemptMatch struct {
+	att       *attemptContext
+	taskID    string
+	attemptID string
+	projectID string
+	wt        string
+}
+
+func (r *Runner) snapshotActiveAttempts() []activeAttemptMatch {
 	r.mu.Lock()
-	var active []activeInfo
+	defer r.mu.Unlock()
+	var active []activeAttemptMatch
 	for _, a := range r.attempts {
 		a.mu.Lock()
 		isActive := !a.finalized && slices.Contains(protocol.ActiveAttemptStates, a.state)
@@ -1040,40 +1117,22 @@ func (r *Runner) findUniqueActiveAttempt(rawCWD, rawTaskID string) (taskID, atte
 		if !isActive || tid == "" || aid == "" {
 			continue
 		}
-		active = append(active, activeInfo{taskID: tid, attemptID: aid, projectID: pid, wt: wt})
+		active = append(active, activeAttemptMatch{att: a, taskID: tid, attemptID: aid, projectID: pid, wt: wt})
 	}
-	r.mu.Unlock()
+	return active
+}
 
-	if len(active) == 0 {
-		return "", "", "", false
-	}
-
-	reqTaskID := strings.TrimSpace(rawTaskID)
-	if reqTaskID != "" {
-		var matched *activeInfo
-		for i := range active {
-			if active[i].taskID == reqTaskID {
-				if matched != nil {
-					return "", "", "", false // ambiguous
-				}
-				matched = &active[i]
-			}
-		}
-		if matched != nil {
-			return matched.taskID, matched.attemptID, matched.projectID, true
-		}
-	}
-
+func matchActiveAttemptByCWD(active []activeAttemptMatch, rawCWD string) (*activeAttemptMatch, bool) {
 	cwd := strings.TrimSpace(rawCWD)
 	if cwd == "" {
-		return "", "", "", false
+		return nil, false
 	}
 	if realCWD, err := filepath.EvalSymlinks(cwd); err == nil {
 		cwd = realCWD
 	}
 	cwd = filepath.Clean(cwd)
 
-	var best *activeInfo
+	var best *activeAttemptMatch
 	bestLen := -1
 	ambiguous := false
 	for i := range active {
@@ -1096,6 +1155,47 @@ func (r *Runner) findUniqueActiveAttempt(rawCWD, rawTaskID string) (taskID, atte
 		}
 	}
 	if best == nil || ambiguous {
+		return nil, false
+	}
+	return best, true
+}
+
+func (r *Runner) findUniqueActiveAttemptByCWD(rawCWD string) (*attemptContext, string, string, bool) {
+	active := r.snapshotActiveAttempts()
+	if len(active) == 0 {
+		return nil, "", "", false
+	}
+	best, ok := matchActiveAttemptByCWD(active, rawCWD)
+	if !ok {
+		return nil, "", "", false
+	}
+	return best.att, best.taskID, best.attemptID, true
+}
+
+func (r *Runner) findUniqueActiveAttempt(rawCWD, rawTaskID string) (taskID, attemptID, projectID string, ok bool) {
+	active := r.snapshotActiveAttempts()
+	if len(active) == 0 {
+		return "", "", "", false
+	}
+
+	reqTaskID := strings.TrimSpace(rawTaskID)
+	if reqTaskID != "" {
+		var matched *activeAttemptMatch
+		for i := range active {
+			if active[i].taskID == reqTaskID {
+				if matched != nil {
+					return "", "", "", false // ambiguous
+				}
+				matched = &active[i]
+			}
+		}
+		if matched != nil {
+			return matched.taskID, matched.attemptID, matched.projectID, true
+		}
+	}
+
+	best, ok := matchActiveAttemptByCWD(active, rawCWD)
+	if !ok {
 		return "", "", "", false
 	}
 	return best.taskID, best.attemptID, best.projectID, true

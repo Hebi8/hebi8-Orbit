@@ -803,3 +803,132 @@ it('keeps Say flow in Hebi8 without tag labels and renders late Say/prose withou
     lateView.unmount();
   }
 });
+
+it('renders ground-truth ContextInjectionRail only when attempt.state_changed carries contextInjection across normal and Hebi8 turns', () => {
+  const mkTurnAttempt = (attemptId, projectId, taskId, attemptNo) => ({
+    attemptId,
+    taskId,
+    projectId,
+    attemptNo,
+    machineId: 'mac-node',
+    adapter: 'codex',
+    triggerKind: attemptNo === 1 ? 'initial' : 'followup',
+    initiatorActorKind: 'human',
+    promptText: `Turn ${attemptNo}`,
+    state: 'succeeded',
+    startedAt: 1_700_000_000_000 + attemptNo * 10_000,
+    finishedAt: 1_700_000_005_000 + attemptNo * 10_000,
+  });
+
+  const cases = [
+    {
+      taskId: 'tsk_inj_norm',
+      projectId: 'orbit',
+      kind: 'cross_adapter',
+      label: '已注入跨模型交接上下文',
+      payloadMeta: { kind: 'cross_adapter', targetAdapter: 'codex', units: 210, content: '### Handover\n\nPreserve API contract.' },
+      wantMeta: 'Codex',
+      wantBody: 'Preserve API contract.',
+    },
+    {
+      taskId: 'tsk_inj_rec',
+      projectId: 'orbit',
+      kind: 'session_recovery',
+      label: '已注入会话冷恢复上下文',
+      payloadMeta: { kind: 'session_recovery', reason: 'resume_fallback', targetAdapter: 'agy', units: 145, content: 'Cold recovery summary line.' },
+      wantMeta: '续接回退',
+      wantBody: 'Cold recovery summary line.',
+    },
+    {
+      taskId: 'tsk_inj_pa',
+      projectId: '_pa',
+      kind: 'hebi8_fold',
+      label: '已注入主线折叠开场上下文',
+      payloadMeta: { kind: 'hebi8_fold', units: 320, content: 'Folded segment opening notes.' },
+      wantMeta: '',
+      wantBody: 'Folded segment opening notes.',
+    },
+  ];
+
+  for (const tc of cases) {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const attInjected = mkTurnAttempt(`att_${tc.kind}_1`, tc.projectId, tc.taskId, 1);
+    const attWarm = mkTurnAttempt(`att_${tc.kind}_2`, tc.projectId, tc.taskId, 2);
+    const tl = makeBaseTl({
+      task: { taskId: tc.taskId, projectId: tc.projectId, title: tc.taskId },
+      attempts: [attInjected, attWarm],
+      events: [
+        {
+          seq: 10,
+          eventId: `ev_inj_${tc.kind}`,
+          streamId: `task:${tc.taskId}`,
+          projectId: tc.projectId,
+          taskId: tc.taskId,
+          attemptId: attInjected.attemptId,
+          actorKind: 'runner',
+          actorId: 'mac-node',
+          kind: 'attempt.state_changed',
+          visibility: 'timeline',
+          payload: { state: 'running', contextInjection: tc.payloadMeta },
+          createdAt: attInjected.startedAt,
+        },
+        {
+          seq: 20,
+          eventId: `ev_warm_${tc.kind}`,
+          streamId: `task:${tc.taskId}`,
+          projectId: tc.projectId,
+          taskId: tc.taskId,
+          attemptId: attWarm.attemptId,
+          actorKind: 'runner',
+          actorId: 'mac-node',
+          kind: 'attempt.state_changed',
+          visibility: 'timeline',
+          payload: { state: 'running' },
+          createdAt: attWarm.startedAt,
+        },
+      ],
+    });
+    for (const att of [attInjected, attWarm]) {
+      qc.setQueryData(['attempt-raw', att.attemptId], [
+        {
+          seq: att.attemptNo * 100,
+          eventId: `ev_msg_${att.attemptId}`,
+          streamId: att.attemptId,
+          projectId: tc.projectId,
+          taskId: tc.taskId,
+          attemptId: att.attemptId,
+          actorKind: 'agent',
+          actorId: 'codex',
+          kind: 'acp.message_batch',
+          visibility: 'raw_acp',
+          payload: { text: `Answer ${att.attemptNo}`, ...(tc.projectId === '_pa' ? { source: 'bus_say' } : {}), phase: 'final_answer' },
+          createdAt: att.startedAt + 2000,
+        },
+      ]);
+    }
+
+    const view = mountWithQuery(
+      createElement(SessionConversation, { taskId: tc.taskId, tl, displayOnly: true }),
+      qc,
+    );
+    try {
+      const injectedTurn = view.container.querySelector(`#turn-${attInjected.attemptId}`);
+      const rail = injectedTurn?.querySelector('details.ctx-inj-rail');
+      expect(rail).toBeTruthy();
+      expect(rail?.getAttribute('data-context-injection')).toBe(tc.kind);
+      expect(rail?.hasAttribute('open')).toBe(false);
+      expect(rail?.querySelector('.ctx-inj-lbl')?.textContent).toBe(tc.label);
+      expect(rail?.querySelector('.ctx-inj-units')?.textContent).toBe(`${tc.payloadMeta.units} units`);
+      if (tc.wantMeta) {
+        expect(rail?.querySelector('.comm-meta')?.textContent).toContain(tc.wantMeta);
+      }
+      expect(rail?.querySelector('.ctx-inj-body')?.textContent).toContain(tc.wantBody);
+
+      // Warm turn with no contextInjection payload renders zero rail DOM nodes.
+      const warmTurn = view.container.querySelector(`#turn-${attWarm.attemptId}`);
+      expect(warmTurn?.querySelector('details.ctx-inj-rail')).toBeNull();
+    } finally {
+      view.unmount();
+    }
+  }
+});

@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react-query';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { WorkspaceReady } from '../src/hooks/queries';
-import { api, ApiError } from '../src/lib/api';
+import { api } from '../src/lib/api';
 import { defaultCurfew } from '../src/lib/orbit';
 import { PAPage } from '../src/pages/PAPage';
 import { createPreviewApi } from '../src/preview/api';
@@ -75,169 +75,31 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-test('non-empty ledger auto-opens with count, verified human quote, retained selection after 403 and refreshed read-only view', async () => {
-  const read = vi.spyOn(api, 'getTaskContextDecisions');
-  const inputs = vi.spyOn(api, 'getTaskContextInputs');
-  const view = vi.spyOn(api, 'getTaskWorkingView');
-  const post = vi.spyOn(api, 'recordTaskContextDecision').mockRejectedValueOnce(new ApiError(403, 'ERR_FORBIDDEN', '引文核对失败'));
-  const turn = vi.spyOn(api, 'followup');
+test('RightCard mounts GoalTrailPanel at top for top-level non-PA sessions only and omits retired decision ledger', async () => {
+  await card('lunar');
+  const fcard = get('.fcard');
+  expect(fcard.firstElementChild?.classList.contains('goal-trail-panel')).toBe(true);
+  expect(fcard.textContent).toContain('切换网络时，让我能接着读刚才的内容。');
+  expect(fcard.textContent).not.toContain('生效决策与连续性');
+  expect(fcard.textContent).not.toContain('查看工作视图');
+
   await card('cache');
+  expect(get('.goal-trail-panel')).toBeNull();
   expect(label('新建协作子会话')).toBeNull();
-  expect(read).toHaveBeenCalledExactlyOnceWith('cache');
-  const toggle = all('.fsec-toggle').find((b) => b.textContent.includes('生效决策与连续性'));
-  expect(toggle.getAttribute('aria-expanded')).toBe('true');
-  expect(get('.fsec-cnt', toggle).textContent).toBe('3');
-  expect(get('.decision-tier').textContent).toContain('worker → interactive');
-  expect(inputs).not.toHaveBeenCalled();
-  expect(view).not.toHaveBeenCalled();
-  const [active, gap] = all('.decision-rule');
-  expect(active.textContent).toContain('保留已加载的图片');
-  expect(gap.textContent).toContain('[UNVERIFIED GAP] 未生效');
-  await click(button('确认', gap));
-  expect(inputs).toHaveBeenCalledExactlyOnceWith('cache');
-  expect(get('.rule-impact').textContent).toContain('将取代当前规则');
-  await click(get('.decision-editor summary'));
-  const quotes = all('.decision-editor input[type=radio]');
-  expect(quotes).toHaveLength(2);
-  expect(get('.decision-editor').textContent).not.toMatch(/system_delta|尚未派发/);
-  await click(quotes[1]);
-  await click(button('确认生效'));
-  expect(get('[role=alert]').textContent).toContain('引文核对失败');
-  expect(quotes[1].checked).toBe(true);
-  expect(all('.rule-gap')).toHaveLength(2);
-  expect(view).not.toHaveBeenCalled();
-  const before = await mock.getTaskContextDecisions('cache');
-  const { ruleId, scope, change, effect } = before.unverifiedGaps[0];
-  const sent = post.mock.calls[0][1];
-  expect(sent).toEqual({ ruleId, scope, change, effect, replaces: [before.activeDecisions[0].id],
-    inputId: 'cache-input', partId: 'human', quote: before.activeDecisions[0].quote });
-  await click(button('确认生效'));
-  expect(post).toHaveBeenLastCalledWith('cache', sent);
-  expect(read).toHaveBeenCalledTimes(2);
-  expect(view).toHaveBeenCalledExactlyOnceWith('cache', 'agy');
-  expect(all('.rule-gap')).toHaveLength(1);
-  expect(get('.decision-rule').textContent).toContain('保留图片并恢复阅读位置');
-  await click(button('查看工作视图'));
-  const drawer = document.querySelector('dialog[open]');
-  expect(drawer.textContent).toContain('5000 units');
-  expect(drawer.textContent).toContain('native_hook_active');
-  expect(drawer.textContent).toContain('保留图片并恢复阅读位置');
-  expect(all('.view-budget dd', drawer)).toHaveLength(7);
-  expect(turn).not.toHaveBeenCalled();
-  expect((await mock.getTaskContextDecisions('cache')).continuity).toEqual(before.continuity);
+
+  await card('hebi8');
+  expect(get('.goal-trail-panel')).toBeNull();
 });
 
-test('empty decision ledger opens via +, auto-generates ruleId with IME guard, and locks collapse/submit while saving', async () => {
-  const deferred = Promise.withResolvers();
-  const post = vi.spyOn(api, 'recordTaskContextDecision').mockImplementationOnce(async (taskId, req) => {
-    await deferred.promise;
-    return mock.recordTaskContextDecision(taskId, req);
-  });
-  await card('field');
-  const toggle = all('.fsec-toggle').find((b) => b.textContent.includes('生效决策与连续性'));
-  expect(toggle.getAttribute('aria-expanded')).toBe('false');
-
-  await click(label('添加生效决策或边界'));
-  expect(toggle.getAttribute('aria-expanded')).toBe('true');
-  const form = label('添加生效决策');
-  await enterText(label('规则摘要', form), '严禁改动 protocol.ts');
-
-  await act(async () => {
-    const summaryEl = label('规则摘要', form);
-    summaryEl.dispatchEvent(new Event('compositionstart', { bubbles: true }));
-    summaryEl.dispatchEvent(new Event('compositionend', { bubbles: true }));
-    const ev = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
-    summaryEl.dispatchEvent(ev);
-    expect(ev.defaultPrevented).toBe(true);
-  });
-  expect(post).not.toHaveBeenCalled();
-
-  await click(button('保存规则', form));
-  expect(post).toHaveBeenCalledOnce();
-  // While saving, collapsing or re-submitting is blocked so drafts are never lost on transient errors.
-  await click(toggle);
-  expect(toggle.getAttribute('aria-expanded')).toBe('true');
-  expect(label('规则摘要', label('添加生效决策')).value).toBe('严禁改动 protocol.ts');
-
-  deferred.resolve();
-  await tick();
-  await tick();
-  expect(post.mock.calls[0][1]).toMatchObject({
-    change: 'restrict',
-    ruleId: 'rule-restrict-protocol-ts',
-    scope: { task: 'field' },
-    effect: { summary: '严禁改动 protocol.ts' },
-  });
-  expect(get('.fsec-cnt', toggle).textContent).toBe('1');
-});
-
-test('decision creation reuses target scope/ruleId on replace and binds optional human quotes', async () => {
-  const post = vi.spyOn(api, 'recordTaskContextDecision');
-  await card('lunar');
-
-  await click(label('添加生效决策或边界'));
-  const form = label('添加生效决策');
-  await click(button('替换', form));
-  await enterText(label('规则摘要', form), '改为仅保留缩略图缓存');
-  await click(get('.rule-quotes summary', form));
-  await click(all('input[type=radio]', form)[1]);
-  await click(button('保存规则', form));
-
-  expect(post).toHaveBeenCalledOnce();
-  expect(post.mock.calls[0][1]).toMatchObject({
-    ruleId: 'media',
-    scope: { task: 'lunar', artifact: '图片', condition: '网络切换' },
-    change: 'replace',
-    effect: { summary: '改为仅保留缩略图缓存' },
-    replaces: ['lunar-preserve'],
-    inputId: 'lunar-input',
-    partId: 'human',
-  });
-  const after = await mock.getTaskContextDecisions('lunar');
-  expect(after.supersededIds).toContain('lunar-preserve');
-});
-
-test('same-key release warns about the active rule, preserves the summary on error, and keeps history', async () => {
-  const post = vi.spyOn(api, 'recordTaskContextDecision').mockRejectedValueOnce(new Error('暂时失败'));
-  await card('lunar');
-  await click(button('解除', all('.decision-rule')[1]));
-  expect(get('.rule-impact').textContent).toContain('同时解除当前规则');
-  expect(get('.rule-impact').textContent).toContain('保留已加载的图片');
-  expect(button('确认解除').disabled).toBe(true);
-  await enterText(label('解除摘要'), '  解除本次约束  ');
-  await click(button('确认解除'));
-  expect(label('解除摘要').value).toBe('  解除本次约束  ');
-  await click(button('确认解除'));
-  expect(post).toHaveBeenLastCalledWith('lunar', { change: 'release', ruleId: 'media',
-    scope: { task: 'lunar', artifact: '图片', condition: '网络切换' }, effect: { summary: '解除本次约束' } });
-  expect(all('.decision-rule')).toHaveLength(1);
-  expect((await mock.getTaskContextDecisions('lunar')).history).toHaveLength(4);
-  await click(button('解除'));
-  expect(get('.rule-impact')).toBeNull();
-});
-
-test('Hebi8 shares the ledger, uses main ID for inputs and view, and never starts a turn', async () => {
-  const read = vi.spyOn(api, 'getHebi8Decisions');
-  const taskRead = vi.spyOn(api, 'getTaskContextDecisions');
-  const inputs = vi.spyOn(api, 'getTaskContextInputs');
-  const post = vi.spyOn(api, 'recordHebi8Decision');
-  const view = vi.spyOn(api, 'getTaskWorkingView');
+test('Hebi8 keeps GoalTrailPanel in tree drawer without decision ledger or working-view modal', async () => {
   const send = vi.spyOn(api, 'followup');
   const fold = vi.spyOn(api, 'foldHebi8');
   await render(h(PAPage, { boot }));
-  expect(read).not.toHaveBeenCalled();
   await click(label('上下文节点树'));
-  expect(read).toHaveBeenCalledOnce();
-  expect(get('.decision-tier').textContent).toContain('hebi8 · 主线折叠');
+  expect(get('.h8-drawer .goal-trail-panel')).not.toBeNull();
   expect(get('.h8-git-scroll [role=treeitem]').textContent).toContain('HEAD');
-  await click(button('确认', all('.decision-rule')[2]));
-  expect(inputs).toHaveBeenCalledExactlyOnceWith('hebi8');
-  await click(button('确认生效'));
-  expect(post.mock.calls[0][0]).toEqual({ ruleId: 'offline', scope: { task: 'hebi8', condition: '离线' },
-    change: 'restrict', effect: { action: '自动重发提交', allowed: false, why: '恢复连接后由用户决定。' } });
-  expect(read).toHaveBeenCalledTimes(2);
-  expect(taskRead).not.toHaveBeenCalled();
-  expect(view).toHaveBeenCalledWith('hebi8', 'agy');
+  expect(host.textContent).not.toContain('生效决策与连续性');
+  expect(host.textContent).not.toContain('查看工作视图');
   expect(send).not.toHaveBeenCalled();
   expect(fold).not.toHaveBeenCalled();
 });
@@ -283,13 +145,9 @@ test.each(['umbra', 'coasting'])('inbox and context remain readable with all new
     expect(get('.h8-prompt-bar')).toBeNull();
   }
   await click(label('上下文节点树'));
-  expect(label('添加生效决策或边界')).toBeNull();
-  expect(button('确认').disabled).toBe(true);
-  expect(button('解除').disabled).toBe(true);
-  expect(button('查看工作视图').disabled).toBe(false);
   expect(button('新目标', get('.goal-trail-hd')).disabled).toBe(true);
   await card('lunar');
-  expect(label('添加生效决策或边界')).toBeNull();
+  expect(button('新目标', get('.goal-trail-hd')).disabled).toBe(true);
   expect(label('新建协作子会话').disabled).toBe(true);
 });
 
@@ -426,20 +284,6 @@ test('offline submission fails immediately without resuming on reconnect', async
   await tick(1000);
   expect(ack).toHaveBeenCalledOnce();
   expect((await mock.getHebi8Inbox()).unreadCount).toBe(3);
-});
-
-test('viewing and confirming a worker gap never promotes it or sends a prompt', async () => {
-  const followup = vi.spyOn(api, 'followup');
-  const before = await mock.getTaskTimeline('spacing');
-  await card('spacing');
-  expect(get('.decision-tier').textContent).toContain('worker · 原生压缩');
-  const last = all('.decision-rule').at(-1);
-  await click(button('确认', last));
-  await click(button('确认生效'));
-  expect(get('.decision-tier').textContent).toContain('worker · 原生压缩');
-  expect((await mock.getTaskContextDecisions('spacing')).continuity.promotedFromTier).toBeUndefined();
-  expect((await mock.getTaskTimeline('spacing')).attempts).toEqual(before.attempts);
-  expect(followup).not.toHaveBeenCalled();
 });
 
 test('RightCard shows active/attention children plus latest 3 settled children by default and toggles older completed rows', async () => {

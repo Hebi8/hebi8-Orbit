@@ -1418,18 +1418,18 @@ func TestSubsession_Hebi8ExcludesChildResultFromRecentUserPrompts(t *testing.T) 
 		if strings.Contains(df.Prompt, "用户：[Orbit 子会话回传]") {
 			t.Fatalf("child_result turn must NOT be labeled as '用户：' in Hebi8 fold opening; got:\n%s", df.Prompt)
 		}
-		sec3Start := strings.Index(df.Prompt, "## 3. Pure Human Verbatim")
-		sec4Start := strings.Index(df.Prompt, "## 4. Live Working Set")
-		if sec3Start < 0 || sec4Start <= sec3Start {
-			t.Fatalf("expected Section 3 (Pure Human Verbatim) in Hebi8 fold opening; got:\n%s", df.Prompt)
+		sec2Start := strings.Index(df.Prompt, "## 2. Pure Human Verbatim")
+		sec3Start := strings.Index(df.Prompt, "## 3. Live Working Set")
+		if sec2Start < 0 || sec3Start <= sec2Start {
+			t.Fatalf("expected Section 2 (Pure Human Verbatim) in Hebi8 fold opening; got:\n%s", df.Prompt)
 		}
-		sec3 := df.Prompt[sec3Start:sec4Start]
-		if strings.Contains(sec3, "[Orbit 子会话回传]") {
-			t.Fatalf("child_result receipt must NEVER appear inside Pure Human Verbatim section; got:\n%s", sec3)
+		sec2 := df.Prompt[sec2Start:sec3Start]
+		if strings.Contains(sec2, "[Orbit 子会话回传]") {
+			t.Fatalf("child_result receipt must NEVER appear inside Pure Human Verbatim section; got:\n%s", sec2)
 		}
 		for _, up := range userPrompts {
-			if !strings.Contains(sec3, up) {
-				t.Fatalf("expected %q verbatim inside Pure Human Verbatim section; got:\n%s", up, sec3)
+			if !strings.Contains(sec2, up) {
+				t.Fatalf("expected %q verbatim inside Pure Human Verbatim section; got:\n%s", up, sec2)
 			}
 		}
 	case <-time.After(5 * time.Second):

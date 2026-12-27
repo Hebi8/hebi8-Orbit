@@ -862,7 +862,7 @@ func TestLateOutboxFinalizesProvisionalExpiryAndRollbackClearsMeta(t *testing.T)
 		t.Fatalf("expected finalized error_code=RUNNER_LEASE_LOST, got %+v err=%v", after, err)
 	}
 
-	// 2. RollbackDispatchedAttemptLease clears hebi8_inbox_ack_json and dispatched_decision_seq.
+	// 2. RollbackDispatchedAttemptLease clears hebi8_inbox_ack_json.
 	cr, err := s.CreateTask(ctx, store.CreateTaskParams{
 		ProjectID: "proj-a", Goal: "Rollback meta test",
 		MachineID: "mac-node", Adapter: protocol.AdapterAgy, CreateAttempt: true,
@@ -872,7 +872,7 @@ func TestLateOutboxFinalizesProvisionalExpiryAndRollbackClearsMeta(t *testing.T)
 	}
 	dispNow := time.Now().UnixMilli()
 	bound, _, err := s.TryBindAttemptDispatchedWithLease(
-		ctx, cr.Attempt.AttemptID, "run_unsent", map[string]int64{"tsk_other": 42}, 9, dispNow, 45000,
+		ctx, cr.Attempt.AttemptID, "run_unsent", map[string]int64{"tsk_other": 42}, dispNow, 45000,
 	)
 	if err != nil || !bound {
 		t.Fatalf("TryBindAttemptDispatchedWithLease: bound=%v err=%v", bound, err)
@@ -882,7 +882,7 @@ func TestLateOutboxFinalizesProvisionalExpiryAndRollbackClearsMeta(t *testing.T)
 		t.Fatalf("RollbackDispatchedAttemptLease: rolledBack=%v err=%v", rolledBack, err)
 	}
 	rbRec, err := s.GetAttemptRecord(ctx, cr.Attempt.AttemptID)
-	if err != nil || rbRec.RunnerInstanceID != "" || rbRec.Hebi8InboxAckJSON != "" || rbRec.DispatchedDecisionSeq != 0 {
+	if err != nil || rbRec.RunnerInstanceID != "" || rbRec.Hebi8InboxAckJSON != "" {
 		t.Fatalf("expected clean rollback of dispatch metadata, got %+v err=%v", rbRec, err)
 	}
 }

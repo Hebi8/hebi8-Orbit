@@ -34,8 +34,7 @@ func escapeGroupContextCloseTag(s string) string {
 // Sources:
 //  1. Parent active context.goal (or cleaned parentTask.Goal) + newest verified trusted=true
 //     human slices (respecting parent's DeltaFloorAttemptNo; zero machine receipts).
-//  2. Parent confirmed_human ActiveDecisions (NEVER includes candidate_unverified).
-//  3. Child's own ReviewGate AllowedFiles / ClosedDecisions (if attached to childTaskID).
+//  2. Child's own ReviewGate AllowedFiles / ClosedDecisions (if attached to childTaskID).
 func (s *Server) buildGroupSharedContext(ctx context.Context, parentTaskID, childTaskID string) string {
 	parentTaskID = strings.TrimSpace(parentTaskID)
 	childTaskID = strings.TrimSpace(childTaskID)
@@ -69,32 +68,7 @@ func (s *Server) buildGroupSharedContext(ctx context.Context, parentTaskID, chil
 		humanSlices[i].Text = escapeGroupContextCloseTag(humanSlices[i].Text)
 	}
 
-	// 2. Parent confirmed_human ActiveDecisions (never include candidate_unverified).
-	var activeFocus *protocol.ContextDecision
-	var activeBoundaries []protocol.ContextDecision
-	if decResp, dErr := s.store.GetTaskContextDecisionsAfterResetFloor(ctx, parentTaskID, effMinAttemptNo); dErr == nil {
-		for _, d := range decResp.ActiveDecisions {
-			if d.Authority != protocol.AuthorityConfirmedHuman {
-				continue
-			}
-			d.Effect.Summary = escapeGroupContextCloseTag(d.Effect.Summary)
-			d.Effect.Requirement = escapeGroupContextCloseTag(d.Effect.Requirement)
-			d.Effect.Why = escapeGroupContextCloseTag(d.Effect.Why)
-			if d.Quote != nil {
-				qCopy := *d.Quote
-				qCopy.Excerpt = escapeGroupContextCloseTag(qCopy.Excerpt)
-				d.Quote = &qCopy
-			}
-			if d.Change == protocol.DecisionSetFocus {
-				cp := d
-				activeFocus = &cp
-			} else {
-				activeBoundaries = append(activeBoundaries, d)
-			}
-		}
-	}
-
-	// 3. Worker's own ReviewGate AllowedFiles / ClosedDecisions (so Round 1 Worker sees its slice bounds immediately).
+	// 2. Worker's own ReviewGate AllowedFiles / ClosedDecisions (so Round 1 Worker sees its slice bounds immediately).
 	var sliceAllowed, sliceClosed []string
 	if childTaskID != "" {
 		if rg, found, rErr := s.store.GetReviewGateByWorker(ctx, childTaskID); rErr == nil && found {
@@ -130,36 +104,11 @@ func (s *Server) buildGroupSharedContext(ctx context.Context, parentTaskID, chil
 		remForShared = 60
 	}
 
-	// Redistribute remaining budget cleanly across Motivation & Human Verbatim and Confirmed Active Boundaries.
-	hasBoundaries := len(activeBoundaries) > 0
-	motCap := remForShared
-	bndCap := 0
-	if hasBoundaries {
-		motCap = max(160, (remForShared*55)/100)
-		if motCap > remForShared-120 {
-			motCap = max(60, remForShared-120)
-		}
-		bndCap = max(0, remForShared-motCap-4)
-	}
+	sec1 := buildGroupCtxMotivationSection(parentTask, escapeGroupContextCloseTag(activeGoalTitle), hasExplicitGoals, humanSlices, effMinAttemptNo, remForShared)
 
-	sec1 := buildGroupCtxMotivationSection(parentTask, escapeGroupContextCloseTag(activeGoalTitle), hasExplicitGoals, activeFocus, humanSlices, effMinAttemptNo, motCap)
-	if hasBoundaries {
-		used1 := 0
-		if sec1 != "" {
-			used1 = EstimateContextUnits(sec1) + 2
-		}
-		if slackCap := remForShared - used1; slackCap > bndCap {
-			bndCap = slackCap
-		}
-	}
-	sec2 := buildGroupCtxBoundariesSection(activeBoundaries, parentTaskID, bndCap)
-
-	sections := make([]string, 0, 3)
+	sections := make([]string, 0, 2)
 	if sec1 != "" {
 		sections = append(sections, sec1)
-	}
-	if sec2 != "" {
-		sections = append(sections, sec2)
 	}
 	if secSlice != "" {
 		sections = append(sections, secSlice)
@@ -234,7 +183,6 @@ func buildGroupCtxMotivationSection(
 	parentTask protocol.TaskSummary,
 	activeGoalTitle string,
 	hasExplicitGoals bool,
-	activeFocus *protocol.ContextDecision,
 	humanSlices []store.VerifiedHumanSlice,
 	effMinAttemptNo int,
 	capUnits int,
@@ -251,19 +199,6 @@ func buildGroupCtxMotivationSection(
 	} else if !hasExplicitGoals && effMinAttemptNo == 0 {
 		if cleanGoal := sanitizeGroupGoalText(parentTask.Goal); cleanGoal != "" {
 			prefixLines = append(prefixLines, "- Parent goal: "+trimHumanTurnSafely("", collapseOneLine(cleanGoal), 90))
-		}
-	}
-	if activeFocus != nil {
-		summary := strings.TrimSpace(activeFocus.Effect.Summary)
-		if summary == "" {
-			summary = strings.TrimSpace(activeFocus.Effect.Requirement)
-		}
-		if summary != "" {
-			line := fmt.Sprintf("- Confirmed focus [%s]: %s", activeFocus.RuleID, collapseOneLine(summary))
-			if strings.TrimSpace(activeFocus.Effect.Why) != "" {
-				line += " — Why: " + collapseOneLine(activeFocus.Effect.Why)
-			}
-			prefixLines = append(prefixLines, trimHumanTurnSafely("", line, 90))
 		}
 	}
 
@@ -291,22 +226,6 @@ func buildGroupCtxMotivationSection(
 		return ""
 	}
 	return header + "\n" + strings.Join(bodyParts, "\n")
-}
-
-func buildGroupCtxBoundariesSection(activeBoundaries []protocol.ContextDecision, parentTaskID string, capUnits int) string {
-	if len(activeBoundaries) == 0 {
-		return ""
-	}
-	const header = "### Confirmed Active Boundaries"
-	avail := capUnits - EstimateContextUnits(header+"\n") - 2
-	if avail < 24 {
-		return ""
-	}
-	body := buildWorkingViewSec2Boundaries(activeBoundaries, avail, parentTaskID)
-	if body == "" || body == "(none recorded)" {
-		return ""
-	}
-	return header + "\n" + body
 }
 
 func trimGroupContextInner(sections []string, maxUnits int) string {

@@ -624,6 +624,177 @@ func TestRunner_TokenlessBusHookCheckMatchesCWDAndRejectsAmbiguity(t *testing.T)
 	mu.Unlock()
 }
 
+func TestRunner_TokenlessContextGoalBoundary(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	topDir := filepath.Join(tmp, "top-wt")
+	topSubDir := filepath.Join(topDir, "nested")
+	childDir := filepath.Join(tmp, "child-wt")
+	otherDir := filepath.Join(tmp, "unrelated")
+	for _, dir := range []string{topSubDir, childDir, otherDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var (
+		mu       sync.Mutex
+		hubCalls int
+		lastBody map[string]any
+	)
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/runner/delegate/context-goal" {
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		hubCalls++
+		lastBody = body
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.GoalTrailView{
+			ActiveGoalID: "goal_ok",
+			GoalTrail:    []protocol.GoalEntry{{ID: "goal_ok", Title: "推进主线目标", State: protocol.GoalStateActive}},
+		})
+	}))
+	defer hubSrv.Close()
+
+	drv := NewFakeAcpDriver()
+	startedCh := make(chan string, 4)
+	releaseCh := make(chan struct{})
+	drv.OnPrompt = func(pctx context.Context, _ *FakeAcpDriver, _ acp.SessionId, promptText string) (acp.PromptResponse, error) {
+		startedCh <- promptText
+		select {
+		case <-releaseCh:
+		case <-pctx.Done():
+			return acp.PromptResponse{}, pctx.Err()
+		}
+		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+	}
+
+	sockDir, err := os.MkdirTemp("", "h8ogoal*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "g.sock")
+	r, err := runner.New(ctx, runner.Config{
+		MachineID:   "mac-node",
+		HubHTTPURL:  hubSrv.URL,
+		BearerToken: "runner-tok-goal",
+		DataDir:     filepath.Join(tmp, "runner-data"),
+		SocketPath:  sockPath,
+		Driver:      drv,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatalf("r.Start: %v", err)
+	}
+	defer func() {
+		close(releaseCh)
+		_ = r.Close(context.Background())
+	}()
+
+	nowMs := time.Now().UnixMilli()
+	for _, d := range []protocol.AttemptDispatchFrame{
+		{
+			AttemptID: "att_top_1", TaskID: "tsk_top_1", ProjectID: "demo-app",
+			ServerTime: nowMs, DispatchedAt: nowMs, LeaseExpiresAt: nowMs + 60_000,
+			LeaseToken: "lease_top_1", Adapter: protocol.AdapterAgy, WBSessionID: "ses_top_1",
+			Isolation: protocol.IsolationInPlace, IsPlainFolder: true, RepoPath: topDir, WorktreePath: topDir,
+			Prompt: "top",
+		},
+		{
+			AttemptID: "att_child_1", TaskID: "tsk_child_1", ProjectID: "demo-app",
+			ServerTime: nowMs, DispatchedAt: nowMs, LeaseExpiresAt: nowMs + 60_000,
+			LeaseToken: "lease_child_1", Adapter: protocol.AdapterAgy, WBSessionID: "ses_child_1",
+			Isolation: protocol.IsolationInPlace, IsPlainFolder: true, RepoPath: childDir, WorktreePath: childDir,
+			Prompt: "child",
+		},
+	} {
+		r.HandleDispatch(d)
+		select {
+		case <-startedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s prompt", d.AttemptID)
+		}
+	}
+
+	unixClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(dctx, "unix", sockPath)
+			},
+		},
+		Timeout: 3 * time.Second,
+	}
+	postGoal := func(payload map[string]any) *http.Response {
+		t.Helper()
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://orbit-runner/delegate/context-goal", bytes.NewReader(b))
+		resp, err := unixClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /delegate/context-goal: %v", err)
+		}
+		return resp
+	}
+
+	// 1. Tokenless agent shell inside top-level worktree subdir succeeds and binds authoritative (tsk_top_1, att_top_1).
+	resp := postGoal(map[string]any{"action": "start", "title": "推进主线目标", "cwd": topSubDir})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for tokenless top-level CWD, got %d", resp.StatusCode)
+	}
+	mu.Lock()
+	if hubCalls != 1 || lastBody["taskId"] != "tsk_top_1" || lastBody["attemptId"] != "att_top_1" {
+		t.Fatalf("expected authoritative top-level forward, calls=%d body=%+v", hubCalls, lastBody)
+	}
+	mu.Unlock()
+
+	// 2. Child worktree explicitly targeting parent taskId is rejected 403 locally without calling Hub.
+	resp = postGoal(map[string]any{"action": "start", "title": "越权修改父目标", "cwd": childDir, "taskId": "tsk_top_1"})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-task context-goal from child CWD, got %d", resp.StatusCode)
+	}
+
+	// 3. Unrelated directory (even when passing parent taskId) fails closed with 403 without calling Hub.
+	resp = postGoal(map[string]any{"action": "start", "title": "目录外伪造任务ID", "cwd": otherDir, "taskId": "tsk_top_1"})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for unrelated CWD with spoofed taskId, got %d", resp.StatusCode)
+	}
+
+	// 4. Ambiguous worktree shared by two active attempts fails closed with 403 even with taskId hint.
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID: "att_top_dup", TaskID: "tsk_top_dup", ProjectID: "demo-app",
+		ServerTime: nowMs, DispatchedAt: nowMs, LeaseExpiresAt: nowMs + 60_000,
+		LeaseToken: "lease_top_dup", Adapter: protocol.AdapterAgy, WBSessionID: "ses_top_dup",
+		Isolation: protocol.IsolationInPlace, IsPlainFolder: true, RepoPath: topDir, WorktreePath: topDir,
+		Prompt: "dup",
+	})
+	select {
+	case <-startedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for duplicate CWD prompt")
+	}
+	resp = postGoal(map[string]any{"action": "start", "title": "歧义目录禁止写入", "cwd": topSubDir, "taskId": "tsk_top_1"})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on ambiguous shared worktree CWD, got %d", resp.StatusCode)
+	}
+	mu.Lock()
+	if hubCalls != 1 {
+		t.Fatalf("rejected tokenless context-goal calls must never reach Hub, got hubCalls=%d", hubCalls)
+	}
+	mu.Unlock()
+}
+
 func TestRunner_BusSaySpokenOnlineAndOfflineOutboxFallback(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

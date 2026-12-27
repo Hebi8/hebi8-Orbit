@@ -74,7 +74,7 @@ func (b *SocketBackend) CallDelegateJSON(ctx context.Context, action string, pay
 		return nil, errors.New("ORBIT_RUNNER_SOCK is not set")
 	}
 	tok := strings.TrimSpace(b.DelegateToken)
-	if tok == "" && action != "bus-hook-check" && action != "whoami" {
+	if tok == "" && action != "bus-hook-check" && action != "whoami" && action != "context-goal" {
 		return nil, errors.New("ORBIT_DELEGATE_TOKEN is not set")
 	}
 	bodyBytes, err := json.Marshal(payload)

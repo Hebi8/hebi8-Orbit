@@ -3,9 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -177,397 +175,6 @@ func TestSplitContextInputParts_BidirectionalMixedInputsAndDigests(t *testing.T)
 			t.Fatalf("scaffolding leaked into human slice: %q", all)
 		}
 	})
-}
-
-func TestContextDecision_HubAuthorityVerificationAndForgedQuoteRejection(t *testing.T) {
-	t.Parallel()
-	st, projID := setupContinuityTestStore(t)
-	ctx := context.Background()
-
-	goal := "保持移动端底部导航栏，不要改动 review 入口。\n\n[子会话汇报]\nworker finished indexing"
-	created, err := st.CreateTask(ctx, CreateTaskParams{
-		ProjectID:       projID,
-		Title:           "Nav continuity",
-		Goal:            goal,
-		MachineID:       "hub-node",
-		Adapter:         protocol.AdapterAgy,
-		ActorKind:       protocol.ActorHuman,
-		ActorID:         "human",
-		InputProvenance: protocol.InputProvenanceHumanDirect,
-		CreateAttempt:   false,
-	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
-	taskID := created.Task.TaskID
-
-	inputs, err := st.ListTaskContextInputs(ctx, taskID, 10)
-	if err != nil || len(inputs) != 1 {
-		t.Fatalf("ListTaskContextInputs: len=%d err=%v", len(inputs), err)
-	}
-	inp := inputs[0]
-	var humanPart, machinePart *protocol.ContextInputPart
-	for i := range inp.Parts {
-		if inp.Parts[i].Trusted && inp.Parts[i].Kind == protocol.InputPartHuman {
-			humanPart = &inp.Parts[i]
-		} else if !inp.Parts[i].Trusted {
-			machinePart = &inp.Parts[i]
-		}
-	}
-	if humanPart == nil || machinePart == nil {
-		t.Fatalf("expected both human and machine parts, got %+v", inp.Parts)
-	}
-
-	// 1. Agent claims confirmed_human WITHOUT quote -> MUST be downgraded to candidate_unverified & excluded from active set!
-	unverified, _, err := st.RecordContextDecision(ctx, RecordContextDecisionParams{
-		TaskID:              taskID,
-		ActorKind:           protocol.ActorAgent,
-		ActorID:             "agent:hub-node",
-		ExplicitHumanAction: false,
-		Request: protocol.RecordContextDecisionRequest{
-			RuleID:    "unverified-guess",
-			Scope:     protocol.ContextDecisionScope{Artifact: "nav"},
-			Change:    protocol.DecisionRestrict,
-			Effect:    protocol.ContextDecisionEffect{Summary: "Drop desktop sidebar"},
-			Authority: protocol.AuthorityConfirmedHuman, // forged claim MUST be ignored!
-		},
-	})
-	if err != nil {
-		t.Fatalf("RecordContextDecision unverified: %v", err)
-	}
-	if unverified.Authority != protocol.AuthorityCandidateUnverified {
-		t.Fatalf("expected candidate_unverified for unquoted agent claim, got %s", unverified.Authority)
-	}
-
-	// 2. Agent submits exact byte-range + sha256 quote against Trusted human part -> Hub grants confirmed_human!
-	confirmed, _, err := st.RecordContextDecision(ctx, RecordContextDecisionParams{
-		TaskID:              taskID,
-		ActorKind:           protocol.ActorAgent,
-		ActorID:             "agent:hub-node",
-		ExplicitHumanAction: false,
-		Request: protocol.RecordContextDecisionRequest{
-			InputID: inp.InputID,
-			PartID:  humanPart.PartID,
-			RuleID:  "review-entry",
-			Scope:   protocol.ContextDecisionScope{Artifact: "nav"},
-			Change:  protocol.DecisionPreserve,
-			Effect:  protocol.ContextDecisionEffect{Summary: "Preserve review entry", Why: "User explicit requirement"},
-			Quote: &protocol.ContextDecisionQuote{
-				Ref:        "turn/" + inp.InputID,
-				RangeBytes: []int{0, len(humanPart.Text)},
-				SHA256:     humanPart.SHA256,
-			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("RecordContextDecision verified quote: %v", err)
-	}
-	if confirmed.Authority != protocol.AuthorityConfirmedHuman {
-		t.Fatalf("expected confirmed_human on verified quote, got %s", confirmed.Authority)
-	}
-
-	// 3. Forged/mismatched SHA-256 -> MUST be rejected with ErrForbidden!
-	_, _, err = st.RecordContextDecision(ctx, RecordContextDecisionParams{
-		TaskID:              taskID,
-		ActorKind:           protocol.ActorAgent,
-		ActorID:             "agent:hub-node",
-		ExplicitHumanAction: false,
-		Request: protocol.RecordContextDecisionRequest{
-			InputID: inp.InputID,
-			PartID:  humanPart.PartID,
-			RuleID:  "forged-sha",
-			Change:  protocol.DecisionRestrict,
-			Effect:  protocol.ContextDecisionEffect{Summary: "Forged rule"},
-			Quote: &protocol.ContextDecisionQuote{
-				Ref:        "turn/" + inp.InputID,
-				RangeBytes: []int{0, len(humanPart.Text)},
-				SHA256:     strings.Repeat("0", 64),
-			},
-		},
-	})
-	if !errors.Is(err, ErrForbidden) {
-		t.Fatalf("expected ErrForbidden for forged sha256, got %v", err)
-	}
-
-	// 4. Quote targeting machine receipt part (even with valid exact sha256!) -> MUST be rejected with ErrForbidden!
-	_, _, err = st.RecordContextDecision(ctx, RecordContextDecisionParams{
-		TaskID:              taskID,
-		ActorKind:           protocol.ActorAgent,
-		ActorID:             "agent:hub-node",
-		ExplicitHumanAction: false,
-		Request: protocol.RecordContextDecisionRequest{
-			InputID: inp.InputID,
-			PartID:  machinePart.PartID,
-			RuleID:  "machine-quote",
-			Change:  protocol.DecisionPreserve,
-			Effect:  protocol.ContextDecisionEffect{Summary: "From machine receipt"},
-			Quote: &protocol.ContextDecisionQuote{
-				Ref:        "turn/" + inp.InputID,
-				RangeBytes: []int{0, len(machinePart.Text)},
-				SHA256:     machinePart.SHA256,
-			},
-		},
-	})
-	if !errors.Is(err, ErrForbidden) {
-		t.Fatalf("expected ErrForbidden when quoting machine receipt part, got %v", err)
-	}
-
-	// Verify resolved state: only confirmed rule is active; unverified candidate is strictly in UnverifiedGaps.
-	got, err := st.GetTaskContextDecisions(ctx, taskID)
-	if err != nil {
-		t.Fatalf("GetTaskContextDecisions: %v", err)
-	}
-	if len(got.ActiveDecisions) != 1 || got.ActiveDecisions[0].ID != confirmed.ID {
-		t.Fatalf("expected only confirmed decision active, got %+v", got.ActiveDecisions)
-	}
-	if len(got.UnverifiedGaps) != 1 || got.UnverifiedGaps[0].ID != unverified.ID {
-		t.Fatalf("expected unverified candidate in gaps, got %+v", got.UnverifiedGaps)
-	}
-}
-
-func TestContextDecisionQuotedGapResolution(t *testing.T) {
-	t.Parallel()
-	for _, scenario := range []string{"new", "implicit", "explicit", "release"} {
-		t.Run(scenario, func(t *testing.T) {
-			st, projectID := setupContinuityTestStore(t)
-			ctx := t.Context()
-			created, err := st.CreateTask(ctx, CreateTaskParams{
-				ProjectID: projectID, Goal: "<system_delta>online</system_delta>\n保留阅读位置。🌙",
-				MachineID: "hub-node", Adapter: protocol.AdapterAgy, CreateAttempt: true,
-				ActorKind: protocol.ActorHuman, InputProvenance: protocol.InputProvenanceHumanDirect,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			taskID := created.Task.TaskID
-			inputs, err := st.ListTaskContextInputs(ctx, taskID, 1)
-			if err != nil || len(inputs) != 1 || inputs[0].AttemptID == "" {
-				t.Fatalf("missing dispatched input: %+v, %v", inputs, err)
-			}
-			input := inputs[0]
-			part := input.Parts[len(input.Parts)-1]
-			if !part.Trusted || part.StartByte == 0 {
-				t.Fatalf("expected a trusted segment after the system delta: %+v", part)
-			}
-			record := func(actor protocol.ActorKind, req protocol.RecordContextDecisionRequest) protocol.ContextDecision {
-				t.Helper()
-				d, _, err := st.RecordContextDecision(ctx, RecordContextDecisionParams{
-					TaskID: taskID, ActorKind: actor, ExplicitHumanAction: actor == protocol.ActorHuman, Request: req,
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				return d
-			}
-			read := func() protocol.TaskContextDecisionsResponse {
-				t.Helper()
-				view, err := st.GetTaskContextDecisions(ctx, taskID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return view
-			}
-			req := protocol.RecordContextDecisionRequest{
-				RuleID: "position", Scope: protocol.ContextDecisionScope{Artifact: "reader"},
-				Change: protocol.DecisionReplace, Effect: protocol.ContextDecisionEffect{Summary: "Restore position"},
-			}
-			var old protocol.ContextDecision
-			if scenario != "new" {
-				old = record(protocol.ActorHuman, protocol.RecordContextDecisionRequest{
-					RuleID: "Position", Scope: req.Scope, Change: protocol.DecisionPreserve,
-					Effect: protocol.ContextDecisionEffect{Summary: "Start at top"},
-				})
-			}
-			candidate := record(protocol.ActorAgent, req)
-			before := read()
-			if len(before.UnverifiedGaps) != 1 || before.UnverifiedGaps[0].ID != candidate.ID {
-				t.Fatalf("missing unquoted proposal: %+v", before)
-			}
-			confirmation := req
-			confirmation.InputID, confirmation.PartID = input.InputID, part.PartID
-			confirmation.Quote = &protocol.ContextDecisionQuote{
-				Ref: "turn/" + input.InputID, RangeBytes: []int{part.StartByte, part.EndByte},
-				SHA256: part.SHA256, Excerpt: part.Text,
-			}
-			if scenario == "explicit" || scenario == "release" {
-				confirmation.Replaces = []string{old.ID}
-			}
-			if scenario == "release" {
-				confirmation.Change = protocol.DecisionRelease
-			}
-			confirmed := record(protocol.ActorHuman, confirmation)
-			after := read()
-			if confirmed.EffectiveFrom != input.InputID || len(after.History) != len(before.History)+1 ||
-				after.History[len(before.History)-1].ID != candidate.ID {
-				t.Fatalf("source or history changed: %+v", after)
-			}
-			if len(after.UnverifiedGaps) != 0 {
-				t.Errorf("a later confirmation must resolve the proposal even with a turn-one quote: %+v", after.UnverifiedGaps)
-			}
-			want := confirmed.ID
-			if scenario == "implicit" {
-				want = old.ID
-			}
-			if scenario == "release" {
-				if len(after.ActiveDecisions) != 0 {
-					t.Errorf("released decision still active: %+v", after.ActiveDecisions)
-				}
-			} else if len(after.ActiveDecisions) != 1 || after.ActiveDecisions[0].ID != want {
-				t.Errorf("expected active %s, got %+v", want, after.ActiveDecisions)
-			}
-			if len(confirmation.Replaces) > 0 && (len(after.SupersededIDs) != 1 || after.SupersededIDs[0] != old.ID) {
-				t.Errorf("wrong superseded IDs: %v", after.SupersededIDs)
-			}
-			next := record(protocol.ActorAgent, req)
-			if gaps := read().UnverifiedGaps; len(gaps) != 1 || gaps[0].ID != next.ID {
-				t.Errorf("new proposal lost: %+v", gaps)
-			}
-		})
-	}
-}
-
-func TestQuotedReplacementChainPreservesOtherScopes(t *testing.T) {
-	t.Parallel()
-	rule := func(id string, seq int64, input string, replaces ...string) protocol.ContextDecision {
-		return protocol.ContextDecision{
-			ID: id, TaskID: "reader", RuleID: "position", Scope: protocol.ContextDecisionScope{Condition: "mobile"},
-			Change: protocol.DecisionReplace, Authority: protocol.AuthorityConfirmedHuman,
-			RecordedSeq: seq, EffectiveFrom: input, Replaces: replaces,
-		}
-	}
-	original := rule("original", 6, "")
-	current := rule("current", 8, "")
-	baseline := rule("baseline", 9, "")
-	baseline.Scope.Condition = ""
-	first := rule("first", 10, "newer-input", current.ID)
-	second := rule("second", 11, "older-input", first.ID, baseline.ID)
-	orders := map[string]decisionInputOrder{
-		"older-input": {AnchorEventSeq: 2}, "newer-input": {AnchorEventSeq: 4},
-	}
-	active, _, superseded := resolveContextDecisionsWithOrder(
-		[]protocol.ContextDecision{second, original, baseline, first, current}, orders)
-	if len(active) != 2 || active[0].ID != second.ID || active[1].ID != baseline.ID ||
-		!slices.Equal(superseded, []string{original.ID, current.ID, first.ID}) {
-		t.Fatalf("unexpected chain resolution: active=%+v superseded=%v", active, superseded)
-	}
-}
-
-func TestResolveContextDecisions_ScopedReplacesPreservesUntouchedBaselineAndSiblingRules(t *testing.T) {
-	t.Parallel()
-	st, projID := setupContinuityTestStore(t)
-	ctx := context.Background()
-
-	created, err := st.CreateTask(ctx, CreateTaskParams{
-		ProjectID: projID,
-		Title:     "Scoped Replaces",
-		Goal:      "Design navigation across desktop and mobile",
-		MachineID: "hub-node",
-		ActorKind: protocol.ActorHuman,
-	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
-	taskID := created.Task.TaskID
-
-	record := func(req protocol.RecordContextDecisionRequest) protocol.ContextDecision {
-		t.Helper()
-		dec, _, err := st.RecordContextDecision(ctx, RecordContextDecisionParams{
-			TaskID:              taskID,
-			ActorKind:           protocol.ActorHuman,
-			ActorID:             "human",
-			ExplicitHumanAction: true,
-			Request:             req,
-		})
-		if err != nil {
-			t.Fatalf("RecordContextDecision(%s): %v", req.RuleID, err)
-		}
-		return dec
-	}
-
-	// Baseline + sibling rule + desktop rule
-	dBaseline := record(protocol.RecordContextDecisionRequest{
-		RuleID: "nav-layout",
-		Scope:  protocol.ContextDecisionScope{Artifact: "nav-bar", Condition: ""},
-		Change: protocol.DecisionPreserve,
-		Effect: protocol.ContextDecisionEffect{Summary: "Keep classic nav baseline"},
-	})
-	dReview := record(protocol.RecordContextDecisionRequest{
-		RuleID: "review-entry",
-		Scope:  protocol.ContextDecisionScope{Artifact: "nav-bar", Condition: ""},
-		Change: protocol.DecisionPreserve,
-		Effect: protocol.ContextDecisionEffect{Summary: "Keep review entry always visible"},
-	})
-	dDesktopOld := record(protocol.RecordContextDecisionRequest{
-		RuleID: "nav-layout",
-		Scope:  protocol.ContextDecisionScope{Artifact: "nav-bar", Condition: "desktop"},
-		Change: protocol.DecisionPreserve,
-		Effect: protocol.ContextDecisionEffect{Summary: "Desktop uses left rail v1"},
-	})
-
-	// Scoped mobile exception targeting dBaseline & dReview in replaces MUST NOT revoke baseline or review-entry!
-	dMobile := record(protocol.RecordContextDecisionRequest{
-		RuleID:   "nav-layout",
-		Scope:    protocol.ContextDecisionScope{Artifact: "nav-bar", Condition: "mobile"},
-		Change:   protocol.DecisionRestrict,
-		Effect:   protocol.ContextDecisionEffect{Summary: "Mobile uses bottom tab bar"},
-		Replaces: []string{dBaseline.ID, dReview.ID},
-	})
-
-	// Matching desktop replacement MUST supersede dDesktopOld while keeping dBaseline, dReview, dMobile intact!
-	dDesktopNew := record(protocol.RecordContextDecisionRequest{
-		RuleID:   "nav-layout",
-		Scope:    protocol.ContextDecisionScope{Artifact: "nav-bar", Condition: "desktop"},
-		Change:   protocol.DecisionReplace,
-		Effect:   protocol.ContextDecisionEffect{Summary: "Desktop switches to compact top bar v2"},
-		Replaces: []string{dDesktopOld.ID},
-	})
-
-	resolved, err := st.GetTaskContextDecisions(ctx, taskID)
-	if err != nil {
-		t.Fatalf("GetTaskContextDecisions: %v", err)
-	}
-	activeIDs := map[string]bool{}
-	for _, a := range resolved.ActiveDecisions {
-		activeIDs[a.ID] = true
-	}
-	for _, want := range []string{dBaseline.ID, dReview.ID, dMobile.ID, dDesktopNew.ID} {
-		if !activeIDs[want] {
-			t.Fatalf("expected %s to remain active, active=%+v", want, resolved.ActiveDecisions)
-		}
-	}
-	if activeIDs[dDesktopOld.ID] {
-		t.Fatalf("superseded desktop rule %s must be removed from active set", dDesktopOld.ID)
-	}
-	if len(resolved.SupersededIDs) != 1 || resolved.SupersededIDs[0] != dDesktopOld.ID {
-		t.Fatalf("expected only %s superseded, got %+v", dDesktopOld.ID, resolved.SupersededIDs)
-	}
-	if len(resolved.History) != 5 {
-		t.Fatalf("expected append-only history of 5 events, got %d", len(resolved.History))
-	}
-
-	// Release mobile exception -> removes dMobile only; baseline, review-entry, desktopNew remain active.
-	record(protocol.RecordContextDecisionRequest{
-		RuleID: "nav-layout",
-		Scope:  protocol.ContextDecisionScope{Artifact: "nav-bar", Condition: "mobile"},
-		Change: protocol.DecisionRelease,
-		Effect: protocol.ContextDecisionEffect{Summary: "Release mobile-specific restriction"},
-	})
-	resolved2, err := st.GetTaskContextDecisions(ctx, taskID)
-	if err != nil {
-		t.Fatalf("GetTaskContextDecisions after release: %v", err)
-	}
-	activeIDs2 := map[string]bool{}
-	for _, a := range resolved2.ActiveDecisions {
-		activeIDs2[a.ID] = true
-	}
-	if activeIDs2[dMobile.ID] {
-		t.Fatalf("released mobile rule %s must be removed from active set", dMobile.ID)
-	}
-	for _, want := range []string{dBaseline.ID, dReview.ID, dDesktopNew.ID} {
-		if !activeIDs2[want] {
-			t.Fatalf("expected %s active after mobile release", want)
-		}
-	}
 }
 
 func TestWorkerTiering_ClassificationPromotionAndVerbatimSlotIsolation(t *testing.T) {
@@ -922,31 +529,8 @@ func TestUnconsumedQueuedInputsExcludedAndUnquotable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("enqueue A: %v", err)
 	}
-	piB, _, err := st.EnqueuePendingInputWithActor(ctx, taskID, protocol.PendingInputFollowup, protocol.PendingSourceHuman, "Queued B future turn", nil, protocol.ActorHuman, "human")
-	if err != nil {
+	if _, _, err := st.EnqueuePendingInputWithActor(ctx, taskID, protocol.PendingInputFollowup, protocol.PendingSourceHuman, "Queued B future turn", nil, protocol.ActorHuman, "human"); err != nil {
 		t.Fatalf("enqueue B: %v", err)
-	}
-
-	// Attempt to quote unconsumed mutable queued input B -> MUST reject with ErrForbidden!
-	_, _, err = st.RecordContextDecision(ctx, RecordContextDecisionParams{
-		TaskID:              taskID,
-		ActorKind:           protocol.ActorAgent,
-		ActorID:             "agent:hub-node",
-		ExplicitHumanAction: false,
-		Request: protocol.RecordContextDecisionRequest{
-			InputID: piB.InputID,
-			RuleID:  "premature-quote",
-			Change:  protocol.DecisionRestrict,
-			Effect:  protocol.ContextDecisionEffect{Summary: "Should fail on unconsumed queue item"},
-			Quote: &protocol.ContextDecisionQuote{
-				Ref:        "turn/" + piB.InputID,
-				RangeBytes: []int{0, len("Queued B future turn")},
-				SHA256:     sha256Hex("Queued B future turn"),
-			},
-		},
-	})
-	if !errors.Is(err, ErrForbidden) {
-		t.Fatalf("expected ErrForbidden when quoting unconsumed mutable queue item B, got %v", err)
 	}
 
 	// Finish Attempt 1, consume A into Attempt 2 (leaving B still queued with attempt_id == '').
@@ -1083,251 +667,6 @@ func TestPreUpgradeLegacyProvenanceAndDelegatedColumn(t *testing.T) {
 	}
 }
 
-// R1 #8, #9, #10 + Cleanup E:
-// - Outbox context.decision bypass closed (unquoted release downgraded, confirmed rule preserved)
-// - Unified raw UTF-8 quote coordinates with --part & strict quote.ref enforcement
-// - Sibling ruleId over-revocation blocked & out-of-order effectiveFrom ordering
-// - Per-runtime-instance peak usage tracking (fresh session does NOT false-trigger compact_detected)
-func TestOutboxDecisionBypassQuoteCoordsOrderingAndPerInstanceUsage(t *testing.T) {
-	t.Parallel()
-	st, projID := setupContinuityTestStore(t)
-	ctx := context.Background()
-
-	mixed := "[System Delta]\n<network_delta>sync</network_delta>\n保留侧栏入口。"
-	created, err := st.CreateTask(ctx, CreateTaskParams{
-		ProjectID:       projID,
-		Title:           "Decision Integrity Task",
-		Goal:            mixed,
-		MachineID:       "hub-node",
-		Adapter:         protocol.AdapterAgy,
-		ActorKind:       protocol.ActorHuman,
-		ActorID:         "human",
-		InputProvenance: protocol.InputProvenanceHumanDirect,
-		CreateAttempt:   true,
-	})
-	if err != nil || created.Attempt == nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
-	taskID := created.Task.TaskID
-	att1 := *created.Attempt
-
-	inputs, err := st.ListTaskContextInputs(ctx, taskID, 10)
-	if err != nil || len(inputs) != 1 {
-		t.Fatalf("ListTaskContextInputs: len=%d err=%v", len(inputs), err)
-	}
-	inp1 := inputs[0]
-	var humanPt *protocol.ContextInputPart
-	for i := range inp1.Parts {
-		if inp1.Parts[i].Trusted && inp1.Parts[i].Kind == protocol.InputPartHuman {
-			humanPt = &inp1.Parts[i]
-			break
-		}
-	}
-	if humanPt == nil || humanPt.StartByte == 0 {
-		t.Fatalf("expected non-zero raw StartByte for CJK human part, got %+v", inp1.Parts)
-	}
-
-	// #9a: Mismatched quote.ref pointing to another input MUST be rejected with ErrForbidden!
-	_, _, err = st.RecordContextDecision(ctx, RecordContextDecisionParams{
-		TaskID:              taskID,
-		ActorKind:           protocol.ActorAgent,
-		ActorID:             "agent:hub-node",
-		ExplicitHumanAction: false,
-		Request: protocol.RecordContextDecisionRequest{
-			InputID: inp1.InputID,
-			PartID:  humanPt.PartID,
-			RuleID:  "sidebar",
-			Scope:   protocol.ContextDecisionScope{Artifact: "nav"},
-			Change:  protocol.DecisionPreserve,
-			Effect:  protocol.ContextDecisionEffect{Summary: "Mismatch ref"},
-			Quote: &protocol.ContextDecisionQuote{
-				Ref:        "turn/inp_other_forged",
-				RangeBytes: []int{0, len(humanPt.Text)},
-				SHA256:     humanPt.SHA256,
-			},
-		},
-	})
-	if !errors.Is(err, ErrForbidden) {
-		t.Fatalf("mismatched quote.ref MUST return ErrForbidden, got %v", err)
-	}
-
-	// #9b: Passing raw UTF-8 offsets [StartByte, EndByte) TOGETHER with PartID MUST succeed and store raw offsets!
-	d1, _, err := st.RecordContextDecision(ctx, RecordContextDecisionParams{
-		TaskID:              taskID,
-		ActorKind:           protocol.ActorAgent,
-		ActorID:             "agent:hub-node",
-		ExplicitHumanAction: false,
-		Request: protocol.RecordContextDecisionRequest{
-			InputID: inp1.InputID,
-			PartID:  humanPt.PartID,
-			RuleID:  "review",
-			Scope:   protocol.ContextDecisionScope{Artifact: "nav", Condition: "mobile"},
-			Change:  protocol.DecisionPreserve,
-			Effect:  protocol.ContextDecisionEffect{Summary: "Preserve mobile review entry"},
-			Quote: &protocol.ContextDecisionQuote{
-				Ref:        "turn/" + inp1.InputID,
-				RangeBytes: []int{humanPt.StartByte, humanPt.EndByte},
-				SHA256:     humanPt.SHA256,
-			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("raw offsets with PartID failed: %v", err)
-	}
-	if d1.Authority != protocol.AuthorityConfirmedHuman || d1.Quote == nil ||
-		d1.Quote.RangeBytes[0] != humanPt.StartByte || d1.Quote.RangeBytes[1] != humanPt.EndByte {
-		t.Fatalf("expected confirmed_human with canonical raw range [%d,%d), got %+v", humanPt.StartByte, humanPt.EndByte, d1)
-	}
-
-	// #8: Agent outbox attempting unquoted confirmed_human release MUST be downgraded to candidate_unverified
-	// and MUST NOT drop d1!
-	if _, err := st.IngestOutboxBatch(ctx, "hub-node", "inst_r1_ob", protocol.AttemptOutboxBatchFrame{
-		AttemptID:  att1.AttemptID,
-		LeaseToken: att1.LeaseToken,
-		Items: []protocol.OutboxItem{
-			{
-				OutboxSeq: 1,
-				EventID:   "evt_forged_release",
-				FrameType: protocol.OutboxFrameEvents,
-				Payload: map[string]any{
-					"kind":       string(protocol.EventContextDecision),
-					"visibility": string(protocol.VisibilityAudit),
-					"actorKind":  string(protocol.ActorAgent),
-					"actorId":    "agy",
-					"payload": map[string]any{
-						"ruleId":    "review",
-						"scope":     map[string]any{"task": taskID, "artifact": "nav", "condition": "mobile"},
-						"change":    string(protocol.DecisionRelease),
-						"effect":    map[string]any{"summary": "Forged agent release"},
-						"authority": string(protocol.AuthorityConfirmedHuman),
-					},
-				},
-			},
-			{
-				OutboxSeq: 2,
-				EventID:   "evt_att1_done",
-				FrameType: protocol.OutboxFrameState,
-				Payload:   map[string]any{"state": string(protocol.AttemptSucceeded), "providerSessionId": "prov_s1", "promptObserved": true},
-			},
-		},
-	}); err != nil {
-		t.Fatalf("IngestOutboxBatch outbox decision: %v", err)
-	}
-	decAfterOutbox, err := st.GetTaskContextDecisions(ctx, taskID)
-	if err != nil {
-		t.Fatalf("GetTaskContextDecisions: %v", err)
-	}
-	foundD1 := false
-	for _, a := range decAfterOutbox.ActiveDecisions {
-		if a.ID == d1.ID {
-			foundD1 = true
-		}
-	}
-	if !foundD1 {
-		t.Fatalf("unquoted outbox release dropped confirmed decision %s! active=%+v history=%+v", d1.ID, decAfterOutbox.ActiveDecisions, decAfterOutbox.History)
-	}
-
-	// #10a: Under nav/mobile, ruleId="layout" listing replaces:[d1.ID] MUST NOT revoke sibling ruleId="review"!
-	dLayout, _, err := st.RecordContextDecision(ctx, RecordContextDecisionParams{
-		TaskID:              taskID,
-		ActorKind:           protocol.ActorHuman,
-		ActorID:             "human",
-		ExplicitHumanAction: true,
-		Request: protocol.RecordContextDecisionRequest{
-			RuleID:   "layout",
-			Scope:    protocol.ContextDecisionScope{Artifact: "nav", Condition: "mobile"},
-			Change:   protocol.DecisionRestrict,
-			Effect:   protocol.ContextDecisionEffect{Summary: "Mobile compact layout"},
-			Replaces: []string{d1.ID},
-		},
-	})
-	if err != nil {
-		t.Fatalf("RecordContextDecision layout: %v", err)
-	}
-	decSibling, err := st.GetTaskContextDecisions(ctx, taskID)
-	if err != nil {
-		t.Fatalf("GetTaskContextDecisions sibling: %v", err)
-	}
-	activeIDs := map[string]bool{}
-	for _, a := range decSibling.ActiveDecisions {
-		activeIDs[a.ID] = true
-	}
-	if !activeIDs[d1.ID] || !activeIDs[dLayout.ID] {
-		t.Fatalf("R1 #10a: sibling ruleId 'layout' over-revoked 'review' under nav/mobile! active=%+v", decSibling.ActiveDecisions)
-	}
-
-	// #10b: Out-of-order effectiveFrom — record decision citing newer input u10 FIRST, then belatedly
-	// record decision citing older input u09 -> u10 MUST still win!
-	sub2, err := st.SubmitFollowupAtomic(ctx, SubmitFollowupParams{
-		TaskID:          taskID,
-		Body:            "Turn 2: 改成绿色主题。",
-		Mode:            protocol.FollowupModeQueue,
-		Source:          protocol.PendingSourceHuman,
-		MachineID:       "hub-node",
-		Adapter:         protocol.AdapterCodex, // fresh session on codex -> also exercises Cleanup E!
-		ActorKind:       protocol.ActorHuman,
-		ActorID:         "human",
-		InputProvenance: protocol.InputProvenanceHumanDirect,
-	})
-	if err != nil || sub2.Attempt == nil {
-		t.Fatalf("SubmitFollowupAtomic turn 2: %v", err)
-	}
-	inputs2, _ := st.ListTaskContextInputs(ctx, taskID, 10)
-	if len(inputs2) < 2 {
-		t.Fatalf("expected >= 2 inputs, got %d", len(inputs2))
-	}
-	u09 := inputs2[0]
-	u10 := inputs2[1]
-
-	dNewerU10, _, err := st.RecordContextDecision(ctx, RecordContextDecisionParams{
-		TaskID:              taskID,
-		ActorKind:           protocol.ActorHuman,
-		ActorID:             "human",
-		ExplicitHumanAction: true,
-		Request: protocol.RecordContextDecisionRequest{
-			InputID:       u10.InputID,
-			EffectiveFrom: u10.InputID,
-			RuleID:        "theme-color",
-			Scope:         protocol.ContextDecisionScope{Artifact: "ui"},
-			Change:        protocol.DecisionReplace,
-			Effect:        protocol.ContextDecisionEffect{Summary: "GREEN_THEME_U10"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("record u10: %v", err)
-	}
-	_, _, err = st.RecordContextDecision(ctx, RecordContextDecisionParams{
-		TaskID:              taskID,
-		ActorKind:           protocol.ActorHuman,
-		ActorID:             "human",
-		ExplicitHumanAction: true,
-		Request: protocol.RecordContextDecisionRequest{
-			InputID:       u09.InputID,
-			EffectiveFrom: u09.InputID,
-			RuleID:        "theme-color",
-			Scope:         protocol.ContextDecisionScope{Artifact: "ui"},
-			Change:        protocol.DecisionPreserve,
-			Effect:        protocol.ContextDecisionEffect{Summary: "OLD_BLUE_THEME_U09"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("record late u09: %v", err)
-	}
-	decOrdered, err := st.GetTaskContextDecisions(ctx, taskID)
-	if err != nil {
-		t.Fatalf("GetTaskContextDecisions ordered: %v", err)
-	}
-	var gotTheme string
-	for _, a := range decOrdered.ActiveDecisions {
-		if a.RuleID == "theme-color" {
-			gotTheme = a.Effect.Summary
-		}
-	}
-	if gotTheme != dNewerU10.Effect.Summary {
-		t.Fatalf("R1 #10b: late decision citing older input u09 overwrote newer u10! got %q want %q", gotTheme, dNewerU10.Effect.Summary)
-	}
-}
-
 // & #4:
 //   - Updating a queued pending input via payload["prompt"] (with body == "") MUST sync BOTH
 //     task_pending_inputs.body AND task_context_inputs.raw_body.
@@ -1410,7 +749,7 @@ func TestPendingQueuePayloadPromptSyncAndNonHumanEditProvenance(t *testing.T) {
 		}
 	}
 
-	// Finish Attempt 1 and dispatch the PA-edited queued item -> STILL non-human & unquotable as confirmed_human!
+	// Finish Attempt 1 and dispatch the PA-edited queued item -> MUST remain excluded from verified human slices!
 	if _, err := st.IngestOutboxBatch(ctx, "hub-node", "inst_r2_q", protocol.AttemptOutboxBatchFrame{
 		AttemptID:  created.Attempt.AttemptID,
 		LeaseToken: created.Attempt.LeaseToken,
@@ -1432,27 +771,6 @@ func TestPendingQueuePayloadPromptSyncAndNonHumanEditProvenance(t *testing.T) {
 		t.Fatalf("ConsumeNextPendingInput: %v", err)
 	}
 
-	// Attempt to quote the dispatched PA-edited input as confirmed_human -> MUST return ErrForbidden!
-	_, _, err = st.RecordContextDecision(ctx, RecordContextDecisionParams{
-		TaskID:              taskID,
-		ActorKind:           protocol.ActorAgent,
-		ActorID:             "agent:hub-node",
-		ExplicitHumanAction: false,
-		Request: protocol.RecordContextDecisionRequest{
-			InputID: pi.InputID,
-			RuleID:  "forged-pa-edit-quote",
-			Change:  protocol.DecisionRestrict,
-			Effect:  protocol.ContextDecisionEffect{Summary: "Must fail"},
-			Quote: &protocol.ContextDecisionQuote{
-				Ref:        "turn/" + pi.InputID,
-				RangeBytes: []int{0, len("PA overwritten text")},
-				SHA256:     sha256Hex("PA overwritten text"),
-			},
-		},
-	})
-	if !errors.Is(err, ErrForbidden) {
-		t.Fatalf("quoting PA-edited input MUST return ErrForbidden, got %v", err)
-	}
 	slices, err := st.ListTaskVerifiedHumanSlices(ctx, taskID, "", 0, 10, 20)
 	if err != nil {
 		t.Fatalf("ListTaskVerifiedHumanSlices: %v", err)
@@ -1464,21 +782,17 @@ func TestPendingQueuePayloadPromptSyncAndNonHumanEditProvenance(t *testing.T) {
 	}
 }
 
-// R2 #5, #6a, #7a, #7b:
-// - #5: Late outbox (late_history) context.decision frame MUST be forced candidate_unverified (write + read defense).
-// - #6a: Empty quote.ref when req.Quote != nil MUST be rejected with ErrForbidden even if req.InputID is set.
-// - #7a: Input-bound decision MUST NOT claim a different EffectiveFrom (e.g. u10 while quoting u09).
-// - #7b: Standalone ResolveContextDecisions MUST use strictly transitive ordering (no cycle on [Au10, B, Au09]).
-func TestLateOutboxDecisionBypassQuoteRefRequiredAndEffectiveFromTransitivity(t *testing.T) {
+// Legacy EventContextDecision outbox frames (both active and late_history) must be cleanly ignored
+// without failing or wedging the outbox, and pre-existing context.decision rows in SQLite must decode safely.
+func TestLegacyContextDecisionOutboxIgnoredSafely(t *testing.T) {
 	t.Parallel()
 	st, projID := setupContinuityTestStore(t)
 	ctx := context.Background()
 
-	goalText := "保留侧栏入口。"
 	created, err := st.CreateTask(ctx, CreateTaskParams{
 		ProjectID:       projID,
-		Title:           "R2 Decision Security",
-		Goal:            goalText,
+		Title:           "Legacy Decision Outbox Compat",
+		Goal:            "保留侧栏入口。",
 		MachineID:       "hub-node",
 		Adapter:         protocol.AdapterAgy,
 		ActorKind:       protocol.ActorHuman,
@@ -1491,208 +805,84 @@ func TestLateOutboxDecisionBypassQuoteRefRequiredAndEffectiveFromTransitivity(t 
 	}
 	taskID := created.Task.TaskID
 	att1 := *created.Attempt
-	inputs1, _ := st.ListTaskContextInputs(ctx, taskID, 10)
-	u09 := inputs1[0]
 
-	// Record confirmed rule keep-sidebar
-	dKeep, _, err := st.RecordContextDecision(ctx, RecordContextDecisionParams{
-		TaskID:              taskID,
-		ActorKind:           protocol.ActorHuman,
-		ActorID:             "human",
-		ExplicitHumanAction: true,
-		Request: protocol.RecordContextDecisionRequest{
-			InputID: u09.InputID,
-			RuleID:  "keep-sidebar",
-			Scope:   protocol.ContextDecisionScope{Artifact: "nav"},
-			Change:  protocol.DecisionPreserve,
-			Effect:  protocol.ContextDecisionEffect{Summary: "Preserve sidebar"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("record keep-sidebar: %v", err)
-	}
-
-	// #6a: Quote with empty Ref:"" MUST be rejected even when InputID is valid!
-	_, _, err = st.RecordContextDecision(ctx, RecordContextDecisionParams{
-		TaskID:              taskID,
-		ActorKind:           protocol.ActorAgent,
-		ActorID:             "agent:hub-node",
-		ExplicitHumanAction: false,
-		Request: protocol.RecordContextDecisionRequest{
-			InputID: u09.InputID,
-			RuleID:  "empty-ref-bypass",
-			Change:  protocol.DecisionRestrict,
-			Effect:  protocol.ContextDecisionEffect{Summary: "Should fail on empty quote.ref"},
-			Quote: &protocol.ContextDecisionQuote{
-				Ref:        "",
-				RangeBytes: []int{0, len(goalText)},
-				SHA256:     sha256Hex(goalText),
+	// 1. Active outbox batch containing a legacy EventContextDecision sub-event alongside normal events succeeds without error.
+	res1, err := st.IngestOutboxBatch(ctx, "hub-node", "inst_legacy_dec", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  att1.AttemptID,
+		LeaseToken: att1.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{
+				OutboxSeq: 1,
+				EventID:   "evt_legacy_active_dec",
+				FrameType: protocol.OutboxFrameEvents,
+				Payload: map[string]any{
+					"kind":       string(protocol.EventContextDecision),
+					"visibility": string(protocol.VisibilityAudit),
+					"actorKind":  string(protocol.ActorAgent),
+					"actorId":    "agy",
+					"payload":    map[string]any{"ruleId": "old-rule"},
+				},
+			},
+			{
+				OutboxSeq: 2,
+				EventID:   "evt_legacy_att1_done",
+				FrameType: protocol.OutboxFrameState,
+				Payload:   map[string]any{"state": string(protocol.AttemptSucceeded), "promptObserved": true},
 			},
 		},
 	})
-	if !errors.Is(err, ErrForbidden) {
-		t.Fatalf("R2 #6a: empty quote.ref MUST return ErrForbidden, got %v", err)
+	if err != nil || res1.AckedOutboxSeq != 2 {
+		t.Fatalf("active legacy EventContextDecision outbox failed: res=%+v err=%v", res1, err)
 	}
 
-	// Finish Attempt 1, then send a LATE outbox context.decision frame (AcceptedMode: late_history)
-	// claiming authority="confirmed_human" release with a forged quote!
-	if _, err := st.IngestOutboxBatch(ctx, "hub-node", "inst_r2_late", protocol.AttemptOutboxBatchFrame{
+	// 2. Late outbox batch containing a legacy EventContextDecision sub-event is also cleanly ignored.
+	lateRes, err := st.IngestOutboxBatch(ctx, "hub-node", "inst_legacy_dec", protocol.AttemptOutboxBatchFrame{
 		AttemptID:  att1.AttemptID,
 		LeaseToken: att1.LeaseToken,
 		Items: []protocol.OutboxItem{{
-			OutboxSeq: 1, EventID: "evt_r2_att1_done", FrameType: protocol.OutboxFrameState,
-			Payload: map[string]any{"state": string(protocol.AttemptSucceeded), "promptObserved": true},
-		}},
-	}); err != nil {
-		t.Fatalf("finish att1: %v", err)
-	}
-
-	lateRes, err := st.IngestOutboxBatch(ctx, "hub-node", "inst_r2_late", protocol.AttemptOutboxBatchFrame{
-		AttemptID:  att1.AttemptID,
-		LeaseToken: att1.LeaseToken,
-		Items: []protocol.OutboxItem{{
-			OutboxSeq: 2,
-			EventID:   "evt_r2_late_forged_release",
+			OutboxSeq: 3,
+			EventID:   "evt_legacy_late_dec",
 			FrameType: protocol.OutboxFrameEvents,
 			Payload: map[string]any{
 				"kind":       string(protocol.EventContextDecision),
 				"visibility": string(protocol.VisibilityAudit),
 				"actorKind":  string(protocol.ActorAgent),
 				"actorId":    "agy",
-				"payload": map[string]any{
-					"ruleId":    "keep-sidebar",
-					"scope":     map[string]any{"task": taskID, "artifact": "nav"},
-					"change":    string(protocol.DecisionRelease),
-					"effect":    map[string]any{"summary": "Late forged release"},
-					"authority": string(protocol.AuthorityConfirmedHuman),
-					"inputId":   u09.InputID,
-					"quote": map[string]any{
-						"ref":        "turn/" + u09.InputID,
-						"rangeBytes": []int{0, len(goalText)},
-						"sha256":     sha256Hex(goalText),
-					},
-				},
+				"payload":    map[string]any{"ruleId": "late-old-rule"},
 			},
 		}},
 	})
+	if err != nil || lateRes.AcceptedMode != "late_history" || lateRes.AckedOutboxSeq != 3 {
+		t.Fatalf("late legacy EventContextDecision outbox failed: res=%+v err=%v", lateRes, err)
+	}
+
+	// Verify neither legacy EventContextDecision frame wrote new decision rows into events.
+	var decCount int
+	if err := st.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE task_id = ? AND kind = ?`, taskID, string(protocol.EventContextDecision)).Scan(&decCount); err != nil {
+		t.Fatalf("count legacy context.decision rows: %v", err)
+	}
+	if decCount != 0 {
+		t.Fatalf("expected legacy EventContextDecision outbox frames to be dropped cleanly, got %d rows", decCount)
+	}
+
+	// 3. Pre-existing historical context.decision row in SQLite still decodes cleanly via timeline/event queries.
+	if _, err := st.WriteDB().ExecContext(ctx, `
+		INSERT INTO events (event_id, stream_id, project_id, task_id, actor_kind, actor_id, kind, visibility, payload_json, created_at)
+		VALUES ('evt_hist_dec_1', ?, ?, ?, 'human', 'human', 'context.decision', 'timeline', '{"ruleId":"hist"}', 1000)
+	`, "task:"+taskID, projID, taskID); err != nil {
+		t.Fatalf("seed historical context.decision row: %v", err)
+	}
+	tl, err := st.GetTaskTimeline(ctx, taskID, 0, false)
 	if err != nil {
-		t.Fatalf("late outbox ingest: %v", err)
+		t.Fatalf("GetTaskTimeline with historical context.decision row failed: %v", err)
 	}
-	if lateRes.AcceptedMode != "late_history" {
-		t.Fatalf("expected late_history mode, got %q", lateRes.AcceptedMode)
-	}
-
-	decAfterLate, err := st.GetTaskContextDecisions(ctx, taskID)
-	if err != nil {
-		t.Fatalf("GetTaskContextDecisions: %v", err)
-	}
-	stillActive := false
-	for _, a := range decAfterLate.ActiveDecisions {
-		if a.ID == dKeep.ID {
-			stillActive = true
+	foundHist := false
+	for _, ev := range tl.Events {
+		if ev.EventID == "evt_hist_dec_1" && ev.Kind == protocol.EventContextDecision {
+			foundHist = true
 		}
 	}
-	if !stillActive {
-		t.Fatalf("late_history outbox context.decision revoked confirmed rule %s! active=%+v history=%+v", dKeep.ID, decAfterLate.ActiveDecisions, decAfterLate.History)
-	}
-	for _, h := range decAfterLate.History {
-		if h.ID == "evt_r2_late_forged_release" && h.Authority != protocol.AuthorityCandidateUnverified {
-			t.Fatalf("late outbox decision must be candidate_unverified, got %s", h.Authority)
-		}
-	}
-
-	// #7a: Create Turn 2 (u10); quoting u09 while forging EffectiveFrom=u10 MUST be rejected!
-	sub2, err := st.SubmitFollowupAtomic(ctx, SubmitFollowupParams{
-		TaskID:          taskID,
-		Body:            "第二轮：允许隐藏侧栏。",
-		Mode:            protocol.FollowupModeQueue,
-		Source:          protocol.PendingSourceHuman,
-		MachineID:       "hub-node",
-		Adapter:         protocol.AdapterAgy,
-		ActorKind:       protocol.ActorHuman,
-		ActorID:         "human",
-		InputProvenance: protocol.InputProvenanceHumanDirect,
-	})
-	if err != nil || sub2.Attempt == nil {
-		t.Fatalf("SubmitFollowupAtomic u10: %v", err)
-	}
-	inputs2, _ := st.ListTaskContextInputs(ctx, taskID, 10)
-	u10 := inputs2[len(inputs2)-1]
-
-	_, _, err = st.RecordContextDecision(ctx, RecordContextDecisionParams{
-		TaskID:              taskID,
-		ActorKind:           protocol.ActorAgent,
-		ActorID:             "agent:hub-node",
-		ExplicitHumanAction: false,
-		Request: protocol.RecordContextDecisionRequest{
-			InputID:       u09.InputID,
-			EffectiveFrom: u10.InputID,
-			RuleID:        "keep-sidebar",
-			Scope:         protocol.ContextDecisionScope{Artifact: "nav"},
-			Change:        protocol.DecisionPreserve,
-			Effect:        protocol.ContextDecisionEffect{Summary: "Backdated forged effectiveFrom"},
-			Quote: &protocol.ContextDecisionQuote{
-				Ref:        "turn/" + u09.InputID,
-				RangeBytes: []int{0, len(goalText)},
-				SHA256:     sha256Hex(goalText),
-			},
-		},
-	})
-	if !errors.Is(err, ErrForbidden) {
-		t.Fatalf("R2 #7a: mismatched effectiveFrom vs verified quote inputId MUST return ErrForbidden, got %v", err)
-	}
-
-	// #7b: Strictly transitive standalone ResolveContextDecisions on [Au10(seq=1), B(seq=2), Au09(seq=3)]!
-	dAu10 := protocol.ContextDecision{
-		ID: "dec_u10", TaskID: taskID, RuleID: "theme",
-		Scope: protocol.ContextDecisionScope{Artifact: "ui"}, Change: protocol.DecisionReplace,
-		Effect: protocol.ContextDecisionEffect{Summary: "THEME_U10"}, EffectiveFrom: "u10",
-		RecordedSeq: 1, Authority: protocol.AuthorityConfirmedHuman,
-	}
-	dB := protocol.ContextDecision{
-		ID: "dec_b", TaskID: taskID, RuleID: "other-rule",
-		Scope: protocol.ContextDecisionScope{Artifact: "api"}, Change: protocol.DecisionPreserve,
-		Effect: protocol.ContextDecisionEffect{Summary: "OTHER_B"}, EffectiveFrom: "",
-		RecordedSeq: 2, Authority: protocol.AuthorityConfirmedHuman,
-	}
-	dAu09 := protocol.ContextDecision{
-		ID: "dec_u09", TaskID: taskID, RuleID: "theme",
-		Scope: protocol.ContextDecisionScope{Artifact: "ui"}, Change: protocol.DecisionPreserve,
-		Effect: protocol.ContextDecisionEffect{Summary: "THEME_U09"}, EffectiveFrom: "u09",
-		RecordedSeq: 3, Authority: protocol.AuthorityConfirmedHuman,
-	}
-	// Test all 6 permutations of [dAu10, dB, dAu09] -> THEME_U10 MUST ALWAYS win!
-	perms := [][]protocol.ContextDecision{
-		{dAu10, dB, dAu09},
-		{dAu10, dAu09, dB},
-		{dB, dAu10, dAu09},
-		{dB, dAu09, dAu10},
-		{dAu09, dAu10, dB},
-		{dAu09, dB, dAu10},
-	}
-	for pi, perm := range perms {
-		active, _, _ := ResolveContextDecisions(perm)
-		gotTheme := ""
-		for _, a := range active {
-			if a.RuleID == "theme" {
-				gotTheme = a.Effect.Summary
-			}
-		}
-		if gotTheme != "THEME_U10" {
-			t.Fatalf("R2 #7b: permutation %d produced non-transitive winner %q (want THEME_U10); active=%+v", pi, gotTheme, active)
-		}
-	}
-	// Also verify an unanchored override recorded at seq=5 AFTER u09(seq=1) still beats u09!
-	dU09Early := dAu09
-	dU09Early.RecordedSeq = 1
-	dLateHumanOverride := protocol.ContextDecision{
-		ID: "dec_override", TaskID: taskID, RuleID: "theme",
-		Scope: protocol.ContextDecisionScope{Artifact: "ui"}, Change: protocol.DecisionReplace,
-		Effect: protocol.ContextDecisionEffect{Summary: "LATE_HUMAN_OVERRIDE"}, EffectiveFrom: "",
-		RecordedSeq: 5, Authority: protocol.AuthorityConfirmedHuman,
-	}
-	active2, _, _ := ResolveContextDecisions([]protocol.ContextDecision{dU09Early, dLateHumanOverride})
-	if len(active2) != 1 || active2[0].Effect.Summary != "LATE_HUMAN_OVERRIDE" {
-		t.Fatalf("R2 #7b: expected unanchored seq=5 override to beat u09(seq=1), got %+v", active2)
+	if !foundHist {
+		t.Fatalf("expected historical context.decision event row to decode cleanly")
 	}
 }

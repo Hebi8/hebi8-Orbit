@@ -598,119 +598,40 @@ func trimRunesMiddle(s string, limit int) string {
 	return string(runes[:head]) + "\n...[omitted]...\n" + string(runes[len(runes)-tail:])
 }
 
-func latestConfirmedDecisionSeq(decResp protocol.TaskContextDecisionsResponse) int64 {
-	var maxSeq int64
-	for _, d := range decResp.History {
-		if d.Authority == protocol.AuthorityConfirmedHuman && d.RecordedSeq > maxSeq {
-			maxSeq = d.RecordedSeq
-		}
-	}
-	return maxSeq
-}
-
-// buildActiveDecisionsDeltaBlock formats an <active_decisions> delta block for continuing sessions.
-// When confirmed decisions exist, it packs them newest-first with inline verified human quotes;
-// when the last active decision has been released (net-active is empty while latestSeq > sinceSeq),
-// it emits an explicit status="empty" cleared marker naming the released rules.
-func buildActiveDecisionsDeltaBlock(
-	decResp protocol.TaskContextDecisionsResponse,
-	taskID string,
-	sinceSeq int64,
-	budgetUnits int,
-) (string, int64) {
-	latestSeq := latestConfirmedDecisionSeq(decResp)
-	if len(decResp.ActiveDecisions) > 0 {
-		body := buildWorkingViewSec2Boundaries(decResp.ActiveDecisions, budgetUnits, taskID)
-		if body != "" && body != "(none recorded)" {
-			return fmt.Sprintf("<active_decisions decision_seq=\"%d\">\n%s\n</active_decisions>", latestSeq, body), latestSeq
-		}
-	}
-	if latestSeq > sinceSeq {
-		var releasedRules []string
-		seen := map[string]bool{}
-		for _, d := range decResp.History {
-			if d.Authority != protocol.AuthorityConfirmedHuman || d.RecordedSeq <= sinceSeq {
-				continue
-			}
-			if d.Change == protocol.DecisionRelease && strings.TrimSpace(d.RuleID) != "" && !seen[d.RuleID] {
-				seen[d.RuleID] = true
-				releasedRules = append(releasedRules, d.RuleID)
-			}
-		}
-		attr := ""
-		if len(releasedRules) > 0 {
-			attr = fmt.Sprintf(` released_rules="%s"`, strings.Join(releasedRules, ","))
-		}
-		return fmt.Sprintf(
-			"<active_decisions status=\"empty\" decision_seq=\"%d\"%s>\nAll previously active confirmed decisions have been released; no confirmed restrictions currently apply.\n</active_decisions>",
-			latestSeq, attr,
-		), latestSeq
-	}
-	return "", latestSeq
-}
-
-// buildCrossAdapterDeltaBlockWithMeta formats missed terminal turns produced by other ACP sessions
-// on the same task into a compact <cross_adapter_delta> block strictly bounded to <= 6000 runes,
-// AND independently syncs same-adapter <active_decisions> deltas (including explicit release-to-empty
-// markers) whenever confirmed decisions changed since this session's last_synced_decision_seq watermark.
-// When starting a brand-new underlying ACP session on a switched adapter (ProviderSessionID == ""
-// and SessionLastSyncedAttemptNo == 0), it renders the Unified Compact Fresh-Instance Working View
-// (<= 5,000 units) inside <cross_adapter_delta ... view="working_view_v1">.
-// The final result indicates that this delta already contains a complete fresh-session Working View.
-func (s *Server) buildCrossAdapterDeltaBlockWithMeta(ctx context.Context, att store.AttemptRecord, existingPromptText string) (string, int64, bool) {
+// buildCrossAdapterDeltaPrompt prepends a <cross_adapter_delta> block for missed terminal turns
+// produced by other ACP sessions on the same task. When starting a brand-new underlying ACP
+// session on a switched adapter (ProviderSessionID == "" && SessionLastSyncedAttemptNo == 0),
+// it renders the Unified Compact Fresh-Instance Working View budgeted against the full
+// decorated prompt envelope (<= 5,000 units including inbox prefixes and trailing <turn_presence>).
+// The second result indicates that a complete fresh-session Working View was prepended.
+func (s *Server) buildCrossAdapterDeltaPrompt(
+	ctx context.Context,
+	att store.AttemptRecord,
+	systemPrompt, decorated, raw, turnPresence, bargeInLine string,
+	shownSeqs map[string]int64,
+) (string, map[string]int64, bool) {
 	turns, watermark, err := s.store.ListCrossAdapterDeltaTurns(ctx, att)
-	if err != nil {
-		return "", 0, false
-	}
-	decResp, decErr := s.store.GetTaskContextDecisionsAfterResetFloor(ctx, att.TaskID, 0)
-	latestDecSeq := int64(0)
-	if decErr == nil {
-		latestDecSeq = latestConfirmedDecisionSeq(decResp)
-	}
-	hasDecisionDelta := decErr == nil && latestDecSeq > att.SessionLastSyncedDecisionSeq
-
-	if len(turns) == 0 {
-		if !hasDecisionDelta {
-			return "", 0, false
-		}
-		decBlock, syncedSeq := buildActiveDecisionsDeltaBlock(decResp, att.TaskID, att.SessionLastSyncedDecisionSeq, WorkingViewSec2BoundariesCap)
-		if decBlock == "" {
-			return "", 0, false
-		}
-		return decBlock, syncedSeq, false
+	if err != nil || len(turns) == 0 {
+		return decorated, shownSeqs, false
 	}
 
 	isFreshAdapterHandover := strings.TrimSpace(att.ProviderSessionID) == "" && att.SessionLastSyncedAttemptNo == 0 && att.AttemptNo > 1
 	if isFreshAdapterHandover {
-		header := fmt.Sprintf("<cross_adapter_delta task_id=\"%s\" synced_after_attempt=\"%d\" target_adapter=\"%s\" view=\"working_view_v1\">\n",
+		openTag := fmt.Sprintf("<cross_adapter_delta task_id=\"%s\" synced_after_attempt=\"%d\" target_adapter=\"%s\" view=\"working_view_v1\">\n",
 			att.TaskID, watermark, att.Adapter)
-		footer := "\n</cross_adapter_delta>"
-		turnPresenceReserve := maxTurnPresenceReserveUnits()
-		wrapperUnits := EstimateContextUnits(header) + EstimateContextUnits(footer) + turnPresenceReserve + 2
+		closeTag := "\n</cross_adapter_delta>\n\n"
+		budget, effDecorated, effSeqs := s.budgetDecoratedPromptEnvelope(ctx, openTag, closeTag, decorated, raw, turnPresence, bargeInLine, true, shownSeqs)
 		if wv, wErr := s.AssembleWorkingView(ctx, WorkingViewRequest{
 			TaskID:             att.TaskID,
 			TargetAdapter:      att.Adapter,
 			Purpose:            "cross_adapter_handover",
 			ExcludeAttemptID:   att.AttemptID,
 			MinAttemptNo:       watermark,
-			ExistingPromptText: existingPromptText,
+			ExistingPromptText: effDecorated + "\n" + systemPrompt,
 			CrossAdapterTurns:  turns,
-			MaxTotalUnits:      WorkingViewMaxTotalUnits - wrapperUnits,
+			MaxTotalUnits:      budget,
 		}); wErr == nil && strings.TrimSpace(wv.Rendered) != "" {
-			return header + strings.TrimSpace(wv.Rendered) + footer, latestDecSeq, true
-		}
-	}
-
-	// Reserve dedicated budget for <active_decisions> BEFORE packing turn history so heavy
-	// cross-adapter history can never crowd out active confirmed boundaries or release-to-empty markers.
-	decBlock := ""
-	syncedDecSeq := int64(0)
-	if decErr == nil && (len(decResp.ActiveDecisions) > 0 || hasDecisionDelta) {
-		var seq int64
-		decBlock, seq = buildActiveDecisionsDeltaBlock(decResp, att.TaskID, att.SessionLastSyncedDecisionSeq, 320)
-		if decBlock != "" {
-			syncedDecSeq = seq
-			decBlock += "\n"
+			return openTag + strings.TrimSpace(wv.Rendered) + closeTag + effDecorated, effSeqs, true
 		}
 	}
 
@@ -755,10 +676,9 @@ func (s *Server) buildCrossAdapterDeltaBlockWithMeta(ctx context.Context, att st
 		"Context delta from other model/adapter turn(s) in this same conversation since your session's last turn:\n",
 		att.TaskID, watermark, att.Adapter)
 	footer := "</cross_adapter_delta>"
-	decRunes := len([]rune(decBlock))
-	overhead := len([]rune(header)) + len([]rune(footer)) + decRunes + 120
+	overhead := len([]rune(header)) + len([]rune(footer)) + 120
 
-	// Keep the most recent turns that fit inside maxCrossAdapterDeltaRunes (minus reserved decRunes) in chronological order.
+	// Keep the most recent turns that fit inside maxCrossAdapterDeltaRunes in chronological order.
 	selected := make([]string, 0, len(turnBlocks))
 	used := overhead
 	for i := len(turnBlocks) - 1; i >= 0; i-- {
@@ -784,9 +704,6 @@ func (s *Server) buildCrossAdapterDeltaBlockWithMeta(ctx context.Context, att st
 	for _, blk := range selected {
 		out.WriteString(blk)
 	}
-	if decBlock != "" {
-		out.WriteString(decBlock)
-	}
 	out.WriteString(footer)
-	return out.String(), syncedDecSeq, false
+	return out.String() + "\n\n" + decorated, shownSeqs, false
 }

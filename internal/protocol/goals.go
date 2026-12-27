@@ -25,15 +25,17 @@ func (v GoalState) IsValid() bool {
 	return slices.Contains(AllGoalStates, v)
 }
 
-// GoalAction classifies explicit human mutations on POST /api/tasks/{taskId}/context/goals.
+// GoalAction classifies GoalTrail mutations on POST /api/tasks/{taskId}/context/goals
+// and POST /api/runner/delegate/context-goal.
 type GoalAction string
 
 const (
-	GoalActionStart  GoalAction = "start"
-	GoalActionPark   GoalAction = "park"
-	GoalActionResume GoalAction = "resume"
-	GoalActionFinish GoalAction = "finish"
-	GoalActionPivot  GoalAction = "pivot"
+	GoalActionStart           GoalAction = "start"
+	GoalActionPark            GoalAction = "park"
+	GoalActionResume          GoalAction = "resume"
+	GoalActionFinish          GoalAction = "finish"
+	GoalActionPivot           GoalAction = "pivot"
+	GoalActionDismissProposal GoalAction = "dismiss_proposal"
 )
 
 var AllGoalActions = []GoalAction{
@@ -42,6 +44,7 @@ var AllGoalActions = []GoalAction{
 	GoalActionResume,
 	GoalActionFinish,
 	GoalActionPivot,
+	GoalActionDismissProposal,
 }
 
 func (v GoalAction) IsValid() bool {
@@ -70,16 +73,29 @@ type GoalEntry struct {
 	ActiveIntervals []GoalActiveInterval `json:"activeIntervals,omitempty"`
 }
 
-// GoalTrailView is returned by GET/POST /api/tasks/{taskId}/context/goals.
-type GoalTrailView struct {
-	GoalTrail    []GoalEntry `json:"goalTrail"`
-	ActiveGoalID string      `json:"activeGoalId,omitempty"`
+// GoalProposal represents a pending GoalTrail suggestion awaiting human confirmation.
+type GoalProposal struct {
+	ID           string     `json:"id"`
+	Action       GoalAction `json:"action"`
+	Title        string     `json:"title"`
+	TargetGoalID string     `json:"targetGoalId,omitempty"`
+	ProposedBy   ActorKind  `json:"proposedBy"`
+	UpdatedAt    int64      `json:"updatedAt"`
 }
 
-// UpdateTaskGoalRequest mutates a top-level task's GoalTrail via POST /api/tasks/{taskId}/context/goals.
+// GoalTrailView is returned by GET/POST /api/tasks/{taskId}/context/goals.
+type GoalTrailView struct {
+	GoalTrail       []GoalEntry   `json:"goalTrail"`
+	ActiveGoalID    string        `json:"activeGoalId,omitempty"`
+	PendingProposal *GoalProposal `json:"pendingProposal,omitempty"`
+}
+
+// UpdateTaskGoalRequest mutates a top-level task's GoalTrail via POST /api/tasks/{taskId}/context/goals
+// or POST /api/runner/delegate/context-goal.
 type UpdateTaskGoalRequest struct {
 	Action  GoalAction `json:"action"`
 	GoalID  string     `json:"goalId,omitempty"`
 	Title   string     `json:"title,omitempty"`
 	InputID string     `json:"inputId,omitempty"`
+	Propose bool       `json:"propose,omitempty"`
 }

@@ -1,9 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useMutation, useQueries, useQuery, useQueryClient, type Query, type QueryClient, type UseQueryResult } from '@tanstack/react-query';
 import type {
-  Adapter, BootstrapResponse, BusBackplaneResponse, ChildTaskView, CreateChildTaskRequest, EventRecord,
+  BootstrapResponse, BusBackplaneResponse, ChildTaskView, CreateChildTaskRequest, EventRecord,
   GoalTrailView, Hebi8InboxAckRequest, Hebi8MainResponse, ListChildrenResponse, MachineView, ProjectView,
-  RecordContextDecisionRequest, TaskSummary, TaskTimelineResponse, UpdateTaskMCPsResponse,
+  TaskSummary, TaskTimelineResponse, UpdateTaskMCPsResponse,
 } from '../generated/protocol';
 import {
   api, ApiError, errMsg, hasDesktopBridge, getStoredClientToken, getStoredDevToken,
@@ -847,40 +847,6 @@ export function useSpawnChild(parentId: string) {
       qc.invalidateQueries({ queryKey: ['all-tasks'] }),
       qc.invalidateQueries({ queryKey: ['bootstrap'] }),
       refreshBus(qc),
-    ]),
-  });
-}
-
-export function useContextDecisions(taskId: string, hebi8: boolean) {
-  return useQuery({
-    queryKey: ['context-decisions', taskId],
-    queryFn: () => hebi8 ? api.getHebi8Decisions() : api.getTaskContextDecisions(taskId),
-    staleTime: 0,
-  });
-}
-
-export function useContextInputs(taskId: string, enabled: boolean) {
-  return useQuery({
-    queryKey: ['context-inputs', taskId], queryFn: () => api.getTaskContextInputs(taskId), enabled,
-  });
-}
-
-export function useWorkingView(taskId: string, adapter: Adapter, enabled: boolean) {
-  return useQuery({
-    queryKey: ['working-view', taskId, adapter], queryFn: () => api.getTaskWorkingView(taskId, adapter),
-    enabled, staleTime: 0,
-  });
-}
-
-export function useRecordContextDecision(taskId: string, hebi8: boolean, refreshView: () => Promise<unknown>) {
-  const qc = useQueryClient();
-  return useMutation({
-    ...liveMutation,
-    mutationFn: (req: RecordContextDecisionRequest) =>
-      hebi8 ? api.recordHebi8Decision(req) : api.recordTaskContextDecision(taskId, req),
-    onSuccess: () => Promise.all([
-      qc.invalidateQueries({ queryKey: ['context-decisions', taskId] }),
-      refreshView(),
     ]),
   });
 }

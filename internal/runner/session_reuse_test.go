@@ -416,6 +416,102 @@ func TestReusedAndRecoveredSessionDeliversPerAttemptTurnPresenceDirective(t *tes
 		!strings.Contains(gotPrompts[3], "<session_recovery_opening") {
 		t.Fatalf("recovered turn 4 prompt missing human_present directive or recovery opening:\n%s", gotPrompts[3])
 	}
+
+	// Ground-truth contextInjection timeline audit:
+	// Turns 1..3 (initial, live reuse, warm ResumeSession where FallbackFreshPrompt was unused) MUST emit NO contextInjection;
+	// Turn 4 (cold fallback where FallbackFreshPrompt was actually dispatched) MUST attach contextInjection on attempt.state_changed.
+	tlFinal, err := env.st.GetTaskTimeline(context.Background(), taskID, 0, false)
+	if err != nil || len(tlFinal.Attempts) != 4 {
+		t.Fatalf("GetTaskTimeline final: attempts=%d err=%v", len(tlFinal.Attempts), err)
+	}
+	injByAttempt := map[string]map[string]any{}
+	for _, ev := range tlFinal.Events {
+		if ev.Kind != protocol.EventAttemptStateChanged {
+			continue
+		}
+		if rawInj, ok := ev.Payload["contextInjection"].(map[string]any); ok {
+			injByAttempt[ev.AttemptID] = rawInj
+		}
+	}
+	for i := 0; i < 3; i++ {
+		aid := tlFinal.Attempts[i].AttemptID
+		if inj, ok := injByAttempt[aid]; ok {
+			t.Fatalf("warm/initial turn %d (%s) MUST NOT emit contextInjection, got %+v", i+1, aid, inj)
+		}
+	}
+	inj4, ok := injByAttempt[tlFinal.Attempts[3].AttemptID]
+	if !ok {
+		t.Fatalf("cold fallback turn 4 (%s) missing contextInjection on attempt.state_changed", tlFinal.Attempts[3].AttemptID)
+	}
+	if inj4["kind"] != string(protocol.ContextInjectionSessionRecovery) || inj4["reason"] != "resume_fallback" {
+		t.Fatalf("unexpected turn 4 contextInjection metadata: %+v", inj4)
+	}
+	if content, _ := inj4["content"].(string); strings.TrimSpace(content) == "" || strings.Contains(content, "<session_recovery_opening") {
+		t.Fatalf("expected trimmed inner content without outer XML tags, got %q", content)
+	}
+	if units, _ := inj4["units"].(float64); units <= 0 {
+		t.Fatalf("expected positive contextInjection units, got %+v", inj4["units"])
+	}
+
+	// 5. Cold recovery that fails a pre-send check (WORKTREE_CHECK_FAILED before drv.Prompt)
+	//    MUST NOT call drv.Prompt and MUST NOT persist a false-positive contextInjection!
+	rec4, err := env.st.GetAttemptRecord(context.Background(), fBody4.Attempt.AttemptID)
+	if err != nil {
+		t.Fatalf("GetAttemptRecord turn 4: %v", err)
+	}
+	if _, err := r.CloseSessionSafely(context.Background(), rec4.WBSessionID); err != nil {
+		t.Fatalf("CloseSessionSafely #3: %v", err)
+	}
+	drv.mu.Lock()
+	drv.OnNewSession = func(ctx context.Context, cwd, _ string) {
+		// Corrupt .git right after prepareWorktree/NewSession so pre-send snapshotWorktree fails.
+		_ = os.WriteFile(filepath.Join(cwd, ".git"), []byte("gitdir: /nonexistent/orbit/broken-gitdir\n"), 0o644)
+	}
+	drv.mu.Unlock()
+	fResp5, fRaw5 := env.apiReq(http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Cold recovery turn failing pre-send worktree check",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if fResp5.StatusCode != http.StatusOK && fResp5.StatusCode != http.StatusCreated && fResp5.StatusCode != http.StatusAccepted {
+		t.Fatalf("followup #5 failed (%d): %s", fResp5.StatusCode, string(fRaw5))
+	}
+	var fBody5 struct {
+		Attempt *protocol.AttemptView `json:"attempt"`
+	}
+	_ = json.Unmarshal(fRaw5, &fBody5)
+	if fBody5.Attempt == nil {
+		t.Fatalf("expected attempt in followup #5 response: %s", string(fRaw5))
+	}
+	var rec5ErrCode, rec5ErrDetail string
+	eventually(t, 5*time.Second, func() bool {
+		rec5, rErr := env.st.GetAttemptRecord(context.Background(), fBody5.Attempt.AttemptID)
+		if rErr == nil && rec5.State == protocol.AttemptFailed {
+			rec5ErrCode = rec5.ErrorCode
+			rec5ErrDetail = rec5.ErrorDetail
+			return true
+		}
+		return false
+	}, "pre-send failed turn 5 did not fail")
+	if rec5ErrCode != "WORKTREE_CHECK_FAILED" {
+		t.Fatalf("expected turn 5 errorCode=WORKTREE_CHECK_FAILED, got %q (%s)", rec5ErrCode, rec5ErrDetail)
+	}
+	mu.Lock()
+	promptCountAfter5 := len(prompts)
+	mu.Unlock()
+	if promptCountAfter5 != 4 {
+		t.Fatalf("pre-send failed turn 5 must not dispatch Prompt to driver, got %d prompts", promptCountAfter5)
+	}
+	tlAfter5, err := env.st.GetTaskTimeline(context.Background(), taskID, 0, false)
+	if err != nil {
+		t.Fatalf("GetTaskTimeline after turn 5: %v", err)
+	}
+	for _, ev := range tlAfter5.Events {
+		if ev.AttemptID == fBody5.Attempt.AttemptID && ev.Kind == protocol.EventAttemptStateChanged {
+			if rawInj, ok := ev.Payload["contextInjection"]; ok && rawInj != nil {
+				t.Fatalf("pre-send failed turn 5 MUST NOT persist contextInjection, got %+v", rawInj)
+			}
+		}
+	}
 }
 
 func TestExternalMCPMidSessionReattachAndFreshSession(t *testing.T) {

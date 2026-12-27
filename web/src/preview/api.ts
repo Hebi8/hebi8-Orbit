@@ -1,4 +1,4 @@
-import type { CreateAnnotationRequest, CreateTaskSourceInput, EventRecord, GoalEntry, GoalTrailView, MachineMCPCatalogResponse, MachineMCPServerView, MachineMCPTransport, MarkTasksSeenRequest, PromptAttachment, SeenTaskSyncEntry, TaskCodeReviewSummary, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest, UpsertMachineMCPRequest, VoiceInterruptNote, VoiceInterruptRequest, VoiceInterruptResponse } from '../generated/protocol';
+import type { CreateAnnotationRequest, CreateTaskSourceInput, EventRecord, GoalEntry, GoalProposal, GoalTrailView, MachineMCPCatalogResponse, MachineMCPServerView, MachineMCPTransport, MarkTasksSeenRequest, PromptAttachment, SeenTaskSyncEntry, TaskCodeReviewSummary, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest, UpsertMachineMCPRequest, VoiceInterruptNote, VoiceInterruptRequest, VoiceInterruptResponse } from '../generated/protocol';
 import { api, ApiError, assertWorkWrite } from '../lib/api';
 import { ATTEMPT_RAW_PAGE_SIZE, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
 import { validTaskSource } from '../lib/taskSources';
@@ -9,7 +9,6 @@ import { diffFile, diffText } from './diff';
 import { media } from './media';
 import { mainId, previewTimelines } from './timelines';
 import { listDirs, previewWorkspace } from './workspace';
-import { previewContinuity } from './continuity';
 import { previewParticipation } from './participation';
 
 type Hub = typeof api;
@@ -39,6 +38,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
   let pendingTurns = 2;
   const pins = new Set<string>();
   const goalsByTask = new Map<string, GoalEntry[]>();
+  const proposalsByTask = new Map<string, GoalProposal>();
   const seenByTask: Record<string, number> = {};
   let previewPasskeyEnrolled = false;
   const previewPendingArm: { requestId: string; machineId: string; machineName: string; state: string; expiresAt: number; passkeyEnrolled: boolean; rpId?: string }[] = [];
@@ -402,12 +402,6 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
 
   return {
     ...methods,
-    ...previewContinuity(timelines, pa.task.taskId, now, (taskId, fallbackGoal) => {
-      const explicit = goalsByTask.get(taskId);
-      if (!explicit) return fallbackGoal;
-      const active = explicit.find((g) => g.state === 'active');
-      return active ? active.title : '(no active goal — all goals parked or completed)';
-    }),
     async bootstrap() {
       boot.activeTasks = allTasks().filter((t) => !t.archivedAt && t.state !== 'done');
       for (const project of boot.projects) {
@@ -1083,7 +1077,12 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         activeIntervals: [{ fromSeq: 1, fromMs: tl.task.createdAt }],
       }];
       const active = entries.find((g) => g.state === 'active');
-      return structuredClone({ goalTrail: entries, ...(active && { activeGoalId: active.id }) });
+      const pendingProposal = proposalsByTask.get(taskId);
+      return structuredClone({
+        goalTrail: entries,
+        ...(active && { activeGoalId: active.id }),
+        ...(pendingProposal && { pendingProposal }),
+      });
     },
     async updateTaskGoals(taskId, req: UpdateTaskGoalRequest): Promise<GoalTrailView> {
       assertWorkWrite();
@@ -1092,6 +1091,34 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       const active = entries.find((g) => g.state === 'active');
       const stamp = Date.now();
       const seq = ++boot.snapshotSeq;
+      if (req.action === 'dismiss_proposal') {
+        proposalsByTask.delete(taskId);
+        return structuredClone({ goalTrail: entries, ...(active && { activeGoalId: active.id }) });
+      }
+      if (req.propose) {
+        if (req.action !== 'start' && req.action !== 'pivot') {
+          throw new ApiError(400, 'ERR_INVALID_INPUT', '仅支持对 start 或 pivot 提交建议');
+        }
+        const t = (req.title ?? '').trim();
+        if (!t) throw new ApiError(400, 'ERR_INVALID_INPUT', '请填写目标标题');
+        if (req.action === 'pivot' && !active) {
+          throw new ApiError(400, 'ERR_INVALID_INPUT', '转向建议需要当前活跃目标');
+        }
+        const proposal: GoalProposal = {
+          id: `prop-${++nextId}`,
+          action: req.action,
+          title: t,
+          ...(req.action === 'pivot' && active ? { targetGoalId: active.id } : {}),
+          proposedBy: 'human',
+          updatedAt: stamp,
+        };
+        proposalsByTask.set(taskId, proposal);
+        return structuredClone({
+          goalTrail: entries,
+          ...(active && { activeGoalId: active.id }),
+          pendingProposal: proposal,
+        });
+      }
       const closeIv = (g: typeof entries[number]) => {
         const ivs = g.activeIntervals ?? [];
         const last = ivs[ivs.length - 1];
@@ -1127,6 +1154,9 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       } else if (req.action === 'pivot') {
         const t = (req.title ?? '').trim();
         if (!active || !t) throw new ApiError(400, 'ERR_INVALID_INPUT', '转向需要当前活跃目标与新标题');
+        if (req.goalId && req.goalId !== active.id) {
+          throw new ApiError(400, 'ERR_INVALID_INPUT', '转向目标与当前活跃目标不匹配');
+        }
         active.state = 'pivoted';
         active.updatedAt = stamp;
         closeIv(active);
@@ -1149,6 +1179,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         target.endSeq = 0;
         target.activeIntervals = [...(target.activeIntervals ?? []), { fromSeq: seq, fromMs: stamp }];
       }
+      proposalsByTask.delete(taskId);
       goalsByTask.set(taskId, entries);
       const nextActive = entries.find((g) => g.state === 'active');
       return structuredClone({ goalTrail: entries, ...(nextActive && { activeGoalId: nextActive.id }) });

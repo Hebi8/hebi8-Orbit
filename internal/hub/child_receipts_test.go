@@ -609,7 +609,7 @@ func TestStoppedParentRetainsBarrierAndImmutableBatchKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bound, _, err := env.st.TryBindAttemptDispatchedWithLease(ctx, rbRes.Attempt.AttemptID, "runner_unsent_1", nil, 0, 10000, 45000)
+	bound, _, err := env.st.TryBindAttemptDispatchedWithLease(ctx, rbRes.Attempt.AttemptID, "runner_unsent_1", nil, 10000, 45000)
 	if err != nil || !bound {
 		t.Fatalf("expected TryBindAttemptDispatchedWithLease bound=true, err=%v", err)
 	}

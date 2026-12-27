@@ -115,14 +115,12 @@ test('flushes before reconnect and on cleanup without a second delayed flush', a
   expect(callsFor('bootstrap')).toHaveLength(3);
 });
 
-test('one WS batch reconciles decision authority, promotion, view and participation within 250ms', async () => {
+test('one WS batch reconciles goal trail updates and Hebi8 participation within 250ms', async () => {
   await mount();
-  emit('context.decision');
-  emit('context.decision');
+  emit('context.goal');
+  emit('context.goal');
   await tick(120);
-  for (const prefix of ['context-decisions', 'working-view']) {
-    expect(callsFor(prefix).map(([f]) => f.queryKey)).toEqual([[prefix, 'main']]);
-  }
+  expect(callsFor('task-goals').map(([f]) => f.queryKey)).toEqual([['task-goals', 'main']]);
   expect(callsFor('hebi8-inbox')).toHaveLength(0);
   invalidate.mockClear();
   emit('attempt.started');
@@ -130,7 +128,7 @@ test('one WS batch reconciles decision authority, promotion, view and participat
   emit('approval.requested');
   emit('queue.updated', { action: 'dispatch_blocked' });
   await tick(249);
-  for (const prefix of ['context-decisions', 'context-inputs', 'working-view', 'hebi8-inbox', 'hebi8-main']) {
+  for (const prefix of ['task-goals', 'hebi8-inbox', 'hebi8-main']) {
     expect(callsFor(prefix)).toHaveLength(1);
   }
 });

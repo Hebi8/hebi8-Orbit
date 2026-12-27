@@ -3069,16 +3069,26 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   border-left: 1.5px solid color-mix(in srgb, var(--accent) 44%, var(--line)); padding-left: 10px; margin: 2px 0;
 }
 .wakeup-rail,
+.ctx-inj-rail,
 .silent-patrol-group {
   border-left: 1.5px solid var(--line2);
   padding-left: 10px;
   margin: 2px 0 10px;
 }
-.wakeup-ico { color: var(--faint); }
-.wakeup-lbl { color: var(--muted); font-weight: 500; }
-.wakeup-time { font-size: 10.5px; color: var(--faint); flex: none; }
+.wakeup-ico,
+.ctx-inj-ico { color: var(--faint); }
+.wakeup-lbl,
+.ctx-inj-lbl { color: var(--muted); font-weight: 500; }
+.wakeup-time,
+.ctx-inj-units { font-size: 10.5px; color: var(--faint); flex: none; }
 .wakeup-rail[open] > .comm-row .comm-chev,
+.ctx-inj-rail[open] > .comm-row .comm-chev,
 .silent-patrol-group.is-open > .comm-row .comm-chev { transform: rotate(90deg); opacity: 0.9; }
+.ctx-inj-body {
+  max-height: min(44dvh, 360px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .silent-patrol-lbl {
   font-size: 12px;
   color: var(--muted);
@@ -4892,65 +4902,21 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .media-scroll button[aria-pressed="true"] { cursor: zoom-out; }
 
 
-/* Context details share the open right rail in sessions and the Hebi8 tree. */
-.h8-decisions {
-  padding: 8px 14px;
-  background: var(--filament) bottom / 100% 1px no-repeat;
-}
-.decision-ledger, .child-form, .child-relations {
+/* Child session form & relation details in the right rail. */
+.child-form, .child-relations {
   min-width: 0; overflow-wrap: anywhere; color: var(--fg2); font-size: 11.5px; line-height: 1.6;
 }
-.decision-ledger { padding: 2px 6px; }
-.decision-tier { color: var(--muted); }
-.decision-tier .mono { color: var(--accent); }
-.decision-ledger .flink { padding: 4px 0; color: var(--fg2); }
-.decision-rule { background: var(--filament) top / 100% 1px no-repeat; margin-top: 6px; padding: 10px 0 2px; }
-.rule-gap, .rule-scope, .rule-quotes small { font-size: 10.5px; color: var(--muted); }
-.rule-gap { margin-bottom: 4px; color: var(--tryment-steel); }
-.rule-key { color: var(--fg); font-weight: 500; }
-.rule-scope { margin-bottom: 4px; }
-.decision-rule p, .rule-quotes blockquote, .rule-quotes label, .child-peek p { white-space: pre-wrap; }
-.rule-quotes { margin-top: 5px; max-height: min(36dvh, 300px); overflow-y: auto; }
-.rule-quotes summary, .child-relations summary { width: fit-content; cursor: pointer; }
-.rule-quotes summary, .child-peek-toggle, .decision-ledger .lk, .working-view .lk { color: var(--tryment-steel); }
-.rule-quotes small { display: block; white-space: normal; }
-.rule-quotes label, .child-review-toggle { display: flex; align-items: baseline; gap: 6px; padding: 4px 0; cursor: pointer; }
-.rule-quotes input, .child-review-toggle input { flex: none; accent-color: var(--accent); }
-.rule-quotes blockquote, .rule-impact, .child-gate, .child-peek {
+.child-peek p { white-space: pre-wrap; }
+.child-relations summary { width: fit-content; cursor: pointer; }
+.child-peek-toggle { color: var(--tryment-steel); }
+.child-review-toggle { display: flex; align-items: baseline; gap: 6px; padding: 4px 0; cursor: pointer; }
+.child-review-toggle input { flex: none; accent-color: var(--accent); }
+.child-gate, .child-peek {
   margin-block: 6px; padding-left: 9px; border-left: 1.5px solid var(--accent-line);
 }
-.rule-impact strong { display: block; color: var(--warn); font-weight: 500; margin-bottom: 3px; }
-.decision-editor, .context-actions { margin-top: 7px; }
-.decision-create-form {
-  display: flex; flex-direction: column; gap: 6px;
-  padding: 8px 0 6px;
-  background: var(--filament) top / 100% 1px no-repeat;
-}
-.decision-create-form fieldset {
-  min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px;
-}
-.decision-create-form fieldset:disabled { opacity: 0.55; }
-.decision-create-form input.field {
-  font-size: 11.5px; padding: 5px 8px; background: var(--hover);
-}
-.decision-replace-target { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; min-width: 0; }
-.decision-replace-target .arch-drop-wrap { width: 100%; min-width: 0; }
-.decision-replace-target .arch-drop-btn { width: 100%; justify-content: space-between; height: 25px; font-size: 11.5px; }
-.decision-replace-target .arch-drop-menu { min-width: 140px; max-width: 210px; max-height: min(210px, 36dvh); }
-.decision-replace-target .arch-drop-item .ell { white-space: normal; overflow-wrap: anywhere; }
-.decision-kind-seg { display: flex; flex-wrap: wrap; gap: 3px; }
-.decision-kind-btn {
-  height: 22px; padding: 0 8px; border-radius: 99px;
-  font-size: 11px; color: var(--muted);
-  border: 1px solid transparent; background: transparent;
-  transition: background var(--motion-fast), color var(--motion-fast), border-color var(--motion-fast);
-}
-.decision-kind-btn:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
-.decision-kind-btn.on { background: var(--hover2); color: var(--fg); border-color: var(--line2); }
-.decision-kind-btn:disabled { opacity: 0.45; }
-.context-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.context-actions { margin-top: 7px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .context-actions .btn { border-radius: 99px; height: 24px; }
-.decision-ledger .flink:hover, .rule-quotes summary:hover, .child-relations :is(summary, button, a):hover { color: var(--fg); }
+.child-relations :is(summary, button, a):hover { color: var(--fg); }
 .child-create {
   display: inline-flex; align-items: center; gap: 2px; height: 24px; padding-inline: 5px;
   font-size: 11px; color: var(--accent); border-radius: 99px;
@@ -4960,7 +4926,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .child-form { padding: 4px 3px 11px; background: var(--filament) bottom / 100% 1px no-repeat; }
 .child-form fieldset { min-width: 0; }
 .child-form fieldset, .child-gate { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
-.child-form textarea, .decision-editor textarea {
+.child-form textarea {
   display: block; resize: vertical; font-size: 12px; line-height: 1.55; background: var(--hover);
 }
 .child-choice { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
@@ -4976,35 +4942,6 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .child-peek { max-height: 220px; overflow-y: auto; font-size: 11.5px; color: var(--fg2); }
 .child-peek article + article { padding-top: 6px; }
 .child-peek .faint { color: var(--muted); font-size: 10.5px; }
-
-/* An anchored, read-only snapshot, above the session dock and clear of native chrome. */
-.working-view {
-  position: fixed; inset: 0 0 0 auto; margin: 0; width: min(540px, 100vw); max-width: none;
-  height: 100dvh; max-height: none; color: var(--fg2); background: var(--bg);
-  padding: var(--chrome-height, 0px) 0 0; border: 0; border-left: 1px solid var(--line2);
-}
-.working-view::backdrop { background: var(--scrim); }
-.working-view-body { display: flex; flex-direction: column; height: 100%; }
-.working-view header {
-  display: flex; align-items: center; gap: 12px; flex: none; padding: 12px 14px 12px 22px;
-  background: var(--filament) bottom / 100% 1px no-repeat; font-size: 11.5px;
-}
-.working-view header h2 { font-size: 14px; color: var(--fg); font-weight: 550; }
-.working-view header button { margin-left: auto; }
-.working-view-scroll { overflow: auto; padding: 20px 22px 40px; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
-.view-totals, .view-budget > div, .view-budget dd { display: flex; align-items: center; gap: 10px; }
-.view-totals { justify-content: space-between; flex-wrap: wrap; margin-bottom: 12px; }
-.view-totals strong { color: var(--fg); font-size: 14px; font-weight: 500; }
-.view-budget { display: grid; gap: 4px; margin-bottom: 10px; }
-.view-budget dt { flex: 0 0 8em; }
-.view-budget dd { flex: 1; min-width: 0; }
-.view-budget .mono { min-width: 82px; text-align: right; }
-.unit-rail { flex: 1; height: 2px; background: var(--line2); }
-.unit-rail span { display: block; height: 100%; background: var(--tryment-steel); }
-.view-rendered {
-  white-space: pre-wrap; font-size: 12px; line-height: 1.75; color: var(--fg);
-  margin-top: 16px; padding-top: 16px; background: var(--filament) top / 100% 1px no-repeat;
-}
 
 /* The inbox remains readable above the rest rail. Only the quick brief is a composer action. */
 .h8-inbox-bar, .h8-inbox-toggle, .h8-inbox-actions, .h8-inbox-item { display: flex; align-items: center; gap: 8px; }
@@ -5030,7 +4967,6 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   .h8-prompt-chip { min-width: 0; }
   .h8-prompt-chip > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .h8-inbox-parent { display: block; margin-left: 0; }
-  .working-view-scroll { padding: 16px 16px 40px; }
 }
 
 /* Wave 3B: Mid-turn busReply & GoalTrail */
@@ -5087,9 +5023,54 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   flex: none;
   accent-color: var(--accent);
 }
-.tl > .goal-trail-panel {
-  padding-inline: 0;
-  margin-bottom: 6px;
+.fcard > .goal-trail-panel {
+  padding: 0 0 10px;
+}
+.fcard > .goal-trail-panel .goal-trail-hd {
+  flex-wrap: wrap;
+  gap: 4px 6px;
+}
+.fcard > .goal-trail-panel .goal-trail-toggle {
+  flex: 1 1 100%;
+  font-size: 11.5px;
+}
+.fcard > .goal-trail-panel .goal-trail-hd-acts {
+  margin-left: auto;
+}
+.fcard > .goal-trail-panel .goal-trail-body {
+  max-height: min(38dvh, 260px);
+}
+.goal-trail-proposal {
+  padding: 7px 9px;
+  border-left: 2px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  border-radius: 0 6px 6px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.goal-trail-proposal-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.goal-trail-proposal-tag {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--accent);
+}
+.goal-trail-proposal-title {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fg);
+  word-break: break-word;
+}
+.goal-trail-proposal-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 .goal-trail-hd {
   display: flex;
@@ -5147,9 +5128,6 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-}
-.tl > .goal-trail-panel .goal-trail-body {
-  max-height: 280px;
 }
 .goal-trail-form {
   display: flex;

@@ -1,14 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ChevronDown, ChevronRight, Eye, FoldVertical, GitBranch, Pin, PinOff, X } from 'lucide-react';
-import type { Adapter, Hebi8LineNode, Hebi8LineSummary } from '../generated/protocol';
+import type { Hebi8LineNode, Hebi8LineSummary } from '../generated/protocol';
 import { useHebi8Expand } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import { useResting, toast } from '../store/useWorkbenchStore';
 import { clampNodeTags } from '../session/milestonePreset';
 import { GoalTrailPanel } from './GoalTrailPanel';
 import { Md } from './Md';
-import { DecisionSection } from './DecisionSection';
 
 export const HEBI8_HEAD_NODE_ID = '__head__';
 
@@ -218,7 +217,6 @@ function TrunkGitNode({
  */
 export function Hebi8LineDrawer({
   taskId,
-  adapter,
   displayOnly = false,
   nodes,
   summary,
@@ -231,7 +229,6 @@ export function Hebi8LineDrawer({
   onClose,
 }: {
   taskId: string;
-  adapter: Adapter;
   displayOnly?: boolean;
   nodes: Hebi8LineNode[];
   summary: Hebi8LineSummary;
@@ -364,9 +361,6 @@ export function Hebi8LineDrawer({
       <div className="h8-drawer-body">
         <div className="h8-history-scroll">
           <GoalTrailPanel key={`goals:${taskId}`} taskId={taskId} lineNodes={nodes} displayOnly={displayOnly} />
-          <div className="h8-decisions">
-            <DecisionSection key={taskId} taskId={taskId} adapter={adapter} hebi8 displayOnly={displayOnly} />
-          </div>
           <div className="h8-git-scroll" role="tree" aria-label="上下文历史节点">
             {/* The current HEAD stays first in tree order. */}
             <div className="h8-git-group" role="treeitem" aria-selected={isHeadSelected}>

@@ -3,7 +3,6 @@ package hub
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -213,19 +212,16 @@ func TestSubscribedWakeupSelectionExclusionsAndBudgetCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 6; i++ {
-		if _, _, err := st.RecordContextDecision(ctx, store.RecordContextDecisionParams{
-			TaskID:              parent.Task.TaskID,
-			ActorKind:           protocol.ActorHuman,
-			ActorID:             "human",
-			ExplicitHumanAction: true,
-			Request: protocol.RecordContextDecisionRequest{
-				RuleID: fmt.Sprintf("rule-%d", i),
-				Scope:  protocol.ContextDecisionScope{Artifact: "hub"},
-				Change: protocol.DecisionPreserve,
-				Effect: protocol.ContextDecisionEffect{
-					Summary: strings.Repeat("Keep strict SQLite single-writer WAL and pure Go constraints. ", 3),
-				},
-			},
+		if _, err := st.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
+			TaskID:          parent.Task.TaskID,
+			Body:            strings.Repeat("Keep strict SQLite single-writer WAL and pure Go constraints across rebuilds. ", 8),
+			Mode:            protocol.FollowupModeQueue,
+			Source:          protocol.PendingSourceHuman,
+			MachineID:       "hub-node",
+			Adapter:         protocol.AdapterAgy,
+			ActorKind:       protocol.ActorHuman,
+			ActorID:         "human",
+			InputProvenance: protocol.InputProvenanceHumanDirect,
 		}); err != nil {
 			t.Fatal(err)
 		}

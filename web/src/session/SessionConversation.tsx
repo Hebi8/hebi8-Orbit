@@ -14,7 +14,6 @@ import type {
   TaskTimelineResponse,
 } from '../generated/protocol';
 import { ElicitationCard } from '../components/ElicitationCard';
-import { GoalTrailPanel } from '../components/GoalTrailPanel';
 import { HtmlSurfaceSelectionBar } from '../components/HtmlSurface';
 import { MdLinkProvider } from '../components/Md';
 import { isApprovalTerminal } from '../lib/approvalCache';
@@ -1211,9 +1210,6 @@ export function SessionConversation({
               />
             )}
             <div className="tl" ref={tlRef}>
-              {!task.parentTaskId && task.projectId !== PA_PROJECT_ID && !compact && !inDrawer && (
-                <GoalTrailPanel taskId={taskId} displayOnly={displayOnly || !!task.archivedAt} />
-              )}
               {tl.attempts.length === 0 && (
                 emptySlot ? (
                   emptySlot

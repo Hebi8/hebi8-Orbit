@@ -489,8 +489,8 @@ func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, o
 		for i, j := 0, len(resp.Events)-1; i < j; i, j = i+1, j-1 {
 			resp.Events[i], resp.Events[j] = resp.Events[j], resp.Events[i]
 		}
-		// Preserve earlier standalone child receipt and completed historical rollover timeline events
-		// past the 500-event page cap on primary loads.
+		// Preserve earlier standalone child receipt, completed historical rollover, and
+		// attempt context-injection timeline events past the 500-event page cap on primary loads.
 		if beforeSeq == 0 && !includeRaw && len(resp.Events) >= 500 {
 			firstLoadedSeq := resp.Events[0].Seq
 			rcRows, rcErr := tx.QueryContext(ctx, `
@@ -501,9 +501,10 @@ func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, o
 				  AND (
 				    kind = ?
 				    OR (kind = ? AND COALESCE(json_extract(payload_json, '$.status'), '') IN ('', 'done'))
+				    OR (kind = ? AND visibility != 'raw_acp' AND json_extract(payload_json, '$.contextInjection') IS NOT NULL)
 				  )
 				ORDER BY seq ASC
-			`, taskID, firstLoadedSeq, string(protocol.EventTaskChildReceipt), string(protocol.EventSessionRollover))
+			`, taskID, firstLoadedSeq, string(protocol.EventTaskChildReceipt), string(protocol.EventSessionRollover), string(protocol.EventAttemptStateChanged))
 			if rcErr == nil {
 				var olderPinned []protocol.EventRecord
 				for rcRows.Next() {

@@ -457,8 +457,9 @@ func (s *Store) GetTaskDeltaFloorAttemptNo(ctx context.Context, taskID string) (
 	return floor, err
 }
 
-// CollectHebi8WindowMetadata collects lightweight deterministic metadata (linked tasks/deliveries,
-// verified human input IDs, and recorded decision IDs) for a Hebi8 fold window [minAttemptNo, maxAttemptNo].
+// CollectHebi8WindowMetadata collects lightweight deterministic metadata (linked tasks/deliveries
+// and verified human input IDs) for a Hebi8 fold window [minAttemptNo, maxAttemptNo].
+// Retired decisionIDs is always returned as nil while keeping historical node JSON readable.
 func (s *Store) CollectHebi8WindowMetadata(ctx context.Context, taskID string, minAttemptNo, maxAttemptNo int) (
 	linkedTaskIDs []string,
 	linkedDeliveryIDs []string,
@@ -469,7 +470,6 @@ func (s *Store) CollectHebi8WindowMetadata(ctx context.Context, taskID string, m
 		seenTask := map[string]bool{taskID: true}
 		seenDlv := map[string]bool{}
 		seenInp := map[string]bool{}
-		seenDec := map[string]bool{}
 
 		// 1. Collect verified human input IDs for attempts in window
 		rows, err := tx.QueryContext(ctx, `
@@ -510,33 +510,7 @@ func (s *Store) CollectHebi8WindowMetadata(ctx context.Context, taskID string, m
 			rows.Close()
 		}
 
-		// 2. Collect decision IDs recorded since the previous fold boundary (including decisions confirmed
-		//    after the last turn finished right before invoking fold!).
-		var afterSeq int64
-		if minAttemptNo > 1 {
-			_ = tx.QueryRowContext(ctx, `
-				SELECT COALESCE(MAX(seq), 0)
-				FROM events
-				WHERE task_id = ? AND kind = ?
-			`, taskID, string(protocol.EventHebi8Folded)).Scan(&afterSeq)
-		}
-		dRows, dErr := tx.QueryContext(ctx, `
-			SELECT event_id FROM events
-			WHERE task_id = ? AND kind = ? AND seq > ?
-			ORDER BY seq ASC
-		`, taskID, string(protocol.EventContextDecision), afterSeq)
-		if dErr == nil {
-			for dRows.Next() {
-				var eid string
-				if dRows.Scan(&eid) == nil && eid != "" && !seenDec[eid] {
-					seenDec[eid] = true
-					decisionIDs = append(decisionIDs, eid)
-				}
-			}
-			dRows.Close()
-		}
-
-		// 3. Collect any deliveries created on this task in the attempt range
+		// 2. Collect any deliveries created on this task in the attempt range
 		dlvRows, dlvErr := tx.QueryContext(ctx, `
 			SELECT d.delivery_id
 			FROM deliveries d
@@ -556,7 +530,7 @@ func (s *Store) CollectHebi8WindowMetadata(ctx context.Context, taskID string, m
 		}
 		return nil
 	})
-	return linkedTaskIDs, linkedDeliveryIDs, humanInputIDs, decisionIDs
+	return linkedTaskIDs, linkedDeliveryIDs, humanInputIDs, nil
 }
 
 // SessionRecovery contains only prior work that can be shown to an uninitialized

@@ -1024,7 +1024,7 @@ func (s *Server) performHebi8Fold(ctx context.Context, req protocol.Hebi8FoldReq
 	// Track all files written in this fold call so any DB commit failure cleans them up cleanly.
 	writtenIDs := make([]string, 0, 4)
 
-	linkedTasks, linkedDeliveries, humanInputs, decisions := s.store.CollectHebi8WindowMetadata(
+	linkedTasks, linkedDeliveries, humanInputs, _ := s.store.CollectHebi8WindowMetadata(
 		ctx, task.TaskID, firstTurn.AttemptNo, lastTurn.AttemptNo,
 	)
 
@@ -1053,7 +1053,7 @@ func (s *Server) performHebi8Fold(ctx context.Context, req protocol.Hebi8FoldReq
 		LinkedTaskIDs:     linkedTasks,
 		LinkedDeliveryIDs: linkedDeliveries,
 		HumanInputIDs:     humanInputs,
-		DecisionIDs:       decisions,
+		DecisionIDs:       nil,
 		SummaryQuality:    quality,
 		CreatedAt:         now.UTC().Format(time.RFC3339),
 		CreatedAtMs:       now.UnixMilli(),

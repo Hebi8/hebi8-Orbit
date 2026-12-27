@@ -200,23 +200,7 @@ func TestWorkingView_PolaritySafeTrimmingBudgetsAndPacking(t *testing.T) {
 		}
 		taskID := created.Task.TaskID
 
-		for i := 0; i < 12; i++ {
-			if _, _, err := env.st.RecordContextDecision(ctx, store.RecordContextDecisionParams{
-				TaskID: taskID, ActorKind: protocol.ActorHuman, ActorID: "human", ExplicitHumanAction: true,
-				Request: protocol.RecordContextDecisionRequest{
-					RuleID: fmt.Sprintf("rule-%02d", i),
-					Scope:  protocol.ContextDecisionScope{Artifact: "ui", Condition: fmt.Sprintf("case-%d", i)},
-					Change: protocol.DecisionPreserve,
-					Effect: protocol.ContextDecisionEffect{
-						Summary: fmt.Sprintf("Keep invariant #%d intact across all rebuilds and desktop/mobile views", i),
-						Why:     "Confirmed explicit user constraint",
-					},
-				},
-			}); err != nil {
-				t.Fatalf("RecordContextDecision %d: %v", i, err)
-			}
-		}
-		for i := 0; i < 8; i++ {
+		for i := 0; i < 14; i++ {
 			if _, err := env.st.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
 				TaskID:          taskID,
 				Body:            fmt.Sprintf("Human turn #%d: %s 但是必须保留规则 #%d。", i+1, strings.Repeat("补充细节说明 ", 30), i+1),
@@ -268,7 +252,7 @@ func TestWorkingView_PolaritySafeTrimmingBudgetsAndPacking(t *testing.T) {
 		}
 	})
 
-	t.Run("newest_first_packing_and_quote_protection", func(t *testing.T) {
+	t.Run("newest_first_packing_and_polarity_protection", func(t *testing.T) {
 		t.Parallel()
 		env := setupStoreOnlyHub(t)
 		ctx := context.Background()
@@ -277,7 +261,7 @@ func TestWorkingView_PolaritySafeTrimmingBudgetsAndPacking(t *testing.T) {
 		})
 
 		oversizedHuman := "第一段背景说明：关于本次测试分支我们可以先发布预览版本供内部体验，" +
-			strings.Repeat("这里是一段很长的补充上下文说明用于撑满单条人工输入预算边界测试，讨论常规布局、颜色变量、字体大小与日志输出细节。", 28) +
+			strings.Repeat("这里是一段很长的补充上下文说明用于撑满单条人工输入预算边界测试，讨论常规布局、颜色变量、字体大小与日志输出细节。", 42) +
 			"但是绝对禁止发布到生产环境，必须先等安全复审通过。"
 		created, err := env.st.CreateTask(ctx, store.CreateTaskParams{
 			ProjectID: "demo-app", Title: "Packing Priority Task", Goal: oversizedHuman,
@@ -288,23 +272,6 @@ func TestWorkingView_PolaritySafeTrimmingBudgetsAndPacking(t *testing.T) {
 			t.Fatalf("CreateTask: %v", err)
 		}
 		taskID := created.Task.TaskID
-
-		for i := 1; i <= 11; i++ {
-			if _, _, err := env.st.RecordContextDecision(ctx, store.RecordContextDecisionParams{
-				TaskID: taskID, ActorKind: protocol.ActorHuman, ActorID: "human", ExplicitHumanAction: true,
-				Request: protocol.RecordContextDecisionRequest{
-					RuleID: fmt.Sprintf("rule-%02d", i),
-					Scope:  protocol.ContextDecisionScope{Artifact: fmt.Sprintf("module-%02d", i), Condition: "desktop"},
-					Change: protocol.DecisionRestrict,
-					Effect: protocol.ContextDecisionEffect{
-						Summary: fmt.Sprintf("DECISION_%02d: %s", i, strings.Repeat("strict boundary requirement across components and endpoints ", 5)),
-						Why:     "Confirmed explicit user constraint across deployment environments",
-					},
-				},
-			}); err != nil {
-				t.Fatalf("RecordContextDecision %d: %v", i, err)
-			}
-		}
 
 		wv, err := env.srv.AssembleWorkingView(ctx, hub.WorkingViewRequest{
 			TaskID: taskID, TargetAdapter: protocol.AdapterAgy, Purpose: "inspect",
@@ -320,61 +287,14 @@ func TestWorkingView_PolaritySafeTrimmingBudgetsAndPacking(t *testing.T) {
 				t.Fatalf("section %s exceeded cap: %d > %d", sec.Name, sec.Units, sec.Budget)
 			}
 		}
-		secs := splitMarkdownSections(wv.Rendered)
-		decIdx := findSectionIndex(secs, "DECISION_11")
-		if decIdx < 0 || !strings.Contains(secs[decIdx], "h8o context decisions "+taskID) {
-			t.Fatalf("decisions section missing newest DECISION_11 or scoped omission lookup hint:\n%s", wv.Rendered)
-		}
 		for _, want := range []string{"禁止发布到生产环境", "安全复审通过", "[...bytes "} {
 			if !strings.Contains(wv.Rendered, want) {
 				t.Fatalf("WorkingView missing %q:\n%s", want, wv.Rendered)
 			}
 		}
-
-		// Single oversized confirmed boundary rule protects verified inline human quote + prohibitive tail.
-		humanGoal := "禁止外发。"
-		qTask, err := env.st.CreateTask(ctx, store.CreateTaskParams{
-			ProjectID: "demo-app", Title: "Long Boundary Quote Test", Goal: humanGoal,
-			MachineID: "hub-node", Adapter: protocol.AdapterAgy, ActorKind: protocol.ActorHuman, ActorID: "human",
-			InputProvenance: protocol.InputProvenanceHumanDirect, CreateAttempt: true,
-		})
-		if err != nil {
-			t.Fatalf("CreateTask quote: %v", err)
-		}
-		inputs, _ := env.st.ListTaskContextInputs(ctx, qTask.Task.TaskID, 5)
-		inp0 := inputs[0]
-		if _, _, err := env.st.RecordContextDecision(ctx, store.RecordContextDecisionParams{
-			TaskID: qTask.Task.TaskID, ActorKind: protocol.ActorHuman, ActorID: "human", ExplicitHumanAction: true,
-			Request: protocol.RecordContextDecisionRequest{
-				InputID: inp0.InputID,
-				RuleID:  "release-gate",
-				Scope:   protocol.ContextDecisionScope{Artifact: "release"},
-				Change:  protocol.DecisionRestrict,
-				Effect:  protocol.ContextDecisionEffect{Summary: "允许内部发布。" + strings.Repeat("背景说明。", 100) + "但不允许外发。", Why: "Security policy"},
-				Quote:   &protocol.ContextDecisionQuote{Ref: "turn/" + inp0.InputID, RangeBytes: []int{0, len(humanGoal)}, SHA256: sha256HexStr(humanGoal)},
-			},
-		}); err != nil {
-			t.Fatalf("RecordContextDecision quote: %v", err)
-		}
-		wvQ, err := env.srv.AssembleWorkingView(ctx, hub.WorkingViewRequest{
-			TaskID: qTask.Task.TaskID, TargetAdapter: protocol.AdapterAgy, Purpose: "inspect",
-		})
-		if err != nil {
-			t.Fatalf("AssembleWorkingView quote: %v", err)
-		}
-		qSecs := splitMarkdownSections(wvQ.Rendered)
-		qDecIdx := findSectionIndex(qSecs, "不允许外发")
-		if qDecIdx < 0 {
-			t.Fatalf("oversized single boundary rule missing closing prohibitive clause:\n%s", wvQ.Rendered)
-		}
-		for _, want := range []string{fmt.Sprintf("[%s]: %q", inp0.InputID, humanGoal), "h8o context decisions " + qTask.Task.TaskID} {
-			if !strings.Contains(qSecs[qDecIdx], want) {
-				t.Fatalf("oversized single boundary rule section lost %q:\n%s", want, qSecs[qDecIdx])
-			}
-		}
-		for _, sec := range wvQ.Sections {
-			if sec.Units > sec.Budget {
-				t.Fatalf("section %s exceeded budget: %d > %d", sec.Name, sec.Units, sec.Budget)
+		for _, retired := range []string{"h8o context decisions", "[UNVERIFIED GAP]"} {
+			if strings.Contains(wv.Rendered, retired) {
+				t.Fatalf("WorkingView leaked retired %q:\n%s", retired, wv.Rendered)
 			}
 		}
 	})
@@ -467,10 +387,12 @@ func TestWorkerTiering_AtomicHumanTakeoverPromotionE2E(t *testing.T) {
 	_ = json.Unmarshal(body, &childResp)
 	workerID := childResp.Task.TaskID
 
-	resp, body = doJSONReq(t, http.MethodGet, ts.URL+"/api/tasks/"+workerID+"/context/decisions", nil, nil)
-	var decResp protocol.TaskContextDecisionsResponse
-	if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &decResp) != nil || decResp.Continuity.Tier != protocol.ContinuityTierWorker {
-		t.Fatalf("expected child tier=worker, got (%d) %+v", resp.StatusCode, decResp.Continuity)
+	if cont0, err := st.GetTaskContinuityState(ctx, workerID); err != nil || cont0.Tier != protocol.ContinuityTierWorker {
+		t.Fatalf("expected child tier=worker, got %+v err=%v", cont0, err)
+	}
+	resp, _ = doJSONReq(t, http.MethodGet, ts.URL+"/api/tasks/"+workerID+"/context/decisions", nil, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on retired /context/decisions, got %d", resp.StatusCode)
 	}
 
 	waitDispatchForTarget := func(targetTaskID string) protocol.AttemptDispatchFrame {
@@ -550,8 +472,9 @@ func TestWorkerTiering_AtomicHumanTakeoverPromotionE2E(t *testing.T) {
 	}
 }
 
-func TestContextDecisionAPI_UnifiedWorkingViewAcrossAllThreePathsAndZeroBusCursorAdvance(t *testing.T) {
+func TestContextContinuity_UnifiedWorkingViewAcrossHandoverFoldAndZeroBusCursorAdvance(t *testing.T) {
 	t.Parallel()
+	ctx := context.Background()
 	env := setupMultiProjectBus(t)
 	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
 		if adapter == protocol.AdapterAgy {
@@ -580,80 +503,26 @@ func TestContextDecisionAPI_UnifiedWorkingViewAcrossAllThreePathsAndZeroBusCurso
 		t.Fatalf("expected mixed input split into >=2 parts: code=%d resp=%+v", code, inpResp)
 	}
 	inp0 := inpResp.Inputs[0]
-	var humanPt, receiptPt protocol.ContextInputPart
-	for _, pt := range inp0.Parts {
-		if pt.Trusted && pt.Kind == protocol.InputPartHuman {
-			humanPt = pt
-		} else if !pt.Trusted {
-			receiptPt = pt
+
+	// Retired decision & working-view HTTP routes return 404.
+	for _, path := range []string{
+		"/api/tasks/" + taskID + "/context/decisions",
+		"/api/tasks/" + taskID + "/context/working-view?adapter=codex",
+		"/api/hebi8/decisions",
+	} {
+		if code, _ = env.doAPI(t, http.MethodGet, path, nil, nil); code != http.StatusNotFound {
+			t.Fatalf("expected 404 on retired GET %s, got %d", path, code)
 		}
 	}
-
-	delegateHeaders := map[string]string{
+	if code, _ = env.doAPI(t, http.MethodPost, "/api/runner/delegate/context-decision", map[string]any{"taskId": taskID}, map[string]string{
 		"X-Orbit-Machine-Id": "hub-node",
 		"Authorization":      "Bearer " + env.runnerToken,
-	}
-	// (a) Agent forged confirmed_human without quote -> downgraded to candidate_unverified.
-	code, raw = env.doAPI(t, http.MethodPost, "/api/runner/delegate/context-decision", map[string]any{
-		"taskId": taskID, "attemptId": df1.AttemptID,
-		"decision": protocol.RecordContextDecisionRequest{
-			RuleID: "unverified-guess", Scope: protocol.ContextDecisionScope{Artifact: "nav"},
-			Change: protocol.DecisionRestrict, Effect: protocol.ContextDecisionEffect{Summary: "Maybe hide desktop sidebar"},
-			Authority: protocol.AuthorityConfirmedHuman,
-		},
-	}, delegateHeaders)
-	var unvDec protocol.ContextDecision
-	if code != http.StatusCreated || json.Unmarshal(raw, &unvDec) != nil || unvDec.Authority != protocol.AuthorityCandidateUnverified {
-		t.Fatalf("expected candidate_unverified from unquoted agent delegate, got code=%d auth=%s", code, unvDec.Authority)
-	}
-
-	// (b) Agent quoting untrusted machine receipt part -> 403.
-	if code, raw = env.doAPI(t, http.MethodPost, "/api/runner/delegate/context-decision", map[string]any{
-		"taskId": taskID, "attemptId": df1.AttemptID,
-		"decision": protocol.RecordContextDecisionRequest{
-			InputID: inp0.InputID, PartID: receiptPt.PartID, RuleID: "bad-machine-quote",
-			Change: protocol.DecisionPreserve, Effect: protocol.ContextDecisionEffect{Summary: "Bad"},
-			Quote: &protocol.ContextDecisionQuote{Ref: "turn/" + inp0.InputID, RangeBytes: []int{0, len(receiptPt.Text)}, SHA256: receiptPt.SHA256},
-		},
-	}, delegateHeaders); code != http.StatusForbidden {
-		t.Fatalf("expected 403 for machine receipt quote, got %d: %s", code, string(raw))
-	}
-
-	// (c) Agent submitting exact verified human quote -> confirmed_human.
-	code, raw = env.doAPI(t, http.MethodPost, "/api/runner/delegate/context-decision", map[string]any{
-		"taskId": taskID, "attemptId": df1.AttemptID,
-		"decision": protocol.RecordContextDecisionRequest{
-			InputID: inp0.InputID, PartID: humanPt.PartID, RuleID: "review-entry",
-			Scope: protocol.ContextDecisionScope{Artifact: "nav"}, Change: protocol.DecisionPreserve,
-			Effect: protocol.ContextDecisionEffect{Summary: "Keep review entry intact", Why: "Explicit user quote"},
-			Quote:  &protocol.ContextDecisionQuote{Ref: "turn/" + inp0.InputID, RangeBytes: []int{0, len(humanPt.Text)}, SHA256: sha256HexStr(humanPt.Text)},
-		},
-	}, delegateHeaders)
-	var confDec protocol.ContextDecision
-	if code != http.StatusCreated || json.Unmarshal(raw, &confDec) != nil || confDec.Authority != protocol.AuthorityConfirmedHuman {
-		t.Fatalf("expected confirmed_human on verified quote, got code=%d auth=%s", code, confDec.Authority)
-	}
-
-	// Record & supersede desktop rule.
-	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/context/decisions", protocol.RecordContextDecisionRequest{
-		RuleID: "nav-layout", Scope: protocol.ContextDecisionScope{Artifact: "nav", Condition: "desktop"},
-		Change: protocol.DecisionPreserve, Effect: protocol.ContextDecisionEffect{Summary: "OLD_SUPERSEDED_DESKTOP_LAYOUT_V1"},
-	}, nil)
-	var oldDesk protocol.ContextDecision
-	_ = json.Unmarshal(raw, &oldDesk)
-	if code != http.StatusCreated {
-		t.Fatalf("record desktop v1 = %d: %s", code, string(raw))
-	}
-	if code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/context/decisions", protocol.RecordContextDecisionRequest{
-		RuleID: "nav-layout", Scope: protocol.ContextDecisionScope{Artifact: "nav", Condition: "desktop"},
-		Change: protocol.DecisionReplace, Effect: protocol.ContextDecisionEffect{Summary: "NEW_ACTIVE_DESKTOP_LAYOUT_V2"},
-		Replaces: []string{oldDesk.ID},
-	}, nil); code != http.StatusCreated {
-		t.Fatalf("record desktop v2 = %d: %s", code, string(raw))
+	}); code != http.StatusNotFound {
+		t.Fatalf("expected 404 on retired POST /api/runner/delegate/context-decision, got %d", code)
 	}
 	finishAttemptWithReply(t, env, df1, "prov_agy_u1", "Agy reply: built nav v2 baseline", protocol.AttemptSucceeded)
 
-	// 2. Read-only Bus peek in Working View advances ZERO Bus cursors.
+	// 2. Read-only Bus peek in AssembleWorkingView advances ZERO Bus cursors and isolates human verbatim from untrusted receipts.
 	if code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
 		"to": "task:" + taskID, "body": "Bus status ping: deploy checklist pending",
 		"priority": "normal", "wake": false, "meta": map[string]any{"no_wake": true},
@@ -661,10 +530,11 @@ func TestContextDecisionAPI_UnifiedWorkingViewAcrossAllThreePathsAndZeroBusCurso
 		t.Fatalf("bus say = %d: %s", code, string(raw))
 	}
 	for i := 0; i < 2; i++ {
-		code, raw = env.doAPI(t, http.MethodGet, "/api/tasks/"+taskID+"/context/working-view?adapter=codex", nil, nil)
-		var wv protocol.WorkingViewResponse
-		if code != http.StatusOK || json.Unmarshal(raw, &wv) != nil {
-			t.Fatalf("GET working-view #%d = %d: %s", i, code, string(raw))
+		wv, err := env.srv.AssembleWorkingView(ctx, hub.WorkingViewRequest{
+			TaskID: taskID, TargetAdapter: protocol.AdapterCodex, Purpose: "inspect",
+		})
+		if err != nil {
+			t.Fatalf("AssembleWorkingView #%d: %v", i, err)
 		}
 		if wv.TotalUnits > hub.WorkingViewMaxTotalUnits || wv.TaskUnits > hub.WorkingViewMaxTaskSubtotalUnits {
 			t.Fatalf("working view budget exceeded: total=%d task=%d", wv.TotalUnits, wv.TaskUnits)
@@ -673,30 +543,21 @@ func TestContextDecisionAPI_UnifiedWorkingViewAcrossAllThreePathsAndZeroBusCurso
 			t.Fatalf("expected balanced <spine_context> on codex working view")
 		}
 		secs := splitMarkdownSections(wv.Rendered)
-		confIdx := findSectionIndex(secs, "NEW_ACTIVE_DESKTOP_LAYOUT_V2")
 		verbIdx := findSectionIndex(secs, "["+inp0.InputID+"] 请保持移动端底部导航")
-		gapIdx := findSectionIndex(secs, "Maybe hide desktop sidebar")
-		if confIdx < 0 || verbIdx <= confIdx || gapIdx <= verbIdx {
-			t.Fatalf("expected confirmed rules (%d) < human verbatim (%d) < unverified candidate (%d):\n%s", confIdx, verbIdx, gapIdx, wv.Rendered)
+		outIdx := findSectionIndex(secs, "Agy reply: built nav v2 baseline")
+		if verbIdx < 0 || outIdx <= verbIdx {
+			t.Fatalf("expected human verbatim (%d) < outcomes (%d):\n%s", verbIdx, outIdx, wv.Rendered)
 		}
-		if !strings.Contains(secs[confIdx], "Keep review entry intact") || !strings.Contains(secs[confIdx], oldDesk.ID) || strings.Contains(secs[confIdx], "Maybe hide desktop sidebar") {
-			t.Fatalf("confirmed decisions section violated trust/provenance invariants:\n%s", secs[confIdx])
-		}
-		if strings.Contains(secs[verbIdx], "Maybe hide desktop sidebar") || strings.Contains(secs[verbIdx], "bootstrap receipt") {
+		if strings.Contains(secs[verbIdx], "bootstrap receipt") {
 			t.Fatalf("human verbatim section leaked untrusted content:\n%s", secs[verbIdx])
-		}
-		if !strings.Contains(secs[gapIdx], "Agy reply: built nav v2 baseline") {
-			t.Fatalf("expected unverified candidate isolated inside outcomes/gaps section:\n%s", secs[gapIdx])
 		}
 		for _, want := range []string{"unread=1", "Bus status ping"} {
 			if !strings.Contains(wv.Rendered, want) {
 				t.Fatalf("working view missing %q:\n%s", want, wv.Rendered)
 			}
 		}
-		for _, forbidden := range []string{"OLD_SUPERSEDED_DESKTOP_LAYOUT_V1", "bootstrap receipt"} {
-			if strings.Contains(wv.Rendered, forbidden) {
-				t.Fatalf("working view leaked %q:\n%s", forbidden, wv.Rendered)
-			}
+		if strings.Contains(wv.Rendered, "bootstrap receipt") {
+			t.Fatalf("working view leaked untrusted receipt:\n%s", wv.Rendered)
 		}
 	}
 	if code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/read", map[string]any{"mailbox_id": "task:" + taskID, "limit": 5}, nil); code != http.StatusOK || !strings.Contains(string(raw), "Bus status ping: deploy checklist pending") {
@@ -715,17 +576,17 @@ func TestContextDecisionAPI_UnifiedWorkingViewAcrossAllThreePathsAndZeroBusCurso
 		t.Fatalf("cross-adapter handover missing balanced XML envelopes:\n%s", dfCodex.Prompt)
 	}
 	deltaSecs := splitMarkdownSections(deltaBlk)
-	deltaConfIdx := findSectionIndex(deltaSecs, "NEW_ACTIVE_DESKTOP_LAYOUT_V2")
-	deltaGapIdx := findSectionIndex(deltaSecs, "Maybe hide desktop sidebar")
-	if deltaConfIdx < 0 || deltaGapIdx <= deltaConfIdx || !strings.Contains(deltaSecs[deltaConfIdx], "Keep review entry intact") || strings.Contains(deltaSecs[deltaConfIdx], "Maybe hide desktop sidebar") || !strings.Contains(deltaSecs[deltaGapIdx], "Agy reply: built nav v2 baseline") {
-		t.Fatalf("cross-adapter handover violated confirmed vs unverified section isolation (conf=%d gap=%d):\n%s", deltaConfIdx, deltaGapIdx, deltaBlk)
+	deltaVerbIdx := findSectionIndex(deltaSecs, "请保持移动端底部导航")
+	deltaOutIdx := findSectionIndex(deltaSecs, "Agy reply: built nav v2 baseline")
+	if deltaVerbIdx < 0 || deltaOutIdx <= deltaVerbIdx {
+		t.Fatalf("cross-adapter handover violated verbatim (%d) < outcomes (%d):\n%s", deltaVerbIdx, deltaOutIdx, deltaBlk)
 	}
-	if strings.Contains(dfCodex.Prompt, "OLD_SUPERSEDED_DESKTOP_LAYOUT_V1") || utf8.RuneCountInString(dfCodex.Prompt) > 6500 {
-		t.Fatalf("cross-adapter handover leaked superseded rule or exceeded size")
+	if strings.Contains(dfCodex.Prompt, "bootstrap receipt") || utf8.RuneCountInString(dfCodex.Prompt) > 6500 {
+		t.Fatalf("cross-adapter handover leaked untrusted receipt or exceeded size")
 	}
 	finishAttemptWithReply(t, env, dfCodex, "prov_codex_u1", "Codex reply: tests green", protocol.AttemptSucceeded)
 
-	// 4. Path A: Hebi8 manual Fold populates HumanInputIDs/DecisionIDs & skips duplicate <spine_context> on agy.
+	// 4. Path A: Hebi8 manual Fold populates HumanInputIDs, leaves DecisionIDs nil/empty, & skips duplicate <spine_context> on agy.
 	raw = mustDoAPI(t, env, http.MethodGet, "/api/hebi8/main", nil, http.StatusOK)
 	var hebi8Main protocol.Hebi8MainResponse
 	_ = json.Unmarshal(raw, &hebi8Main)
@@ -737,17 +598,10 @@ func TestContextDecisionAPI_UnifiedWorkingViewAcrossAllThreePathsAndZeroBusCurso
 	dfH1 := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
 	finishAttemptWithReply(t, env, dfH1, "prov_hebi8_g1", "收到，已锁定 5000 unit 上限与最小事件表路线。", protocol.AttemptSucceeded)
 
-	raw = mustDoAPI(t, env, http.MethodPost, "/api/hebi8/decisions", protocol.RecordContextDecisionRequest{
-		RuleID: "budget-cap", Scope: protocol.ContextDecisionScope{Artifact: "working-view"},
-		Change: protocol.DecisionRestrict, Effect: protocol.ContextDecisionEffect{Summary: "Hard cap working view at 5000 units", Why: "Prevent prompt bloat"},
-	}, http.StatusCreated)
-	var hebi8Dec protocol.ContextDecision
-	_ = json.Unmarshal(raw, &hebi8Dec)
-
 	raw = mustDoAPI(t, env, http.MethodPost, "/api/hebi8/fold", protocol.Hebi8FoldRequest{Title: "Continuity v1 architecture lock"}, http.StatusCreated)
 	var foldResp protocol.Hebi8FoldResponse
-	if json.Unmarshal(raw, &foldResp) != nil || len(foldResp.Segment.HumanInputIDs) == 0 || len(foldResp.Segment.DecisionIDs) == 0 || foldResp.Segment.DecisionIDs[0] != hebi8Dec.ID {
-		t.Fatalf("expected deterministic HumanInputIDs & DecisionIDs on folded segment: seg=%+v", foldResp.Segment)
+	if json.Unmarshal(raw, &foldResp) != nil || len(foldResp.Segment.HumanInputIDs) == 0 || len(foldResp.Segment.DecisionIDs) != 0 {
+		t.Fatalf("expected HumanInputIDs populated and empty DecisionIDs on folded segment: seg=%+v", foldResp.Segment)
 	}
 
 	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
@@ -757,7 +611,7 @@ func TestContextDecisionAPI_UnifiedWorkingViewAcrossAllThreePathsAndZeroBusCurso
 	if extractXMLBlock(dfH2.Prompt, "<hebi8_fold_opening", "</hebi8_fold_opening>") == "" {
 		t.Fatalf("missing balanced <hebi8_fold_opening>:\n%s", dfH2.Prompt)
 	}
-	for _, want := range []string{"Hard cap working view at 5000 units", "全线守住 5000 unit 上限", "已锁定 5000 unit 上限"} {
+	for _, want := range []string{"全线守住 5000 unit 上限", "已锁定 5000 unit 上限"} {
 		if !strings.Contains(dfH2.Prompt, want) {
 			t.Fatalf("Hebi8 fold opening missing %q:\n%s", want, dfH2.Prompt)
 		}
@@ -798,24 +652,14 @@ func TestHebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
 	dfH1 := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
 	finishAttemptWithReply(t, env, dfH1, "prov_h1", "已确认核心基线。"+strings.Repeat("阶段结论与跟进要点。", 20), protocol.AttemptSucceeded)
 
-	for i := 0; i < 6; i++ {
-		mustDoAPI(t, env, http.MethodPost, "/api/hebi8/decisions", protocol.RecordContextDecisionRequest{
-			RuleID: fmt.Sprintf("cap-rule-%02d", i+1),
-			Scope:  protocol.ContextDecisionScope{Artifact: fmt.Sprintf("part_%02d", i+1)},
-			Change: protocol.DecisionPreserve,
-			Effect: protocol.ContextDecisionEffect{Summary: fmt.Sprintf("Boundary #%02d: %s", i+1, strings.Repeat("strict envelope budget enforcement ", 4))},
-		}, http.StatusCreated)
-	}
-	if code, b := env.doAPI(t, http.MethodPost, "/api/hebi8/decisions", protocol.RecordContextDecisionRequest{
-		RuleID: "keep-xml-intact",
-		Scope:  protocol.ContextDecisionScope{Artifact: "working-view"},
-		Change: protocol.DecisionRestrict,
-		Effect: protocol.ContextDecisionEffect{Summary: "CRITICAL_CONFIRMED_DECISION_MUST_SURVIVE_BUDGET"},
-	}, nil); code != http.StatusCreated {
-		t.Fatalf("POST /api/hebi8/decisions = %d: %s", code, string(b))
-	}
+	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Hebi8 第二轮：CRITICAL_HUMAN_CONSTRAINT_MUST_SURVIVE_BUDGET。" + strings.Repeat("详细验收要求与预算边界说明。", 25),
+		Adapter: protocol.AdapterCodex, Mode: protocol.FollowupModeQueue,
+	}, http.StatusCreated)
+	dfH1b := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfH1b, "prov_h1", "已记录第二轮要点。", protocol.AttemptSucceeded)
 	if code, b := env.doAPI(t, http.MethodPost, "/api/hebi8/fold", protocol.Hebi8FoldRequest{
-		Title: "Heavy budget fold", Summary: strings.Repeat("分段折叠摘要覆盖全部关键决策与待办。", 16),
+		Title: "Heavy budget fold", Summary: strings.Repeat("分段折叠摘要覆盖全部关键目标与待办。", 16),
 	}, nil); code != http.StatusCreated {
 		t.Fatalf("POST /api/hebi8/fold = %d: %s", code, string(b))
 	}
@@ -864,8 +708,8 @@ func TestHebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
 	if strings.Contains(dfH2.Prompt, "<spine_context") && extractXMLBlock(dfH2.Prompt, "<spine_context", "</spine_context>") == "" {
 		t.Fatalf("<spine_context> was sliced mid-XML")
 	}
-	if !strings.Contains(dfH2.Prompt, "CRITICAL_CONFIRMED_DECISION_MUST_SURVIVE_BUDGET") {
-		t.Fatalf("confirmed decision dropped under heavy inbox/spine pressure")
+	if !strings.Contains(dfH2.Prompt, "CRITICAL_HUMAN_CONSTRAINT_MUST_SURVIVE_BUDGET") {
+		t.Fatalf("recent verified human constraint dropped under heavy inbox/spine pressure")
 	}
 
 	displayed := 0
@@ -956,7 +800,7 @@ func TestHebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
 	}
 }
 
-func TestSameAdapterActiveDecisionsDeltaAndFallbackFreshPrompt(t *testing.T) {
+func TestSameAdapterFallbackFreshPromptAndSlashSkip(t *testing.T) {
 	t.Parallel()
 	env := setupLightMultiProjectHub(t)
 	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
@@ -964,7 +808,7 @@ func TestSameAdapterActiveDecisionsDeltaAndFallbackFreshPrompt(t *testing.T) {
 	})
 
 	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
-		Title: "Decision Delta Task", Goal: "Initial setup on agy", Adapter: protocol.AdapterAgy,
+		Title: "Same Adapter Recovery Task", Goal: "Never break v1 REST payload on agy", Adapter: protocol.AdapterAgy,
 	}, nil)
 	if code != http.StatusCreated {
 		t.Fatalf("create task = %d: %s", code, string(raw))
@@ -975,88 +819,30 @@ func TestSameAdapterActiveDecisionsDeltaAndFallbackFreshPrompt(t *testing.T) {
 	df1 := env.waitDispatchForTask(t, taskID, 5*time.Second)
 	finishAttemptWithReply(t, env, df1, "prov_agy_s1", "Turn 1 done.", protocol.AttemptSucceeded)
 
-	// Record confirmed rule-alpha externally via human API.
-	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/context/decisions", protocol.RecordContextDecisionRequest{
-		RuleID: "rule-alpha", Scope: protocol.ContextDecisionScope{Artifact: "api"},
-		Change: protocol.DecisionRestrict, Effect: protocol.ContextDecisionEffect{Summary: "Never break v1 REST payload"},
-	}, nil)
-	if code != http.StatusCreated {
-		t.Fatalf("record rule-alpha = %d: %s", code, string(raw))
-	}
-	var decAlpha protocol.ContextDecision
-	_ = json.Unmarshal(raw, &decAlpha)
-
-	// Leading /compact skips <active_decisions> AND MUST NOT advance last_synced_decision_seq!
+	// Leading /compact skips FallbackFreshPrompt and never emits retired <active_decisions>.
 	if code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
 		Message: "/compact", Adapter: protocol.AdapterAgy, Mode: protocol.FollowupModeQueue,
 	}, nil); code != http.StatusCreated {
 		t.Fatalf("followup /compact = %d: %s", code, string(raw))
 	}
 	dfSlash := env.waitDispatchForTask(t, taskID, 5*time.Second)
-	if !strings.HasPrefix(strings.TrimSpace(dfSlash.Prompt), "/compact") || strings.Contains(dfSlash.Prompt, "<active_decisions") {
-		t.Fatalf("expected clean /compact without <active_decisions>:\n%s", dfSlash.Prompt)
+	if !strings.HasPrefix(strings.TrimSpace(dfSlash.Prompt), "/compact") || dfSlash.FallbackFreshPrompt != "" || strings.Contains(dfSlash.Prompt, "<active_decisions") {
+		t.Fatalf("expected clean /compact without FallbackFreshPrompt or <active_decisions>:\nprompt=%s\nfb=%s", dfSlash.Prompt, dfSlash.FallbackFreshPrompt)
 	}
 	finishAttemptWithReply(t, env, dfSlash, "prov_agy_s1", "Compacted.", protocol.AttemptSucceeded)
 
-	// Next regular turn on SAME adapter receives <active_decisions> AND bundles FallbackFreshPrompt.
+	// Next regular turn on SAME adapter bundles balanced FallbackFreshPrompt without emitting <active_decisions>.
 	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
 		Message: "Continue on agy step 2", Adapter: protocol.AdapterAgy, Mode: protocol.FollowupModeQueue,
 	}, http.StatusCreated)
 	df2 := env.waitDispatchForTask(t, taskID, 5*time.Second)
-	if !strings.Contains(df2.Prompt, "<active_decisions") || !strings.Contains(df2.Prompt, "Never break v1 REST payload") {
-		t.Fatalf("same-adapter turn 2 missing <active_decisions> delta after /compact:\n%s", df2.Prompt)
+	if strings.Contains(df2.Prompt, "<active_decisions") {
+		t.Fatalf("same-adapter turn 2 must not emit retired <active_decisions>:\n%s", df2.Prompt)
 	}
-	if extractXMLBlock(df2.FallbackFreshPrompt, "<session_recovery_opening", "</session_recovery_opening>") == "" || !strings.Contains(df2.FallbackFreshPrompt, "Never break v1 REST payload") {
+	if extractXMLBlock(df2.FallbackFreshPrompt, "<session_recovery_opening", "</session_recovery_opening>") == "" || !strings.Contains(df2.FallbackFreshPrompt, "Never break v1 REST payload on agy") {
 		t.Fatalf("resumable dispatch missing balanced FallbackFreshPrompt Working View:\n%s", df2.FallbackFreshPrompt)
 	}
 	finishAttemptWithReply(t, env, df2, "prov_agy_s1", "Turn 2 done.", protocol.AttemptSucceeded)
-
-	// Unchanged decisions are NOT redundantly re-sent.
-	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
-		Message: "Continue on agy step 3", Adapter: protocol.AdapterAgy, Mode: protocol.FollowupModeQueue,
-	}, http.StatusCreated)
-	df3 := env.waitDispatchForTask(t, taskID, 5*time.Second)
-	if strings.Contains(df3.Prompt, "<active_decisions") {
-		t.Fatalf("turn 3 should NOT resend unchanged <active_decisions>:\n%s", df3.Prompt)
-	}
-	finishAttemptWithReply(t, env, df3, "prov_agy_s1", "Turn 3 done.", protocol.AttemptSucceeded)
-
-	// Releasing the last active rule emits explicit status="empty" + released_rules.
-	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/context/decisions", protocol.RecordContextDecisionRequest{
-		RuleID: "rule-alpha", Scope: protocol.ContextDecisionScope{Artifact: "api"},
-		Change: protocol.DecisionRelease, Effect: protocol.ContextDecisionEffect{Summary: "Released v1 lock"},
-		Replaces: []string{decAlpha.ID},
-	}, http.StatusCreated)
-	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
-		Message: "Continue on agy step 4", Adapter: protocol.AdapterAgy, Mode: protocol.FollowupModeQueue,
-	}, http.StatusCreated)
-	df4 := env.waitDispatchForTask(t, taskID, 5*time.Second)
-	if !strings.Contains(df4.Prompt, `<active_decisions status="empty"`) || !strings.Contains(df4.Prompt, `released_rules="rule-alpha"`) {
-		t.Fatalf("releasing last active rule MUST emit explicit status=\"empty\" marker:\n%s", df4.Prompt)
-	}
-	finishAttemptWithReply(t, env, df4, "prov_agy_s1", "Turn 4 done.", protocol.AttemptSucceeded)
-
-	// Heavy cross-adapter turns on codex MUST NOT crowd out <active_decisions> when returning to agy.
-	for i := 0; i < 4; i++ {
-		mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
-			Message: fmt.Sprintf("Codex heavy turn %d: %s", i+1, strings.Repeat("verbose context payload ", 40)),
-			Adapter: protocol.AdapterCodex, Mode: protocol.FollowupModeQueue,
-		}, http.StatusCreated)
-		dfC := env.waitDispatchForTask(t, taskID, 5*time.Second)
-		finishAttemptWithReply(t, env, dfC, "prov_codex_heavy", strings.Repeat("Extensive codex analysis output with code snippets and logs. ", 50), protocol.AttemptSucceeded)
-	}
-	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/context/decisions", protocol.RecordContextDecisionRequest{
-		RuleID: "rule-beta", Scope: protocol.ContextDecisionScope{Artifact: "db"},
-		Change: protocol.DecisionRestrict, Effect: protocol.ContextDecisionEffect{Summary: "BETA_RESERVED_BUDGET_INVARIANT"},
-	}, http.StatusCreated)
-	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
-		Message: "Back to agy after heavy codex turns", Adapter: protocol.AdapterAgy, Mode: protocol.FollowupModeQueue,
-	}, http.StatusCreated)
-	dfBack := env.waitDispatchForTask(t, taskID, 5*time.Second)
-	if !strings.Contains(dfBack.Prompt, "<active_decisions") || !strings.Contains(dfBack.Prompt, "BETA_RESERVED_BUDGET_INVARIANT") {
-		t.Fatalf("heavy cross-adapter turns crowded out <active_decisions>:\n%s", dfBack.Prompt)
-	}
-	finishAttemptWithReply(t, env, dfBack, "prov_agy_s1", "Back on agy.", protocol.AttemptSucceeded)
 }
 
 func TestAuthenticatedNonHumanActorOnQueueAndAnnotations(t *testing.T) {
@@ -1164,35 +950,23 @@ func TestLiveWorkingViewRebuildOnCrossAdapterHandover(t *testing.T) {
 	}
 	inp0 := inputs[0]
 
-	code, raw = env.doAPI(t, http.MethodPost, "/api/runner/delegate/context-decision", map[string]any{
-		"taskId": taskID, "attemptId": df1.AttemptID,
-		"decision": protocol.RecordContextDecisionRequest{
-			InputID: inp0.InputID, RuleID: "bottom-nav", Scope: protocol.ContextDecisionScope{Artifact: "nav"},
-			Change: protocol.DecisionPreserve, Effect: protocol.ContextDecisionEffect{Summary: "STALE_V2_RULE_BEFORE_HANDOVER"},
-			Quote: &protocol.ContextDecisionQuote{Ref: "turn/" + inp0.InputID, RangeBytes: []int{0, len(humanGoal)}, SHA256: sha256HexStr(humanGoal)},
-		},
-	}, map[string]string{"X-Orbit-Machine-Id": "hub-node", "Authorization": "Bearer " + env.runnerToken})
-	var decV2 protocol.ContextDecision
-	if code != http.StatusCreated || json.Unmarshal(raw, &decV2) != nil {
-		t.Fatalf("record V2 = %d: %s", code, string(raw))
-	}
+	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/context/goals", protocol.UpdateTaskGoalRequest{
+		Action: protocol.GoalActionStart,
+		Title:  "STALE_V2_GOAL_BEFORE_HANDOVER",
+	}, http.StatusOK)
 	finishAttemptWithReply(t, env, df1, "prov_codex_1", "Turn 1 on codex done.", protocol.AttemptSucceeded)
 
 	// Codex Working View keeps balanced </spine_context> + V2 + <= 5,000 units.
 	wvCodex, err := env.srv.AssembleWorkingView(ctx, hub.WorkingViewRequest{TaskID: taskID, TargetAdapter: protocol.AdapterCodex, Purpose: "inspect"})
-	if err != nil || wvCodex.TotalUnits > hub.WorkingViewMaxTotalUnits || extractXMLBlock(wvCodex.Rendered, "<spine_context", "</spine_context>") == "" || !strings.Contains(wvCodex.Rendered, "STALE_V2_RULE_BEFORE_HANDOVER") {
+	if err != nil || wvCodex.TotalUnits > hub.WorkingViewMaxTotalUnits || extractXMLBlock(wvCodex.Rendered, "<spine_context", "</spine_context>") == "" || !strings.Contains(wvCodex.Rendered, "STALE_V2_GOAL_BEFORE_HANDOVER") {
 		t.Fatalf("codex Working View failed budget/XML/V2 invariants: total=%d err=%v", wvCodex.TotalUnits, err)
 	}
 
-	// Record V3 replacing V2 before cross-adapter handover to agy.
-	if code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/context/decisions", protocol.RecordContextDecisionRequest{
-		InputID: inp0.InputID, RuleID: "bottom-nav", Scope: protocol.ContextDecisionScope{Artifact: "nav"},
-		Change: protocol.DecisionReplace, Effect: protocol.ContextDecisionEffect{Summary: "LIVE_V3_RULE_AFTER_HANDOVER"},
-		Replaces: []string{decV2.ID},
-		Quote:    &protocol.ContextDecisionQuote{Ref: "turn/" + inp0.InputID, RangeBytes: []int{0, len(humanGoal)}, SHA256: sha256HexStr(humanGoal)},
-	}, nil); code != http.StatusCreated {
-		t.Fatalf("record V3 = %d: %s", code, string(raw))
-	}
+	// Pivot active goal to V3 before cross-adapter handover to agy.
+	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/context/goals", protocol.UpdateTaskGoalRequest{
+		Action: protocol.GoalActionPivot,
+		Title:  "LIVE_V3_GOAL_AFTER_HANDOVER",
+	}, http.StatusOK)
 
 	if code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
 		Message: "Continue on agy", Adapter: protocol.AdapterAgy, Mode: protocol.FollowupModeQueue,
@@ -1200,7 +974,7 @@ func TestLiveWorkingViewRebuildOnCrossAdapterHandover(t *testing.T) {
 		t.Fatalf("handover to agy = %d: %s", code, string(raw))
 	}
 	dfAgy := env.waitDispatchForTask(t, taskID, 5*time.Second)
-	if !strings.Contains(dfAgy.Prompt, "LIVE_V3_RULE_AFTER_HANDOVER") || strings.Contains(dfAgy.Prompt, "STALE_V2_RULE_BEFORE_HANDOVER") {
+	if !strings.Contains(dfAgy.Prompt, "LIVE_V3_GOAL_AFTER_HANDOVER") || strings.Contains(dfAgy.Prompt, "STALE_V2_GOAL_BEFORE_HANDOVER") {
 		t.Fatalf("handover did not live-rebuild V3 replacing V2:\n%s", dfAgy.Prompt)
 	}
 	if strings.Contains(dfAgy.Prompt, "<spine_context") {
@@ -1211,13 +985,11 @@ func TestLiveWorkingViewRebuildOnCrossAdapterHandover(t *testing.T) {
 		t.Fatalf("missing balanced <cross_adapter_delta> in cross-adapter handover:\n%s", dfAgy.Prompt)
 	}
 	secs := splitMarkdownSections(deltaBlk)
-	confIdx := findSectionIndex(secs, "LIVE_V3_RULE_AFTER_HANDOVER")
+	focusIdx := findSectionIndex(secs, "LIVE_V3_GOAL_AFTER_HANDOVER")
+	verbIdx := findSectionIndex(secs, "["+inp0.InputID+"] "+humanGoal)
 	outIdx := findSectionIndex(secs, "Turn 1 on codex done.")
-	if confIdx < 0 || outIdx <= confIdx {
-		t.Fatalf("expected confirmed boundaries (%d) before outcomes (%d):\n%s", confIdx, outIdx, deltaBlk)
-	}
-	if !strings.Contains(secs[confIdx], fmt.Sprintf("[%s]: %q", inp0.InputID, humanGoal)) {
-		t.Fatalf("confirmed boundaries section missing inline verified quote excerpt:\n%s", secs[confIdx])
+	if focusIdx < 0 || verbIdx <= focusIdx || outIdx <= verbIdx {
+		t.Fatalf("expected focus (%d) < verbatim (%d) < outcomes (%d):\n%s", focusIdx, verbIdx, outIdx, deltaBlk)
 	}
 }
 
@@ -1254,11 +1026,6 @@ func TestResetFloorIsolationAndRealWorktreeGitProbe(t *testing.T) {
 	taskID := created.Task.TaskID
 	df1 := env.waitDispatchForTask(t, taskID, 5*time.Second)
 
-	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/context/decisions", protocol.RecordContextDecisionRequest{
-		RuleID: "pre-reset-rule", Scope: protocol.ContextDecisionScope{Artifact: "legacy"},
-		Change: protocol.DecisionRestrict, Effect: protocol.ContextDecisionEffect{Summary: "PRE_RESET_DECISION_SHOULD_NOT_LEAK"},
-	}, http.StatusCreated)
-
 	if _, err := env.st.IngestOutboxBatch(ctx, "hub-node", "inst-r1-wt", protocol.AttemptOutboxBatchFrame{
 		AttemptID: df1.AttemptID, LeaseToken: df1.LeaseToken,
 		Items: []protocol.OutboxItem{
@@ -1274,27 +1041,18 @@ func TestResetFloorIsolationAndRealWorktreeGitProbe(t *testing.T) {
 	}
 	waitAttemptTerminalLocal(t, env.st, df1.AttemptID)
 
-	// Record an IDLE pre-reset decision (attempt_id == '').
-	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/context/decisions", protocol.RecordContextDecisionRequest{
-		RuleID: "rule-idle-pre-reset", Scope: protocol.ContextDecisionScope{Artifact: "api"},
-		Change: protocol.DecisionRestrict, Effect: protocol.ContextDecisionEffect{Summary: "IDLE_PRE_RESET_RULE_MUST_NOT_LEAK"},
-	}, http.StatusCreated)
-
-	// Explicit reset (fork_new_session): reset turn ITSELF MUST NOT carry pre-reset <active_decisions>.
+	// Explicit reset (fork_new_session).
 	if code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
 		Message: "POST_RESET_FRESH_FOCUS: start completely clean", Adapter: protocol.AdapterAgy, Mode: protocol.FollowupModeForkNewSession,
 	}, nil); code != http.StatusCreated {
 		t.Fatalf("reset followup = %d: %s", code, string(raw))
 	}
 	dfReset := env.waitDispatchForTask(t, taskID, 5*time.Second)
-	if strings.Contains(dfReset.Prompt, "<active_decisions") || strings.Contains(dfReset.Prompt, "IDLE_PRE_RESET_RULE_MUST_NOT_LEAK") {
-		t.Fatalf("fork_new_session reset turn leaked pre-reset <active_decisions>:\n%s", dfReset.Prompt)
-	}
 	finishAttemptWithReply(t, env, dfReset, "prov_post_2", "Post-reset clean reply.", protocol.AttemptSucceeded)
 
 	preResetForbidden := []string{
-		"PRE_RESET_SECRET_GOAL", "PRE_RESET_SECRET_TITLE", "PRE_RESET_DECISION_SHOULD_NOT_LEAK",
-		"IDLE_PRE_RESET_RULE_MUST_NOT_LEAK", "PRE_RESET_STATE_CARD_PLAN", "PRE_RESET_STATE_CARD_INV", "PRE_RESET_ASSISTANT_REPLY",
+		"PRE_RESET_SECRET_GOAL", "PRE_RESET_SECRET_TITLE",
+		"PRE_RESET_STATE_CARD_PLAN", "PRE_RESET_STATE_CARD_INV", "PRE_RESET_ASSISTANT_REPLY",
 	}
 
 	// 1. Inspect Working View: zero pre-reset leak + real worktree git status.
@@ -1317,30 +1075,7 @@ func TestResetFloorIsolationAndRealWorktreeGitProbe(t *testing.T) {
 		}
 	}
 
-	// 2. Post-reset same-adapter continuation skips pre-reset rules; genuine post-reset rule syncs cleanly.
-	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
-		Message: "post-reset same adapter turn", Adapter: protocol.AdapterAgy, Mode: protocol.FollowupModeQueue,
-	}, http.StatusCreated)
-	dfSame := env.waitDispatchForTask(t, taskID, 5*time.Second)
-	if strings.Contains(dfSame.Prompt, "IDLE_PRE_RESET_RULE_MUST_NOT_LEAK") || strings.Contains(dfSame.Prompt, "<active_decisions") {
-		t.Fatalf("idle pre-reset decision leaked into post-reset same-adapter delta:\n%s", dfSame.Prompt)
-	}
-	finishAttemptWithReply(t, env, dfSame, "prov_post_2", "Turn 3 done.", protocol.AttemptSucceeded)
-
-	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/context/decisions", protocol.RecordContextDecisionRequest{
-		RuleID: "rule-post-reset", Scope: protocol.ContextDecisionScope{Artifact: "api"},
-		Change: protocol.DecisionPreserve, Effect: protocol.ContextDecisionEffect{Summary: "GENUINE_POST_RESET_RULE"},
-	}, http.StatusCreated)
-	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
-		Message: "post-reset turn 4", Adapter: protocol.AdapterAgy, Mode: protocol.FollowupModeQueue,
-	}, http.StatusCreated)
-	dfPostRule := env.waitDispatchForTask(t, taskID, 5*time.Second)
-	if !strings.Contains(dfPostRule.Prompt, "GENUINE_POST_RESET_RULE") || strings.Contains(dfPostRule.Prompt, "IDLE_PRE_RESET_RULE_MUST_NOT_LEAK") {
-		t.Fatalf("expected ONLY post-reset rule in Turn 4 delta:\n%s", dfPostRule.Prompt)
-	}
-	finishAttemptWithReply(t, env, dfPostRule, "prov_post_2", "Turn 4 done.", protocol.AttemptSucceeded)
-
-	// 3. Cross-adapter Codex handover post-reset: zero pre-reset leak.
+	// 2. Cross-adapter Codex handover post-reset: zero pre-reset leak.
 	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
 		Message: "Continue post-reset on codex", Adapter: protocol.AdapterCodex, Mode: protocol.FollowupModeQueue,
 	}, http.StatusCreated)
@@ -1428,32 +1163,22 @@ func TestFallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
 	_ = json.Unmarshal(raw, &hebi8Main)
 	hebi8ID := hebi8Main.Task.TaskID
 
-	turn1Msg := "建立 Hebi8 可恢复会话并锁定核心交付边界：\n" +
-		strings.Repeat("必须保持零 CGO 纯 Go 构建、不要破坏公共 REST API 契约、并保留完整审计轨迹。", 55)
-	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
-		Message: turn1Msg, Adapter: protocol.AdapterCodex, Mode: protocol.FollowupModeQueue,
-	}, http.StatusCreated)
-	dfH1 := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
-	finishAttemptWithReply(t, env, dfH1, "prov_hebi8_resumable", "已建立并记录全部边界。"+strings.Repeat("详细验收摘要与交付要点记录。", 30), protocol.AttemptSucceeded)
-
-	for i := 0; i < 10; i++ {
-		mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+hebi8ID+"/context/decisions", protocol.RecordContextDecisionRequest{
-			RuleID: fmt.Sprintf("hebi8.rule.%02d", i+1), Change: protocol.DecisionPreserve,
-			Scope: protocol.ContextDecisionScope{Task: hebi8ID, Artifact: fmt.Sprintf("module_%02d", i+1)},
-			Effect: protocol.ContextDecisionEffect{
-				Summary:     fmt.Sprintf("Strict invariant #%02d: %s", i+1, strings.Repeat("never regress continuity boundary ", 4)),
-				Requirement: fmt.Sprintf("Enforce invariant #%02d across every fresh instance", i+1),
-			},
-			Authority: protocol.AuthorityConfirmedHuman,
+	for i := 0; i < 3; i++ {
+		turnMsg := fmt.Sprintf("建立 Hebi8 可恢复会话第 %d 轮并锁定核心交付边界：\n%s", i+1,
+			strings.Repeat("必须保持零 CGO 纯 Go 构建、不要破坏公共 REST API 契约、并保留完整审计轨迹。", 35))
+		mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
+			Message: turnMsg, Adapter: protocol.AdapterCodex, Mode: protocol.FollowupModeQueue,
 		}, http.StatusCreated)
+		dfH := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
+		finishAttemptWithReply(t, env, dfH, "prov_hebi8_resumable", fmt.Sprintf("第 %d 轮已建立并记录全部边界。%s", i+1, strings.Repeat("详细验收摘要与交付要点记录。", 30)), protocol.AttemptSucceeded)
 	}
 	seedUnreadParticipatedTasks(t, env.st, "fb", 12)
 
 	unconstrainedWV, err := env.srv.AssembleWorkingView(context.Background(), hub.WorkingViewRequest{
 		TaskID: hebi8ID, TargetAdapter: protocol.AdapterCodex, Purpose: "session_fallback", MaxTotalUnits: hub.WorkingViewMaxTotalUnits,
 	})
-	if err != nil || unconstrainedWV.TotalUnits < 3400 {
-		t.Fatalf("expected heavy unconstrained Working View >= 3400 units, got %d err=%v", unconstrainedWV.TotalUnits, err)
+	if err != nil || unconstrainedWV.TotalUnits < 3200 {
+		t.Fatalf("expected heavy unconstrained Working View >= 3200 units, got %d err=%v", unconstrainedWV.TotalUnits, err)
 	}
 
 	userMsg := "second"
@@ -1498,6 +1223,98 @@ func TestFallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
 		t.Fatalf("FallbackFreshPrompt sliced <spine_context> mid-XML")
 	}
 	finishAttemptWithReply(t, env, dfH2, "prov_hebi8_resumable", "继续处理中。", protocol.AttemptSucceeded)
+
+	// Cross-adapter handover (Codex -> Agy) with 12 unread inbox items + heavy spine MUST keep
+	// the entire machine envelope (cross_adapter_delta + inbox prefix + trailing turn_presence,
+	// excluding user message) strictly <= WorkingViewMaxTotalUnits with balanced XML.
+	seedUnreadParticipatedTasks(t, env.st, "xhand", 12)
+	handoverMsg := "switch-to-agy"
+	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
+		Message: handoverMsg, Adapter: protocol.AdapterAgy, Mode: protocol.FollowupModeQueue,
+	}, http.StatusCreated)
+	dfHandover := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
+	hoTP := extractXMLBlock(dfHandover.Prompt, `<turn_presence mode="hebi8_human">`, "</turn_presence>")
+	if extractXMLBlock(dfHandover.Prompt, "<cross_adapter_delta", "</cross_adapter_delta>") == "" ||
+		extractXMLBlock(dfHandover.Prompt, "<hebi8_participated_inbox", "</hebi8_participated_inbox>") == "" ||
+		hoTP == "" || !strings.HasSuffix(dfHandover.Prompt, "\n\n"+hoTP) {
+		t.Fatalf("expected balanced cross-adapter handover with inbox + trailing turn_presence:\n%s", dfHandover.Prompt)
+	}
+	hoWithoutTP := strings.TrimSuffix(dfHandover.Prompt, "\n\n"+hoTP)
+	if !strings.HasSuffix(hoWithoutTP, handoverMsg) {
+		t.Fatalf("expected handover user message immediately before trailing <turn_presence>")
+	}
+	hoEnvelopeUnits := hub.EstimateContextUnits(strings.TrimSuffix(hoWithoutTP, handoverMsg) + "\n\n" + hoTP)
+	if hoEnvelopeUnits > hub.WorkingViewMaxTotalUnits {
+		t.Fatalf("cross-adapter handover envelope (with Hebi8 inbox + trailing turn_presence) exceeded %d units: got %d", hub.WorkingViewMaxTotalUnits, hoEnvelopeUnits)
+	}
+	if strings.Contains(dfHandover.Prompt, "<spine_context") && extractXMLBlock(dfHandover.Prompt, "<spine_context", "</spine_context>") == "" {
+		t.Fatalf("cross-adapter handover sliced <spine_context> mid-XML")
+	}
+	finishAttemptWithReply(t, env, dfHandover, "prov_hebi8_agy_1", "已切换至 Agy 继续处理。", protocol.AttemptSucceeded)
+
+	// Cross-adapter handover WITH explicit user @ referenced_conversations (> 4,500 units) + unread inbox:
+	// user-selected <referenced_conversations> MUST be preserved intact in Prompt (never dropped by the
+	// machine continuity budget), the machine envelope (excluding <referenced_conversations> and user message)
+	// MUST stay <= WorkingViewMaxTotalUnits, and persisted hebi8_inbox_ack_json MUST include ONLY items
+	// actually rendered inside <hebi8_participated_inbox>.
+	var refIDs []string
+	for idx := 1; idx <= 2; idx++ {
+		refCreatedRaw := mustDoAPI(t, env, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+			Title:   fmt.Sprintf("Heavy Referenced Architecture Thread #%d", idx),
+			Goal:    strings.Repeat("引用对话中的核心设计细节与长篇架构上下文说明。", 220),
+			Adapter: protocol.AdapterCodex,
+		}, http.StatusCreated)
+		var refCreated protocol.CreateTaskResponse
+		_ = json.Unmarshal(refCreatedRaw, &refCreated)
+		dfRef := env.waitDispatchForTask(t, refCreated.Task.TaskID, 5*time.Second)
+		finishAttemptWithReply(t, env, dfRef, fmt.Sprintf("prov_ref_%d", idx), strings.Repeat("长篇引用回复结论与完整技术论证细节。", 260), protocol.AttemptSucceeded)
+		refIDs = append(refIDs, refCreated.Task.TaskID)
+	}
+
+	refInboxIDs := seedUnreadParticipatedTasks(t, env.st, "xref", 24)
+	refHandoverMsg := "switch-to-claude-with-heavy-ref"
+	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
+		Message:           refHandoverMsg,
+		Adapter:           protocol.AdapterClaude,
+		Mode:              protocol.FollowupModeQueue,
+		ReferencedTaskIDs: refIDs,
+	}, http.StatusCreated)
+	dfRefHandover := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
+	refBlock := extractXMLBlock(dfRefHandover.Prompt, "<referenced_conversations", "</referenced_conversations>")
+	if refBlock == "" || hub.EstimateContextUnits(refBlock) < 4500 {
+		t.Fatalf("expected heavy <referenced_conversations> (>4500 units) preserved in cross-adapter handover prompt, got len=%d:\n%s",
+			len(refBlock), dfRefHandover.Prompt)
+	}
+	refHoTP := extractXMLBlock(dfRefHandover.Prompt, `<turn_presence mode="hebi8_human">`, "</turn_presence>")
+	if extractXMLBlock(dfRefHandover.Prompt, "<cross_adapter_delta", "</cross_adapter_delta>") == "" ||
+		refHoTP == "" || !strings.HasSuffix(dfRefHandover.Prompt, "\n\n"+refHoTP) {
+		t.Fatalf("expected balanced <cross_adapter_delta> and trailing <turn_presence> with heavy ref:\n%s", dfRefHandover.Prompt)
+	}
+	refHoMachineOnly := strings.Replace(strings.TrimSuffix(dfRefHandover.Prompt, "\n\n"+refHoTP), refBlock, "", 1)
+	refHoMachineOnly = strings.TrimSuffix(refHoMachineOnly, refHandoverMsg) + "\n\n" + refHoTP
+	if machineUnits := hub.EstimateContextUnits(refHoMachineOnly); machineUnits > hub.WorkingViewMaxTotalUnits {
+		t.Fatalf("machine continuity envelope with heavy @ref exceeded %d units: got %d", hub.WorkingViewMaxTotalUnits, machineUnits)
+	}
+	renderedInbox := extractXMLBlock(dfRefHandover.Prompt, "<hebi8_participated_inbox", "</hebi8_participated_inbox>")
+	var ackRaw string
+	if err := env.st.ReadDB().QueryRowContext(context.Background(),
+		`SELECT hebi8_inbox_ack_json FROM attempts WHERE attempt_id = ?`, dfRefHandover.AttemptID).Scan(&ackRaw); err != nil {
+		t.Fatalf("query hebi8_inbox_ack_json: %v", err)
+	}
+	if ackRaw != "" {
+		var ackMap map[string]int64
+		if err := json.Unmarshal([]byte(ackRaw), &ackMap); err != nil {
+			t.Fatalf("unmarshal hebi8_inbox_ack_json %q: %v", ackRaw, err)
+		}
+		for _, tid := range refInboxIDs {
+			inPrompt := strings.Contains(renderedInbox, tid)
+			_, inAck := ackMap[tid]
+			if inAck && !inPrompt {
+				t.Fatalf("unshown inbox task %s was persisted in hebi8_inbox_ack_json!", tid)
+			}
+		}
+	}
+	finishAttemptWithReply(t, env, dfRefHandover, "prov_hebi8_claude_1", "已保留引用对话完成跨模型切换。", protocol.AttemptSucceeded)
 
 	// Synchronous idle /compact skips FallbackFreshPrompt and <active_decisions>.
 	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
@@ -1683,11 +1500,13 @@ func TestHistoricalRolloverDBCompatibility(t *testing.T) {
 	`, taskID, now+1000, now+11, now+12, df1.WBSessionID, taskID, now+1000, now+13, now+14, df1.WBSessionID)
 	mustExecSQL(t, env.st, `
 		INSERT INTO events (
-			event_id, stream_id, project_id, task_id, actor_kind, actor_id, kind, visibility, payload_json, created_at
+			event_id, stream_id, project_id, task_id, attempt_id, actor_kind, actor_id, kind, visibility, payload_json, created_at
 		) VALUES
-			('evt_hist_ro_seal', ?, 'demo-app', ?, 'system', 'rollover', 'session.rollover', 'timeline', '{"runId":"rov_1","status":"sealing","generation":2,"nodeId":"n_0002"}', ?),
-			('evt_hist_ro_done', ?, 'demo-app', ?, 'system', 'rollover', 'session.rollover', 'timeline', '{"runId":"rov_1","status":"done","generation":2,"nodeId":"n_0002","title":"Gen 2"}', ?)
-	`, "task:"+taskID, taskID, now+15, "task:"+taskID, taskID, now+16)
+			('evt_hist_ro_seal', ?, 'demo-app', ?, NULL, 'system', 'rollover', 'session.rollover', 'timeline', '{"runId":"rov_1","status":"sealing","generation":2,"nodeId":"n_0002"}', ?),
+			('evt_hist_ro_done', ?, 'demo-app', ?, NULL, 'system', 'rollover', 'session.rollover', 'timeline', '{"runId":"rov_1","status":"done","generation":2,"nodeId":"n_0002","title":"Gen 2"}', ?),
+			('evt_hist_ctx_inj', ?, 'demo-app', ?, ?, 'runner', 'hub-node', 'attempt.state_changed', 'timeline', '{"state":"running","contextInjection":{"kind":"session_recovery","reason":"resume_fallback","units":120,"content":"## 1. Focus"}}', ?),
+			('evt_hist_state_plain', ?, 'demo-app', ?, ?, 'runner', 'hub-node', 'attempt.state_changed', 'timeline', '{"state":"preparing"}', ?)
+	`, "task:"+taskID, taskID, now+15, "task:"+taskID, taskID, now+16, "task:"+taskID, taskID, df1.AttemptID, now+17, "task:"+taskID, taskID, df1.AttemptID, now+18)
 
 	// 3. Timeline loads cleanly, hides internal rollover attempts, sums tokens across ALL attempts (1200+600+850=2650),
 	//    and exposes live ContextUsage cleanly.
@@ -1726,16 +1545,20 @@ func TestHistoricalRolloverDBCompatibility(t *testing.T) {
 	if err := json.Unmarshal(raw, &tlPaged); err != nil {
 		t.Fatalf("decode paged timeline: %v", err)
 	}
-	foundDone, foundSeal := false, false
+	foundDone, foundSeal, foundCtxInj, foundPlainState := false, false, false, false
 	for i, ev := range tlPaged.Events {
 		if i > 0 && ev.Seq < tlPaged.Events[i-1].Seq {
 			t.Fatalf("expected ascending timeline events, got seq %d after %d", ev.Seq, tlPaged.Events[i-1].Seq)
 		}
-		if ev.EventID == "evt_hist_ro_done" {
+		switch ev.EventID {
+		case "evt_hist_ro_done":
 			foundDone = true
-		}
-		if ev.EventID == "evt_hist_ro_seal" {
+		case "evt_hist_ro_seal":
 			foundSeal = true
+		case "evt_hist_ctx_inj":
+			foundCtxInj = true
+		case "evt_hist_state_plain":
+			foundPlainState = true
 		}
 	}
 	if !foundDone {
@@ -1743,6 +1566,12 @@ func TestHistoricalRolloverDBCompatibility(t *testing.T) {
 	}
 	if foundSeal {
 		t.Fatalf("expected intermediate sealing event evt_hist_ro_seal to remain excluded past 500-event pagination")
+	}
+	if !foundCtxInj {
+		t.Fatalf("expected historical contextInjection attempt.state_changed event evt_hist_ctx_inj to survive >500-event pagination")
+	}
+	if foundPlainState {
+		t.Fatalf("expected plain attempt.state_changed event evt_hist_state_plain without contextInjection to remain excluded past 500-event pagination")
 	}
 
 	// 4. Normal followup ignores stale pending_switch_json / active_run_id and dispatches directly as TriggerFollowup!

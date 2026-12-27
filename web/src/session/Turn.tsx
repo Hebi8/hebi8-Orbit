@@ -17,6 +17,8 @@ import type {
   AttemptView,
   BoardMemberCursor,
   ChildTaskView,
+  ContextInjectionKind,
+  ContextInjectionMeta,
   EventRecord,
   InboxItemView,
   MachineView,
@@ -24,6 +26,7 @@ import type {
   TaskSummary,
   TaskTimelineResponse,
 } from '../generated/protocol';
+import { ADAPTER_LABELS } from '../lib/agentCaps';
 import { AuthedInlineImage } from '../components/AuthedInlineImage';
 import { PromptAttachmentList } from '../components/MediaAttachments';
 import { ApprovalNotice } from '../components/ApprovalNotice';
@@ -104,6 +107,92 @@ export function resolveChildAnchorAttemptId(
 }
 
 const CODE_KINDS = new Set(['code_diff', 'mixed', 'workspace_snapshot']);
+
+const CONTEXT_INJECTION_LABELS: Record<ContextInjectionKind, string> = {
+  cross_adapter: '已注入跨模型交接上下文',
+  session_recovery: '已注入会话冷恢复上下文',
+  hebi8_fold: '已注入主线折叠开场上下文',
+};
+
+const CONTEXT_INJECTION_REASON_LABELS: Record<string, string> = {
+  resume_fallback: '续接回退',
+  worktree_switched: '工作区切换',
+  session_uninitialized: '首次冷启',
+  uninitialized_session_recovery: '冷启恢复',
+  cross_adapter: '切换模型',
+};
+
+export function extractAttemptContextInjection(
+  events: readonly EventRecord[],
+  attemptId: string,
+): ContextInjectionMeta | null {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev.kind !== 'attempt.state_changed' || ev.attemptId !== attemptId) continue;
+    const raw = ev.payload?.contextInjection;
+    if (!raw || typeof raw !== 'object') continue;
+    const obj = raw as Record<string, unknown>;
+    const kind = obj.kind;
+    if (kind !== 'cross_adapter' && kind !== 'session_recovery' && kind !== 'hebi8_fold') {
+      continue;
+    }
+    const content = typeof obj.content === 'string' ? obj.content.trim() : '';
+    if (!content) continue;
+    const units =
+      typeof obj.units === 'number' && Number.isFinite(obj.units) && obj.units > 0
+        ? Math.round(obj.units)
+        : Math.max(1, Math.ceil(new TextEncoder().encode(content).length / 3));
+    const reason = typeof obj.reason === 'string' && obj.reason.trim() ? obj.reason.trim() : undefined;
+    const targetAdapter =
+      typeof obj.targetAdapter === 'string' && obj.targetAdapter.trim()
+        ? (obj.targetAdapter.trim() as ContextInjectionMeta['targetAdapter'])
+        : undefined;
+    return {
+      kind,
+      ...(reason ? { reason } : {}),
+      ...(targetAdapter ? { targetAdapter } : {}),
+      units,
+      content,
+    };
+  }
+  return null;
+}
+
+/**
+ * Ground-truth single-line collapsible timeline rail for runner-dispatched context injections
+ * (`cross_adapter`, `session_recovery`, `hebi8_fold`). Renders nothing unless the runner
+ * actually dispatched an injection block on this attempt.
+ */
+export function ContextInjectionRail({ injection }: { injection: ContextInjectionMeta }) {
+  const label = CONTEXT_INJECTION_LABELS[injection.kind];
+  const adapterLabel = injection.targetAdapter
+    ? ADAPTER_LABELS[injection.targetAdapter] ?? injection.targetAdapter
+    : '';
+  const reasonLabel = injection.reason
+    ? CONTEXT_INJECTION_REASON_LABELS[injection.reason] ?? injection.reason
+    : '';
+  const metaParts = [adapterLabel, reasonLabel].filter(Boolean);
+  return (
+    <details className="it ctx-inj-rail" data-context-injection={injection.kind}>
+      <summary className="comm-row is-in is-resting ctx-inj-row">
+        <span className="comm-dir-ico ctx-inj-ico" aria-hidden="true">
+          <Layers size={12} strokeWidth={1.7} />
+        </span>
+        <span className="comm-ttl ctx-inj-lbl">{label}</span>
+        {metaParts.length > 0 && <span className="comm-meta">{metaParts.join(' · ')}</span>}
+        <span className="comm-trail">
+          <span className="ctx-inj-units mono">{injection.units} units</span>
+          <span className="comm-chev" aria-hidden="true">
+            <ChevronRight size={12} strokeWidth={1.7} />
+          </span>
+        </span>
+      </summary>
+      <div className="comm-in-body ctx-inj-body">
+        <Md text={injection.content} />
+      </div>
+    </details>
+  );
+}
 
 function ArtifactGlyph({ kind }: { kind: string }) {
   switch (kind) {
@@ -355,6 +444,10 @@ export const Turn = memo(function Turn({
   ]);
 
   const isPA = tl.task.projectId === PA_PROJECT_ID;
+  const contextInjection = useMemo(
+    () => extractAttemptContextInjection(tl.events, attempt.attemptId),
+    [tl.events, attempt.attemptId],
+  );
   const replyEventId = tl.replyEventIds?.[attempt.attemptId];
   const isTopLevel = !tl.task.parentTaskId;
   const attemptChildResults = useMemo(() => {
@@ -613,6 +706,7 @@ export const Turn = memo(function Turn({
       data-attempt-id={attempt.attemptId}
       data-turn-anchor={attempt.attemptId}
     >
+      {contextInjection && <ContextInjectionRail injection={contextInjection} />}
       {!isPA && (hasChildResults || isChildResult) && (
         (turnChildResults.length > 0 ? turnChildResults : [attempt.childResult]).map((cr, rIdx) => (
           <ChildReceiptCommRail

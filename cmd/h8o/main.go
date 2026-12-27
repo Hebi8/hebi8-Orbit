@@ -183,8 +183,8 @@ func printUsage(w io.Writer) {
   h8o deliveries [show|diff] <deliveryId> ...             Inspect immutable delivery metadata and git diffs
   h8o approvals [list|allow|reject] ...
   h8o hebi8 "<message>"                                   Send a turn to the single Hebi8 main conversation (alias: h8o pa)
-  h8o hebi8 [fold|line|expand <nodeId>|pin <nodeId>|decisions] Manage Hebi8 Fold-Rollover context tree & decisions
-  h8o context [decisions|decide|inputs|view] <taskId> ...      Inspect & record task context continuity decisions & working view
+  h8o hebi8 [fold|line|expand <nodeId>|pin <nodeId>]      Manage Hebi8 Fold-Rollover context tree
+  h8o context [goals|goal|inputs] [taskId] ...            Inspect & update session GoalTrail and attributed inputs
   h8o artifacts [--project <id>] [--kind <type>] [--json]
   h8o brief [--since-hours 24] [--project <id>] [--json]
   h8o deliver --summary "..." [--final] [--attach <file>...]                               (inside runner worktree via ORBIT_RUNNER_SOCK)

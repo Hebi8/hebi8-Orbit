@@ -412,28 +412,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	}
 	r.startAttemptLeaseWatchdog(ctx, att)
 
-	// 5. Enter running state and send ACP session/prompt
-	runningPayload := map[string]any{
-		"state":             string(protocol.AttemptRunning),
-		"providerSessionId": string(sid),
-		"worktreePath":      worktreePath,
-		"baseSha":           baseSHA,
-	}
-	att.mu.Lock()
-	resetReason := att.sessionResetReason
-	att.mu.Unlock()
-	if resetReason != "" {
-		runningPayload["sessionResetReason"] = string(resetReason)
-	}
-	r.setAttemptState(att, protocol.AttemptRunning, runningPayload)
-
-	if hasStartupCmds {
-		att.commandsMu.Lock()
-		if !att.liveCommandsSeen {
-			r.emitCommandsUpdateLocked(dispatch.AttemptID, dispatch.LeaseToken, dispatch.Adapter, startupCmds)
-		}
-		att.commandsMu.Unlock()
-	}
+	// 5. Run pre-send driver/worktree/lease checks BEFORE entering running or recording contextInjection.
 	var drvErr error
 	if drv == nil {
 		drv, drvErr = r.driverForSession(dispatch.Adapter, sid)
@@ -506,6 +485,29 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 				})
 			}
 			return
+		}
+		runningPayload := map[string]any{
+			"state":             string(protocol.AttemptRunning),
+			"providerSessionId": string(sid),
+			"worktreePath":      worktreePath,
+			"baseSha":           baseSHA,
+		}
+		att.mu.Lock()
+		resetReason := att.sessionResetReason
+		att.mu.Unlock()
+		if resetReason != "" {
+			runningPayload["sessionResetReason"] = string(resetReason)
+		}
+		if inj := extractContextInjectionMeta(promptText); inj != nil {
+			runningPayload["contextInjection"] = inj
+		}
+		r.setAttemptState(att, protocol.AttemptRunning, runningPayload)
+		if hasStartupCmds {
+			att.commandsMu.Lock()
+			if !att.liveCommandsSeen {
+				r.emitCommandsUpdateLocked(dispatch.AttemptID, dispatch.LeaseToken, dispatch.Adapter, startupCmds)
+			}
+			att.commandsMu.Unlock()
 		}
 		if agyDrv, ok := drv.(*AgyAcpDriver); ok {
 			agyDrv.SetCancelDrainTimeout(r.cfg.CancelDrainTimeout)

@@ -167,3 +167,72 @@ it('supports collapsed-header quick start and pivot with IME guard and read-only
     roView.unmount();
   }
 });
+
+it('renders pending goal proposal even when collapsed and handles confirm, dismiss, and read-only states', async () => {
+  const preview = createPreviewApi(Date.UTC(2026, 11, 15, 2, 48));
+  const proposed = await preview.updateTaskGoals('lunar', {
+    action: 'pivot',
+    title: '改为聚焦弱网恢复验证',
+    propose: true,
+  });
+  expect(proposed.activeGoalId).toBe('goal_initial');
+  expect(proposed.goalTrail).toHaveLength(1);
+  expect(proposed.pendingProposal).toMatchObject({
+    action: 'pivot',
+    title: '改为聚焦弱网恢复验证',
+    targetGoalId: 'goal_initial',
+  });
+  await expect(preview.updateTaskGoals('lunar', { action: 'park', propose: true }))
+    .rejects.toMatchObject({ status: 400 });
+
+  vi.spyOn(api, 'getTaskGoals').mockImplementation((id) => preview.getTaskGoals(id));
+  const updateSpy = vi.spyOn(api, 'updateTaskGoals').mockImplementation((id, req) => preview.updateTaskGoals(id, req));
+
+  const view = mountWithQuery(createElement(GoalTrailPanel, { taskId: 'lunar' }));
+  try {
+    await vi.waitFor(() => {
+      expect(view.container.querySelector('.goal-trail-proposal')).not.toBeNull();
+    });
+    // Trail body stays collapsed while proposal banner is visible.
+    expect(view.container.querySelector('.goal-trail-body')).toBeNull();
+    expect(view.container.querySelector('.goal-trail-proposal').textContent).toContain('建议转向');
+    expect(view.container.querySelector('.goal-trail-proposal').textContent).toContain('改为聚焦弱网恢复验证');
+
+    const findPropBtn = (label) =>
+      [...view.container.querySelectorAll('.goal-trail-proposal-acts button')].find((b) => b.textContent?.trim() === label);
+
+    await act(async () => findPropBtn('忽略').click());
+    expect(updateSpy).toHaveBeenCalledWith('lunar', { action: 'dismiss_proposal' });
+    await vi.waitFor(() => {
+      expect(view.container.querySelector('.goal-trail-proposal')).toBeNull();
+    });
+
+    // Re-propose a start proposal and confirm it.
+    await preview.updateTaskGoals('lunar', { action: 'start', title: '核对桌面端热更新', propose: true });
+  } finally {
+    view.unmount();
+  }
+
+  const roView = mountWithQuery(createElement(GoalTrailPanel, { taskId: 'lunar', displayOnly: true }));
+  try {
+    await vi.waitFor(() => expect(roView.container.querySelector('.goal-trail-proposal')).not.toBeNull());
+    expect([...roView.container.querySelectorAll('.goal-trail-proposal-acts button')].every((b) => b.disabled)).toBe(true);
+  } finally {
+    roView.unmount();
+  }
+
+  const confirmView = mountWithQuery(createElement(GoalTrailPanel, { taskId: 'lunar' }));
+  try {
+    await vi.waitFor(() => expect(confirmView.container.querySelector('.goal-trail-proposal')).not.toBeNull());
+    expect(confirmView.container.querySelector('.goal-trail-proposal').textContent).toContain('建议新目标');
+    const confirmBtn = [...confirmView.container.querySelectorAll('.goal-trail-proposal-acts button')].find((b) => b.textContent?.trim() === '确认');
+    await act(async () => confirmBtn.click());
+    expect(updateSpy).toHaveBeenLastCalledWith('lunar', { action: 'start', title: '核对桌面端热更新' });
+    await vi.waitFor(() => {
+      expect(confirmView.container.querySelector('.goal-trail-proposal')).toBeNull();
+      expect(confirmView.container.querySelector('.goal-trail-cur').textContent).toBe('核对桌面端热更新');
+    });
+  } finally {
+    confirmView.unmount();
+  }
+});

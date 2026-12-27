@@ -325,7 +325,7 @@ func TestRollbackDispatchedAttemptEmitsCompensatingEvent(t *testing.T) {
 	}
 	if att.DispatchedAt <= 0 || att.RunnerInstanceID == "" {
 		dispAt := time.Now().UnixMilli()
-		bound, _, _, bErr := env.st.TryBindAttemptDispatchedWithLeaseEvent(ctx, attID, "inst-rb-test", nil, 0, dispAt, 60_000)
+		bound, _, _, bErr := env.st.TryBindAttemptDispatchedWithLeaseEvent(ctx, attID, "inst-rb-test", nil, dispAt, 60_000)
 		if bErr != nil || !bound {
 			t.Fatalf("bind attempt failed: bound=%v err=%v", bound, bErr)
 		}

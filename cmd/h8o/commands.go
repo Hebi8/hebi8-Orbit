@@ -87,7 +87,7 @@ func (c *hubClient) doJSONWithHeaders(ctx context.Context, method, path string, 
 	} else if c.devToken != "" {
 		req.Header.Set("X-Orbit-Dev-Token", c.devToken)
 	}
-	for k, v := range runnerContextDecisionHeaders() {
+	for k, v := range runnerActorScopeHeaders() {
 		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
 			req.Header.Set(k, v)
 		}
@@ -962,8 +962,6 @@ func runHebi8(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 			return runHebi8Pin(ctx, args[1:], stdout, stderr)
 		case "inbox":
 			return runHebi8Inbox(ctx, args[1:], stdout, stderr)
-		case "decisions":
-			return runHebi8Decisions(ctx, args[1:], stdout, stderr)
 		case "line", "tree", "list", "ls":
 			return runHebi8Line(ctx, args[1:], stdout, stderr)
 		case "-h", "--help", "help":
@@ -974,7 +972,6 @@ func runHebi8(ctx context.Context, args []string, stdout, stderr io.Writer) erro
   h8o hebi8 line [--json]
   h8o hebi8 expand <nodeId> [--offset 0] [--limit 20] [--json]
   h8o hebi8 pin <nodeId> [--unpin] [--json]
-  h8o hebi8 decisions [--json]
   h8o hebi8 --brief [--json]`)
 			return nil
 		}

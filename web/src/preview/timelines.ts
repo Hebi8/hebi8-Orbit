@@ -233,8 +233,42 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   layout.task.activeAttemptId = layoutAttempt.attemptId;
   layout.task.activeAttemptState = 'running';
   const reviewer = addTask('reviewer', 'orbit', '缓存交叉审查', '复核离线读取结果。', 'in_review', 4);
-  turn(reviewer, reviewer.task.goal, '已核对图片缓存，等待最后一轮审查。',
+  const reviewerAttempt = turn(reviewer, reviewer.task.goal, '已核对图片缓存，等待最后一轮审查。',
     { sessionResetReason: 'resume_fallback', tokenUsage: { input: 24_600, cachedWrite: 19_000, output: 540 } });
+  const recoveryContent = [
+    '## Current Focus & Why',
+    '复核离线读取结果。',
+    '',
+    '## Pure Human Verbatim',
+    '- [inp_preview_1] 切换网络时，让我能接着读刚才的内容，确保弱网前后图片对象地址不变。',
+    '',
+    '## Live Working Set',
+    '- Worktree: /home/orbit/Projects/hebi8-orbit (branch design/lunar)',
+    '- Changed files: src/connection.ts, src/media.ts',
+  ].join('\n');
+  reviewer.events.push({
+    seq: ++seq,
+    eventId: `event-${seq}`,
+    streamId: `task:${reviewer.task.taskId}`,
+    projectId: reviewer.task.projectId,
+    taskId: reviewer.task.taskId,
+    attemptId: reviewerAttempt.attemptId,
+    actorKind: 'runner',
+    actorId: 'mac-node',
+    kind: 'attempt.state_changed',
+    visibility: 'timeline',
+    payload: {
+      state: 'running',
+      contextInjection: {
+        kind: 'session_recovery',
+        reason: 'resume_fallback',
+        targetAdapter: 'agy',
+        units: Math.ceil(new TextEncoder().encode(recoveryContent).length / 3),
+        content: recoveryContent,
+      },
+    },
+    createdAt: reviewerAttempt.startedAt,
+  });
   const serial = addTask('serial', 'orbit', '串行发布检查', '等待前序审查通过后执行。', 'waiting_resource', 6);
   turn(serial, serial.task.goal, '已整理发布检查清单。',
     { tokenUsage: { input: 6_200, cachedRead: 4_800, output: 310 } });

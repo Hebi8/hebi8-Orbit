@@ -26,12 +26,10 @@ const (
 	WorkingViewMaxTaskSubtotalUnits = 3200
 
 	WorkingViewSec1FocusCap       = 300
-	WorkingViewSec2BoundariesCap  = 500
-	WorkingViewSec3VerbatimCap    = 700
-	workingViewSec3MaxBorrowUnits = 400
-	WorkingViewSec4WorkingSetCap  = 750
-	WorkingViewSec5OutcomesCap    = 550
-	WorkingViewSec6EntrypointsCap = 400
+	WorkingViewSec2VerbatimCap    = 1100
+	WorkingViewSec3WorkingSetCap  = 750
+	WorkingViewSec4OutcomesCap    = 550
+	WorkingViewSec5EntrypointsCap = 400
 
 	WorkingViewSpineInteractiveCap = 1800
 	WorkingViewSpineWorkerCap      = 550
@@ -40,6 +38,27 @@ const (
 	h8sCacheTTL        = 30 * time.Second
 	gitStatusTimeout   = 50 * time.Millisecond
 )
+
+// WorkingViewSectionMetric reports unit usage against cap for one internal Working View section.
+type WorkingViewSectionMetric struct {
+	Name   string
+	Units  int
+	Budget int
+}
+
+// WorkingViewResult holds the assembled compact fresh-instance Working View and budget telemetry.
+type WorkingViewResult struct {
+	TaskID               string
+	Tier                 protocol.ContinuityTier
+	TotalUnits           int
+	TaskUnits            int
+	SubjectUnits         int
+	MaxUnits             int
+	SubjectInjected      bool
+	SubjectSkippedReason string
+	Sections             []WorkingViewSectionMetric
+	Rendered             string
+}
 
 // EstimateContextUnits returns the standardized context unit metric: ceil(UTF-8 bytes / 3).
 func EstimateContextUnits(s string) int {
@@ -74,15 +93,14 @@ type WorkingViewRequest struct {
 //
 // Invariants:
 //   - Strictly read-only (never advances Bus, Hebi8 inbox, or SQLite cursors).
-//   - Section 3 (Pure Human Verbatim Slot) contains ONLY verified human slices with [inputId],
-//     0 machine receipts, packed newest-to-oldest, rendered chronologically, with polarity-safe trimming.
-//   - Section 2 projects ONLY net-active confirmed_human decisions (superseded rules removed);
-//     unverified model candidates surface exclusively as explicit Evidence Gaps in Section 5.
+//   - Section 2 (Pure Human Verbatim Slot, <= 1,100 units) contains ONLY verified human slices with
+//     [inputId], 0 machine receipts, packed newest-to-oldest, rendered chronologically, with
+//     polarity-safe trimming.
 //   - Optional h8s Subject Snapshot skips injection if target adapter already injects <spine_context>
 //     via native SessionStart hook or if ExistingPromptText already contains <spine_context>,
 //     and fails open in < 15ms when absent.
-func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest) (protocol.WorkingViewResponse, error) {
-	var resp protocol.WorkingViewResponse
+func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest) (WorkingViewResult, error) {
+	var resp WorkingViewResult
 	now := req.Now
 	if now.IsZero() {
 		now = time.Now()
@@ -96,12 +114,6 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 	if snap.DeltaFloorAttemptNo > effMinAttemptNo {
 		effMinAttemptNo = snap.DeltaFloorAttemptNo
 	}
-	decResp, err := s.store.GetTaskContextDecisionsAfterResetFloor(ctx, req.TaskID, effMinAttemptNo)
-	if err != nil {
-		return resp, err
-	}
-	activeDecisions := decResp.ActiveDecisions
-	unverifiedGaps := decResp.UnverifiedGaps
 	humanSlices, err := s.store.ListTaskVerifiedHumanSlices(ctx, req.TaskID, req.ExcludeAttemptID, effMinAttemptNo, req.MaxAttemptNo, 64)
 	if err != nil {
 		return resp, err
@@ -137,19 +149,6 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 	// Strictly read-only Bus peek (NEVER advances Bus cursors!).
 	busSummary := s.peekTaskBusReadOnly(ctx, req.TaskID)
 
-	// Separate active set_focus from active boundary/preserve/restrict/replace rules.
-	var activeFocus *protocol.ContextDecision
-	var activeBoundaries []protocol.ContextDecision
-	for i := range activeDecisions {
-		d := activeDecisions[i]
-		if d.Change == protocol.DecisionSetFocus {
-			cp := d
-			activeFocus = &cp
-		} else {
-			activeBoundaries = append(activeBoundaries, d)
-		}
-	}
-
 	var activeGoal *protocol.GoalEntry
 	hasExplicitGoals := false
 	if strings.TrimSpace(snap.Task.ParentTaskID) == "" {
@@ -167,53 +166,38 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 		}
 	}
 
-	// Build each of the 6 sections within its strict unit budget.
-	sec1Body := buildWorkingViewSec1Focus(snap, activeGoal, hasExplicitGoals, activeFocus, humanSlices, req.UserHint, effMinAttemptNo)
+	// Build each of the 5 sections within its strict unit budget.
+	sec1Body := buildWorkingViewSec1Focus(snap, activeGoal, hasExplicitGoals, humanSlices, req.UserHint, effMinAttemptNo)
 	sec1 := formatCappedSection("## 1. Current Focus & Immediate Why", sec1Body, WorkingViewSec1FocusCap)
 
-	const sec2Header = "## 2. Confirmed Active Boundaries & Overrides"
-	sec2Avail := WorkingViewSec2BoundariesCap - EstimateContextUnits(sec2Header+"\n") - 2
-	sec2Body := buildWorkingViewSec2Boundaries(activeBoundaries, sec2Avail, req.TaskID)
+	const sec2Header = "## 2. Pure Human Verbatim"
+	sec2Avail := WorkingViewSec2VerbatimCap - EstimateContextUnits(sec2Header+"\n") - 2
+	sec2Body := PackHumanVerbatimSlot(humanSlices, sec2Avail)
 	sec2 := sec2Header + "\n" + sec2Body
 
-	effSec3Cap := WorkingViewSec3VerbatimCap
-	if unusedSec2 := WorkingViewSec2BoundariesCap - EstimateContextUnits(sec2); unusedSec2 > 0 {
-		if unusedSec2 > workingViewSec3MaxBorrowUnits {
-			unusedSec2 = workingViewSec3MaxBorrowUnits
-		}
-		effSec3Cap += unusedSec2
-	}
+	sec3Body := buildWorkingViewSec3WorkingSet(snap, busSummary)
+	sec3 := formatCappedSection("## 3. Live Working Set", sec3Body, WorkingViewSec3WorkingSetCap)
 
-	const sec3Header = "## 3. Pure Human Verbatim"
-	sec3Avail := effSec3Cap - EstimateContextUnits(sec3Header+"\n") - 2
-	sec3Body := PackHumanVerbatimSlot(humanSlices, sec3Avail)
-	sec3 := sec3Header + "\n" + sec3Body
+	sec4Body := buildWorkingViewSec4Outcomes(snap, effReq)
+	sec4 := formatCappedSection("## 4. Recent Outcomes", sec4Body, WorkingViewSec4OutcomesCap)
 
-	sec4Body := buildWorkingViewSec4WorkingSet(snap, busSummary)
-	sec4 := formatCappedSection("## 4. Live Working Set", sec4Body, WorkingViewSec4WorkingSetCap)
+	sec5Body := buildWorkingViewSec5Entrypoints(snap, now)
+	sec5 := formatCappedSection("## 5. Entrypoints & Conditions", sec5Body, WorkingViewSec5EntrypointsCap)
 
-	sec5Body := buildWorkingViewSec5OutcomesAndGaps(snap, unverifiedGaps, effReq)
-	sec5 := formatCappedSection("## 5. Recent Outcomes & Evidence Gaps", sec5Body, WorkingViewSec5OutcomesCap)
-
-	sec6Body := buildWorkingViewSec6Entrypoints(snap, now)
-	sec6 := formatCappedSection("## 6. Entrypoints & Conditions", sec6Body, WorkingViewSec6EntrypointsCap)
-
-	sections := []*string{&sec1, &sec2, &sec3, &sec4, &sec5, &sec6}
+	sections := []*string{&sec1, &sec2, &sec3, &sec4, &sec5}
 	sectionNames := []string{
 		"focus_and_why",
-		"confirmed_boundaries",
 		"pure_human_verbatim",
 		"live_working_set",
-		"outcomes_and_gaps",
+		"recent_outcomes",
 		"entrypoints_and_conditions",
 	}
 	sectionCaps := []int{
 		WorkingViewSec1FocusCap,
-		WorkingViewSec2BoundariesCap,
-		effSec3Cap,
-		WorkingViewSec4WorkingSetCap,
-		WorkingViewSec5OutcomesCap,
-		WorkingViewSec6EntrypointsCap,
+		WorkingViewSec2VerbatimCap,
+		WorkingViewSec3WorkingSetCap,
+		WorkingViewSec4OutcomesCap,
+		WorkingViewSec5EntrypointsCap,
 	}
 
 	joinTaskSections := func() string {
@@ -237,9 +221,9 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 
 	taskText := joinTaskSections()
 	// Enforce hard task subtotal cap (<= effTaskMax) by shrinking/dropping lowest-priority sections first:
-	// Sec6 -> Sec4 -> Sec5 -> Sec1 -> Sec2 -> Sec3 (confirmed boundaries & human verbatim protected last!).
+	// Entrypoints -> Live Working Set -> Recent Outcomes -> Focus -> Pure Human Verbatim (protected last!).
 	if EstimateContextUnits(taskText) > effTaskMax {
-		shrinkOrder := []int{5, 3, 4, 0, 1, 2}
+		shrinkOrder := []int{4, 2, 3, 0, 1}
 		for _, idx := range shrinkOrder {
 			excess := EstimateContextUnits(taskText) - effTaskMax
 			if excess <= 0 {
@@ -247,22 +231,14 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 			}
 			curUnits := EstimateContextUnits(*sections[idx])
 			target := curUnits - excess - 2
-			if idx == 5 && target < 60 {
-				*sections[idx] = ""
-			} else if idx == 4 && target < 60 {
+			if (idx == 4 || idx == 3) && target < 60 {
 				*sections[idx] = ""
 			} else if idx == 1 {
 				if target < 80 {
 					target = 80
 				}
 				avail := target - EstimateContextUnits(sec2Header+"\n") - 2
-				*sections[idx] = sec2Header + "\n" + buildWorkingViewSec2Boundaries(activeBoundaries, avail, req.TaskID)
-			} else if idx == 2 {
-				if target < 80 {
-					target = 80
-				}
-				avail := target - EstimateContextUnits(sec3Header+"\n") - 2
-				*sections[idx] = sec3Header + "\n" + PackHumanVerbatimSlot(humanSlices, avail)
+				*sections[idx] = sec2Header + "\n" + PackHumanVerbatimSlot(humanSlices, avail)
 			} else {
 				if target < 80 {
 					target = 80
@@ -320,21 +296,21 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 		}
 	}
 
-	metrics := make([]protocol.WorkingViewSectionMetric, 0, 7)
+	metrics := make([]WorkingViewSectionMetric, 0, 6)
 	for i, sp := range sections {
-		metrics = append(metrics, protocol.WorkingViewSectionMetric{
+		metrics = append(metrics, WorkingViewSectionMetric{
 			Name:   sectionNames[i],
 			Units:  EstimateContextUnits(*sp),
 			Budget: sectionCaps[i],
 		})
 	}
-	metrics = append(metrics, protocol.WorkingViewSectionMetric{
+	metrics = append(metrics, WorkingViewSectionMetric{
 		Name:   "h8s_subject_snapshot",
 		Units:  spineUnits,
 		Budget: spineCap,
 	})
 
-	resp = protocol.WorkingViewResponse{
+	resp = WorkingViewResult{
 		TaskID:               req.TaskID,
 		Tier:                 snap.Continuity.Tier,
 		TotalUnits:           EstimateContextUnits(finalRendered),
@@ -353,7 +329,6 @@ func buildWorkingViewSec1Focus(
 	snap store.WorkingSetSnapshot,
 	activeGoal *protocol.GoalEntry,
 	hasExplicitGoals bool,
-	activeFocus *protocol.ContextDecision,
 	humanSlices []store.VerifiedHumanSlice,
 	userHint string,
 	minAttemptNo int,
@@ -361,26 +336,6 @@ func buildWorkingViewSec1Focus(
 	var lines []string
 	if activeGoal != nil && strings.TrimSpace(activeGoal.Title) != "" {
 		lines = append(lines, fmt.Sprintf("Active goal [%s]: %s", activeGoal.ID, collapseOneLine(activeGoal.Title)))
-	}
-	if activeFocus != nil {
-		summary := strings.TrimSpace(activeFocus.Effect.Summary)
-		if summary == "" {
-			summary = strings.TrimSpace(activeFocus.Effect.Requirement)
-		}
-		if summary != "" {
-			line := fmt.Sprintf("Focus [%s]: %s", activeFocus.RuleID, collapseOneLine(summary))
-			if activeFocus.Quote != nil && strings.TrimSpace(activeFocus.Quote.Excerpt) != "" {
-				qRef := activeFocus.InputID
-				if qRef == "" {
-					qRef = "quote"
-				}
-				line += fmt.Sprintf(" — [%s]: %q", qRef, collapseOneLine(trimStringToUnits(activeFocus.Quote.Excerpt, 35, false)))
-			}
-			if strings.TrimSpace(activeFocus.Effect.Why) != "" {
-				line += " — Why: " + collapseOneLine(activeFocus.Effect.Why)
-			}
-			lines = append(lines, line)
-		}
 	}
 	if minAttemptNo > 0 {
 		// Strict post-reset isolation: NEVER fall back to pre-reset task.Goal or auto-derived task.Title.
@@ -421,241 +376,6 @@ func buildWorkingViewSec1Focus(
 	}
 	if len(lines) == 0 {
 		return "Continue the active task faithfully in the same workspace."
-	}
-	return strings.Join(lines, "\n")
-}
-
-func boundaryLineParts(d protocol.ContextDecision) (prefix, desc, quoteSuffix, whySuffix, replacesSuffix string) {
-	scopeParts := []string{d.RuleID}
-	if d.Scope.Artifact != "" {
-		scopeParts = append(scopeParts, "artifact="+d.Scope.Artifact)
-	}
-	if d.Scope.Condition != "" {
-		scopeParts = append(scopeParts, "when="+d.Scope.Condition)
-	}
-	desc = strings.TrimSpace(d.Effect.Summary)
-	if desc == "" {
-		var pieces []string
-		if d.Effect.Requirement != "" {
-			pieces = append(pieces, d.Effect.Requirement)
-		}
-		if d.Effect.Action != "" {
-			pieces = append(pieces, "action="+d.Effect.Action)
-		}
-		if d.Effect.Allowed != nil {
-			if *d.Effect.Allowed {
-				pieces = append(pieces, "allowed=true")
-			} else {
-				pieces = append(pieces, "allowed=false")
-			}
-		}
-		desc = strings.Join(pieces, "; ")
-	}
-	if desc == "" {
-		desc = string(d.Change)
-	}
-	desc = collapseOneLine(desc)
-	prefix = fmt.Sprintf("- [%s · %s] ", d.Change, strings.Join(scopeParts, " · "))
-	if d.Quote != nil && strings.TrimSpace(d.Quote.Excerpt) != "" {
-		excerpt := collapseOneLine(trimStringToUnits(d.Quote.Excerpt, 36, false))
-		if d.InputID != "" {
-			quoteSuffix = fmt.Sprintf(" — [%s]: %q", d.InputID, excerpt)
-		} else {
-			quoteSuffix = fmt.Sprintf(" — quote: %q", excerpt)
-		}
-	} else if d.InputID != "" {
-		quoteSuffix = fmt.Sprintf(" [ref=%s]", d.InputID)
-	}
-	if d.Effect.Why != "" {
-		whySuffix = " (why: " + collapseOneLine(d.Effect.Why) + ")"
-	}
-	if len(d.Replaces) > 0 {
-		replacesSuffix = " [replaces=" + strings.Join(d.Replaces, ",") + "]"
-	}
-	return prefix, desc, quoteSuffix, whySuffix, replacesSuffix
-}
-
-func formatConfirmedBoundaryLine(d protocol.ContextDecision) string {
-	prefix, desc, quoteSuffix, whySuffix, replacesSuffix := boundaryLineParts(d)
-	return prefix + desc + quoteSuffix + whySuffix + replacesSuffix
-}
-
-// formatConfirmedBoundaryLineCapped formats a single confirmed boundary line within maxUnits
-// while ALWAYS protecting the verified human quote/inputId suffix, closing prohibitive clauses,
-// and an explicit lookup hint when the summary must be trimmed.
-func formatConfirmedBoundaryLineCapped(d protocol.ContextDecision, maxUnits int, taskID string) string {
-	prefix, desc, quoteSuffix, whySuffix, replacesSuffix := boundaryLineParts(d)
-	full := prefix + desc + quoteSuffix + whySuffix + replacesSuffix
-	if maxUnits <= 0 || EstimateContextUnits(full) <= maxUnits {
-		return full
-	}
-	noWhy := prefix + desc + quoteSuffix + replacesSuffix
-	if EstimateContextUnits(noWhy) <= maxUnits {
-		return noWhy
-	}
-
-	cmdHint := "h8o context decisions"
-	if strings.TrimSpace(taskID) != "" {
-		cmdHint += " " + strings.TrimSpace(taskID)
-	}
-	truncMarker := fmt.Sprintf(" [...run `%s`]", cmdHint)
-
-	// Reserve mandatory prefix + verified quote/inputId suffix + lookup marker first.
-	suffix := truncMarker + quoteSuffix + replacesSuffix
-	if EstimateContextUnits(prefix+suffix)+16 > maxUnits {
-		suffix = truncMarker + quoteSuffix
-	}
-	if EstimateContextUnits(prefix+suffix)+12 > maxUnits && d.Quote != nil && strings.TrimSpace(d.Quote.Excerpt) != "" {
-		shortExcerpt := collapseOneLine(trimStringToUnits(d.Quote.Excerpt, 16, false))
-		if d.InputID != "" {
-			quoteSuffix = fmt.Sprintf(" — [%s]: %q", d.InputID, shortExcerpt)
-		} else {
-			quoteSuffix = fmt.Sprintf(" — quote: %q", shortExcerpt)
-		}
-		suffix = truncMarker + quoteSuffix
-	}
-
-	descBudget := maxUnits - EstimateContextUnits(prefix) - EstimateContextUnits(suffix) - 2
-	if descBudget < 12 {
-		// Ultra-tight budget: still keep prefix + quoteSuffix + truncMarker intact.
-		cand := prefix + strings.TrimSpace(suffix)
-		if EstimateContextUnits(cand) <= maxUnits {
-			return cand
-		}
-		return keepHeadUnits(prefix+quoteSuffix, maxUnits)
-	}
-	trimmedDesc := trimHumanTurnSafely("", desc, descBudget)
-	if trimmedDesc == "" {
-		trimmedDesc = keepTailUnits(desc, descBudget)
-	}
-	cand := prefix + trimmedDesc + suffix
-	for EstimateContextUnits(cand) > maxUnits && descBudget > 10 {
-		descBudget -= 6
-		trimmedDesc = trimHumanTurnSafely("", desc, descBudget)
-		if trimmedDesc == "" {
-			trimmedDesc = keepTailUnits(desc, descBudget)
-		}
-		cand = prefix + trimmedDesc + suffix
-	}
-	return cand
-}
-
-// buildWorkingViewSec2Boundaries renders ONLY Hub-confirmed active decisions (never model-authored
-// StateCard invariants), packing NEWEST-FIRST within budgetUnits (prioritizing restrict/preserve/newest)
-// with inline verified human quotes and an explicit omission notice when any rules cannot fit.
-func buildWorkingViewSec2Boundaries(
-	activeBoundaries []protocol.ContextDecision,
-	budgetUnits int,
-	taskID string,
-) string {
-	if len(activeBoundaries) == 0 {
-		return "(none recorded)"
-	}
-
-	// Deduplicate newest-first while preserving original chronological order indices for final display.
-	type candidate struct {
-		idx      int
-		dec      protocol.ContextDecision
-		line     string
-		units    int
-		priority int // higher = pack earlier: 2=restrict/preserve, 1=set_focus/replace
-	}
-	seen := map[string]bool{}
-	var cands []candidate
-	for i := len(activeBoundaries) - 1; i >= 0; i-- {
-		d := activeBoundaries[i]
-		ln := formatConfirmedBoundaryLine(d)
-		k := strings.ToLower(ln)
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		prio := 1
-		if d.Change == protocol.DecisionRestrict || d.Change == protocol.DecisionPreserve {
-			prio = 2
-		}
-		cands = append(cands, candidate{
-			idx:      i,
-			dec:      d,
-			line:     ln,
-			units:    EstimateContextUnits(ln),
-			priority: prio,
-		})
-	}
-	if len(cands) == 0 {
-		return "(none recorded)"
-	}
-	// If no budget cap specified, return all in chronological order.
-	if budgetUnits <= 0 {
-		lines := make([]string, 0, len(cands))
-		for i := len(cands) - 1; i >= 0; i-- {
-			lines = append(lines, cands[i].line)
-		}
-		return strings.Join(lines, "\n")
-	}
-
-	// Select newest-first! (cands is already ordered newest -> oldest; if priority differs only tie-break
-	// when budget forces dropping older non-restrict rules, still keeping newest rules strictly first.)
-	// Actually iterate strictly newest -> oldest so the latest confirmed restriction/override is ALWAYS kept!
-	warnProbe := fmt.Sprintf("- (+%d omitted active decisions — run `h8o context decisions %s`)", len(cands), taskID)
-	warnReserve := EstimateContextUnits(warnProbe) + 2
-
-	var picked []candidate
-	used := 0
-	omittedCount := 0
-	for pos, c := range cands {
-		sep := 0
-		if len(picked) > 0 {
-			sep = 1
-		}
-		remainingAfter := len(cands) - 1 - pos
-		reserve := 0
-		if remainingAfter > 0 || omittedCount > 0 {
-			reserve = warnReserve
-		}
-		if used+sep+c.units+reserve <= budgetUnits {
-			picked = append(picked, c)
-			used += sep + c.units
-			continue
-		}
-		// If even the single newest rule exceeds budgetUnits, trim only that single line safely while
-		// preserving the verified human quote/inputId suffix, closing prohibitive clauses, and lookup hint.
-		if len(picked) == 0 {
-			maxOne := budgetUnits - reserve
-			if maxOne < 30 {
-				maxOne = budgetUnits
-			}
-			trimmed := formatConfirmedBoundaryLineCapped(c.dec, maxOne, taskID)
-			c.line = trimmed
-			c.units = EstimateContextUnits(trimmed)
-			picked = append(picked, c)
-			used = c.units
-			continue
-		}
-		omittedCount++
-	}
-
-	// Render picked rules in chronological order (oldest -> newest) so reading flow is clear,
-	// with newest rules guaranteed to be present.
-	for i := 0; i < len(picked)-1; i++ {
-		for j := i + 1; j < len(picked); j++ {
-			if picked[i].idx > picked[j].idx {
-				picked[i], picked[j] = picked[j], picked[i]
-			}
-		}
-	}
-
-	lines := make([]string, 0, len(picked)+1)
-	for _, p := range picked {
-		lines = append(lines, p.line)
-	}
-	omitted := len(cands) - len(picked)
-	if omitted > 0 {
-		cmdHint := "h8o context decisions"
-		if strings.TrimSpace(taskID) != "" {
-			cmdHint += " " + strings.TrimSpace(taskID)
-		}
-		lines = append(lines, fmt.Sprintf("- (+%d omitted active decisions — run `%s`)", omitted, cmdHint))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -799,7 +519,7 @@ func (s *Server) peekTaskBusReadOnly(ctx context.Context, taskID string) busRead
 	return out
 }
 
-func buildWorkingViewSec4WorkingSet(snap store.WorkingSetSnapshot, bus busReadOnlySummary) string {
+func buildWorkingViewSec3WorkingSet(snap store.WorkingSetSnapshot, bus busReadOnlySummary) string {
 	var lines []string
 	lines = append(lines, fmt.Sprintf(
 		"- Task: id=%s project=%s state=%s tier=%s epoch=%d",
@@ -910,9 +630,8 @@ func buildWorkingViewSec4WorkingSet(snap store.WorkingSetSnapshot, bus busReadOn
 	return strings.Join(lines, "\n")
 }
 
-func buildWorkingViewSec5OutcomesAndGaps(
+func buildWorkingViewSec4Outcomes(
 	snap store.WorkingSetSnapshot,
-	unverifiedGaps []protocol.ContextDecision,
 	req WorkingViewRequest,
 ) string {
 	var lines []string
@@ -1007,29 +726,17 @@ func buildWorkingViewSec5OutcomesAndGaps(
 		}
 	}
 
-	// 4. Explicit Evidence Gaps for unverified model candidates (NEVER treated as active authorization!).
-	for _, g := range unverifiedGaps {
-		desc := strings.TrimSpace(g.Effect.Summary)
-		if desc == "" {
-			desc = strings.TrimSpace(g.Effect.Requirement)
-		}
-		lines = append(lines, fmt.Sprintf(
-			"- [UNVERIFIED GAP · NOT ACTIVE] rule=%s (%s): %s — confirm with human before enforcing",
-			g.RuleID, g.Change, collapseOneLine(trimStringToUnits(desc, 75, false)),
-		))
-	}
-
-	// 5. Compact retrieval pointers.
+	// 3. Compact retrieval pointers.
 	if snap.Task.ProjectID == protocol.PAProjectID {
-		lines = append(lines, fmt.Sprintf("- Expand details: `h8o hebi8 expand <nodeId>`, `h8o context decisions %s`, `h8o context inputs %s`, or `h8c`.", snap.Task.TaskID, snap.Task.TaskID))
+		lines = append(lines, fmt.Sprintf("- Expand details: `h8o hebi8 expand <nodeId>`, `h8o context inputs %s`, or `h8c`.", snap.Task.TaskID))
 	} else {
-		lines = append(lines, fmt.Sprintf("- Retrieve evidence: `h8o context decisions %s` / `h8o context inputs %s`.", snap.Task.TaskID, snap.Task.TaskID))
+		lines = append(lines, fmt.Sprintf("- Retrieve evidence: `h8o context inputs %s`.", snap.Task.TaskID))
 	}
 
 	return strings.Join(lines, "\n")
 }
 
-func buildWorkingViewSec6Entrypoints(snap store.WorkingSetSnapshot, now time.Time) string {
+func buildWorkingViewSec5Entrypoints(snap store.WorkingSetSnapshot, now time.Time) string {
 	var lines []string
 	lines = append(lines, fmt.Sprintf("- Timestamp: %s", now.Format(time.RFC3339)))
 	switch snap.Continuity.Tier {

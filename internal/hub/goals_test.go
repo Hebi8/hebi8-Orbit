@@ -45,20 +45,81 @@ func TestGoalTrailLifecycleWorkingViewAndFoldIsolation(t *testing.T) {
 	var childResp protocol.CreateTaskResponse
 	_ = json.Unmarshal(childRaw, &childResp)
 	dfChild := env.waitDispatchForTask(t, childResp.Task.TaskID, 5*time.Second)
-	env.finishAttempt(t, dfChild, protocol.AttemptSucceeded)
-	env.finishAttempt(t, df, protocol.AttemptSucceeded)
 
 	code, _ = env.doAPI(t, http.MethodGet, "/api/tasks/"+childResp.Task.TaskID+"/context/goals", nil, nil)
 	if code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on child task GoalTrail GET, got %d", code)
 	}
 
-	// Non-human actor cannot mutate GoalTrail directly on store.
-	if _, _, err := env.st.UpdateTaskGoalTrail(ctx, taskID, protocol.ActorAgent, "agent:hub-node", protocol.UpdateTaskGoalRequest{
+	// Child tasks remain strictly forbidden (403) for both direct HTTP and Runner delegate mutations.
+	code, _ = env.doAPI(t, http.MethodPost, "/api/tasks/"+childResp.Task.TaskID+"/context/goals", protocol.UpdateTaskGoalRequest{
 		Action: protocol.GoalActionStart,
-		Title:  "Unauthorized agent goal",
-	}); err == nil {
-		t.Fatalf("expected non-human UpdateTaskGoalTrail to fail with ErrForbidden")
+		Title:  "Child goal forbidden",
+	}, nil)
+	if code != http.StatusForbidden {
+		t.Fatalf("expected 403 on child task GoalTrail POST, got %d", code)
+	}
+	code, _ = env.doRunnerDelegate(t, "context-goal", map[string]any{
+		"taskId":    childResp.Task.TaskID,
+		"attemptId": dfChild.AttemptID,
+		"goal": protocol.UpdateTaskGoalRequest{
+			Action: protocol.GoalActionStart,
+			Title:  "Child delegate goal forbidden",
+		},
+	})
+	if code != http.StatusForbidden {
+		t.Fatalf("expected 403 on child task /delegate/context-goal, got %d", code)
+	}
+
+	// Direct HTTP agent boundary: missing X-Orbit-Attempt-Id or cross-task/child X-Orbit-Attempt-Id
+	// MUST return 403; only the target top-level task's own active attemptId is authorized.
+	code, _ = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/context/goals", protocol.UpdateTaskGoalRequest{
+		Action: protocol.GoalActionStart,
+		Title:  "Missing attempt header forbidden",
+	}, map[string]string{"X-Orbit-Actor-Kind": "agent"})
+	if code != http.StatusForbidden {
+		t.Fatalf("expected 403 on direct HTTP agent goal update without X-Orbit-Attempt-Id, got %d", code)
+	}
+	code, _ = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/context/goals", protocol.UpdateTaskGoalRequest{
+		Action: protocol.GoalActionStart,
+		Title:  "Child mutating parent via direct HTTP forbidden",
+	}, map[string]string{
+		"X-Orbit-Actor-Kind": "agent",
+		"X-Orbit-Attempt-Id": dfChild.AttemptID,
+	})
+	if code != http.StatusForbidden {
+		t.Fatalf("expected 403 when child attemptId targets parent task via direct HTTP, got %d", code)
+	}
+	env.finishAttempt(t, dfChild, protocol.AttemptSucceeded)
+
+	// Top-level agent's own active attemptId is authorized on direct HTTP (propose & dismiss).
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/context/goals", protocol.UpdateTaskGoalRequest{
+		Action:  protocol.GoalActionStart,
+		Title:   "验证顶层直连鉴权通过",
+		Propose: true,
+	}, map[string]string{
+		"X-Orbit-Actor-Kind": "agent",
+		"X-Orbit-Attempt-Id": df.AttemptID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 when top-level active attemptId targets own task via direct HTTP, got %d: %s", code, string(raw))
+	}
+	code, _ = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/context/goals", protocol.UpdateTaskGoalRequest{
+		Action: protocol.GoalActionDismissProposal,
+	}, map[string]string{
+		"X-Orbit-Actor-Kind": "agent",
+		"X-Orbit-Attempt-Id": df.AttemptID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 dismissing own proposal via direct HTTP, got %d", code)
+	}
+
+	// Top-level SystemPromptAppend includes GoalTrail CLI guidance; delegated child omits it.
+	if !strings.Contains(df.SystemPromptAppend, "h8o context goal") || !strings.Contains(df.SystemPromptAppend, "--propose") {
+		t.Fatalf("expected top-level SystemPromptAppend to carry h8o context goal --propose guidance:\n%s", df.SystemPromptAppend)
+	}
+	if strings.Contains(dfChild.SystemPromptAppend, "h8o context goal") || strings.Contains(df.SystemPromptAppend, "h8o context decide") {
+		t.Fatalf("child prompt leaked goal guidance or top-level leaked retired decide command:\nparent=%s\nchild=%s", df.SystemPromptAppend, dfChild.SystemPromptAppend)
 	}
 
 	// 1. Initial GET falls back to original task goal.
@@ -72,18 +133,87 @@ func TestGoalTrailLifecycleWorkingViewAndFoldIsolation(t *testing.T) {
 		t.Fatalf("unexpected fallback GoalTrailView: %+v", g0)
 	}
 
-	// 2. Start Goal B -> parks goal_initial, activates Goal B.
+	// 1b. Top-level agent can submit --propose via Runner delegate without mutating active goal or trail,
+	// preserving goal_initial fallback cleanly, and human can dismiss_proposal.
+	code, raw = env.doRunnerDelegate(t, "context-goal", map[string]any{
+		"taskId":    taskID,
+		"attemptId": df.AttemptID,
+		"goal": protocol.UpdateTaskGoalRequest{
+			Action:  protocol.GoalActionPivot,
+			Title:   "建议先转向核对冷恢复边界",
+			Propose: true,
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("agent delegate propose pivot = %d: %s", code, string(raw))
+	}
+	var gProp protocol.GoalTrailView
+	_ = json.Unmarshal(raw, &gProp)
+	if gProp.ActiveGoalID != "goal_initial" || len(gProp.GoalTrail) != 1 || gProp.PendingProposal == nil ||
+		gProp.PendingProposal.Action != protocol.GoalActionPivot ||
+		gProp.PendingProposal.TargetGoalID != "goal_initial" ||
+		gProp.PendingProposal.ProposedBy != protocol.ActorAgent ||
+		gProp.PendingProposal.Title != "建议先转向核对冷恢复边界" {
+		t.Fatalf("unexpected pending proposal state: %+v", gProp)
+	}
+
+	// Invalid propose actions (e.g. park) must fail with 400.
+	code, _ = env.doRunnerDelegate(t, "context-goal", map[string]any{
+		"taskId":    taskID,
+		"attemptId": df.AttemptID,
+		"goal": protocol.UpdateTaskGoalRequest{
+			Action:  protocol.GoalActionPark,
+			Propose: true,
+		},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid propose action=park, got %d", code)
+	}
+
+	// Dismiss proposal clears PendingProposal cleanly while keeping goal_initial active.
 	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/context/goals", protocol.UpdateTaskGoalRequest{
-		Action: protocol.GoalActionStart,
-		Title:  "实现 GoalTrail 事件回放与 Section 1 注入",
+		Action: protocol.GoalActionDismissProposal,
 	}, nil)
 	if code != http.StatusOK {
-		t.Fatalf("start goal B = %d: %s", code, string(raw))
+		t.Fatalf("dismiss proposal = %d: %s", code, string(raw))
 	}
+	var gDismissed protocol.GoalTrailView
+	_ = json.Unmarshal(raw, &gDismissed)
+	if gDismissed.PendingProposal != nil || gDismissed.ActiveGoalID != "goal_initial" {
+		t.Fatalf("expected cleared PendingProposal after dismiss, got %+v", gDismissed)
+	}
+
+	// Re-propose a start, then verify a direct top-level agent mutation via delegate applies and clears PendingProposal.
+	code, _ = env.doRunnerDelegate(t, "context-goal", map[string]any{
+		"taskId":    taskID,
+		"attemptId": df.AttemptID,
+		"goal": protocol.UpdateTaskGoalRequest{
+			Action:  protocol.GoalActionStart,
+			Title:   "待确认的草稿目标",
+			Propose: true,
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("agent propose start = %d", code)
+	}
+
+	// 2. Top-level agent directly starts Goal B via Runner delegate -> parks goal_initial, activates Goal B, clears PendingProposal.
+	code, raw = env.doRunnerDelegate(t, "context-goal", map[string]any{
+		"taskId":    taskID,
+		"attemptId": df.AttemptID,
+		"goal": protocol.UpdateTaskGoalRequest{
+			Action: protocol.GoalActionStart,
+			Title:  "实现 GoalTrail 事件回放与 Section 1 注入",
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("agent start goal B = %d: %s", code, string(raw))
+	}
+	env.finishAttempt(t, df, protocol.AttemptSucceeded)
 	var g1 protocol.GoalTrailView
 	_ = json.Unmarshal(raw, &g1)
-	if len(g1.GoalTrail) != 2 || g1.GoalTrail[0].State != protocol.GoalStateParked || g1.GoalTrail[1].State != protocol.GoalStateActive || g1.ActiveGoalID != g1.GoalTrail[1].ID {
-		t.Fatalf("unexpected GoalTrail after start: %+v", g1)
+	if len(g1.GoalTrail) != 2 || g1.GoalTrail[0].State != protocol.GoalStateParked || g1.GoalTrail[1].State != protocol.GoalStateActive || g1.ActiveGoalID != g1.GoalTrail[1].ID || g1.PendingProposal != nil {
+		t.Fatalf("unexpected GoalTrail after agent start: %+v", g1)
 	}
 	goalBID := g1.ActiveGoalID
 

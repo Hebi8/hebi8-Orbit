@@ -259,48 +259,59 @@ type runnerDelegateCancelRequest struct {
 	Reason          string `json:"reason,omitempty"`
 }
 
-// verifyRunnerParentControl enforces live ownership across ALL 5 /api/runner/delegate/* endpoints:
-// parent task exists & is unarchived, parentAttemptId is provided and currently the parent's active
-// non-terminal attempt executing on runnerMachineID.
-func (s *Server) verifyRunnerParentControl(ctx context.Context, runnerMachineID, parentTaskID, parentAttemptID string) (int, string, error) {
+// verifyActiveTaskAttemptOwnership enforces live ownership of taskID by attemptID
+// (optionally pinned to runnerMachineID when non-empty): task exists & is unarchived,
+// attemptID is the task's currently active non-expired attempt belonging to taskID.
+func (s *Server) verifyActiveTaskAttemptOwnership(ctx context.Context, taskID, attemptID, runnerMachineID string) (int, string, error) {
+	taskID = strings.TrimSpace(taskID)
+	attemptID = strings.TrimSpace(attemptID)
 	runnerMachineID = strings.TrimSpace(runnerMachineID)
-	parentTaskID = strings.TrimSpace(parentTaskID)
-	parentAttemptID = strings.TrimSpace(parentAttemptID)
-	if runnerMachineID == "" || parentTaskID == "" || parentAttemptID == "" {
-		return http.StatusForbidden, "ERR_FORBIDDEN", errors.New("parentTaskId, parentAttemptId, and authenticated runner machine are required")
+	if taskID == "" || attemptID == "" {
+		return http.StatusForbidden, "ERR_FORBIDDEN", errors.New("taskId and active attemptId are required")
 	}
 
-	parentTask, err := s.store.GetTask(ctx, parentTaskID)
+	task, err := s.store.GetTask(ctx, taskID)
 	if errors.Is(err, store.ErrNotFound) {
-		return http.StatusForbidden, "ERR_FORBIDDEN", fmt.Errorf("parent task %s not found", parentTaskID)
+		return http.StatusForbidden, "ERR_FORBIDDEN", fmt.Errorf("task %s not found", taskID)
 	}
 	if err != nil {
 		return http.StatusInternalServerError, "ERR_TASK_LOOKUP", err
 	}
-	if parentTask.ArchivedAt != nil {
-		return http.StatusForbidden, "ERR_FORBIDDEN", fmt.Errorf("parent task %s is archived", parentTaskID)
+	if task.ArchivedAt != nil {
+		return http.StatusForbidden, "ERR_FORBIDDEN", fmt.Errorf("task %s is archived", taskID)
 	}
-	if parentTask.ActiveAttemptID != parentAttemptID {
-		return http.StatusForbidden, "ERR_FORBIDDEN", fmt.Errorf("parentAttemptId %s is not the active attempt of %s", parentAttemptID, parentTaskID)
+	if task.ActiveAttemptID != attemptID {
+		return http.StatusForbidden, "ERR_FORBIDDEN", fmt.Errorf("attemptId %s is not the active attempt of %s", attemptID, taskID)
 	}
 
-	att, err := s.store.GetAttemptRecord(ctx, parentAttemptID)
+	att, err := s.store.GetAttemptRecord(ctx, attemptID)
 	if errors.Is(err, store.ErrNotFound) {
-		return http.StatusForbidden, "ERR_FORBIDDEN", fmt.Errorf("parentAttemptId %s not found", parentAttemptID)
+		return http.StatusForbidden, "ERR_FORBIDDEN", fmt.Errorf("attemptId %s not found", attemptID)
 	}
 	if err != nil {
 		return http.StatusInternalServerError, "ERR_ATTEMPT_LOOKUP", err
 	}
-	if att.TaskID != parentTaskID || att.MachineID != runnerMachineID {
-		return http.StatusForbidden, "ERR_FORBIDDEN", errors.New("parentAttemptId does not match parentTaskId and runner machine")
+	if att.TaskID != taskID || (runnerMachineID != "" && att.MachineID != runnerMachineID) {
+		return http.StatusForbidden, "ERR_FORBIDDEN", errors.New("attemptId does not match target task")
 	}
 	if !slices.Contains(protocol.ActiveAttemptStates, att.State) {
-		return http.StatusForbidden, "ERR_FORBIDDEN", fmt.Errorf("parentAttemptId %s is no longer active (state=%s)", parentAttemptID, att.State)
+		return http.StatusForbidden, "ERR_FORBIDDEN", fmt.Errorf("attemptId %s is no longer active (state=%s)", attemptID, att.State)
 	}
 	if att.LeaseExpiresAt < time.Now().UnixMilli() {
-		return http.StatusForbidden, "ERR_FORBIDDEN", fmt.Errorf("parentAttemptId %s lease has expired", parentAttemptID)
+		return http.StatusForbidden, "ERR_FORBIDDEN", fmt.Errorf("attemptId %s lease has expired", attemptID)
 	}
 	return http.StatusOK, "", nil
+}
+
+// verifyRunnerParentControl enforces live ownership across /api/runner/delegate/* endpoints:
+// parent task exists & is unarchived, parentAttemptId is provided and currently the parent's active
+// non-terminal attempt executing on runnerMachineID.
+func (s *Server) verifyRunnerParentControl(ctx context.Context, runnerMachineID, parentTaskID, parentAttemptID string) (int, string, error) {
+	runnerMachineID = strings.TrimSpace(runnerMachineID)
+	if runnerMachineID == "" {
+		return http.StatusForbidden, "ERR_FORBIDDEN", errors.New("parentTaskId, parentAttemptId, and authenticated runner machine are required")
+	}
+	return s.verifyActiveTaskAttemptOwnership(ctx, parentTaskID, parentAttemptID, runnerMachineID)
 }
 
 func (s *Server) handleRunnerDelegateSpawn(w http.ResponseWriter, r *http.Request) {

@@ -8,7 +8,6 @@ import type {
   Schedule, ScheduleInput, Subscription, SubscriptionInput, WakeGate, WebhookInput, WebhookSource,
 } from './bus';
 import type {
-  Adapter,
   ArmChallengeRequest,
   ArmChallengeResponse,
   ArmDisarmResponse,
@@ -48,7 +47,6 @@ import type {
   ClientDeviceView,
   CompleteOnboardingRequest,
   CompleteOnboardingResponse,
-  ContextDecision,
   CreateAnnotationRequest,
   CreateAnnotationResponse,
   CreateChildTaskRequest,
@@ -112,7 +110,6 @@ import type {
   ProjectPartView,
   ProjectSuggestionsResponse,
   ProjectView,
-  RecordContextDecisionRequest,
   RetryTaskRequest,
   RetryTaskResponse,
   RevokeClientResponse,
@@ -128,7 +125,6 @@ import type {
   TaskCheckpointResponse,
   TaskCodeDiffResponse,
   TaskCodeReviewResponse,
-  TaskContextDecisionsResponse,
   TaskContextInputsResponse,
   TaskHumanNotifyStateResponse,
   TaskSource,
@@ -146,7 +142,6 @@ import type {
   UpsertMachineMCPRequest,
   WSTicketResponse,
   WorkerStreamResponse,
-  WorkingViewResponse,
 } from '../generated/protocol';
 import {
   buildDesktopHelperEndpoint,
@@ -346,7 +341,7 @@ export async function apiFetch<T>(path: string, options: FetchOptions = {}): Pro
 
   const authorizing = method === 'PATCH' && /^\/api\/machines\/[^/]+$/.test(path)
     && (json as UpdateMachineRequest).allowedRoots !== undefined;
-  const liveAction = method === 'POST' && /^\/api\/(tasks\/[^/]+\/(children|context\/(decisions|goals))|hebi8\/(decisions|inbox\/ack))$/.test(path);
+  const liveAction = method === 'POST' && /^\/api\/(tasks\/[^/]+\/(children|context\/goals)|hebi8\/inbox\/ack)$/.test(path);
   const isHumanReadOrNotifyPref =
     path === '/api/tasks/seen' ||
     /^\/api\/tasks\/[^/]+\/(human-ack|subscription)$/.test(path);
@@ -741,20 +736,8 @@ export const api = {
     return apiFetch<TaskTimelineResponse>(`/api/tasks/${enc(taskId)}/timeline${qs}`);
   },
 
-  getTaskContextDecisions(taskId: string): Promise<TaskContextDecisionsResponse> {
-    return apiFetch(`/api/tasks/${enc(taskId)}/context/decisions`);
-  },
-
-  recordTaskContextDecision(taskId: string, json: RecordContextDecisionRequest): Promise<ContextDecision> {
-    return apiFetch(`/api/tasks/${enc(taskId)}/context/decisions`, { method: 'POST', json });
-  },
-
   getTaskContextInputs(taskId: string): Promise<TaskContextInputsResponse> {
     return apiFetch(`/api/tasks/${enc(taskId)}/context/inputs`);
-  },
-
-  getTaskWorkingView(taskId: string, adapter: Adapter): Promise<WorkingViewResponse> {
-    return apiFetch(`/api/tasks/${enc(taskId)}/context/working-view?adapter=${enc(adapter)}`);
   },
 
   async getLatestAttemptState(taskId: string) {
@@ -890,14 +873,6 @@ export const api = {
 
   getHebi8Main(): Promise<Hebi8MainResponse> {
     return apiFetch<Hebi8MainResponse>('/api/hebi8/main');
-  },
-
-  getHebi8Decisions(): Promise<TaskContextDecisionsResponse> {
-    return apiFetch('/api/hebi8/decisions');
-  },
-
-  recordHebi8Decision(json: RecordContextDecisionRequest): Promise<ContextDecision> {
-    return apiFetch('/api/hebi8/decisions', { method: 'POST', json });
   },
 
   getHebi8Inbox(): Promise<Hebi8InboxResponse> {

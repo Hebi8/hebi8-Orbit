@@ -576,8 +576,7 @@ func buildOrbitSystemPromptAppend(taskID, projectID string, isPlainFolder bool, 
 			"  1. Everyday chat, quick answers, and lightweight lookups: reply directly in `bus_say(to=\"user\", ..., end=true)` bubbles.\n" +
 			"  2. Background legwork the user does not need to personally drive (deep searches, log/status checks, cross-repo lookups): first dispatch a hidden background child via `orbit_spawn_child` (`notify_parent=true`; call `orbit_list_children(include_targets=true)` if you need available projects/machines), then send a brief `bus_say(to=\"user\", ..., end=true)` acknowledgement and end the turn immediately so chat stays free. When `child_result` wakes you, summarize the findings naturally via `bus_say(to=\"user\", ..., end=true)`.\n" +
 			"  3. Substantial work where the user wants to personally interact, inspect diffs, or review (feature builds, multi-step code edits, long-form reports): create a visible top-level session via `h8o tasks new --project <projectId> --title \"...\" --goal \"...\"` and link it with `[Title](#/t/<taskId>)`.\n" +
-			"- When woken by a background timer, subscription, or system event with nothing new to report to the user, stay silent (zero `bus_say(to=\"user\", ...)` calls), emit no user-facing prose, and end the turn with a single minimal status token (e.g. `Done.`) rather than empty output.\n" +
-			"- When the user establishes a hard constraint or focus shift worth persisting across folds, record it via `h8o context decide <taskId> --rule <id> --change <preserve|restrict|set_focus|replace> --summary \"...\" --why \"...\"`."
+			"- When woken by a background timer, subscription, or system event with nothing new to report to the user, stay silent (zero `bus_say(to=\"user\", ...)` calls), emit no user-facing prose, and end the turn with a single minimal status token (e.g. `Done.`) rather than empty output."
 	case strings.TrimSpace(parentTaskID) != "":
 		roleNote := ""
 		if r := strings.TrimSpace(delegatedRole); r != "" {
@@ -609,10 +608,8 @@ func buildOrbitSystemPromptAppend(taskID, projectID string, isPlainFolder bool, 
 		base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`), `bus_read`, `bus_news`, and `bus_subscribe` for live mid-turn replies, async mail, and wakeups—prefer event wakeups (`webhook:<source>`, RSS `add_rss`, or `github:<owner>/<repo>`) over fallback `cron`/timers (alias `bus_schedule` / `h8o bus sched`)."
 	}
 	base += "\nCall `bus_read` only when notified of unread messages or at mid-run checkpoints during long multi-step work (adapt without cancelling and drain remaining unread pages as needed); do not blindly poll `bus_read` on short turns or right before finishing."
-	if strings.TrimSpace(parentTaskID) == "" && projectID != protocol.PAProjectID {
-		base += "\nWhen the user establishes a hard constraint, propose/record it via `h8o context decide <taskId> --rule <id> --change <preserve|restrict|set_focus|replace> --summary \"...\" --why \"...\"`; inspect goals with `h8o context goals <taskId>` (mutating goals via `h8o context goal <taskId> --action <start|pivot|park|resume|finish> ...` is human-only—suggest the command to the user when goals pivot)."
-	}
 	if strings.TrimSpace(parentTaskID) == "" {
+		base += "\nWhen phase goals advance or clearly shift, update this session's GoalTrail directly in concise Chinese via `h8o context goal --action <start|pivot|park|resume|finish> --title \"...\"`; add `--propose` only when an ambiguous or destructive pivot discarding unfinished work warrants human confirmation."
 		base += topLevelConversationalUIHint
 	}
 
@@ -663,7 +660,7 @@ func (s *Server) buildAttemptDispatchFrame(
 	parentTaskID string,
 	delegatedRole string,
 ) (protocol.AttemptDispatchFrame, error) {
-	frame, _, _, _, _, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, attemptDispatchMeta{
+	frame, _, _, _, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, attemptDispatchMeta{
 		promptOverride:     promptOverride,
 		swarmIdleTimeoutMs: swarmIdleTimeoutMs,
 	}, parentTaskID, delegatedRole)
@@ -784,14 +781,98 @@ func extractTrailingInboundMessageHeader(prefix string) string {
 	return candidate
 }
 
-// Budget the entire opening, including existing decorations, without trimming user text or XML.
-func (s *Server) buildSessionRecoveryPrompt(
-	ctx context.Context, att store.AttemptRecord, systemPrompt, decorated, raw, turnPresence, bargeInLine, reason string, rec store.SessionRecovery,
-) (string, error) {
-	open := fmt.Sprintf("<session_recovery_opening task_id=\"%s\" reason=\"%s\" view=\"working_view_v1\">\n", att.TaskID, reason)
-	closeTag := "\n</session_recovery_opening>\n\n"
+func extractXMLSpan(s, openPrefix, closeTag string) (before, block, after string, ok bool) {
+	idx := 0
+	for {
+		rel := strings.Index(s[idx:], openPrefix)
+		if rel < 0 {
+			return s, "", "", false
+		}
+		start := idx + rel
+		restAfterPrefix := s[start+len(openPrefix):]
+		if len(restAfterPrefix) > 0 &&
+			restAfterPrefix[0] != '>' &&
+			restAfterPrefix[0] != ' ' &&
+			restAfterPrefix[0] != '\t' &&
+			restAfterPrefix[0] != '\n' &&
+			restAfterPrefix[0] != '\r' {
+			idx = start + len(openPrefix)
+			continue
+		}
+		endRel := strings.Index(s[start:], closeTag)
+		if endRel < 0 {
+			return s, "", "", false
+		}
+		end := start + endRel + len(closeTag)
+		return s[:start], s[start:end], s[end:], true
+	}
+}
 
-	budget := WorkingViewMaxTotalUnits - EstimateContextUnits(open+closeTag)
+func removeXMLBlockFromPrefix(prefix, openPrefix, closeTag string) (block, rest string) {
+	before, blk, after, ok := extractXMLSpan(prefix, openPrefix, closeTag)
+	if !ok {
+		return "", prefix
+	}
+	bTrim := strings.TrimSpace(before)
+	aTrim := strings.TrimSpace(after)
+	switch {
+	case bTrim != "" && aTrim != "":
+		return blk, bTrim + "\n\n" + aTrim
+	case bTrim != "":
+		return blk, bTrim
+	case aTrim != "":
+		return blk, aTrim
+	default:
+		return blk, ""
+	}
+}
+
+func cloneHebi8InboxSeqs(m map[string]int64) map[string]int64 {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]int64, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func intersectHebi8InboxShownSeqs(a, b map[string]int64) map[string]int64 {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	out := make(map[string]int64, len(a))
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok {
+			continue
+		}
+		if vb < va {
+			va = vb
+		}
+		out[k] = va
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// budgetDecoratedPromptEnvelope computes the remaining Working View unit budget after subtracting
+// the opening wrapper tags, machine-generated prefix decorations (such as <hebi8_participated_inbox>),
+// and trailing <turn_presence> — never trimming raw user text or slicing XML blocks.
+// When preserveRefs is true (live dispatch prompts), explicit user <referenced_conversations>
+// attachments are treated as user input payload (preserved intact outside the 5,000-unit machine
+// continuity envelope). Any shrunk or dropped <hebi8_participated_inbox> updates the returned
+// shownSeqs map so omitted inbox items are never falsely acknowledged.
+func (s *Server) budgetDecoratedPromptEnvelope(
+	ctx context.Context,
+	openTag, closeTag, decorated, raw, turnPresence, bargeInLine string,
+	preserveRefs bool,
+	shownSeqs map[string]int64,
+) (int, string, map[string]int64) {
+	budget := WorkingViewMaxTotalUnits - EstimateContextUnits(openTag+closeTag) - 2
 	withoutTurnPresence, trailingTurnPresence, hasTrailing := splitTrailingTurnPresence(decorated)
 	if !hasTrailing && turnPresence != "" && !protocol.HasLeadingTurnPresenceDirective(decorated) {
 		if strings.TrimSpace(decorated) != "" {
@@ -810,49 +891,156 @@ func (s *Server) buildSessionRecoveryPrompt(
 			prefix = strings.TrimSuffix(trimmedNoTP, rawBody)
 		}
 	}
-	prefixUnits := EstimateContextUnits(prefix)
 	trailingUnits := 0
 	if trailingTurnPresence != "" {
 		trailingUnits = EstimateContextUnits(trailingTurnPresence) + 1
 	}
-	if budget-prefixUnits-trailingUnits < 600 {
-		decorated = rawBody
-		prefixForInbound := strings.TrimSpace(prefix)
-		if bargeInLine != "" {
-			if strings.HasSuffix(prefixForInbound, bargeInLine) {
-				prefixForInbound = strings.TrimSpace(strings.TrimSuffix(prefixForInbound, bargeInLine))
-			}
-			if decorated != "" {
-				decorated = bargeInLine + "\n\n" + decorated
-			} else {
-				decorated = bargeInLine
-			}
-			budget -= EstimateContextUnits(bargeInLine+"\n\n") + 1
-		}
-		if inbound := extractTrailingInboundMessageHeader(prefixForInbound); inbound != "" {
-			if decorated != "" {
-				decorated = inbound + "\n\n" + decorated
-			} else {
-				decorated = inbound
-			}
-			budget -= EstimateContextUnits(inbound+"\n\n") + 1
-		}
-		effTP := strings.TrimSpace(trailingTurnPresence)
-		if effTP == "" {
-			effTP = turnPresence
-		}
-		if effTP != "" && !hasTurnPresenceDirective(decorated) {
-			if strings.TrimSpace(decorated) != "" {
-				decorated = decorated + "\n\n" + effTP
-				budget -= EstimateContextUnits("\n\n"+effTP) + 1
-			} else {
-				decorated = effTP
-				budget -= EstimateContextUnits(effTP) + 1
-			}
+
+	refBlock, machinePrefix := removeXMLBlockFromPrefix(prefix, "<referenced_conversations", "</referenced_conversations>")
+	machineUnits := 0
+	if strings.TrimSpace(machinePrefix) != "" {
+		machineUnits = EstimateContextUnits(strings.TrimSpace(machinePrefix)+"\n\n") + 1
+	}
+
+	if preserveRefs {
+		if budget-machineUnits-trailingUnits >= 600 {
+			return budget - machineUnits - trailingUnits, decorated, cloneHebi8InboxSeqs(shownSeqs)
 		}
 	} else {
-		budget -= prefixUnits + trailingUnits
+		prefixUnits := EstimateContextUnits(prefix)
+		if budget-prefixUnits-trailingUnits >= 600 {
+			return budget - prefixUnits - trailingUnits, decorated, cloneHebi8InboxSeqs(shownSeqs)
+		}
+		// In FallbackFreshPrompt, drop oversized <referenced_conversations> first before touching inbox.
+		if refBlock != "" && budget-machineUnits-trailingUnits >= 600 {
+			var parts []string
+			if strings.TrimSpace(machinePrefix) != "" {
+				parts = append(parts, strings.TrimSpace(machinePrefix))
+			}
+			if rawBody != "" {
+				parts = append(parts, rawBody)
+			}
+			rebuilt := strings.Join(parts, "\n\n")
+			effTP := strings.TrimSpace(trailingTurnPresence)
+			if effTP == "" {
+				effTP = turnPresence
+			}
+			if effTP != "" && !hasTurnPresenceDirective(rebuilt) {
+				if strings.TrimSpace(rebuilt) != "" {
+					rebuilt += "\n\n" + effTP
+				} else {
+					rebuilt = effTP
+				}
+			}
+			return budget - machineUnits - trailingUnits, rebuilt, cloneHebi8InboxSeqs(shownSeqs)
+		}
 	}
+
+	// Machine prefix itself exceeds the remaining Working View envelope: retain lightweight anchors,
+	// re-budget <hebi8_participated_inbox> via whole-item truncation (syncing shownSeqs), and preserve
+	// <referenced_conversations> whenever preserveRefs is true.
+	prefixForAnchors := strings.TrimSpace(machinePrefix)
+	ownerPresence := ""
+	if strings.HasPrefix(prefixForAnchors, "[Owner Presence:") {
+		if nl := strings.IndexByte(prefixForAnchors, '\n'); nl >= 0 {
+			ownerPresence = strings.TrimSpace(prefixForAnchors[:nl])
+			prefixForAnchors = strings.TrimSpace(prefixForAnchors[nl+1:])
+		} else {
+			ownerPresence = prefixForAnchors
+			prefixForAnchors = ""
+		}
+	}
+	if bargeInLine != "" && strings.HasSuffix(prefixForAnchors, bargeInLine) {
+		prefixForAnchors = strings.TrimSpace(strings.TrimSuffix(prefixForAnchors, bargeInLine))
+	}
+	inbound := extractTrailingInboundMessageHeader(prefixForAnchors)
+	_, hasInbox := "", strings.Contains(prefixForAnchors, "<hebi8_participated_inbox")
+
+	effTP := strings.TrimSpace(trailingTurnPresence)
+	if effTP == "" {
+		effTP = turnPresence
+	}
+
+	fixedUnits := 0
+	for _, anchor := range []string{ownerPresence, inbound, bargeInLine} {
+		if anchor != "" {
+			fixedUnits += EstimateContextUnits(anchor+"\n\n") + 1
+		}
+	}
+	if effTP != "" {
+		fixedUnits += EstimateContextUnits("\n\n"+effTP) + 1
+	}
+
+	var shrunkInbox string
+	var effSeqs map[string]int64
+	if hasInbox && s != nil && s.store != nil {
+		remAfterFixed := budget - fixedUnits
+		reserveWV := 1200
+		if remAfterFixed-reserveWV < 80 && remAfterFixed-600 >= 80 {
+			reserveWV = 600
+		}
+		if remForInbox := remAfterFixed - reserveWV - 2; remForInbox >= 80 {
+			shrunkInbox, effSeqs = s.buildHebi8ParticipatedInboxBlockWithMaxUnits(ctx, remForInbox)
+			if len(shownSeqs) > 0 {
+				effSeqs = intersectHebi8InboxShownSeqs(shownSeqs, effSeqs)
+			}
+		}
+	}
+	if shrunkInbox == "" {
+		effSeqs = nil
+	} else {
+		fixedUnits += EstimateContextUnits(shrunkInbox+"\n\n") + 1
+	}
+
+	var parts []string
+	if ownerPresence != "" {
+		parts = append(parts, ownerPresence)
+	}
+	if shrunkInbox != "" {
+		parts = append(parts, shrunkInbox)
+	}
+	if preserveRefs && refBlock != "" {
+		parts = append(parts, refBlock)
+	}
+	if inbound != "" {
+		parts = append(parts, inbound)
+	}
+	if bargeInLine != "" {
+		parts = append(parts, bargeInLine)
+	}
+	if rawBody != "" {
+		parts = append(parts, rawBody)
+	}
+	rebuilt := strings.Join(parts, "\n\n")
+	if effTP != "" && !hasTurnPresenceDirective(rebuilt) {
+		if strings.TrimSpace(rebuilt) != "" {
+			rebuilt += "\n\n" + effTP
+		} else {
+			rebuilt = effTP
+		}
+	}
+	return budget - fixedUnits, rebuilt, effSeqs
+}
+
+// Budget the entire opening, including existing decorations, without trimming user text or XML.
+func (s *Server) buildSessionRecoveryPrompt(
+	ctx context.Context, att store.AttemptRecord, systemPrompt, decorated, raw, turnPresence, bargeInLine, reason string, rec store.SessionRecovery,
+) (string, error) {
+	p, _, err := s.buildSessionRecoveryPromptWithInbox(ctx, att, systemPrompt, decorated, raw, turnPresence, bargeInLine, reason, rec, nil)
+	return p, err
+}
+
+func (s *Server) buildSessionRecoveryPromptWithInbox(
+	ctx context.Context,
+	att store.AttemptRecord,
+	systemPrompt, decorated, raw, turnPresence, bargeInLine, reason string,
+	rec store.SessionRecovery,
+	shownSeqs map[string]int64,
+) (string, map[string]int64, error) {
+	open := fmt.Sprintf("<session_recovery_opening task_id=\"%s\" reason=\"%s\" view=\"working_view_v1\">\n", att.TaskID, reason)
+	closeTag := "\n</session_recovery_opening>\n\n"
+	preserveRefs := reason != "resume_fallback"
+	budget, decorated, effSeqs := s.budgetDecoratedPromptEnvelope(ctx, open, closeTag, decorated, raw, turnPresence, bargeInLine, preserveRefs, shownSeqs)
 	wv, err := s.AssembleWorkingView(ctx, WorkingViewRequest{
 		TaskID:             att.TaskID,
 		TargetAdapter:      att.Adapter,
@@ -863,9 +1051,9 @@ func (s *Server) buildSessionRecoveryPrompt(
 		MaxTotalUnits:      budget,
 	})
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return open + strings.TrimSpace(wv.Rendered) + closeTag + decorated, nil
+	return open + strings.TrimSpace(wv.Rendered) + closeTag + decorated, effSeqs, nil
 }
 
 func (s *Server) buildAttemptDispatchFrameWithMeta(
@@ -876,7 +1064,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	meta attemptDispatchMeta,
 	parentTaskID string,
 	delegatedRole string,
-) (protocol.AttemptDispatchFrame, int64, map[string]int64, int64, string, error) {
+) (protocol.AttemptDispatchFrame, int64, map[string]int64, string, error) {
 	prompt := strings.TrimSpace(meta.promptOverride)
 	usedOverride := prompt != ""
 	undecoratedPrompt := strings.TrimSpace(meta.rawPrompt)
@@ -888,23 +1076,6 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	hasHebi8Opening := meta.hasHebi8Opening
 	seenPresenceAt := meta.presenceSeenAt
 	hebi8InboxShownSeqs := meta.hebi8InboxShownSeqs
-	// Only advance dispatchedDecisionSeq when this prompt ACTUALLY displays active decisions
-	// (never on leading '/' slash turns!).
-	var dispatchedDecisionSeq int64
-	var postResetDecResp protocol.TaskContextDecisionsResponse
-	postResetDecLoaded := false
-	loadPostResetDecisions := func() (protocol.TaskContextDecisionsResponse, int64) {
-		if !postResetDecLoaded {
-			if decResp, dErr := s.store.GetTaskContextDecisionsAfterResetFloor(ctx, att.TaskID, 0); dErr == nil {
-				postResetDecResp = decResp
-				postResetDecLoaded = true
-			}
-		}
-		if !postResetDecLoaded {
-			return protocol.TaskContextDecisionsResponse{}, 0
-		}
-		return postResetDecResp, latestConfirmedDecisionSeq(postResetDecResp)
-	}
 	hasExplicitPromptKey := false
 	if att.TriggerPayloadJSON != "" {
 		var tp map[string]any
@@ -973,7 +1144,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	if !meta.promptPreDecorated && !usedOverride {
 		dec, decErr := s.decorateAttemptPromptWithMeta(ctx, att, prompt, att.RefTasks)
 		if decErr != nil {
-			return protocol.AttemptDispatchFrame{}, 0, nil, 0, "", decErr
+			return protocol.AttemptDispatchFrame{}, 0, nil, "", decErr
 		}
 		prompt = dec.prompt
 		if dec.presenceSeenAt > seenPresenceAt {
@@ -984,11 +1155,6 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 		if len(dec.hebi8InboxShownSeqs) > 0 {
 			hebi8InboxShownSeqs = dec.hebi8InboxShownSeqs
-		}
-	}
-	if hasHebi8Opening {
-		if _, latestSeq := loadPostResetDecisions(); latestSeq > dispatchedDecisionSeq {
-			dispatchedDecisionSeq = latestSeq
 		}
 	}
 	expectedCWD := strings.TrimSpace(att.SessionCWD)
@@ -1067,48 +1233,35 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	}
 
 	baseDecoratedPrompt := prompt
+	hadInboxSeqs := len(hebi8InboxShownSeqs) > 0
 	canSync := !isSlashPrompt && !hasHebi8Opening &&
 		!strings.HasPrefix(strings.TrimSpace(prompt), "/") && !forceNewProviderSession &&
 		att.WBSessionID != ""
 	hasHandover := false
-	if canSync {
-		if att.AttemptNo > 1 {
-			delta, syncedSeq, fresh := s.buildCrossAdapterDeltaBlockWithMeta(ctx, att, prompt+"\n"+proj.SystemPrompt)
-			hasHandover = fresh
-			if delta != "" {
-				prompt = delta + "\n\n" + prompt
-				dispatchedDecisionSeq = syncedSeq
-			}
-		} else {
-			decResp, latestSeq := loadPostResetDecisions()
-			if latestSeq > att.SessionLastSyncedDecisionSeq {
-				if decBlock, syncedSeq := buildActiveDecisionsDeltaBlock(decResp, att.TaskID, att.SessionLastSyncedDecisionSeq, WorkingViewSec2BoundariesCap); decBlock != "" {
-					prompt = decBlock + "\n\n" + prompt
-					dispatchedDecisionSeq = syncedSeq
-				}
-			}
-		}
+	if canSync && att.AttemptNo > 1 {
+		prompt, hebi8InboxShownSeqs, hasHandover = s.buildCrossAdapterDeltaPrompt(ctx, att, proj.SystemPrompt, prompt, rawUserPrompt, turnPresence, bargeInLine, hebi8InboxShownSeqs)
 	}
 
 	fallbackFreshPrompt := ""
 	if canSync && att.AttemptNo > 1 && provSID != "" {
 		// The Runner uses this alternate prompt only when resuming the provider fails.
-		fallbackFreshPrompt, _ = s.buildSessionRecoveryPrompt(ctx, att, proj.SystemPrompt, baseDecoratedPrompt, rawUserPrompt, turnPresence, bargeInLine, "resume_fallback", store.SessionRecovery{})
+		var fbShownSeqs map[string]int64
+		fallbackFreshPrompt, fbShownSeqs, _ = s.buildSessionRecoveryPromptWithInbox(ctx, att, proj.SystemPrompt, baseDecoratedPrompt, rawUserPrompt, turnPresence, bargeInLine, "resume_fallback", store.SessionRecovery{}, hebi8InboxShownSeqs)
+		if hadInboxSeqs && fallbackFreshPrompt != "" {
+			hebi8InboxShownSeqs = intersectHebi8InboxShownSeqs(hebi8InboxShownSeqs, fbShownSeqs)
+		}
 	} else if canSync && att.AttemptNo > 1 && provSID == "" && !hasHandover {
 		// A preparing failure can leave the workbench session without an initialized provider.
-		// Rebuild the working view directly on the next prompt, replacing any standalone decision delta.
+		// Rebuild the working view directly on the next prompt when post-floor prior work exists.
 		rec, err := s.store.LoadSessionRecovery(ctx, att)
 		if err != nil {
-			return protocol.AttemptDispatchFrame{}, 0, nil, 0, "", err
+			return protocol.AttemptDispatchFrame{}, 0, nil, "", err
 		}
-		decisions, latestSeq := loadPostResetDecisions()
-		hasHistory := rec.HasPriorTurn || len(decisions.History) > 0
-		if att.AttemptNo > rec.DeltaFloorAttemptNo+1 && hasHistory {
-			prompt, err = s.buildSessionRecoveryPrompt(ctx, att, proj.SystemPrompt, baseDecoratedPrompt, rawUserPrompt, turnPresence, bargeInLine, "uninitialized_session_recovery", rec)
+		if att.AttemptNo > rec.DeltaFloorAttemptNo+1 && rec.HasPriorTurn {
+			prompt, hebi8InboxShownSeqs, err = s.buildSessionRecoveryPromptWithInbox(ctx, att, proj.SystemPrompt, baseDecoratedPrompt, rawUserPrompt, turnPresence, bargeInLine, "uninitialized_session_recovery", rec, hebi8InboxShownSeqs)
 			if err != nil {
-				return protocol.AttemptDispatchFrame{}, 0, nil, 0, "", err
+				return protocol.AttemptDispatchFrame{}, 0, nil, "", err
 			}
-			dispatchedDecisionSeq = latestSeq
 		}
 	}
 
@@ -1116,10 +1269,10 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	if att.InputDeliveryID != "" {
 		dlv, _, _, _, err := s.store.GetDeliveryDetail(ctx, att.InputDeliveryID)
 		if err != nil {
-			return protocol.AttemptDispatchFrame{}, 0, nil, 0, "", fmt.Errorf("%w %q: %w", errInputDelivery, att.InputDeliveryID, err)
+			return protocol.AttemptDispatchFrame{}, 0, nil, "", fmt.Errorf("%w %q: %w", errInputDelivery, att.InputDeliveryID, err)
 		}
 		if dlv.ProjectID != att.ProjectID {
-			return protocol.AttemptDispatchFrame{}, 0, nil, 0, "", fmt.Errorf("%w %q: belongs to project %q, expected %q", errInputDelivery, dlv.DeliveryID, dlv.ProjectID, att.ProjectID)
+			return protocol.AttemptDispatchFrame{}, 0, nil, "", fmt.Errorf("%w %q: belongs to project %q, expected %q", errInputDelivery, dlv.DeliveryID, dlv.ProjectID, att.ProjectID)
 		}
 		inputDlv = &protocol.InputDeliveryRef{
 			DeliveryID:    dlv.DeliveryID,
@@ -1131,7 +1284,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		if !att.PinnedInputDelivery && reuseWorktree {
 			inputDlv.AllowWorktreeDrift, err = s.store.WorktreeCarriesVerifiedDelivery(ctx, att)
 			if err != nil {
-				return protocol.AttemptDispatchFrame{}, 0, nil, 0, "", fmt.Errorf("%w %q: verify worktree: %w", errInputDelivery, att.InputDeliveryID, err)
+				return protocol.AttemptDispatchFrame{}, 0, nil, "", fmt.Errorf("%w %q: verify worktree: %w", errInputDelivery, att.InputDeliveryID, err)
 			}
 		}
 	}
@@ -1288,7 +1441,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		FallbackFreshPrompt:     fallbackFreshPrompt,
 		RequiredResources:       att.RequiredResources,
 		SwarmIdleTimeoutMs:      swarmIdleTimeoutMs,
-	}, seenPresenceAt, hebi8InboxShownSeqs, dispatchedDecisionSeq, turnMode, nil
+	}, seenPresenceAt, hebi8InboxShownSeqs, turnMode, nil
 }
 
 func (s *Server) dispatchAttemptRecord(ctx context.Context, att store.AttemptRecord, promptOverride string, swarmIdleTimeoutMs int64) bool {
@@ -1331,7 +1484,7 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 		}
 		anchor = route.Anchor
 	}
-	frame, seenPresenceAt, hebi8InboxShownSeqs, dispatchedDecisionSeq, turnMode, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, meta, task.ParentTaskID, task.DelegatedRole)
+	frame, seenPresenceAt, hebi8InboxShownSeqs, turnMode, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, meta, task.ParentTaskID, task.DelegatedRole)
 	if err != nil {
 		code := "ERR_HEBI8_OPENING"
 		if errors.Is(err, errInputDelivery) {
@@ -1349,7 +1502,7 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 	if _, err := s.runners.DispatchAttemptWithLeaseHook(att.MachineID, frame, func(activeInstID string, wireFrame *protocol.AttemptDispatchFrame) error {
 		dispNow := time.Now().UnixMilli()
 		bound, finalLeaseExp, ev, err := s.store.TryBindAttemptDispatchedWithLeaseAndPresenceEvent(
-			ctx, att.AttemptID, activeInstID, hebi8InboxShownSeqs, dispatchedDecisionSeq, turnMode, dispNow, s.leaseTTL.Milliseconds(),
+			ctx, att.AttemptID, activeInstID, hebi8InboxShownSeqs, turnMode, dispNow, s.leaseTTL.Milliseconds(),
 		)
 		if err != nil {
 			return err

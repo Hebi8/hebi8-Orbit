@@ -363,11 +363,6 @@ export function collectInvalidations(
       add(BUS_KEY);
       continue;
     }
-    if (kind === 'context.decision') {
-      add('context-decisions', tid);
-      add('working-view', tid);
-      continue;
-    }
 
     // Streaming frames never need a parent lookup through the task lists.
     if (kind.startsWith('acp.')) {
@@ -398,19 +393,8 @@ export function collectInvalidations(
 
     if (/^(bus|task|attempt|approval|delivery)\./.test(kind)) add(BUS_KEY);
 
-    if (
-      kind === 'attempt.started' ||
-      kind === 'attempt.input_injected' ||
-      kind === 'queue.updated' ||
-      kind === 'attempt.finished'
-    ) {
-      add('context-decisions', tid);
-      add('context-inputs', tid);
-      if (kind === 'attempt.started') add('task-goals', tid);
-    }
-    if (/^(task|attempt|approval|delivery|queue)\./.test(kind) || kind === 'hebi8.folded') {
-      add('working-view', tid);
-      if (parentTaskId) add('working-view', parentTaskId);
+    if (kind === 'attempt.started') {
+      add('task-goals', tid);
     }
     if (
       kind === 'attempt.finished' ||
@@ -637,7 +621,6 @@ export function collectInvalidations(
     }
     if (kind === 'context.goal') {
       add('task-goals', tid);
-      add('working-view', tid);
       continue;
     }
   }

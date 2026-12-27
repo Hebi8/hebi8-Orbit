@@ -70,12 +70,7 @@ v0.3.7 已收口工作区启动快照、停滞 WebSocket 恢复、鉴权 `sha256
 <a id="wave-3a"></a>
 ### Wave 3A · 连续性与子会话门控
 
-**生效决策与连续性**　`RightCard` 和 `Hebi8LineDrawer` 共用默认折叠区，首次展开请求普通任务 `GET /api/tasks/{taskId}/context/decisions` 或主线 `GET /api/hebi8/decisions`。按 [连续性契约](../architecture/context-continuity.md) 展示 `TaskContextDecisionsResponse`。
-
-- 首行读 `continuity.tier`。worker 信任原生 compact，直接人类接管后可晋升 interactive，显示 `promotedFromTier`。hebi8 走主线折叠。浏览、确认决策与查看缺口都不伪造接管。
-- 先列 `activeDecisions` 中的 `confirmed_human`，展示规则、范围、效果、why 与可展开引文。随后列出 `unverifiedGaps` 中的 `candidate_unverified`，标「[UNVERIFIED GAP] 未生效」。分别用 `POST /api/tasks/{taskId}/context/decisions` 与 `POST /api/hebi8/decisions` 发送 `RecordContextDecisionRequest` 追加事件。单击「确认」沿用候选的 `ruleId/scope/change/effect`，展示将取代的生效项，`replaces` 只指向明确被替换的规则。以本次鉴权人类操作确立权威，不复制候选的 authority 或旧生效点。选引文时从 `GET /api/tasks/{taskId}/context/inputs` 取已派发可信人类片段，带 `inputId/partId` 与 `quote{ref,rangeBytes,sha256,excerpt}`，范围是 UTF-8 字节。由 Hub 核验，拒绝后保留原候选。
-- 「解除」同键提交 `change:"release"` 和解除摘要。现有解析器按 `(task,artifact,condition,ruleId)` 取最新确认，release 也会清掉同键生效项。有冲突时明示「同时解除当前规则」及原文，不能伪装成仅隐藏候选。201 后重取决策和视图，历史不删。
-- 「查看工作视图」打开只读抽屉，主线取主任务 ID，同走 `GET /api/tasks/{taskId}/context/working-view?adapter=…`。展示 `WorkingViewResponse.rendered`、`sections[].units/budget`、`taskUnits/subjectUnits/totalUnits/maxUnits`、主体跳过原因。总量 ≤ 5,000 units（按 UTF-8 字节数除以 3 向上取整），不启动回合、不推进游标。
+**连续性与真值时间线注入微条**　原右侧「生效决策与连续性」账本及静态工作视图弹窗已下线（见 [连续性契约](../architecture/context-continuity.md)）。普通会话与 Hebi8 主线仅在 Runner 实际向底层驱动派发上下文注入块（`<cross_adapter_delta>`、`<session_recovery_opening>`、`<hebi8_fold_opening>`）时，由 `attempt.state_changed` 附带 `contextInjection` 元数据，时间线在对应回合顶部渲染默认收起的低刺激单行 `ContextInjectionRail`（展示中文类型文案、可选适配器/原因及 `<N> units`，点击原位展开正文；热复用未发生注入时零 DOM 占位）。
 
 **参与信箱**　`PAPage` 在 Composer 上方与「快速汇总」分列，顶栏仍只有树入口。以 `GET /api/hebi8/inbox` 的 `unreadCount` 决定折叠入口，展开按服务端顺序列标题、子会话归属、`lastSummary` 与跳转。点标题直达 `#/t/<taskId>`，不隐式 ACK。每行「已阅」发 `POST /api/hebi8/inbox/ack`，体为 `{taskIds:[taskId],upToSeq:lastEventSeq}`，整批用 `{upToSeq:maxEventSeq}`。成功刷新 inbox 和 main，绝不发送 brief、followup 或唤醒，H+1 保持未读。`advanceHebi8BusInboxCursor` 逐条校验镜像的任务 ID 与事件序号，只推进连续已确认前缀，不越过另一任务的较早未读项。主库逐任务 ACK 为准，镜像仍为 `wake_mode=never`。休眠时可读不可确认。
 
@@ -98,8 +93,8 @@ v0.3.7 已收口工作区启动快照、停滞 WebSocket 恢复、鉴权 `sha256
 
 **意图、时间与唤醒**
 
-1. 新增顶层任务的 `GoalTrailView{goalTrail: GoalEntry[],activeGoalId?: string}`。每项含 `id,title,state,updatedAt,previousGoalId?,inputId?`，state 为 `active | parked | done | pivoted`。以 `tasks` 的顶层会话为单位，在 `events` 追加 `context.goal`，按 seq 回放，主线也绑定其唯一 taskId。新增 `GET/POST /api/tasks/{taskId}/context/goals`，GET 返回视图，POST `{action:"start"|"park"|"resume"|"finish"|"pivot",goalId?,title?,inputId?}` 后返回新视图。start 需标题，已有活跃项时把旧项 parked。park/finish/pivot 指定当前项，pivot 将原项置 pivoted 并以新标题创建后继。resume 只恢复 parked，暂存当前项。事务内保证至多一项 active，无活动项则省略 activeGoalId。人类显式操作才改链，历史无记录时显示原任务目标。仅把活跃意图放入工作视图第 1 段原预算，已确认边界继续由决策账本控制。
-2. GoalTrail expands above the tree. Hebi8 fold nodes (`Hebi8LineNode` + immutable Markdown) store per-segment `title`, up to 6 deduplicated `tags`, and `summary`. One goal may span multiple segments and one segment may correlate with multiple goals by input/event range; historical `session.rollover` (`status === "done"`) events in `tl.events` keep lightweight read-only `n_000X` correlation in `milestonePreset.ts` without a dedicated rollover DTO. Folding never auto-completes an active goal.
+1. 顶层任务的 `GoalTrailView{goalTrail: GoalEntry[],activeGoalId?: string,pendingProposal?: GoalProposal}` 持久化为 `events` 表的 `context.goal` 事件按 `seq` 回放，主线也绑定其唯一 taskId。`GET/POST /api/tasks/{taskId}/context/goals` 与 Runner 代理口 `POST /api/runner/delegate/context-goal` 支持 `action:"start"|"park"|"resume"|"finish"|"pivot"|"dismiss_proposal"` 及可选 `propose?: boolean`。顶层会话同时允许人类与 Agent（默认简洁中文）直接更新目标链，子会话严格返回 403；重大歧义或破坏性转向时 Agent 附带 `--propose` 写入 `pendingProposal`（仅 `start` / `pivot`），由人类在面板中点击「确认」生效或「忽略」清除，常规目标变更亦自动清除待确认建议。事务内保证至多一项 active，无活动项则省略 activeGoalId，历史无记录时回退显示原任务目标。仅把活跃意图放入工作视图第 1 段原预算（`<= 300` units）。
+2. `GoalTrailPanel` 从普通会话正文顶部移至右侧 `RightCard` 顶部（仅顶层非 PA 会话挂载，子会话不显示）；Hebi8 主线继续保留在 `Hebi8LineDrawer` 树上方。存在 `pendingProposal` 时，即使目标链折叠也在标题下直接展示待确认建议条（「确认」/「忽略」，遵守休眠只读约束）。Hebi8 fold nodes (`Hebi8LineNode` + immutable Markdown) store per-segment `title`, up to 6 deduplicated `tags`, and `summary`. One goal may span multiple segments and one segment may correlate with multiple goals by input/event range; historical `session.rollover` (`status === "done"`) events in `tl.events` keep lightweight read-only `n_000X` correlation in `milestonePreset.ts` without a dedicated rollover DTO. Folding never auto-completes an active goal.
 3. 同日 L0 再折叠节流只影响 `FoldExcessLevels` 的 L0 → L1 自动聚合。现规则为同层未覆盖且未置顶达到 8 个时合并最老 5 个。新增约束为按 Hub 本地自然日每条主线最多生成一个 L1，重启从已提交 L1 的创建时间判断。当天达到上限跳过该层，下一日首次折叠重新评估。手动记录新 L0、HEAD 归零、上层聚合及展开原片均不受阻。
 4. 「只在里程碑唤醒」预设分两种。兄弟批次复用 `settlePolicy="barrier"`，同批显式共用唯一 `barrierGroup`，`notifyParent=true`，全部收敛或失败/待核对/升级短路后合并回传。跨任务用 WakeGate 组合成功与审查事实，关闭同一目标重复的单条回传。普通进度只入流，保留紧急和审批通道。不用定时空问进度。
 

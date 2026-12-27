@@ -16,10 +16,14 @@ const initialGoalEntryID = "goal_initial"
 
 type contextGoalEventPayload struct {
 	Action           protocol.GoalAction `json:"action"`
-	GoalID           string              `json:"goalId"`
+	GoalID           string              `json:"goalId,omitempty"`
 	Title            string              `json:"title,omitempty"`
 	PreviousGoalID   string              `json:"previousGoalId,omitempty"`
 	InputID          string              `json:"inputId,omitempty"`
+	Propose          bool                `json:"propose,omitempty"`
+	ProposalID       string              `json:"proposalId,omitempty"`
+	TargetGoalID     string              `json:"targetGoalId,omitempty"`
+	ProposedBy       protocol.ActorKind  `json:"proposedBy,omitempty"`
 	SeedInitialTitle string              `json:"seedInitialTitle,omitempty"`
 	SeedInitialAt    int64               `json:"seedInitialAt,omitempty"`
 }
@@ -63,7 +67,7 @@ type topLevelGoalTaskRow struct {
 	Archived        bool
 }
 
-func loadTopLevelTaskForGoalsTx(ctx context.Context, tx *sql.Tx, taskID string) (topLevelGoalTaskRow, error) {
+func loadTopLevelTaskForGoalsTx(ctx context.Context, tx *sql.Tx, taskID string, childErr error) (topLevelGoalTaskRow, error) {
 	var row topLevelGoalTaskRow
 	var parentID sql.NullString
 	var archivedAt sql.NullInt64
@@ -81,7 +85,10 @@ func loadTopLevelTaskForGoalsTx(ctx context.Context, tx *sql.Tx, taskID string) 
 		return row, err
 	}
 	if parentID.Valid && strings.TrimSpace(parentID.String) != "" {
-		return row, fmt.Errorf("%w: goal trail is only supported on top-level tasks", ErrInvalidInput)
+		if childErr == nil {
+			childErr = ErrInvalidInput
+		}
+		return row, fmt.Errorf("%w: goal trail is only supported on top-level tasks", childErr)
 	}
 	row.Archived = archivedAt.Valid
 	return row, nil
@@ -171,7 +178,8 @@ func replayGoalTrailRowsTx(
 
 	var trail []protocol.GoalEntry
 	indexByID := map[string]int{}
-	hasEvents := false
+	hasTrailMutation := false
+	var pendingProposal *protocol.GoalProposal
 
 	findActiveIdx := func() int {
 		for i := range trail {
@@ -194,6 +202,7 @@ func replayGoalTrailRowsTx(
 		for resetIdx < len(resets) && (limitSeq <= 0 || resets[resetIdx].seq <= limitSeq) {
 			rb := resets[resetIdx]
 			resetIdx++
+			pendingProposal = nil
 			if actIdx := findActiveIdx(); actIdx >= 0 {
 				endSeq := rb.seq - 1
 				if endSeq < trail[actIdx].StartSeq {
@@ -218,7 +227,7 @@ func replayGoalTrailRowsTx(
 		if json.Unmarshal([]byte(raw), &p) != nil || !p.Action.IsValid() {
 			continue
 		}
-		if !hasEvents && !suppressFallback && strings.TrimSpace(p.SeedInitialTitle) != "" {
+		if !hasTrailMutation && !suppressFallback && !p.Propose && p.Action != protocol.GoalActionDismissProposal && strings.TrimSpace(p.SeedInitialTitle) != "" {
 			seedAt := p.SeedInitialAt
 			if seedAt <= 0 {
 				seedAt = taskRow.CreatedAt
@@ -235,7 +244,28 @@ func replayGoalTrailRowsTx(
 			trail = append(trail, initEntry)
 		}
 		applyResetsBefore(seq)
-		hasEvents = true
+
+		if p.Propose {
+			if (p.Action == protocol.GoalActionStart || p.Action == protocol.GoalActionPivot) && strings.TrimSpace(p.Title) != "" {
+				pendingProposal = &protocol.GoalProposal{
+					ID:           strings.TrimSpace(p.ProposalID),
+					Action:       p.Action,
+					Title:        strings.TrimSpace(p.Title),
+					TargetGoalID: strings.TrimSpace(p.TargetGoalID),
+					ProposedBy:   p.ProposedBy,
+					UpdatedAt:    createdAt,
+				}
+			}
+			continue
+		}
+
+		if p.Action == protocol.GoalActionDismissProposal {
+			pendingProposal = nil
+			continue
+		}
+
+		hasTrailMutation = true
+		pendingProposal = nil
 
 		switch p.Action {
 		case protocol.GoalActionStart:
@@ -373,7 +403,9 @@ func replayGoalTrailRowsTx(
 		return protocol.GoalTrailView{GoalTrail: []protocol.GoalEntry{}}, false, err
 	}
 
-	if !hasEvents {
+	applyResetsBefore(0)
+
+	if !hasTrailMutation {
 		if !suppressFallback {
 			if initTitle := cleanInitialTaskGoalTitle(taskRow.ProjectID, taskRow.Title, taskRow.Goal); initTitle != "" {
 				initEntry := protocol.GoalEntry{
@@ -399,20 +431,23 @@ func replayGoalTrailRowsTx(
 					initEntry.UpdatedAt = endMs
 					closeGoalInterval(&initEntry, endSeq, endMs)
 					return protocol.GoalTrailView{
-						GoalTrail:    []protocol.GoalEntry{initEntry},
-						ActiveGoalID: "",
+						GoalTrail:       []protocol.GoalEntry{initEntry},
+						ActiveGoalID:    "",
+						PendingProposal: pendingProposal,
 					}, false, nil
 				}
 				return protocol.GoalTrailView{
-					GoalTrail:    []protocol.GoalEntry{initEntry},
-					ActiveGoalID: initialGoalEntryID,
+					GoalTrail:       []protocol.GoalEntry{initEntry},
+					ActiveGoalID:    initialGoalEntryID,
+					PendingProposal: pendingProposal,
 				}, false, nil
 			}
 		}
-		return protocol.GoalTrailView{GoalTrail: []protocol.GoalEntry{}}, false, nil
+		return protocol.GoalTrailView{
+			GoalTrail:       []protocol.GoalEntry{},
+			PendingProposal: pendingProposal,
+		}, false, nil
 	}
-
-	applyResetsBefore(0)
 
 	if trail == nil {
 		trail = []protocol.GoalEntry{}
@@ -430,8 +465,9 @@ func replayGoalTrailRowsTx(
 		}
 	}
 	return protocol.GoalTrailView{
-		GoalTrail:    trail,
-		ActiveGoalID: activeID,
+		GoalTrail:       trail,
+		ActiveGoalID:    activeID,
+		PendingProposal: pendingProposal,
 	}, true, nil
 }
 
@@ -454,7 +490,7 @@ func (s *Store) GetTaskGoalTrailForWorkingView(
 	var view protocol.GoalTrailView
 	var hasExplicit bool
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
-		taskRow, err := loadTopLevelTaskForGoalsTx(ctx, tx, taskID)
+		taskRow, err := loadTopLevelTaskForGoalsTx(ctx, tx, taskID, ErrInvalidInput)
 		if err != nil {
 			return err
 		}
@@ -470,7 +506,7 @@ func (s *Store) GetTaskGoalTrailForWorkingView(
 	return view, hasExplicit, err
 }
 
-// UpdateTaskGoalTrail validates and appends an explicit human context.goal event inside a single
+// UpdateTaskGoalTrail validates and appends a human or top-level agent context.goal event inside a single
 // BEGIN IMMEDIATE transaction, guaranteeing at most one active goal and returning the updated view.
 func (s *Store) UpdateTaskGoalTrail(
 	ctx context.Context,
@@ -483,8 +519,8 @@ func (s *Store) UpdateTaskGoalTrail(
 	var ev protocol.EventRecord
 
 	taskID = strings.TrimSpace(taskID)
-	if actorKind != protocol.ActorHuman {
-		return out, ev, fmt.Errorf("%w: only explicit human actions may modify goal trail", ErrForbidden)
+	if actorKind != protocol.ActorHuman && actorKind != protocol.ActorAgent {
+		return out, ev, fmt.Errorf("%w: only human or top-level agent actions may modify goal trail", ErrForbidden)
 	}
 	if !req.Action.IsValid() {
 		return out, ev, fmt.Errorf("%w: invalid goal action %q", ErrInvalidInput, req.Action)
@@ -493,12 +529,16 @@ func (s *Store) UpdateTaskGoalTrail(
 	targetID := strings.TrimSpace(req.GoalID)
 	inputID := strings.TrimSpace(req.InputID)
 	if strings.TrimSpace(actorID) == "" {
-		actorID = "owner"
+		if actorKind == protocol.ActorAgent {
+			actorID = "agent"
+		} else {
+			actorID = "owner"
+		}
 	}
 	now := time.Now().UnixMilli()
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		taskRow, err := loadTopLevelTaskForGoalsTx(ctx, tx, taskID)
+		taskRow, err := loadTopLevelTaskForGoalsTx(ctx, tx, taskID, ErrForbidden)
 		if err != nil {
 			return err
 		}
@@ -516,83 +556,105 @@ func (s *Store) UpdateTaskGoalTrail(
 			}
 		}
 
-		curView, hasEvents, err := replayGoalTrailRowsTx(ctx, tx, taskID, taskRow, 0, false)
+		curView, hasTrailMutation, err := replayGoalTrailRowsTx(ctx, tx, taskID, taskRow, 0, false)
 		if err != nil {
 			return err
-		}
-
-		var seedTitle string
-		var seedAt int64
-		if !hasEvents && len(curView.GoalTrail) == 1 && curView.GoalTrail[0].ID == initialGoalEntryID {
-			seedTitle = curView.GoalTrail[0].Title
-			seedAt = curView.GoalTrail[0].UpdatedAt
 		}
 
 		var evPayload contextGoalEventPayload
 		evPayload.Action = req.Action
 		evPayload.InputID = inputID
-		evPayload.SeedInitialTitle = seedTitle
-		evPayload.SeedInitialAt = seedAt
 
-		switch req.Action {
-		case protocol.GoalActionStart:
-			if title == "" {
-				return fmt.Errorf("%w: title is required for action=start", ErrInvalidInput)
-			}
-			evPayload.GoalID = newID("goal")
-			evPayload.Title = truncateRunes(title, 200)
-
-		case protocol.GoalActionPark, protocol.GoalActionFinish:
-			if curView.ActiveGoalID == "" {
-				return fmt.Errorf("%w: no active goal to %s", ErrInvalidInput, req.Action)
-			}
-			if targetID != "" && targetID != curView.ActiveGoalID {
-				return fmt.Errorf("%w: goalId %s is not the active goal (%s)", ErrInvalidInput, targetID, curView.ActiveGoalID)
-			}
-			evPayload.GoalID = curView.ActiveGoalID
-
-		case protocol.GoalActionPivot:
-			if curView.ActiveGoalID == "" {
-				return fmt.Errorf("%w: no active goal to pivot", ErrInvalidInput)
-			}
-			if targetID != "" && targetID != curView.ActiveGoalID {
-				return fmt.Errorf("%w: goalId %s is not the active goal (%s)", ErrInvalidInput, targetID, curView.ActiveGoalID)
+		if req.Propose {
+			if req.Action != protocol.GoalActionStart && req.Action != protocol.GoalActionPivot {
+				return fmt.Errorf("%w: propose is only supported for action=start or action=pivot", ErrInvalidInput)
 			}
 			if title == "" {
-				return fmt.Errorf("%w: title is required for action=pivot", ErrInvalidInput)
+				return fmt.Errorf("%w: title is required when proposing action=%s", ErrInvalidInput, req.Action)
 			}
-			evPayload.PreviousGoalID = curView.ActiveGoalID
-			evPayload.GoalID = newID("goal")
-			evPayload.Title = truncateRunes(title, 200)
-
-		case protocol.GoalActionResume:
-			if targetID == "" {
-				return fmt.Errorf("%w: goalId is required for action=resume", ErrInvalidInput)
-			}
-			var matched *protocol.GoalEntry
-			for i := range curView.GoalTrail {
-				if curView.GoalTrail[i].ID == targetID {
-					matched = &curView.GoalTrail[i]
-					break
+			if req.Action == protocol.GoalActionPivot {
+				if curView.ActiveGoalID == "" {
+					return fmt.Errorf("%w: no active goal to propose pivot", ErrInvalidInput)
 				}
+				if targetID != "" && targetID != curView.ActiveGoalID {
+					return fmt.Errorf("%w: goalId %s is not the active goal (%s)", ErrInvalidInput, targetID, curView.ActiveGoalID)
+				}
+				evPayload.TargetGoalID = curView.ActiveGoalID
 			}
-			if matched == nil {
-				return fmt.Errorf("%w: goalId %s not found", ErrInvalidInput, targetID)
+			evPayload.Propose = true
+			evPayload.ProposalID = newID("gprop")
+			evPayload.Title = truncateRunes(title, 200)
+			evPayload.ProposedBy = actorKind
+		} else if req.Action == protocol.GoalActionDismissProposal {
+			// Event-sourced dismissal clears pendingProposal without mutating goalTrail or activeGoalId.
+		} else {
+			if !hasTrailMutation && len(curView.GoalTrail) == 1 && curView.GoalTrail[0].ID == initialGoalEntryID {
+				evPayload.SeedInitialTitle = curView.GoalTrail[0].Title
+				evPayload.SeedInitialAt = curView.GoalTrail[0].UpdatedAt
 			}
-			if matched.State != protocol.GoalStateParked {
-				return fmt.Errorf("%w: only parked goals can be resumed (current state: %s)", ErrInvalidInput, matched.State)
-			}
-			evPayload.GoalID = targetID
-			evPayload.Title = matched.Title
-			evPayload.PreviousGoalID = matched.PreviousGoalID
-			if evPayload.InputID == "" {
-				evPayload.InputID = matched.InputID
+
+			switch req.Action {
+			case protocol.GoalActionStart:
+				if title == "" {
+					return fmt.Errorf("%w: title is required for action=start", ErrInvalidInput)
+				}
+				evPayload.GoalID = newID("goal")
+				evPayload.Title = truncateRunes(title, 200)
+
+			case protocol.GoalActionPark, protocol.GoalActionFinish:
+				if curView.ActiveGoalID == "" {
+					return fmt.Errorf("%w: no active goal to %s", ErrInvalidInput, req.Action)
+				}
+				if targetID != "" && targetID != curView.ActiveGoalID {
+					return fmt.Errorf("%w: goalId %s is not the active goal (%s)", ErrInvalidInput, targetID, curView.ActiveGoalID)
+				}
+				evPayload.GoalID = curView.ActiveGoalID
+
+			case protocol.GoalActionPivot:
+				if curView.ActiveGoalID == "" {
+					return fmt.Errorf("%w: no active goal to pivot", ErrInvalidInput)
+				}
+				if targetID != "" && targetID != curView.ActiveGoalID {
+					return fmt.Errorf("%w: goalId %s is not the active goal (%s)", ErrInvalidInput, targetID, curView.ActiveGoalID)
+				}
+				if title == "" {
+					return fmt.Errorf("%w: title is required for action=pivot", ErrInvalidInput)
+				}
+				evPayload.PreviousGoalID = curView.ActiveGoalID
+				evPayload.GoalID = newID("goal")
+				evPayload.Title = truncateRunes(title, 200)
+
+			case protocol.GoalActionResume:
+				if targetID == "" {
+					return fmt.Errorf("%w: goalId is required for action=resume", ErrInvalidInput)
+				}
+				var matched *protocol.GoalEntry
+				for i := range curView.GoalTrail {
+					if curView.GoalTrail[i].ID == targetID {
+						matched = &curView.GoalTrail[i]
+						break
+					}
+				}
+				if matched == nil {
+					return fmt.Errorf("%w: goalId %s not found", ErrInvalidInput, targetID)
+				}
+				if matched.State != protocol.GoalStateParked {
+					return fmt.Errorf("%w: only parked goals can be resumed (current state: %s)", ErrInvalidInput, matched.State)
+				}
+				evPayload.GoalID = targetID
+				evPayload.Title = matched.Title
+				evPayload.PreviousGoalID = matched.PreviousGoalID
+				if evPayload.InputID == "" {
+					evPayload.InputID = matched.InputID
+				}
 			}
 		}
 
 		payloadMap := map[string]any{
 			"action": string(evPayload.Action),
-			"goalId": evPayload.GoalID,
+		}
+		if evPayload.GoalID != "" {
+			payloadMap["goalId"] = evPayload.GoalID
 		}
 		if evPayload.Title != "" {
 			payloadMap["title"] = evPayload.Title
@@ -603,6 +665,14 @@ func (s *Store) UpdateTaskGoalTrail(
 		if evPayload.InputID != "" {
 			payloadMap["inputId"] = evPayload.InputID
 		}
+		if evPayload.Propose {
+			payloadMap["propose"] = true
+			payloadMap["proposalId"] = evPayload.ProposalID
+			payloadMap["proposedBy"] = string(evPayload.ProposedBy)
+			if evPayload.TargetGoalID != "" {
+				payloadMap["targetGoalId"] = evPayload.TargetGoalID
+			}
+		}
 		if evPayload.SeedInitialTitle != "" {
 			payloadMap["seedInitialTitle"] = evPayload.SeedInitialTitle
 			payloadMap["seedInitialAt"] = evPayload.SeedInitialAt
@@ -612,7 +682,7 @@ func (s *Store) UpdateTaskGoalTrail(
 			StreamID:   "task:" + taskID,
 			ProjectID:  taskRow.ProjectID,
 			TaskID:     taskID,
-			ActorKind:  protocol.ActorHuman,
+			ActorKind:  actorKind,
 			ActorID:    actorID,
 			Kind:       protocol.EventContextGoal,
 			Visibility: protocol.VisibilityTimeline,
