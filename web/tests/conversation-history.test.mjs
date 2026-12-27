@@ -3,11 +3,12 @@ import { createElement as h, act } from 'react';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { api } from '../src/lib/api';
 import {
-  useTimeline, getAttemptRawSyncController,
+  useTimeline, getAttemptRawSyncController, hydrateAttemptRawUntilEvent,
   scheduleAttemptRawCatchup, seedTimelineAttemptRaw,
 } from '../src/hooks/queries';
 import { attemptWatchRegistry, createAttemptRawSyncController } from '../src/lib/attemptStream';
 import { SessionConversation } from '../src/session/SessionConversation';
+import { Turn } from '../src/session/Turn';
 import { makeTask } from './support/sessionFixtures.ts';
 import { streamView, streamTimeline, streamAttempt, streamMessage } from './support/attemptStream.mjs';
 
@@ -719,4 +720,134 @@ test('cursor eviction prefers settled attempts over incomplete attempts', () => 
   expect(tinySync.hasState('incomplete-1')).toBe(true);
   expect(tinySync.hasState('incomplete-2')).toBe(true);
   expect(tinySync.hasState('settled-1')).toBe(false);
+});
+
+test('hydrateAttemptRawUntilEvent paginates raw events cleanly while preserving live tail frames', async () => {
+  const { client, root } = streamView();
+  try {
+    client.setQueryData(['attempt-raw', 'att_long'], [
+      streamMessage({
+        seq: 999,
+        eventId: 'evt_ws_live_tail',
+        taskId: 'tsk_2',
+        attemptId: 'att_long',
+        projectId: 'orbit',
+        payload: { text: '实时尾帧' },
+        createdAt: 999000,
+      }),
+    ]);
+
+    vi.spyOn(api, 'getAttemptRaw').mockImplementation(async (_aid, afterSeq, limit) => {
+      if (afterSeq === 0) {
+        const page1 = Array.from({ length: limit }, (_, idx) => ({
+          seq: idx + 1,
+          eventId: `evt_p1_${idx + 1}`,
+          streamId: 'task:tsk_2',
+          projectId: 'orbit',
+          taskId: 'tsk_2',
+          attemptId: 'att_long',
+          actorKind: 'agent',
+          actorId: 'agy',
+          kind: 'acp.thought_batch',
+          visibility: 'raw_acp',
+          payload: { text: '.' },
+          createdAt: 1000 + idx,
+        }));
+        return { events: page1 };
+      }
+      return {
+        events: [
+          streamMessage({
+            seq: 501,
+            eventId: 'evt_target_501',
+            taskId: 'tsk_2',
+            attemptId: 'att_long',
+            projectId: 'orbit',
+            payload: { text: '第 501 帧命中目标锚点' },
+            createdAt: 501000,
+          }),
+        ],
+      };
+    });
+
+    const hit = await hydrateAttemptRawUntilEvent(client, 'att_long', 'evt_target_501', { live: true });
+    expect(hit?.eventId).toBe('evt_target_501');
+    const mergedCache = client.getQueryData(['attempt-raw', 'att_long']);
+    expect(mergedCache.some((e) => e.eventId === 'evt_ws_live_tail')).toBe(true);
+    expect(mergedCache.some((e) => e.eventId === 'evt_target_501')).toBe(true);
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+  }
+});
+
+test('Turn updates savedProse fallback when tl.events arrives after initial running mount or editOf', async () => {
+  const { client, host, root } = streamView();
+  const baseTask = makeTask({ taskId: 'tsk-prose', projectId: 'orbit', title: 'Prose fallback' });
+  const runningAttempt = streamAttempt({
+    attemptId: 'att-prose-1',
+    taskId: 'tsk-prose',
+    attemptNo: 1,
+    state: 'running',
+    promptText: 'Summarize',
+    startedAt: 1000,
+  });
+  const finishedAttempt = { ...runningAttempt, state: 'succeeded', finishedAt: 2000 };
+  const renderTurn = (tl, attempt) =>
+    root.render(
+      h(
+        QueryClientProvider,
+        { client },
+        h(Turn, { tl, attempt, index: 0, total: 1, rawEnabled: false, displayOnly: true }),
+      ),
+    );
+
+  try {
+    // 1. Mount while running with empty tl.events (old useState froze [] forever).
+    await act(async () => {
+      renderTurn(
+        streamTimeline({ task: baseTask, attempts: [runningAttempt], events: [] }),
+        runningAttempt,
+      );
+    });
+
+    // 2. Attempt finishes and tl.events delivers the saved prose batch (with attempt-raw absent/evicted).
+    const firstMsg = streamMessage({
+      seq: 10,
+      eventId: 'evt-p1',
+      taskId: 'tsk-prose',
+      attemptId: 'att-prose-1',
+      projectId: 'orbit',
+      payload: { source: 'bus_say', text: '初始结论' },
+      createdAt: 1500,
+    });
+    await act(async () => {
+      renderTurn(
+        streamTimeline({ task: baseTask, attempts: [finishedAttempt], events: [firstMsg] }),
+        finishedAttempt,
+      );
+    });
+    expect(host.textContent).toContain('初始结论');
+
+    // 3. Subsequent editOf event updates savedProse reactively without flashing blank.
+    const editedMsg = streamMessage({
+      seq: 11,
+      eventId: 'evt-p1-edit',
+      taskId: 'tsk-prose',
+      attemptId: 'att-prose-1',
+      projectId: 'orbit',
+      payload: { source: 'bus_say', editOf: 'evt-p1', text: '修订后结论' },
+      createdAt: 1800,
+    });
+    await act(async () => {
+      renderTurn(
+        streamTimeline({ task: baseTask, attempts: [finishedAttempt], events: [firstMsg, editedMsg] }),
+        finishedAttempt,
+      );
+    });
+    expect(host.textContent).toContain('修订后结论');
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+  }
 });

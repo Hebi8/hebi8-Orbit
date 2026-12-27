@@ -1,6 +1,5 @@
 import type {
   CreateChildTaskRequest,
-  EventRecord,
   GoalActiveInterval,
   GoalEntry,
   Hebi8LineNode,
@@ -91,12 +90,11 @@ function parseNodeTimestampMs(numVal: number | undefined, isoVal: string | undef
 
 /**
  * Matches a goal's actual active intervals (preserving disjoint spans across park -> resume)
- * against Hebi8 segment covered ranges and historical `session.rollover` (`status === 'done'`) events.
+ * against Hebi8 segment covered ranges.
  */
 export function correlateSegmentsForGoal(
   goal: GoalEntry,
   lineNodes?: readonly Hebi8LineNode[],
-  events?: readonly EventRecord[],
 ): string[] {
   const labels: string[] = [];
   const seen = new Set<string>();
@@ -127,33 +125,6 @@ export function correlateSegmentsForGoal(
       if (overlaps) {
         addLabel(n.id);
       }
-    }
-  }
-
-  if (events && events.length > 0) {
-    const doneEvents = events
-      .filter((ev) => ev.kind === 'session.rollover' && ev.payload?.status === 'done')
-      .sort((a, b) => a.seq - b.seq || a.createdAt - b.createdAt);
-    let prevEndSeq = 0;
-    let prevEndMs = 0;
-    for (const ev of doneEvents) {
-      const p = ev.payload ?? {};
-      const covFromSeq = typeof p.coveredFromSeq === 'number' && p.coveredFromSeq > 0 ? p.coveredFromSeq : prevEndSeq + 1;
-      const covToSeq = typeof p.coveredToSeq === 'number' && p.coveredToSeq > 0 ? p.coveredToSeq : ev.seq;
-      const covFromMs = typeof p.coveredFromMs === 'number' && p.coveredFromMs > 0 ? p.coveredFromMs : prevEndMs;
-      const covToMs = typeof p.coveredToMs === 'number' && p.coveredToMs > 0 ? p.coveredToMs : ev.createdAt;
-      const overlaps = intervals.some((iv) => {
-        if (iv.fromSeq && iv.fromSeq > 0 && covToSeq > 0 && covFromSeq <= covToSeq) {
-          return iv.fromSeq <= covToSeq && covFromSeq <= (iv.toSeq && iv.toSeq > 0 ? iv.toSeq : Number.POSITIVE_INFINITY);
-        }
-        return iv.fromMs > 0 && covToMs > 0 && iv.fromMs <= covToMs && covFromMs <= (iv.toMs && iv.toMs > 0 ? iv.toMs : Number.POSITIVE_INFINITY);
-      });
-      if (overlaps) {
-        const gen = typeof p.generation === 'number' && p.generation > 0 ? Math.floor(p.generation) : 1;
-        addLabel((typeof p.nodeId === 'string' && p.nodeId.trim()) || `n_${String(gen).padStart(4, '0')}`);
-      }
-      prevEndSeq = Math.max(prevEndSeq, ev.seq, covToSeq);
-      prevEndMs = Math.max(prevEndMs, ev.createdAt, covToMs);
     }
   }
 

@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { act, createElement as h } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -205,10 +205,7 @@ test('openInIDE forwards targetMachine to desktop bridge', async () => {
   vi.unstubAllGlobals();
 });
 
-test('FolderChangesCard caps list height with internal scroll and remembers collapse preference per taskId across turns', async () => {
-  const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
-  expect(css).toMatch(/\.fc-list\s*\{[^}]*max-height:\s*176px;[^}]*overflow-y:\s*auto;[^}]*overscroll-behavior:\s*contain;/);
-
+test('FolderChangesCard remembers collapse preference per taskId across turns and prunes at 200 entries', async () => {
   const changes = {
     totalAdds: 12,
     totalDels: 3,

@@ -1,4 +1,4 @@
-import type { CreateAnnotationRequest, CreateTaskSourceInput, EventRecord, GoalEntry, GoalTrailView, MachineMCPCatalogResponse, MachineMCPServerView, MachineMCPTransport, MarkTasksSeenRequest, PromptAttachment, SeenTaskSyncEntry, TaskCodeReviewSummary, TaskReactionRequest, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest, UpsertMachineMCPRequest, VoiceInterruptNote, VoiceInterruptRequest, VoiceInterruptResponse } from '../generated/protocol';
+import type { CreateAnnotationRequest, CreateTaskSourceInput, EventRecord, GoalEntry, GoalTrailView, MachineMCPCatalogResponse, MachineMCPServerView, MachineMCPTransport, MarkTasksSeenRequest, PromptAttachment, SeenTaskSyncEntry, TaskCodeReviewSummary, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest, UpsertMachineMCPRequest, VoiceInterruptNote, VoiceInterruptRequest, VoiceInterruptResponse } from '../generated/protocol';
 import { api, ApiError, assertWorkWrite } from '../lib/api';
 import { ATTEMPT_RAW_PAGE_SIZE, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
 import { validTaskSource } from '../lib/taskSources';
@@ -39,7 +39,6 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
   let pendingTurns = 2;
   const pins = new Set<string>();
   const goalsByTask = new Map<string, GoalEntry[]>();
-  const reactionActions = new Map<string, { event: EventRecord; msgId: string }>();
   const seenByTask: Record<string, number> = {};
   let previewPasskeyEnrolled = false;
   const previewPendingArm: { requestId: string; machineId: string; machineName: string; state: string; expiresAt: number; passkeyEnrolled: boolean; rpId?: string }[] = [];
@@ -1154,39 +1153,6 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       const nextActive = entries.find((g) => g.state === 'active');
       return structuredClone({ goalTrail: entries, ...(nextActive && { activeGoalId: nextActive.id }) });
     },
-    async postTaskReaction(taskId, req: TaskReactionRequest) {
-      assertWorkWrite(true);
-      const tl = timelines.get(taskId);
-      if (!tl) throw new ApiError(404, 'ERR_TASK_NOT_FOUND', '会话不存在');
-      const dedupKey = `${taskId}:${req.actionId}`;
-      const prev = reactionActions.get(dedupKey);
-      if (prev) return structuredClone({ ...prev, deduplicated: true });
-      const msgId = `msg-react-${++nextId}`;
-      const ev: EventRecord = {
-        seq: ++boot.snapshotSeq,
-        eventId: `evt-react-${nextId}`,
-        streamId: `task:${taskId}`,
-        projectId: tl.task.projectId,
-        taskId,
-        actorKind: 'human',
-        actorId: 'owner',
-        kind: 'bus.reaction',
-        visibility: 'timeline',
-        payload: {
-          targetId: req.targetId,
-          emoji: req.emoji,
-          active: req.active,
-          actionId: req.actionId,
-          sender: 'human',
-          msgId,
-        },
-        createdAt: Date.now(),
-      };
-      tl.events.push(ev);
-      tl.reactionEvents = [...(tl.reactionEvents ?? []), ev];
-      reactionActions.set(dedupKey, { event: ev, msgId });
-      return structuredClone({ event: ev, msgId, deduplicated: false });
-    },
     async markTasksSeen(req: MarkTasksSeenRequest) {
       const out: Record<string, number> = {};
       const updated: SeenTaskSyncEntry[] = [];
@@ -1378,6 +1344,15 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         m.armExpiresAt = undefined;
       }
       return { ok: true, machineId, disarmed };
+    },
+    async fetchFileForPreview(params) {
+      const filename = params.path.split('/').filter(Boolean).pop() || 'file';
+      const md = `# ${filename}\n\nPreview fixture for \`${params.path}\`.`;
+      return {
+        blob: new Blob([md], { type: 'text/markdown; charset=utf-8' }),
+        contentType: 'text/markdown; charset=utf-8',
+        filename,
+      };
     },
     async getDesktopNotificationSupport() {
       return { supported: false };

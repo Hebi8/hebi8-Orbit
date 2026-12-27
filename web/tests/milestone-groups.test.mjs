@@ -5,6 +5,12 @@ import { expect, it, vi } from 'vitest';
 import { api } from '../src/lib/api';
 import { createPreviewApi } from '../src/preview/api';
 import { ChildTaskForm } from '../src/session/ChildTaskForm';
+import {
+  buildMilestoneWakeGateFacts,
+  buildSiblingMilestoneBatchPreset,
+  clampNodeTags,
+  correlateSegmentsForGoal,
+} from '../src/session/milestonePreset';
 import { mountWithQuery } from './support/queryView.mjs';
 
 it('creates independent milestone batches unless an active group is selected', async () => {
@@ -103,4 +109,64 @@ it('creates independent milestone batches unless an active group is selected', a
   } finally {
     formView.unmount();
   }
+});
+
+it('correlates Hebi8 segments by goal active intervals and enforces tag/barrier milestone presets', () => {
+  const mkSeg = (id, seq, fromMs, toMs) => ({
+    v: 1,
+    id,
+    kind: 'segment',
+    seq,
+    coversFrom: new Date(fromMs).toISOString(),
+    coversTo: new Date(toMs).toISOString(),
+    coversFromMs: fromMs,
+    coversToMs: toMs,
+    level: 0,
+    title: id,
+    summaryQuality: 'llm',
+    createdAt: new Date(toMs).toISOString(),
+    createdAtMs: toMs,
+  });
+  const segs = [
+    mkSeg('seg_1', 1, 1000, 2000),
+    mkSeg('seg_2', 2, 2500, 3500),
+    mkSeg('seg_3', 3, 4000, 5000),
+    mkSeg('seg_4', 4, 5500, 6500),
+  ];
+
+  expect(
+    correlateSegmentsForGoal(
+      { id: 'goal_late', title: 'Late', state: 'active', updatedAt: 7000, startSeq: 90, activeIntervals: [{ fromSeq: 90, fromMs: 7000 }] },
+      segs,
+    ),
+  ).toEqual([]);
+  expect(
+    correlateSegmentsForGoal(
+      { id: 'goal_span', title: 'Long', state: 'done', updatedAt: 6600, startSeq: 1, endSeq: 80, activeIntervals: [{ fromSeq: 1, toSeq: 80, fromMs: 900, toMs: 6600 }] },
+      segs,
+    ),
+  ).toEqual(['seg_1', 'seg_2', 'seg_3', 'seg_4']);
+  expect(
+    correlateSegmentsForGoal(
+      {
+        id: 'goal_resumed', title: 'Resumed', state: 'active', updatedAt: 5600, startSeq: 1,
+        activeIntervals: [{ fromSeq: 1, toSeq: 20, fromMs: 900, toMs: 2100 }, { fromSeq: 60, fromMs: 5600 }],
+      },
+      segs,
+    ),
+  ).toEqual(['seg_1', 'seg_4']);
+
+  expect(clampNodeTags(['#Orbit', 'orbit', 'ADE', 'Writing', 'bus', 'goals', 'ring', 'overflow'])).toEqual([
+    'Orbit', 'ADE', 'Writing', 'bus', 'goals', 'ring',
+  ]);
+  expect(buildMilestoneWakeGateFacts('tsk_worker_1', true)).toEqual([
+    'task:tsk_worker_1=succeeded',
+    'review:tsk_worker_1=approved',
+  ]);
+  expect(buildMilestoneWakeGateFacts('task:tsk_worker_1', false)).toEqual(['task:tsk_worker_1=succeeded']);
+  expect(buildSiblingMilestoneBatchPreset('grp_ms_1')).toEqual({
+    settlePolicy: 'barrier',
+    barrierGroup: 'grp_ms_1',
+    notifyParent: true,
+  });
 });

@@ -253,20 +253,6 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
             const exists = prev.events.some((x) => (ev.eventId && x.eventId === ev.eventId) || x.seq === ev.seq);
             return exists ? prev : { ...prev, events: [...prev.events, ev] };
           });
-        } else if (ev.taskId && ev.kind === 'bus.reaction') {
-          queryClient.setQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId], (prev) => {
-            if (!prev) return prev;
-            const hasInEvents = prev.events.some((x) => (ev.eventId && x.eventId === ev.eventId) || x.seq === ev.seq);
-            const hasInReactions =
-              prev.reactionEvents?.some((x) => (ev.eventId && x.eventId === ev.eventId) || x.seq === ev.seq) ?? false;
-            if (hasInEvents && (!prev.reactionEvents || hasInReactions)) return prev;
-            return {
-              ...prev,
-              events: hasInEvents ? prev.events : [...prev.events, ev],
-              reactionEvents:
-                prev.reactionEvents && !hasInReactions ? [...prev.reactionEvents, ev] : prev.reactionEvents,
-            };
-          });
         }
         if (ev.attemptId && ev.kind === 'attempt.finished') {
           attemptWatchRegistry.forget(ev.attemptId);

@@ -44,14 +44,13 @@ import { api, errMsg } from '../lib/api';
 import { WorkspaceReady, cachedHebi8Task } from '../hooks/queries';
 import { PA_PROJECT_ID, SCRATCH_PROJECT_ID, cleanMachineName, isTaskBusy, isVirtualProject } from '../lib/format';
 import { resolveEffectiveLocalMachineId, resolveStoredOrServerLocalMachineId } from '../lib/ide';
-import { useImeGuard } from '../lib/ime';
 import { formatMCPNamesCSV, normalizeMCPNames, toggleMCPName } from '../lib/mcp';
 import { navigate, paths, type NewMode } from '../lib/router';
 import { Composer } from '../session/Composer';
 import { voiceCallController } from '../lib/voiceCall';
 import { composerDrafts, restoreSourceFields } from '../lib/drafts';
-import { SourceCopy, SourceKindMenu } from '../components/TaskSources';
-import { sourcePlaceholder, validTaskSource, type WritableSourceKind } from '../lib/taskSources';
+import { SourceCopy, TaskSourceForm } from '../components/TaskSources';
+import { validTaskSource, type WritableSourceKind } from '../lib/taskSources';
 import { workspaceKey } from '../preview/mode';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 
@@ -176,7 +175,6 @@ export function NewThreadPage({
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const composerWrapRef = useRef<HTMLDivElement | null>(null);
-  const srcIme = useImeGuard();
 
   useEffect(() => {
     const flushDomDraft = () => {
@@ -440,60 +438,64 @@ export function NewThreadPage({
         let preSendBaselineSeq = boot.snapshotSeq ?? 0;
         let paMode: FollowupMode = 'queue';
         let omitUnchangedRuntime = false;
-        if (isVoice) {
-          const cachedTl = qc.getQueryData<TaskTimelineResponse>(['task-timeline', taskId]);
-          let freshTl: TaskTimelineResponse;
-          try {
-            freshTl = await api.getTaskTimeline(taskId);
-          } catch {
+        const cachedTl = qc.getQueryData<TaskTimelineResponse>(['task-timeline', taskId]);
+        let freshTl: TaskTimelineResponse | undefined;
+        try {
+          freshTl = await api.getTaskTimeline(taskId);
+        } catch {
+          if (isVoice) {
             throw new Error('无法同步当前会话状态，已暂停语音自动发送，请重试');
           }
+          freshTl = cachedTl;
+        }
+        if (isVoice) {
           if (!voiceCallController.isCallGenActive(voiceCallGen)) {
             return { kind: 'cancelled' as const };
           }
           preSendBaselineSeq = Math.max(
             preSendBaselineSeq,
             cachedTl?.snapshotSeq ?? 0,
-            freshTl.snapshotSeq ?? 0,
+            freshTl?.snapshotSeq ?? 0,
           );
-          if (isTaskBusy(freshTl.task)) {
-            const activeAtt = freshTl.task.activeAttemptId
-              ? freshTl.attempts.find((a) => a.attemptId === freshTl.task.activeAttemptId)
-              : freshTl.attempts.at(-1);
-            const runningMachine = activeAtt?.machineId ?? '';
-            const runningAdapter = activeAtt?.adapter || freshTl.task.preferredAdapter || '';
-            const curModel = (freshTl.runtimeConfig?.model ?? '').trim();
-            const curEffort = (freshTl.runtimeConfig?.thought_level ?? freshTl.runtimeConfig?.effort ?? '').trim();
-            const curMode = (freshTl.runtimeConfig?.mode ?? '').trim();
-            const selectedMachineId = selectedMachine?.machineId ?? '';
-            const wantModel = model.trim();
-            const defaultModel = (activeProbe?.defaultModel ?? '').trim();
-            const wantEffort = effort.trim();
-            const defaultEffort = (activeProbe?.defaultEffort ?? '').trim();
-            const defaultMode = defaultModeFor(activeProbe, effectiveAdapter, true);
+        }
+        if (freshTl && isTaskBusy(freshTl.task)) {
+          const activeAtt = freshTl.task.activeAttemptId
+            ? freshTl.attempts.find((a) => a.attemptId === freshTl.task.activeAttemptId)
+            : freshTl.attempts.at(-1);
+          const runningMachine = activeAtt?.machineId ?? '';
+          const runningAdapter = activeAtt?.adapter || freshTl.task.preferredAdapter || '';
+          const curModel = (freshTl.runtimeConfig?.model ?? '').trim();
+          const curEffort = (freshTl.runtimeConfig?.thought_level ?? freshTl.runtimeConfig?.effort ?? '').trim();
+          const curMode = (freshTl.runtimeConfig?.mode ?? '').trim();
+          const selectedMachineId = selectedMachine?.machineId ?? '';
+          const wantModel = model.trim();
+          const defaultModel = (activeProbe?.defaultModel ?? '').trim();
+          const wantEffort = effort.trim();
+          const defaultEffort = (activeProbe?.defaultEffort ?? '').trim();
+          const defaultMode = defaultModeFor(activeProbe, effectiveAdapter, true);
 
-            const machineChanged = Boolean(selectedMachineId && runningMachine && selectedMachineId !== runningMachine);
-            const adapterChanged = Boolean(effectiveAdapter && runningAdapter && effectiveAdapter !== runningAdapter);
-            const modelChanged = wantModel !== '' && wantModel !== curModel && !(curModel === '' && wantModel === defaultModel);
-            const effortChanged = wantEffort !== '' && wantEffort !== curEffort && !(curEffort === '' && wantEffort === defaultEffort);
-            const modeChanged =
-              Boolean(effectivePermMode) &&
-              effectivePermMode !== curMode &&
-              !(curMode === '' && (!permMode || effectivePermMode === defaultMode));
+          const machineChanged = Boolean(selectedMachineId && runningMachine && selectedMachineId !== runningMachine);
+          const adapterChanged = Boolean(effectiveAdapter && runningAdapter && effectiveAdapter !== runningAdapter);
+          const modelChanged = wantModel !== '' && wantModel !== curModel && !(curModel === '' && wantModel === defaultModel);
+          const effortChanged = wantEffort !== '' && wantEffort !== curEffort && !(curEffort === '' && wantEffort === defaultEffort);
+          const modeChanged =
+            Boolean(effectivePermMode) &&
+            effectivePermMode !== curMode &&
+            !(curMode === '' && (!permMode || effectivePermMode === defaultMode));
 
-            const canInjectPA =
-              refIds.length === 0 &&
-              !machineChanged &&
-              !adapterChanged &&
-              !modelChanged &&
-              !effortChanged &&
-              !modeChanged;
-            if (canInjectPA) {
-              paMode = 'inject';
-              omitUnchangedRuntime = true;
-            } else {
-              paMode = 'steer';
-            }
+          const canInjectPA =
+            refIds.length === 0 &&
+            (isVoice || attachments.length === 0) &&
+            !machineChanged &&
+            !adapterChanged &&
+            !modelChanged &&
+            !effortChanged &&
+            !modeChanged;
+          if (canInjectPA) {
+            paMode = 'inject';
+            omitUnchangedRuntime = true;
+          } else if (isVoice) {
+            paMode = 'steer';
           }
         }
         const res = await api.followup(taskId, {
@@ -649,40 +651,21 @@ export function NewThreadPage({
           <Plus size={13.5} strokeWidth={1.8} />
         </button>
         {openMenu === 'source' && (
-          <div className="nt-pop nt-pop-form" style={{ right: 0, top: 'calc(100% + 6px)' }}>
-            <div className="nt-pop-hd">{replacing === null ? '附加参考资料' : '替换旧引用'}</div>
-            <SourceKindMenu kind={srcKind} onChange={setSrcKind} />
-            <input
-              className="field"
-              aria-label="来源引用"
-              placeholder={sourcePlaceholder(srcKind)}
-              value={srcUri}
-              onChange={(e) => setSrcUri(e.target.value)}
-              {...srcIme.compositionProps}
-              onKeyDown={(e) => {
-                if (srcIme.isImeEnter(e)) return;
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  addDraftSource();
-                }
-              }}
-              autoFocus
-            />
-            <input
-              className="field"
-              placeholder="标题（可选）"
-              value={srcLabel}
-              onChange={(e) => setSrcLabel(e.target.value)}
-            />
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
-              <button type="button" className="btn ghost sm" onClick={() => setOpenMenu(null)}>
-                取消
-              </button>
-              <button type="button" className="btn pri sm" disabled={resting || !validTaskSource(srcKind, srcUri)} onClick={addDraftSource}>
-                {replacing === null ? '添加' : '替换'}
-              </button>
-            </div>
-          </div>
+          <TaskSourceForm
+            className="nt-pop nt-pop-form"
+            style={{ right: 0, top: 'calc(100% + 6px)' }}
+            header={replacing === null ? '附加参考资料' : '替换旧引用'}
+            kind={srcKind}
+            onKindChange={setSrcKind}
+            uri={srcUri}
+            onUriChange={setSrcUri}
+            label={srcLabel}
+            onLabelChange={setSrcLabel}
+            disabled={resting}
+            submitLabel={replacing === null ? '添加' : '替换'}
+            onSubmit={addDraftSource}
+            onCancel={() => setOpenMenu(null)}
+          />
         )}
       </div>
     ) : undefined;

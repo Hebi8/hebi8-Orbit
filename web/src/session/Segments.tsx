@@ -3,7 +3,7 @@ import { AudioLines, ChevronDown, ChevronRight, ChevronUp, CornerUpLeft } from '
 import { Md, MdLinkContext, type MdSurfaceContext } from '../components/Md';
 import { hhmm, type TurnTokenMeta } from '../lib/format';
 import { useHtmlSurfaceSnapshot } from '../lib/htmlSurface';
-import { groupReadSteps, selectTurnReply, projectTurnMessages, type Segment, type TargetReactionSummary, type ToolStep, type WorkItem } from '../lib/segments';
+import { groupReadSteps, selectTurnReply, projectTurnMessages, type Segment, type ToolStep, type WorkItem } from '../lib/segments';
 import { latestThoughtParagraph, thoughtExcerpt } from '../lib/thoughtPreview';
 import { voiceCallController } from '../lib/voiceCall';
 
@@ -645,6 +645,8 @@ function usage(before?: number, after?: number): string { return before !== unde
 /** Keep the answer and direct messages visible, with one chronological process disclosure per turn. */
 export function Segments({
   segs,
+  projectedSegs,
+  turnReply,
   live = false,
   isPA = false,
   voiceMode = false,
@@ -659,6 +661,8 @@ export function Segments({
   runInspectorTrigger,
 }: {
   segs: Segment[];
+  projectedSegs?: Segment[];
+  turnReply?: Extract<Segment, { kind: 'msg' | 'busReply' }>;
   live?: boolean;
   isPA?: boolean;
   voiceMode?: boolean;
@@ -668,7 +672,6 @@ export function Segments({
   replyEventId?: string;
   compact?: boolean;
   taskId?: string;
-  reactions?: ReadonlyMap<string, TargetReactionSummary>;
   displayOnly?: boolean;
   onJumpToAnchor?: (targetRef: string, fromEventId: string) => void;
   jumpFallbackByEventId?: Readonly<Record<string, string>>;
@@ -680,10 +683,13 @@ export function Segments({
   const effectiveTaskId = taskId || mdLinkCtx.taskId;
   const latestAttemptId = effectiveTaskId ? surfaceSnap.latestAttemptByTask[effectiveTaskId] : undefined;
   const isLatestTurn = !mdLinkCtx.attemptId || !latestAttemptId || mdLinkCtx.attemptId === latestAttemptId;
-  const reply = useMemo(() => selectTurnReply(segs, live, replyEventId), [segs, live, replyEventId]);
+  const reply = useMemo(
+    () => (projectedSegs !== undefined ? turnReply : selectTurnReply(segs, live, replyEventId)),
+    [projectedSegs, turnReply, segs, live, replyEventId],
+  );
   const visible = useMemo(
-    () => projectTurnMessages(segs, reply, live, { isPA, isNonHumanWakeup, isSubscribedWakeup }),
-    [segs, reply, live, isPA, isNonHumanWakeup, isSubscribedWakeup],
+    () => projectedSegs ?? projectTurnMessages(segs, reply, live, { isPA, isNonHumanWakeup, isSubscribedWakeup }),
+    [projectedSegs, segs, reply, live, isPA, isNonHumanWakeup, isSubscribedWakeup],
   );
   const lastBubbleKey = useMemo(() => {
     if (!isPA || !runInspectorTrigger) return '';
@@ -810,13 +816,6 @@ export function Segments({
                 {s.status === 'failed' ? '上下文压缩未完成' : '已压缩上下文'}
                 {usage(s.usedBefore, s.usedAfter)}
                 {s.summary && <span> · {s.summary}</span>}
-              </div>
-            );
-          case 'rollover':
-            return (
-              <div className="it dline faint" key={s.key}>
-                已切换新会话节点{s.generation !== undefined ? ` · 第 ${s.generation} 代` : ''}
-                {usage(s.usedBefore, s.usedAfter)}
               </div>
             );
           case 'board':

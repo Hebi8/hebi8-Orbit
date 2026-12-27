@@ -42,7 +42,6 @@ import type {
   ApprovalView,
   ArchiveTaskResponse,
   AttemptRawEventsResponse,
-  BindScratchTaskResponse,
   BootstrapResponse,
   CancelTaskResponse,
   ClaimAuthHandoffResponse,
@@ -76,8 +75,6 @@ import type {
   GoalTrailView,
   MarkTasksSeenRequest,
   MarkTasksSeenResponse,
-  TaskReactionRequest,
-  TaskReactionResponse,
   UpdateTaskGoalRequest,
   Hebi8ExpandResponse,
   Hebi8FoldRequest,
@@ -108,11 +105,6 @@ import type {
   NetworkSettingsView,
   PABriefRequest,
   PABriefResponse,
-  PAChatRequest,
-  PAChatResponse,
-  PAStateView,
-  PAThread,
-  PAThreadDetailResponse,
   PairClientResponse,
   PairingCodeStatusResponse,
   PendingInput,
@@ -120,7 +112,6 @@ import type {
   ProjectPartView,
   ProjectSuggestionsResponse,
   ProjectView,
-  PromoteFolderChangesResponse,
   RecordContextDecisionRequest,
   RetryTaskRequest,
   RetryTaskResponse,
@@ -306,15 +297,56 @@ export function assertWorkWrite(requireOnline = true) {
   }
 }
 
+function authedHeaders(base?: HeadersInit, opts?: { csrf?: boolean }): Headers {
+  const headers = new Headers(base);
+  if (opts?.csrf) {
+    // CSRF discipline: every state-changing request carries the custom header.
+    headers.set('X-Orbit-Request', '1');
+  }
+  const clientToken = getStoredClientToken();
+  const devToken = getStoredDevToken();
+  if (clientToken) {
+    headers.set('Authorization', `Bearer ${clientToken}`);
+  } else if (devToken) {
+    headers.set('X-Orbit-Dev-Token', devToken);
+  }
+  return headers;
+}
+
+async function readApiError(resp: Response, fallbackMessage: string, fallbackCode = ''): Promise<ApiError> {
+  let code = fallbackCode;
+  let message = fallbackMessage;
+  try {
+    const body = (await resp.json()) as {
+      code?: string;
+      message?: string;
+      error?: string | { message?: string };
+    };
+    if (typeof body?.code === 'string' && body.code) code = body.code;
+    const detail =
+      typeof body?.message === 'string' && body.message
+        ? body.message
+        : typeof body?.error === 'string' && body.error
+          ? body.error
+          : typeof body?.error === 'object' && body.error && typeof body.error.message === 'string'
+            ? body.error.message
+            : '';
+    if (detail) message = detail;
+  } catch {
+    // ignore non-JSON error bodies
+  }
+  return new ApiError(resp.status, code, message);
+}
+
 export async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T> {
   const { idempotencyKey, json, ...init } = options;
-  const headers = new Headers(init.headers);
   const method = (init.method ?? 'GET').toUpperCase();
   const isWrite = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
+  const headers = authedHeaders(init.headers, { csrf: isWrite });
 
   const authorizing = method === 'PATCH' && /^\/api\/machines\/[^/]+$/.test(path)
     && (json as UpdateMachineRequest).allowedRoots !== undefined;
-  const liveAction = method === 'POST' && /^\/api\/(tasks\/[^/]+\/(children|context\/(decisions|goals)|reactions)|hebi8\/(decisions|inbox\/ack))$/.test(path);
+  const liveAction = method === 'POST' && /^\/api\/(tasks\/[^/]+\/(children|context\/(decisions|goals))|hebi8\/(decisions|inbox\/ack))$/.test(path);
   const isHumanReadOrNotifyPref =
     path === '/api/tasks/seen' ||
     /^\/api\/tasks\/[^/]+\/(human-ack|subscription)$/.test(path);
@@ -333,19 +365,8 @@ export async function apiFetch<T>(path: string, options: FetchOptions = {}): Pro
     body = JSON.stringify(json);
     headers.set('Content-Type', 'application/json');
   }
-  if (isWrite) {
-    // CSRF discipline: every state-changing request carries the custom header.
-    headers.set('X-Orbit-Request', '1');
-  }
   if (idempotencyKey) {
     headers.set('Idempotency-Key', idempotencyKey);
-  }
-  const clientToken = getStoredClientToken();
-  const devToken = getStoredDevToken();
-  if (clientToken) {
-    headers.set('Authorization', `Bearer ${clientToken}`);
-  } else if (devToken) {
-    headers.set('X-Orbit-Dev-Token', devToken);
   }
 
   const requestStamp = nextHttpRequestStamp();
@@ -715,13 +736,6 @@ export const api = {
     });
   },
 
-  bindProject(taskId: string, projectId: string): Promise<BindScratchTaskResponse> {
-    return apiFetch<BindScratchTaskResponse>(`/api/tasks/${enc(taskId)}/bind-project`, {
-      method: 'POST',
-      json: { projectId },
-    });
-  },
-
   getTaskTimeline(taskId: string, opts?: { inlineRecentRaw?: boolean }): Promise<TaskTimelineResponse> {
     const qs = opts?.inlineRecentRaw ? '?includeRaw=0&inlineRecentRaw=1' : '?includeRaw=0';
     return apiFetch<TaskTimelineResponse>(`/api/tasks/${enc(taskId)}/timeline${qs}`);
@@ -874,30 +888,6 @@ export const api = {
     return apiFetch<PABriefResponse>('/api/pa/brief', { method: 'POST', json: req });
   },
 
-  listPAThreads(): Promise<{ threads: PAThread[]; paState: PAStateView }> {
-    return apiFetch('/api/pa/threads');
-  },
-
-  createPAThread(title?: string): Promise<{ thread: PAThread; paState: PAStateView }> {
-    return apiFetch('/api/pa/threads', { method: 'POST', json: { title: title ?? '' } });
-  },
-
-  resetPASession(): Promise<{ thread: PAThread; paState: PAStateView }> {
-    return apiFetch('/api/pa/reset-session', { method: 'POST', json: {} });
-  },
-
-  getPAThread(threadId: string): Promise<PAThreadDetailResponse> {
-    return apiFetch<PAThreadDetailResponse>(`/api/pa/threads/${enc(threadId)}`);
-  },
-
-  paChat(req: PAChatRequest): Promise<PAChatResponse> {
-    return apiFetch<PAChatResponse>('/api/pa/chat', {
-      method: 'POST',
-      json: req,
-      idempotencyKey: makeIdempotencyKey(),
-    });
-  },
-
   getHebi8Main(): Promise<Hebi8MainResponse> {
     return apiFetch<Hebi8MainResponse>('/api/hebi8/main');
   },
@@ -1031,11 +1021,7 @@ export const api = {
   async uploadBlob(sha256: string, blob: Blob): Promise<{ sha256: string; size: number }> {
     assertWorkWrite();
     const digest = sha256.toLowerCase();
-    const headers = new Headers();
-    const clientToken = getStoredClientToken();
-    const devToken = getStoredDevToken();
-    if (clientToken) headers.set('Authorization', `Bearer ${clientToken}`);
-    else if (devToken) headers.set('X-Orbit-Dev-Token', devToken);
+    const headers = authedHeaders();
     const url = `/api/blobs/${enc(digest)}`;
     try {
       const head = await fetch(url, { method: 'HEAD', headers, credentials: apiCredentials() });
@@ -1046,21 +1032,10 @@ export const api = {
     } catch {
       // Proceed to PUT if HEAD fails transiently.
     }
-    const putHeaders = new Headers(headers);
-    putHeaders.set('X-Orbit-Request', '1');
-    putHeaders.set('Content-Type', 'application/octet-stream');
+    const putHeaders = authedHeaders({ 'Content-Type': 'application/octet-stream' }, { csrf: true });
     const res = await fetch(url, { method: 'PUT', headers: putHeaders, credentials: apiCredentials(), body: blob });
     if (!res.ok) {
-      let code = 'ERR_UPLOAD_BLOB';
-      let message = `上传失败 (HTTP ${res.status})`;
-      try {
-        const err = (await res.json()) as { code?: string; message?: string };
-        if (err.code) code = err.code;
-        if (err.message) message = err.message;
-      } catch {
-        // ignore JSON parse error
-      }
-      throw new ApiError(res.status, code, message);
+      throw await readApiError(res, `上传失败 (HTTP ${res.status})`, 'ERR_UPLOAD_BLOB');
     }
     await putCachedBlob(digest, blob);
     return { sha256: digest, size: blob.size };
@@ -1068,11 +1043,7 @@ export const api = {
 
   fetchBlob(sha256: string): Promise<Blob> {
     return cachedBlob(sha256, async () => {
-      const headers = new Headers();
-      const clientToken = getStoredClientToken();
-      const devToken = getStoredDevToken();
-      if (clientToken) headers.set('Authorization', `Bearer ${clientToken}`);
-      else if (devToken) headers.set('X-Orbit-Dev-Token', devToken);
+      const headers = authedHeaders();
       try {
         return await readBlob(blobPath(sha256), headers);
       } catch (error) {
@@ -1427,15 +1398,7 @@ export const api = {
     machineId?: string;
   }): Promise<{ blob: Blob; contentType: string; filename: string }> {
     const filename = params.path.split('/').filter(Boolean).pop() || 'file';
-    if (isPreview) {
-      const md = `# ${filename}\n\nPreview fixture for \`${params.path}\`.`;
-      return { blob: new Blob([md], { type: 'text/markdown; charset=utf-8' }), contentType: 'text/markdown; charset=utf-8', filename };
-    }
-    const headers = new Headers();
-    const clientToken = getStoredClientToken();
-    const devToken = getStoredDevToken();
-    if (clientToken) headers.set('Authorization', `Bearer ${clientToken}`);
-    else if (devToken) headers.set('X-Orbit-Dev-Token', devToken);
+    const headers = authedHeaders();
 
     const q = new URLSearchParams({ path: params.path, inline: '1' });
     let url = '';
@@ -1453,15 +1416,7 @@ export const api = {
     try {
       const resp = await fetch(url, { headers, credentials: apiCredentials(), signal: controller.signal });
       if (!resp.ok) {
-        let msg = `读取文件失败 (HTTP ${resp.status})`;
-        try {
-          const j = (await resp.json()) as { error?: { message?: string }; message?: string };
-          if (j?.error?.message) msg = j.error.message;
-          else if (typeof j?.message === 'string') msg = j.message;
-        } catch {
-          // ignore non-json error body
-        }
-        throw new ApiError(resp.status, '', msg);
+        throw await readApiError(resp, `读取文件失败 (HTTP ${resp.status})`);
       }
       const blob = await resp.blob();
       const contentType = resp.headers.get('Content-Type') || blob.type || 'application/octet-stream';
@@ -1475,14 +1430,7 @@ export const api = {
   },
 
   async downloadTaskFolderFile(taskId: string, relPath: string, attemptId?: string): Promise<void> {
-    const headers = new Headers();
-    const clientToken = getStoredClientToken();
-    const devToken = getStoredDevToken();
-    if (clientToken) {
-      headers.set('Authorization', `Bearer ${clientToken}`);
-    } else if (devToken) {
-      headers.set('X-Orbit-Dev-Token', devToken);
-    }
+    const headers = authedHeaders();
     const q = new URLSearchParams({ path: relPath });
     if (attemptId) q.set('attemptId', attemptId);
     const resp = await fetch(`/api/tasks/${enc(taskId)}/folder-file?${q.toString()}`, {
@@ -1493,13 +1441,6 @@ export const api = {
       throw new ApiError(resp.status, '', `下载文件失败 (HTTP ${resp.status})`);
     }
     saveBlob(await resp.blob(), relPath.split('/').pop() || relPath);
-  },
-
-  promoteFolderChanges(taskId: string, attemptId?: string): Promise<PromoteFolderChangesResponse> {
-    return apiFetch<PromoteFolderChangesResponse>(`/api/tasks/${enc(taskId)}/folder-changes/promote`, {
-      method: 'POST',
-      json: attemptId ? { attemptId } : {},
-    });
   },
 
   getNetworkSettings(): Promise<NetworkSettingsView> {
@@ -1534,31 +1475,14 @@ export const api = {
     if (opts?.prompt?.trim()) form.append('prompt', opts.prompt.trim());
     if (opts?.provider) form.append('provider', opts.provider);
 
-    const headers = new Headers({ 'X-Orbit-Request': '1' });
-    const clientToken = getStoredClientToken();
-    const devToken = getStoredDevToken();
-    if (clientToken) {
-      headers.set('Authorization', `Bearer ${clientToken}`);
-    } else if (devToken) {
-      headers.set('X-Orbit-Dev-Token', devToken);
-    }
     const resp = await fetch('/api/audio/transcribe', {
       method: 'POST',
-      headers,
+      headers: authedHeaders(undefined, { csrf: true }),
       body: form,
       credentials: apiCredentials(),
     });
     if (!resp.ok) {
-      let code = '';
-      let message = `语音转写失败 (HTTP ${resp.status})`;
-      try {
-        const body = (await resp.json()) as { code?: string; message?: string };
-        if (body.code) code = body.code;
-        if (body.message) message = body.message;
-      } catch {
-        // ignore non-JSON error body
-      }
-      throw new ApiError(resp.status, code, message);
+      throw await readApiError(resp, `语音转写失败 (HTTP ${resp.status})`);
     }
     return (await resp.json()) as AudioTranscribeResponse;
   },
@@ -1571,35 +1495,15 @@ export const api = {
   },
 
   async synthesizeSpeech(req: AudioSpeechRequest, signal?: AbortSignal): Promise<Blob> {
-    const headers = new Headers({
-      'Content-Type': 'application/json',
-      'X-Orbit-Request': '1',
-    });
-    const clientToken = getStoredClientToken();
-    const devToken = getStoredDevToken();
-    if (clientToken) {
-      headers.set('Authorization', `Bearer ${clientToken}`);
-    } else if (devToken) {
-      headers.set('X-Orbit-Dev-Token', devToken);
-    }
     const resp = await fetch('/api/audio/speech', {
       method: 'POST',
-      headers,
+      headers: authedHeaders({ 'Content-Type': 'application/json' }, { csrf: true }),
       body: JSON.stringify(req),
       credentials: apiCredentials(),
       signal,
     });
     if (!resp.ok) {
-      let code = '';
-      let message = `语音合成失败 (HTTP ${resp.status})`;
-      try {
-        const body = (await resp.json()) as { code?: string; message?: string };
-        if (body.code) code = body.code;
-        if (body.message) message = body.message;
-      } catch {
-        // ignore non-JSON error body
-      }
-      throw new ApiError(resp.status, code, message);
+      throw await readApiError(resp, `语音合成失败 (HTTP ${resp.status})`);
     }
     return resp.blob();
   },
@@ -1626,17 +1530,7 @@ export const api = {
   },
 
   async handoverHub(req: HubHandoverRequest): Promise<HandoverCallResult> {
-    const headers = new Headers({
-      'Content-Type': 'application/json',
-      'X-Orbit-Request': '1',
-    });
-    const clientToken = getStoredClientToken();
-    const devToken = getStoredDevToken();
-    if (clientToken) {
-      headers.set('Authorization', `Bearer ${clientToken}`);
-    } else if (devToken) {
-      headers.set('X-Orbit-Dev-Token', devToken);
-    }
+    const headers = authedHeaders({ 'Content-Type': 'application/json' }, { csrf: true });
     let resp: Response;
     try {
       resp = await fetch('/api/network/handover', {
@@ -1728,13 +1622,6 @@ export const api = {
 
   updateTaskGoals(taskId: string, req: UpdateTaskGoalRequest): Promise<GoalTrailView> {
     return apiFetch<GoalTrailView>(`/api/tasks/${enc(taskId)}/context/goals`, {
-      method: 'POST',
-      json: req,
-    });
-  },
-
-  postTaskReaction(taskId: string, req: TaskReactionRequest): Promise<TaskReactionResponse> {
-    return apiFetch<TaskReactionResponse>(`/api/tasks/${enc(taskId)}/reactions`, {
       method: 'POST',
       json: req,
     });

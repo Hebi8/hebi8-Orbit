@@ -4,12 +4,10 @@ import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { vi } from 'vitest';
 import { ApprovalNotice } from '../src/components/ApprovalNotice';
-import { api } from '../src/lib/api';
 import { hhmm } from '../src/lib/format';
 import { buildSegments } from '../src/lib/segments';
 import { readTimeline, saveTimeline, setStoredClientToken } from '../src/lib/viewCache';
 import { Segments } from '../src/session/Segments';
-import { SessionConversation } from '../src/session/SessionConversation';
 import { makeTask } from './support/sessionFixtures.ts';
 import { streamAttempt, streamMessage, streamTimeline } from './support/attemptStream.mjs';
 
@@ -112,7 +110,7 @@ test('useRealtimeSync invalidates fleet-updates on updates.changed WS frame', as
   }
 });
 
-test('acknowledged in-turn text remains a user message on replay with no reaction controls', async () => {
+test('acknowledged in-turn text remains a user message on replay', async () => {
   const host = document.createElement('div');
   const root = createRoot(host);
   const input = { inputId: 'i1', body: '保留草稿和 **原始批注**', createdAt: 1000 };
@@ -120,7 +118,6 @@ test('acknowledged in-turn text remains a user message on replay with no reactio
   await act(async () => root.render(createElement(Segments, { segs, taskId: 't1' })));
   expect(host.querySelector('[data-input-id="i1"] .ub').textContent).toBe(input.body);
   expect(host.textContent).toContain('已并入');
-  expect(host.querySelector('.react-host')).toBeNull();
   act(() => root.unmount());
 });
 
@@ -212,63 +209,5 @@ test('non-PA ProcessGroup preserves expanded thought and read-group state across
     expect(reopenedButtons[1].getAttribute('aria-expanded')).toBe('true');
   } finally {
     await act(async () => root.unmount());
-  }
-});
-
-test('historical task-level session.rollover(done) with empty attemptId renders exactly once between adjacent visible turns', async () => {
-  const getRawSpy = vi.spyOn(api, 'getAttemptRaw').mockImplementation(async (attemptId) => ({
-    events:
-      attemptId === 'att_1'
-        ? [streamMessage({ seq: 2, eventId: 'evt_m1', taskId: 'tsk_hist', attemptId: 'att_1', payload: { text: 'First turn answer' }, createdAt: 1500 })]
-        : [streamMessage({ seq: 20, eventId: 'evt_m2', taskId: 'tsk_hist', attemptId: 'att_2', payload: { text: 'Second turn answer' }, createdAt: 4500 })],
-  }));
-  const getGoalsSpy = vi.spyOn(api, 'getTaskGoals').mockResolvedValue({ goalTrail: [] });
-  const getSshSpy = vi.spyOn(api, 'getMachineSSHCandidates').mockResolvedValue({ localConfigAvailable: false, candidates: [], allHosts: [] });
-
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const tl = streamTimeline({
-    task: makeTask({ taskId: 'tsk_hist', projectId: 'orbit', title: 'Historical Rollover' }),
-    attempts: [
-      streamAttempt({ attemptId: 'att_1', taskId: 'tsk_hist', projectId: 'orbit', attemptNo: 1, state: 'succeeded', promptText: 'Turn 1 prompt', startedAt: 1000, finishedAt: 2000 }),
-      streamAttempt({ attemptId: 'att_2', taskId: 'tsk_hist', projectId: 'orbit', attemptNo: 2, state: 'succeeded', promptText: 'Turn 2 prompt', startedAt: 4000, finishedAt: 5000 }),
-    ],
-    events: [
-      { seq: 10, eventId: 'evt_ro_seal', streamId: 'task:tsk_hist', projectId: 'orbit', taskId: 'tsk_hist', attemptId: '', actorKind: 'system', actorId: 'rollover', kind: 'session.rollover', visibility: 'timeline', payload: { runId: 'rov_1', status: 'sealing', generation: 2 }, createdAt: 2500 },
-      { seq: 11, eventId: 'evt_ro_sealed', streamId: 'task:tsk_hist', projectId: 'orbit', taskId: 'tsk_hist', attemptId: '', actorKind: 'system', actorId: 'rollover', kind: 'session.rollover', visibility: 'timeline', payload: { runId: 'rov_1', status: 'sealed', generation: 2 }, createdAt: 2600 },
-      { seq: 12, eventId: 'evt_ro_done', streamId: 'task:tsk_hist', projectId: 'orbit', taskId: 'tsk_hist', attemptId: '', actorKind: 'system', actorId: 'rollover', kind: 'session.rollover', visibility: 'timeline', payload: { runId: 'rov_1', status: 'done', generation: 2, nodeId: 'n_0002', usedBefore: 310000, usedAfter: 18000 }, createdAt: 3000 },
-    ],
-  });
-  tl.recentAttemptRaw = {
-    att_1: [streamMessage({ seq: 2, eventId: 'evt_m1', taskId: 'tsk_hist', attemptId: 'att_1', payload: { text: 'First turn answer' }, createdAt: 1500 })],
-    att_2: [streamMessage({ seq: 20, eventId: 'evt_m2', taskId: 'tsk_hist', attemptId: 'att_2', payload: { text: 'Second turn answer' }, createdAt: 4500 })],
-  };
-  tl.attemptRawComplete = { att_1: true, att_2: true };
-
-  const host = document.createElement('div');
-  const root = createRoot(host);
-  try {
-    await act(async () =>
-      root.render(
-        createElement(
-          QueryClientProvider,
-          { client: qc },
-          createElement(SessionConversation, { taskId: 'tsk_hist', tl, displayOnly: true }),
-        ),
-      ),
-    );
-    const rolloverLines = [...host.querySelectorAll('.it.dline.faint')].filter((el) =>
-      (el.textContent ?? '').includes('已切换新会话节点'),
-    );
-    expect(rolloverLines).toHaveLength(1);
-    expect(rolloverLines[0].textContent).toContain('第 2 代');
-    const fullText = host.textContent ?? '';
-    expect(fullText.indexOf('First turn answer')).toBeLessThan(fullText.indexOf('已切换新会话节点'));
-    expect(fullText.indexOf('已切换新会话节点')).toBeLessThan(fullText.indexOf('Turn 2 prompt'));
-  } finally {
-    await act(async () => root.unmount());
-    qc.clear();
-    getRawSpy.mockRestore();
-    getGoalsSpy.mockRestore();
-    getSshSpy.mockRestore();
   }
 });

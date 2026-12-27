@@ -14,8 +14,8 @@ import { ContextSection } from '../components/ContextSection';
 import { DecisionSection } from '../components/DecisionSection';
 import { ArtIcon, DiffIcon } from '../components/Icons';
 import { StatusMark } from '../components/StatusMark';
-import { SourceCopy, SourceKindMenu } from '../components/TaskSources';
-import { sourcePlaceholder, validTaskSource, type WritableSourceKind } from '../lib/taskSources';
+import { SourceCopy, TaskSourceForm } from '../components/TaskSources';
+import { type WritableSourceKind } from '../lib/taskSources';
 import {
   refreshBus,
   updateTaskMCPsSerialized,
@@ -41,7 +41,6 @@ import {
   type SessionMark,
 } from '../lib/format';
 import { navigate, paths } from '../lib/router';
-import { useImeGuard } from '../lib/ime';
 import { workspaceKey } from '../preview/mode';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 
@@ -124,7 +123,6 @@ export function RightCard({
   const [kind, setKind] = useState<WritableSourceKind>('link');
   const [label, setLabel] = useState('');
   const [uri, setUri] = useState('');
-  const ime = useImeGuard();
   const taskId = tl.task.taskId;
   const isChildSession = !!tl.task.parentTaskId;
   const isScratch = tl.task.projectId === SCRATCH_PROJECT_ID;
@@ -611,47 +609,20 @@ export function RightCard({
         ))}
 
         {!readOnly && adding ? (
-          <form
+          <TaskSourceForm
             className="srcform"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (validTaskSource(kind, uri) && !addSrc.isPending) addSrc.mutate();
-            }}
-          >
-            <SourceKindMenu kind={kind} onChange={setKind} />
-            <input
-              className="field"
-              placeholder="标题（可选）"
-              value={label}
-              onChange={(e) => setLabel(e.target.value)}
-              {...ime.compositionProps}
-              onKeyDown={(e) => {
-                const blocked = ime.isImeEnter(e);
-                if (e.key === 'Enter' && blocked) e.preventDefault();
-              }}
-            />
-            <input
-              className="field"
-              aria-label="来源引用"
-              placeholder={sourcePlaceholder(kind)}
-              value={uri}
-              onChange={(e) => setUri(e.target.value)}
-              {...ime.compositionProps}
-              onKeyDown={(e) => {
-                const blocked = ime.isImeEnter(e);
-                if (e.key === 'Enter' && blocked) e.preventDefault();
-              }}
-              autoFocus
-            />
-            <div className="row">
-              <button type="button" className="btn ghost sm" onClick={() => setAdding(false)}>
-                取消
-              </button>
-              <button type="submit" className="btn pri sm" disabled={!validTaskSource(kind, uri) || addSrc.isPending}>
-                添加
-              </button>
-            </div>
-          </form>
+            actionsClassName="row"
+            labelFirst
+            kind={kind}
+            onKindChange={setKind}
+            uri={uri}
+            onUriChange={setUri}
+            label={label}
+            onLabelChange={setLabel}
+            disabled={addSrc.isPending}
+            onSubmit={() => addSrc.mutate()}
+            onCancel={() => setAdding(false)}
+          />
         ) : (
           !readOnly && tl.sources.length === 0 && (
             <button type="button" className="flink faint" onClick={() => setAdding(true)}>

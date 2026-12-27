@@ -2,7 +2,7 @@ import { useSyncExternalStore } from 'react';
 import { SETTINGS_SECTIONS, type SettingsSectionId } from '../pages/settings/settingsHelpers.ts';
 
 export type NewMode = 'pa' | 'chat' | 'project';
-export type ProjectTab = 'threads' | 'deliveries' | 'settings';
+export type ProjectTab = 'threads' | 'settings';
 export const pipelineViews = [
   ['attention', '待处理'], ['listeners', '自动化'], ['runs', '运行记录'], ['backplane', '诊断'],
 ] as const;
@@ -74,8 +74,7 @@ export function parseHash(hash: string): Route {
     case 'p':
       if (segs[1]) {
         const t = q.get('tab');
-        const tab: ProjectTab =
-          t === 'settings' ? 'settings' : t === 'deliveries' || t === 'artifacts' ? 'deliveries' : 'threads';
+        const tab: ProjectTab = t === 'settings' ? 'settings' : 'threads';
         return { name: 'project', projectId: segs[1], tab };
       }
       return { name: 'projects' };

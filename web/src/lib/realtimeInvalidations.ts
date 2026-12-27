@@ -635,11 +635,6 @@ export function collectInvalidations(
       add('bootstrap');
       continue;
     }
-    if (kind === 'bus.reaction') {
-      add('task-timeline', tid);
-      add(BUS_KEY);
-      continue;
-    }
     if (kind === 'context.goal') {
       add('task-goals', tid);
       add('working-view', tid);

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vitest';
 import type { InboxItemView, TaskSummary } from '../src/generated/protocol.ts';
 import { PA_PROJECT_ID, hasUrgentSession } from '../src/lib/format.ts';
 import {

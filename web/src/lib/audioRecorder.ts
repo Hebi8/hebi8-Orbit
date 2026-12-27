@@ -19,15 +19,32 @@ export interface AudioRecorderCallbacks {
   onError?: (code: string, message: string) => void;
 }
 
+export interface PcmCaptureCallbacks extends AudioRecorderCallbacks {
+  /** Invoked for each captured mono PCM frame at `sampleRate` (post-DSP when bare fallback is active). */
+  onFrame: (samples: Float32Array, sampleRate: number, level: number) => void;
+  /** Invoked when the capture stream resets (e.g. watchdog reopens with bare mic constraints). */
+  onReset?: () => void;
+}
+
 export interface AudioRecorderOptions {
   /** Guard duration before declaring VoiceProcessingIO / Bluetooth mic frozen (default 1500 ms). */
   watchdogMs?: number;
+  /** ScriptProcessorNode fallback buffer size when AudioWorklet is unavailable (default 4096). */
+  scriptBufferSize?: number;
   /** Optional external AbortSignal to abort an in-flight start/init cleanly. */
   signal?: AbortSignal;
   /** Optional injectable getUserMedia for deterministic unit testing. */
   getUserMedia?: (constraints: MediaStreamConstraints) => Promise<MediaStream>;
   /** Optional injectable AudioContext factory for deterministic unit testing. */
   createAudioContext?: () => AudioContext;
+}
+
+export interface PcmCaptureHandle {
+  stop: () => Promise<void>;
+  cancel: () => void;
+  getSampleRate: () => number;
+  getAudioContext: () => AudioContext | null;
+  isUsedBareFallback: () => boolean;
 }
 
 export interface AudioRecorderHandle {
@@ -44,6 +61,18 @@ export function hasAudioRecorderSupport(): boolean {
   if (typeof window === 'undefined') return false;
   const w = window as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext };
   return Boolean(w.AudioContext ?? w.webkitAudioContext);
+}
+
+export function concatFloat32(chunks: readonly Float32Array[]): Float32Array {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Float32Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
+  }
+  return out;
 }
 
 function stopStreamTracks(s: MediaStream | null | undefined): void {
@@ -114,18 +143,6 @@ class OrbitVoiceCaptureProcessor extends AudioWorkletProcessor {
 registerProcessor('orbit-voice-capture', OrbitVoiceCaptureProcessor);
 `;
 
-function concatFloat32(chunks: readonly Float32Array[]): Float32Array {
-  let total = 0;
-  for (const c of chunks) total += c.length;
-  const out = new Float32Array(total);
-  let offset = 0;
-  for (const c of chunks) {
-    out.set(c, offset);
-    offset += c.length;
-  }
-  return out;
-}
-
 function maxAbsSample(buf: Float32Array): number {
   let peak = 0;
   for (let i = 0; i < buf.length; i++) {
@@ -150,22 +167,23 @@ function defaultCreateAudioContext(): AudioContext {
 }
 
 /**
- * Unified 16 kHz mono 16-bit PCM WAV microphone recorder with a 1.5s frozen-stream watchdog.
- * If the initial managed stream delivers 0 frames or all-zero peaks (< 1e-6) within 1.5s,
+ * Shared streaming WebAudio PCM capture pipeline with a 1.5s frozen-stream watchdog.
+ * Used by both push-to-record dictation (`startAudioRecorder`) and full-duplex Voice Mode (`voiceCall`).
+ * If the initial managed stream delivers 0 frames or all-zero peaks (< 1e-6) within `watchdogMs`,
  * it transparently re-opens once with bare microphone constraints and applies `voiceDsp`.
  */
-export async function startAudioRecorder(
-  callbacks: AudioRecorderCallbacks = {},
+export async function startPcmCaptureStream(
+  callbacks: PcmCaptureCallbacks,
   options: AudioRecorderOptions = {},
-): Promise<AudioRecorderHandle> {
+): Promise<PcmCaptureHandle> {
   const watchdogMs = options.watchdogMs ?? DEFAULT_WATCHDOG_MS;
+  const scriptBufferSize = options.scriptBufferSize ?? 4096;
   const getUserMedia = options.getUserMedia ?? defaultGetUserMedia;
   const createAudioContext = options.createAudioContext ?? defaultCreateAudioContext;
 
   let closed = false;
   let usedBareFallback = false;
   let capturedSampleRate = 16000;
-  let chunks: Float32Array[] = [];
   let frameCount = 0;
   let maxPeak = 0;
   let dsp: VoiceDspProcessor | null = null;
@@ -180,7 +198,6 @@ export async function startAudioRecorder(
   let muteGain: GainNode | null = null;
   let workletUrl: string | null = null;
   let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
-  let startedAt = Date.now();
   let reopenInFlight: Promise<void> | null = null;
 
   const clearWatchdog = () => {
@@ -253,7 +270,6 @@ export async function startAudioRecorder(
   const onExternalAbort = () => {
     closed = true;
     pipelineGen += 1;
-    chunks = [];
     teardownGraph();
   };
   const detachExternalSignal = () => {
@@ -275,13 +291,14 @@ export async function startAudioRecorder(
 
     if (usedBareFallback && dsp) {
       const processed = dsp.process(rawFrame);
-      chunks.push(processed.output);
       callbacks.onLevel?.(processed.level);
+      callbacks.onFrame(processed.output, capturedSampleRate, processed.level);
     } else {
       const copy = new Float32Array(rawFrame.length);
       copy.set(rawFrame);
-      chunks.push(copy);
-      callbacks.onLevel?.(computeLinearRmsLevel(copy));
+      const level = computeLinearRmsLevel(copy);
+      callbacks.onLevel?.(level);
+      callbacks.onFrame(copy, capturedSampleRate, level);
     }
   };
 
@@ -326,9 +343,8 @@ export async function startAudioRecorder(
     usedBareFallback = bare;
     frameCount = 0;
     maxPeak = 0;
-    chunks = [];
-    startedAt = Date.now();
     dsp = null;
+    callbacks.onReset?.();
 
     // Arm watchdog right after stream acquisition so hangs in resume() or addModule()
     // are recovered within watchdogMs identically to silent/zero-frame streams.
@@ -448,7 +464,7 @@ export async function startAudioRecorder(
         if (typeof nextCtx.createScriptProcessor !== 'function') {
           throw new Error('当前浏览器不支持音频采集节点');
         }
-        const sp = nextCtx.createScriptProcessor(4096, 1, 1);
+        const sp = nextCtx.createScriptProcessor(scriptBufferSize, 1, 1);
         sp.onaudioprocess = (ev: AudioProcessingEvent) => {
           const ch = ev.inputBuffer?.getChannelData?.(0);
           if (ch) handlePcmFrame(ch);
@@ -475,20 +491,9 @@ export async function startAudioRecorder(
   return {
     stop: async () => {
       detachExternalSignal();
-      if (closed) {
-        return {
-          blob: encodeWav16kMonoBlob(new Float32Array(0)),
-          durationMs: 0,
-          usedBareFallback,
-          sampleCount: 0,
-        };
-      }
+      if (closed) return;
       closed = true;
       pipelineGen += 1;
-      const sampleRate = capturedSampleRate;
-      const elapsedMs = Math.max(0, Date.now() - startedAt);
-      const capturedChunks = chunks;
-      chunks = [];
       teardownGraph();
       if (reopenInFlight) {
         try {
@@ -497,6 +502,66 @@ export async function startAudioRecorder(
           // ignore cancelled reopen error
         }
       }
+    },
+    cancel: () => {
+      detachExternalSignal();
+      closed = true;
+      pipelineGen += 1;
+      teardownGraph();
+    },
+    getSampleRate: () => capturedSampleRate,
+    getAudioContext: () => audioCtx,
+    isUsedBareFallback: () => usedBareFallback,
+  };
+}
+
+/**
+ * Unified 16 kHz mono 16-bit PCM WAV microphone recorder built on `startPcmCaptureStream`.
+ */
+export async function startAudioRecorder(
+  callbacks: AudioRecorderCallbacks = {},
+  options: AudioRecorderOptions = {},
+): Promise<AudioRecorderHandle> {
+  let closed = false;
+  let chunks: Float32Array[] = [];
+  let startedAt = Date.now();
+
+  const handle = await startPcmCaptureStream(
+    {
+      onLevel: callbacks.onLevel,
+      onBareFallback: callbacks.onBareFallback,
+      onError: (code, msg) => {
+        closed = true;
+        chunks = [];
+        callbacks.onError?.(code, msg);
+      },
+      onReset: () => {
+        chunks = [];
+        startedAt = Date.now();
+      },
+      onFrame: (samples) => {
+        if (!closed) chunks.push(samples);
+      },
+    },
+    options,
+  );
+
+  return {
+    stop: async () => {
+      if (closed) {
+        return {
+          blob: encodeWav16kMonoBlob(new Float32Array(0)),
+          durationMs: 0,
+          usedBareFallback: handle.isUsedBareFallback(),
+          sampleCount: 0,
+        };
+      }
+      closed = true;
+      const sampleRate = handle.getSampleRate();
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      const capturedChunks = chunks;
+      chunks = [];
+      await handle.stop();
 
       const merged = concatFloat32(capturedChunks);
       const resampled = resampleTo16kHz(merged, sampleRate);
@@ -504,17 +569,15 @@ export async function startAudioRecorder(
       return {
         blob: encodeWav16kMonoBlob(resampled),
         durationMs,
-        usedBareFallback,
+        usedBareFallback: handle.isUsedBareFallback(),
         sampleCount: resampled.length,
       };
     },
     cancel: () => {
-      detachExternalSignal();
       closed = true;
-      pipelineGen += 1;
       chunks = [];
-      teardownGraph();
+      handle.cancel();
     },
-    isUsedBareFallback: () => usedBareFallback,
+    isUsedBareFallback: () => handle.isUsedBareFallback(),
   };
 }

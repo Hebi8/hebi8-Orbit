@@ -223,17 +223,3 @@ export function resolveChildReceiptBody(
   if (cr?.errorDetail?.trim()) return cr.errorDetail.trim();
   return fallbackText;
 }
-
-/**
- * Reports whether a completed Hebi8 (_pa) attempt is a silent background patrol eligible
- * for consecutive quiet folding.
- */
-export function isSilentPAPatrolTurn(
-  attempt: AttemptView,
-  tl: TaskTimelineResponse,
-  cachedRaw: readonly EventRecord[] | undefined,
-  rawComplete?: boolean,
-): boolean {
-  if (tl.task.projectId !== PA_PROJECT_ID) return false;
-  return isSilentBackgroundWakeupTurn(attempt, tl, cachedRaw, rawComplete);
-}

@@ -3,6 +3,8 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { api, apiFetch, webhookURL } from '../src/lib/api';
 import { pipelineMark, rssConfig, webhookConfig } from '../src/lib/bus';
 import { defaultCurfew } from '../src/lib/orbit';
+import { parseHash, paths } from '../src/lib/router';
+import { parseCron, scheduleRule } from '../src/pages/pipelines/scheduleRules';
 import { useWorkbenchStore as store } from '../src/store/useWorkbenchStore';
 import { createPreviewApi } from '../src/preview/api';
 import { retainBusSections } from '../src/hooks/queries';
@@ -201,4 +203,44 @@ test('preview cron uses the selected time zone and returns a calculated next run
     target_kind: 'topic', target_id: 'daily:brief', body: 'test', priority: 'normal', max_runs: 0 });
   expect(schedule.next_run_at).toBe(Date.UTC(2026, 2, 9, 6, 30));
   expect((await mock.listBusSchedules()).schedules[0].schedule_id).toBe(schedule.schedule_id);
+});
+
+test('pipelines hash routes, navigation marks, and exclusive schedule/cron rules validate strictly', () => {
+  expect(paths.pipelines()).toBe('#/pipelines');
+  for (const view of ['attention', 'listeners', 'runs', 'backplane']) {
+    expect(parseHash(paths.pipelines(view))).toEqual({ name: 'pipelines', view });
+  }
+  expect(paths.pipelines('backplane')).toBe('#/pipelines?view=backplane');
+  for (const q of ['', 'view=Backplane', 'view=unknown', 'backplane=1']) {
+    expect(parseHash('#/pipelines?' + q)).toEqual({ name: 'pipelines', view: 'attention' });
+  }
+
+  const ordinary = { pending: 72, leased: 3, armed: 8, openHopAlerts: 0 };
+  expect(pipelineMark()).toBeNull();
+  expect(pipelineMark(ordinary)).toBeNull();
+  expect(pipelineMark({ ...ordinary, failed: null, rssFailing: null, openHopAlerts: 1 })).toBe('needs-you');
+  expect(pipelineMark({ ...ordinary, failed: 1, openHopAlerts: 1 })).toBe('failed');
+  expect(pipelineMark({ ...ordinary, rssFailing: 1, openHopAlerts: 3 })).toBe('failed');
+
+  const input = {
+    kind: 'once', absolute: false, delay: '0', runAt: '2027-01-02T03:04:05+09:00',
+    interval: '1', max: '0', cron: '0 9 * * 1-5', zone: 'UTC',
+  };
+  expect(scheduleRule(input)).toEqual({ rule_kind: 'once', delay_sec: 0, max_runs: 1 });
+  expect(scheduleRule({ ...input, absolute: true })).toEqual({ rule_kind: 'once', run_at: input.runAt, max_runs: 1 });
+  expect(scheduleRule({ ...input, kind: 'interval' })).toEqual({ rule_kind: 'interval', interval_sec: 1, max_runs: 0 });
+  expect(scheduleRule({ ...input, kind: 'cron' })).toEqual({
+    rule_kind: 'cron', cron_expr: '0 9 * * 1-5', timezone: 'UTC', max_runs: 0,
+  });
+  for (const runAt of ['2027-01-02T03:04:05', '2027-02-31T02:00:00Z', '']) {
+    expect(() => scheduleRule({ ...input, absolute: true, runAt })).toThrow();
+  }
+  for (const delay of ['', '-1', '0.5']) expect(() => scheduleRule({ ...input, delay })).toThrow();
+  expect(() => scheduleRule({ ...input, kind: 'interval', interval: '0' })).toThrow();
+  expect(() => scheduleRule({ ...input, kind: 'interval', max: '-1' })).toThrow();
+  expect(() => scheduleRule({ ...input, kind: 'cron', zone: 'Moon/Station' })).toThrow();
+  expect([...parseCron('*/5 1-3 1,5 JAN-MAR SUN,7')[4]]).toEqual([0]);
+  for (const expr of ['0 9 * *', '* 24 * * *', '* * 0 * *', '* * * 8-7 *', '*/0 * * * *', '0 9 * * XYZ']) {
+    expect(() => parseCron(expr)).toThrow();
+  }
 });

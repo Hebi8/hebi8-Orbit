@@ -258,10 +258,6 @@ function reportChanged() {
   notify();
 }
 
-export function setSnapshotQueryStatus(observerId: string, status: SnapshotQueryStatus | null): void {
-  reportSnapshotQuery(observerId, status);
-}
-
 export function useSnapshotSummary(): ActiveSnapshotSummary {
   return useSyncExternalStore(subscribeFreshness, getSnapshotSummary, getSnapshotSummary);
 }

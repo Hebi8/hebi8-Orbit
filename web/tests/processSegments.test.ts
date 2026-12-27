@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vitest';
 import type { EventRecord } from '../src/generated/protocol.ts';
 import { buildSegments, groupReadSteps, mergeTurnSegmentEvents, projectTurnMessages, selectTurnReply } from '../src/lib/segments.ts';
 import { cleanWakeupPrompt } from '../src/lib/wakeup.ts';
@@ -47,20 +47,13 @@ test('completed adjacent reads cluster; a thought or running read breaks cluster
   assert.deepEqual(groupReadSteps(segs[0].items).map((row) => row.kind), ['read_group', 'thought', 'tool']);
 });
 
-test('compact and completed historical rollover events become quiet chronological segments', () => {
+test('compact events become quiet chronological segments', () => {
   const segs = buildSegments([
     ev(1, 'acp.message_batch', { text: 'Before' }),
     ev(2, 'acp.compact_done', { status: 'completed', summary: 'Reduced', usedBefore: 120000, usedAfter: 28000 }),
-    ev(3, 'session.rollover', { status: 'sealing', generation: 2 }),
-    ev(4, 'session.rollover', { status: 'sealed', generation: 2 }),
-    ev(5, 'session.rollover', { status: 'switching', generation: 2 }),
-    ev(6, 'session.rollover', { status: 'done', generation: 2, usedBefore: 90000, usedAfter: 12000 }),
-    ev(7, 'session_context_rollover', { generation: 3, usedBefore: 95000, usedAfter: 14000 }),
   ]);
-  assert.deepEqual(segs.map((s) => s.kind), ['msg', 'compact', 'rollover', 'rollover']);
+  assert.deepEqual(segs.map((s) => s.kind), ['msg', 'compact']);
   if (segs[1].kind === 'compact') assert.deepEqual([segs[1].status, segs[1].usedBefore, segs[1].usedAfter], ['completed', 120000, 28000]);
-  if (segs[2].kind === 'rollover') assert.equal(segs[2].generation, 2);
-  if (segs[3].kind === 'rollover') assert.equal(segs[3].generation, 3);
 });
 
 test('partial agy starter keeps a stable live work key and whitespace prose does not split it', () => {
@@ -77,7 +70,7 @@ test('partial agy starter keeps a stable live work key and whitespace prose does
   if (seg.kind === 'work') assert.deepEqual(seg.items.map((item) => item.kind === 'thought' && item.text), ['Real thought']);
 });
 
-test('mergeTurnSegmentEvents uses O(1) fast-path when empty and Set dedupes timeline compact/rollover markers', () => {
+test('mergeTurnSegmentEvents uses O(1) fast-path when empty and Set dedupes timeline compact markers', () => {
   const raw = [
     ev(1, 'acp.message_batch', { text: 'Before' }),
     ev(2, 'acp.message_batch', { text: 'After' }),
@@ -93,43 +86,13 @@ test('mergeTurnSegmentEvents uses O(1) fast-path when empty and Set dedupes time
   const matchingTl: EventRecord[] = [
     { ...ev(2, 'acp.compact_done', { status: 'completed', summary: 'Dup seq' }), visibility: 'timeline', attemptId: 'att-1' },
     { ...ev(5, 'acp.compact_done', { status: 'completed', summary: 'Compacted' }), visibility: 'timeline', attemptId: 'att-1' },
-    { ...ev(6, 'session.rollover', { generation: 2 }), visibility: 'timeline', attemptId: 'att-1' },
   ];
   const merged = mergeTurnSegmentEvents(raw, matchingTl, 'att-1');
   assert.deepEqual(merged.map((e) => [e.seq, e.kind]), [
     [1, 'acp.message_batch'],
     [2, 'acp.message_batch'],
     [5, 'acp.compact_done'],
-    [6, 'session.rollover'],
   ]);
-
-  // Task-level historical session.rollover (empty attemptId or hidden internal attemptId) anchors once
-  // to the preceding visible attempt by createdAt and ignores non-done intermediate statuses.
-  const visibleAttempts = [
-    { attemptId: 'att-1', startedAt: 1000 },
-    { attemptId: 'att-2', startedAt: 5000 },
-  ];
-  const taskLevelTl: EventRecord[] = [
-    { ...ev(7, 'session.rollover', { status: 'sealing', generation: 2 }), visibility: 'timeline', attemptId: '', createdAt: 2500 },
-    { ...ev(8, 'session.rollover', { status: 'done', generation: 2 }), visibility: 'timeline', attemptId: '', createdAt: 3000 },
-    { ...ev(9, 'session.rollover', { status: 'done', generation: 3 }), visibility: 'timeline', attemptId: 'att-hidden-renew', createdAt: 6000 },
-  ];
-  assert.deepEqual(
-    mergeTurnSegmentEvents(raw, taskLevelTl, 'att-1', visibleAttempts).map((e) => [e.seq, e.kind]),
-    [
-      [1, 'acp.message_batch'],
-      [2, 'acp.message_batch'],
-      [8, 'session.rollover'],
-    ],
-  );
-  assert.deepEqual(
-    mergeTurnSegmentEvents(raw, taskLevelTl, 'att-2', visibleAttempts).map((e) => [e.seq, e.kind]),
-    [
-      [1, 'acp.message_batch'],
-      [2, 'acp.message_batch'],
-      [9, 'session.rollover'],
-    ],
-  );
 });
 
 test('in-turn corrections keep their position between streamed assistant chunks', () => {
@@ -370,4 +333,70 @@ test('bus_say detail: multi-detail mid-turn never folds on end=true, detail-only
   if (editCleared[0].kind !== 'busReply') throw Error('expected busReply');
   assert.equal(editCleared[0].text, 'Plain revised');
   assert.equal(editCleared[0].detail, undefined);
+});
+
+test('buildSegments separates mid-turn bus_say into independent chronological busReply deduplicated by eventId and tracks merged prose chunk eventIds', () => {
+  const events: EventRecord[] = [
+    ev(3, 'acp.message_batch', {
+      text: '中途先报个进度：索引已扫完。\n\n',
+      source: 'bus_say',
+      replyTo: 'msg_ref_42',
+    }),
+    ev(1, 'acp.thought_batch', { text: '先检查工作树与协议边界。' }),
+    ev(2, 'acp.tool_call', {
+      toolCallId: 'tc_1',
+      name: 'read',
+      title: 'internal/hub/server.go',
+      status: 'completed',
+    }),
+    {
+      ...ev(3, 'acp.message_batch', {
+        text: '中途先报个进度：索引已扫完。\n\n',
+        source: 'bus_say',
+        replyTo: 'msg_ref_42',
+      }),
+    },
+    ev(4, 'acp.tool_call', {
+      toolCallId: 'tc_2',
+      name: 'edit',
+      title: 'internal/hub/bus_handlers.go',
+      status: 'completed',
+    }),
+    ev(5, 'acp.message_batch', { text: '第一段正式回复。' }),
+    ev(6, 'acp.message_batch', { text: '补充结论。' }),
+    ev(7, 'acp.message_batch', {
+      text: '第二条中途插话。\n\n',
+      source: 'bus_say',
+    }),
+    ev(8, 'acp.message_batch', { text: '收尾段落。' }),
+  ];
+
+  const segs = buildSegments(events);
+  assert.deepEqual(
+    segs.map((s) => s.kind),
+    ['work', 'busReply', 'work', 'msg', 'busReply', 'msg'],
+  );
+
+  const allTools = segs
+    .filter((s): s is Extract<(typeof segs)[number], { kind: 'work' }> => s.kind === 'work')
+    .flatMap((s) => s.items.filter((i) => i.kind === 'tool'));
+  assert.equal(allTools.length, 2);
+
+  const b1 = segs[1];
+  assert.equal(b1.kind, 'busReply');
+  assert.equal(b1.eventId, 'e3');
+  assert.equal(b1.replyTo, 'msg_ref_42');
+  assert.equal(b1.text, '中途先报个进度：索引已扫完。');
+
+  const m1 = segs[3];
+  assert.equal(m1.kind, 'msg');
+  assert.equal(m1.targetId, 'e5');
+  assert.deepEqual(m1.eventIds, ['e5', 'e6']);
+  assert.equal(m1.text, '第一段正式回复。补充结论。');
+
+  const m2 = segs[5];
+  assert.equal(m2.kind, 'msg');
+  assert.equal(m2.targetId, 'e8');
+  assert.deepEqual(m2.eventIds, ['e8']);
+  assert.equal(m2.text, '收尾段落。');
 });

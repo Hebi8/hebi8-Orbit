@@ -1,4 +1,4 @@
-import { useMemo, useRef } from 'react';
+import { useMemo } from 'react';
 import type { BootstrapResponse, InboxItemView, ProjectView, TaskSummary } from '../generated/protocol';
 import { PageHeader } from '../components/PageHeader';
 import { StatusMark } from '../components/StatusMark';
@@ -25,17 +25,6 @@ export function projectName(projects: ProjectView[], pid: string): string {
   if (pid === SCRATCH_PROJECT_ID) return '对话';
   if (pid === PA_PROJECT_ID) return 'Hebi8';
   return projects.find((p) => p.projectId === pid)?.displayName ?? pid;
-}
-
-export function useAutoGrow() {
-  const ref = useRef<HTMLTextAreaElement | null>(null);
-  const grow = () => {
-    const el = ref.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
-  };
-  return { ref, grow };
 }
 
 interface HomeRowItem {

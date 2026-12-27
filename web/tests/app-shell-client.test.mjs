@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { afterEach, expect, test, vi } from 'vitest';
-import { recheckAppShell, registerAppShell } from './appShell';
-import { useWorkbenchStore } from '../store/useWorkbenchStore';
+import { recheckAppShell, registerAppShell } from '../src/lib/appShell';
+import { useWorkbenchStore } from '../src/store/useWorkbenchStore';
 
 const mode = vi.hoisted(() => ({ isPreview: false, workspaceKey: (key) => key }));
-vi.mock('../preview/mode', () => mode);
+vi.mock('../src/preview/mode', () => mode);
 
 afterEach(() => {
   useWorkbenchStore.setState({ toast: null });

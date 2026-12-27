@@ -1,16 +1,11 @@
-import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowUpRight, ChevronRight, MessagesSquare } from 'lucide-react';
-import { WorkbenchIcon } from './WorkbenchIcon';
+import { useMutation } from '@tanstack/react-query';
+import { ArrowUpRight, ChevronRight } from 'lucide-react';
 import type {
-  MachineView,
-  PAActionResult,
   PABriefResponse,
-  PAChatResponse,
   ProjectView,
 } from '../generated/protocol';
 import { api, errMsg } from '../lib/api';
 import {
-  cleanMachineName,
   displayMarkRank,
   inboxItemsMark,
   indexInboxByTask,
@@ -75,84 +70,12 @@ export function CrossDirSessionCards({ items }: { items: CrossDirSessionItem[] }
   );
 }
 
-export function usePAChat(onDone?: (res: PAChatResponse) => void) {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (v: { message: string; threadId?: string }) => api.paChat({ message: v.message, threadId: v.threadId }),
-    onSuccess: (res) => {
-      void qc.invalidateQueries({ queryKey: ['pa-threads'] });
-      void qc.invalidateQueries({ queryKey: ['pa-thread', res.thread.paThreadId] });
-      void qc.invalidateQueries({ queryKey: ['bootstrap'] });
-      onDone?.(res);
-    },
-    onError: (err) => toast(errMsg(err), 'err'),
-  });
-}
-
 export function usePABrief(onDone?: (res: PABriefResponse) => void) {
   return useMutation({
     mutationFn: () => api.paBrief({ sinceHours: 24 }),
     onSuccess: (res) => onDone?.(res),
     onError: (err) => toast(errMsg(err), 'err'),
   });
-}
-
-export function ActionCards({
-  actions,
-  projects,
-  machines,
-}: {
-  actions?: PAActionResult[];
-  projects?: ProjectView[];
-  machines?: MachineView[];
-}) {
-  if (!actions || actions.length === 0) return null;
-  const projectMap = new Map((projects ?? []).map((p) => [p.projectId, p]));
-  const machineMap = new Map((machines ?? []).map((m) => [m.machineId, m]));
-
-  const items: CrossDirSessionItem[] = [];
-  const plain: PAActionResult[] = [];
-  actions.forEach((a, i) => {
-    const taskId = typeof a.data?.taskId === 'string' ? a.data.taskId : '';
-    const projectId = typeof a.data?.projectId === 'string' ? a.data.projectId : '';
-    if (taskId || projectId) {
-      const proj = projectId ? projectMap.get(projectId) : undefined;
-      const mid = typeof a.data?.machineId === 'string' ? a.data.machineId : '';
-      const mach = mid ? machineMap.get(mid) : undefined;
-      items.push({
-        key: `${a.action}-${i}`,
-        taskId: taskId || undefined,
-        projectId: projectId || undefined,
-        title: (typeof a.data?.title === 'string' && a.data.title) || a.summary,
-        projectLabel: proj?.displayName || projectId || '项目会话',
-        machineLabel: mach ? mach.displayAlias || cleanMachineName(mach) : mid || undefined,
-        mark: a.status === 'error' ? 'failed' : null,
-        hint: typeof a.data?.title === 'string' && a.data.title !== a.summary ? a.summary : undefined,
-      });
-    } else {
-      plain.push(a);
-    }
-  });
-
-  return (
-    <>
-      {items.length > 0 && <CrossDirSessionCards items={items} />}
-      {plain.length > 0 && (
-        <div className="acards">
-          {plain.map((a, i) => (
-            <div key={`${a.action}-${i}`} className="acard" title={a.summary}>
-              {a.action.includes('project') ? (
-                <WorkbenchIcon name="FolderGit2" size={13} />
-              ) : (
-                <MessagesSquare size={13} strokeWidth={1.6} />
-              )}
-              <span className="ell">{a.summary}</span>
-            </div>
-          ))}
-        </div>
-      )}
-    </>
-  );
 }
 
 interface BriefRow {

@@ -1,0 +1,880 @@
+// @vitest-environment happy-dom
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { Composer } from '../src/session/Composer';
+import { voiceDictationController } from '../src/lib/voiceDictation';
+import {
+  VoiceVadEngine,
+  canUseExternalTts,
+  classifyVoiceUtterance,
+  computeInterruptedSayPrefix,
+  splitSpokenSentences,
+  stripSpeakableMarkdown,
+  voiceCallController,
+} from '../src/lib/voiceCall';
+import { buildSegments } from '../src/lib/segments';
+import { Segments } from '../src/session/Segments';
+import {
+  VoiceCallBar,
+  VoiceCallButton,
+  extractBusReplyCandidates,
+} from '../src/session/VoiceCallControls';
+import { composerDrafts } from '../src/lib/drafts';
+import { api } from '../src/lib/api';
+import { createPreviewApi } from '../src/preview/api';
+import { NewThreadPage } from '../src/pages/NewThreadPage';
+import { useWorkbenchStore as store } from '../src/store/useWorkbenchStore';
+import {
+  LOUD_FRAME,
+  QUIET_FRAME,
+  VOICE_FRAME,
+  createFakeRecognition,
+  createMockAudioContext,
+  createVoiceCallHarness,
+  feedFrames,
+  feedPttUtterance,
+  feedUtterance,
+  setVoiceSettings,
+} from './support/voiceCallHarness.mjs';
+
+let host, root;
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+beforeEach(() => {
+  localStorage.clear();
+  voiceDictationController.resetForTests();
+  voiceCallController.resetForTests();
+  composerDrafts.clear('new-thread');
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+  store.setState({ toast: null, orbitLocale: 'zh-CN', voiceSettings: null });
+  document.documentElement.lang = 'zh-CN';
+});
+
+afterEach(async () => {
+  voiceDictationController.resetForTests();
+  voiceCallController.resetForTests();
+  await act(async () => root.unmount());
+  host.remove();
+  delete window.SpeechRecognition;
+  delete window.webkitSpeechRecognition;
+  vi.restoreAllMocks();
+});
+
+test('voiceCall pure helpers strip markdown/code, split sentences, classify VAD/PTT utterances, and detect TTS routing', () => {
+  const md = '先看结论。\n```ts\nconst secret = 123;\n```\n第二句在这里！\n| a | b |\n| - | - |\n详情见 [文档](https://example.com)。';
+  const cleaned = stripSpeakableMarkdown(md);
+  expect(cleaned).not.toContain('const secret');
+  expect(cleaned).not.toContain('https://example.com');
+  expect(cleaned).toContain('先看结论');
+  expect(cleaned).toContain('文档');
+  expect(splitSpokenSentences(md)).toEqual(['先看结论。', '第二句在这里！', '详情见 文档。']);
+
+  for (const [raw, mode, want] of [
+    ['嗯', 'vad', 'ignore'], ['好的', 'vad', 'ignore'], ['ok hi', 'vad', 'ignore'],
+    ['停', 'vad', 'stop_tts'], ['别说了！', 'vad', 'stop_tts'], ['Stop.', 'vad', 'stop_tts'], ['止めて', 'vad', 'stop_tts'],
+    ['帮我查一下日志', 'vad', 'send'], ['check the build now', 'vad', 'send'],
+    ['好的', 'ptt', 'send'], ['stop', 'ptt', 'stop_tts'],
+  ]) {
+    expect(classifyVoiceUtterance(raw, mode).action).toBe(want);
+  }
+
+  expect(canUseExternalTts(null)).toBe(false);
+  expect(canUseExternalTts({ provider: 'native', hubNativeAvailable: true, hasApiKey: false, polishEnabled: false, ttsEnabled: true })).toBe(false);
+  expect(canUseExternalTts({ provider: 'native', hubNativeAvailable: true, hasApiKey: false, polishEnabled: false, ttsEnabled: true, ttsEndpointUrl: 'http://127.0.0.1:8766' })).toBe(true);
+  expect(canUseExternalTts({ provider: 'external', hubNativeAvailable: false, endpointUrl: 'http://127.0.0.1:8000', hasApiKey: false, polishEnabled: false, ttsEnabled: true })).toBe(true);
+  expect(canUseExternalTts({ provider: 'native', hubNativeAvailable: true, hasApiKey: false, polishEnabled: false, ttsEnabled: false, ttsEndpointUrl: 'http://127.0.0.1:8766' })).toBe(false);
+});
+
+test('VoiceVadEngine preserves 240ms pre-roll, commits after ~820ms silence, and triggers >=240ms barge-in', () => {
+  const vad = new VoiceVadEngine();
+  for (let i = 0; i < 4; i++) {
+    expect(vad.pushFrame({ samples16k: QUIET_FRAME, isSpeaking: false, mode: 'vad', pttPressed: false }).utterance).toBeNull();
+  }
+  for (let i = 0; i < 4; i++) {
+    vad.pushFrame({ samples16k: VOICE_FRAME, isSpeaking: false, mode: 'vad', pttPressed: false });
+  }
+  let committed = null;
+  for (let i = 0; i < 12; i++) {
+    const r = vad.pushFrame({ samples16k: QUIET_FRAME, isSpeaking: false, mode: 'vad', pttPressed: false });
+    if (r.utterance) { committed = r.utterance; break; }
+  }
+  expect(committed).not.toBeNull();
+  expect(committed.length).toBeGreaterThan(16000 * 0.5);
+
+  let barged = false;
+  for (let i = 0; i < 5; i++) {
+    if (vad.pushFrame({ samples16k: VOICE_FRAME, isSpeaking: true, mode: 'vad', pttPressed: false }).bargeIn) {
+      barged = true;
+      break;
+    }
+  }
+  expect(barged).toBe(true);
+});
+
+test('Claude Duet bilingual Say bubble renders inline waveform play button, collapsed-by-default spoken toggle, and voice-origin injected bubble', async () => {
+  voiceCallController.setTestHooks({ previewMode: true, previewSpeakMs: 5000 });
+  const segs = buildSegments(
+    [{
+      seq: 10, eventId: 'evt_duet_1', streamId: 'task:t1', taskId: 't1', attemptId: 'att1', projectId: 'orbit',
+      actorKind: 'agent', actorId: 'agent:hub-node', kind: 'acp.message_batch', visibility: 'raw_acp', createdAt: 1700000000000,
+      payload: {
+        source: 'bus_say', phase: 'final_answer',
+        text: '已经核对完配置，可以直接启动服务。',
+        spoken: '設定の確認が終わりました。このまま起動して大丈夫ですよ。',
+      },
+    }],
+    [{ inputId: 'inp_voice_1', attemptId: 'att1', body: '帮我确认一下服务配置', seq: 5, createdAt: 1700000000000, voiceMode: true }],
+  );
+
+  await act(async () => { root.render(createElement(Segments, { segs, voiceMode: true })); });
+  const injected = host.querySelector('.it.u.u-injected');
+  expect(injected?.getAttribute('data-voice-origin')).toBe('true');
+  expect(injected?.querySelector('.voice-origin-ico')).not.toBeNull();
+
+  expect(host.querySelector('.say-spoken-sub')).toBeNull();
+  const toggleBtn = host.querySelector('button.say-spoken-toggle');
+  expect(toggleBtn?.getAttribute('aria-expanded')).toBe('false');
+  await act(async () => toggleBtn.click());
+  expect(toggleBtn?.getAttribute('aria-expanded')).toBe('true');
+  expect(host.querySelector('.say-spoken-sub')?.textContent).toBe('設定の確認が終わりました。このまま起動して大丈夫ですよ。');
+
+  const playBtn = host.querySelector('button.say-voice-play');
+  await act(async () => playBtn.click());
+  expect(playBtn?.classList.contains('is-speaking')).toBe(true);
+  await act(async () => playBtn.click());
+  expect(playBtn?.classList.contains('is-speaking')).toBe(false);
+});
+
+test('VoiceCallController enforces active-session bus_say auto-speak, TTS fallback, <100ms barge-in, preview purity, and mic mutual exclusion', async () => {
+  const h = createVoiceCallHarness();
+  setVoiceSettings({ ttsModel: 'Irodori-TTS-v4.1-Small-MF-fp16', ttsVoice: 'assistant-ja', ttsSpokenLang: 'ja-JP' });
+
+  await act(async () => {
+    root.render(createElement(
+      'div',
+      null,
+      createElement(VoiceCallBar, { scopeKey: 'call:t1' }),
+      createElement(VoiceCallButton, {
+        scopeKey: 'call:t1',
+        taskId: 't1',
+        getInitialReplies: () => [{ eventId: 'old_1', seq: 1, text: '历史消息不重播' }],
+        onSubmitUtterance: () => {},
+      }),
+    ));
+  });
+
+  await act(async () => host.querySelector('button.voice-call-btn').click());
+  expect(host.querySelector('.voice-call-bar')).not.toBeNull();
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+
+  await act(async () => {
+    voiceCallController.observeBusReplies('t1', [{ eventId: 'old_1', seq: 1, text: '历史消息不重播' }]);
+    voiceCallController.observeBusReplies('other_task', [{ eventId: 'bg_1', seq: 20, text: '后台会话消息' }]);
+    await Promise.resolve();
+  });
+  expect(h.synthCalls).toEqual([]);
+
+  await act(async () => {
+    voiceCallController.observeBusReplies('t1', [{ eventId: 'new_1', seq: 2, text: '中文正文', spoken: '最初の文です。次の文です。' }]);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(h.synthCalls).toEqual(['最初の文です。', '次の文です。']);
+  expect(voiceCallController.getSnapshot().speakingEventId).toBe('new_1');
+
+  await act(async () => { feedFrames(LOUD_FRAME, 4); await Promise.resolve(); });
+  expect(h.abortedPlayback).toBe(true);
+  expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
+  h.releasePlayback();
+  await act(async () => { feedFrames(QUIET_FRAME, 12); await new Promise((r) => setTimeout(r, 15)); });
+
+  setVoiceSettings({ ttsEnabled: false, ttsEndpointUrl: undefined });
+  await act(async () => {
+    voiceCallController.observeBusReplies('t1', [{ eventId: 'new_2', seq: 3, text: '浏览器兜底朗读测试。' }]);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(h.browserCalls).toEqual([{ text: '浏览器兜底朗读测试。', lang: 'zh-CN' }]);
+
+  const rec = createFakeRecognition();
+  const unreg = voiceDictationController.registerTarget({
+    scopeKey: 'dict:t1', getValue: () => '', setValue: () => {}, getSelection: () => ({ start: 0, end: 0 }),
+    focusCursor: () => {}, recognitionFactory: () => rec,
+  });
+  await act(async () => { await voiceDictationController.start('dict:t1'); });
+  expect(voiceCallController.getSnapshot().active).toBe(false);
+  expect(voiceDictationController.getSnapshot().phase).toBe('listening');
+  unreg();
+});
+
+test('VoiceCallController guards stale polish failures, mic async races, and ready-only handoff with baselineSeq preservation', async () => {
+  let rejectPolish;
+  const submitted = [];
+  setVoiceSettings({
+    provider: 'external', endpointUrl: 'http://127.0.0.1:8765',
+    polishEnabled: true, polishEndpointUrl: 'http://127.0.0.1:8765', ttsEnabled: false,
+  });
+  createVoiceCallHarness({
+    transcribeAudio: async () => ({ text: '请帮我检查最新提交记录' }),
+    polishAudioText: () => new Promise((_res, rej) => { rejectPolish = rej; }),
+  });
+
+  const unreg1 = voiceCallController.registerTarget({
+    scopeKey: 'call:stale-polish', taskId: 't_old', isBusy: () => true,
+    onSubmitUtterance: (text) => { submitted.push(text); },
+  });
+  await voiceCallController.start('call:stale-polish');
+  await feedUtterance(4, 12, VOICE_FRAME, 0);
+  expect(typeof rejectPolish).toBe('function');
+
+  voiceCallController.stop();
+  rejectPolish(new Error('network reset'));
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(submitted).toEqual([]);
+  expect(voiceCallController.getSnapshot().active).toBe(false);
+  expect(voiceCallController.getSnapshot().phase).toBe('idle');
+  unreg1();
+
+  let resolveDictFinish;
+  const finishSpy = vi.spyOn(voiceDictationController, 'finish').mockImplementation(
+    () => new Promise((resolve) => {
+      resolveDictFinish = () => {
+        vi.spyOn(voiceDictationController, 'getSnapshot').mockReturnValue({
+          phase: 'idle', engine: null, scopeKey: null, locale: 'zh-CN', level: 0, partialText: '', notice: '',
+        });
+        resolve();
+      };
+    }),
+  );
+  const dictSnapSpy = vi.spyOn(voiceDictationController, 'getSnapshot').mockReturnValue({
+    phase: 'listening', engine: 'webkit', scopeKey: 'dict:t2', locale: 'zh-CN', level: 0.2, partialText: '', notice: '',
+  });
+  const gumSpy = vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] }));
+  voiceCallController.setTestHooks({ previewMode: false, hasMicSupport: () => true, getUserMedia: gumSpy });
+
+  const unregUnmount = voiceCallController.registerTarget({ scopeKey: 'call:unmount-race', taskId: 't2', isBusy: () => false, onSubmitUtterance: () => {} });
+  const startPromise = voiceCallController.start('call:unmount-race');
+  unregUnmount();
+  resolveDictFinish();
+  await startPromise;
+  expect(gumSpy).not.toHaveBeenCalled();
+  expect(voiceCallController.getSnapshot().active).toBe(false);
+  finishSpy.mockRestore();
+  dictSnapSpy.mockRestore();
+
+  let resolveResume1;
+  const stop1 = vi.fn();
+  const stop2 = vi.fn();
+  const close1 = vi.fn();
+  const close2 = vi.fn();
+  let sessionCount = 0;
+  createVoiceCallHarness({
+    getUserMedia: async () => {
+      sessionCount += 1;
+      return { getTracks: () => [{ stop: sessionCount === 1 ? stop1 : stop2 }] };
+    },
+    createAudioContext: () => sessionCount === 1
+      ? createMockAudioContext({ state: 'suspended', resume: () => new Promise((r) => { resolveResume1 = r; }), close: close1 })
+      : createMockAudioContext({ close: close2 }),
+  });
+  const unregA = voiceCallController.registerTarget({ scopeKey: 'call:s1', taskId: 's1', isBusy: () => false, onSubmitUtterance: () => {} });
+  const unregB = voiceCallController.registerTarget({ scopeKey: 'call:s2', taskId: 's2', isBusy: () => false, onSubmitUtterance: () => {} });
+  const p1 = voiceCallController.start('call:s1');
+  await Promise.resolve();
+  await Promise.resolve();
+  voiceCallController.stop();
+  await voiceCallController.start('call:s2');
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+  expect(voiceCallController.getSnapshot().scopeKey).toBe('call:s2');
+
+  resolveResume1?.();
+  await p1;
+  expect(stop2).not.toHaveBeenCalled();
+  expect(close2).not.toHaveBeenCalled();
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+  voiceCallController.stop();
+  expect(stop2).toHaveBeenCalledTimes(1);
+  expect(close2).toHaveBeenCalledTimes(1);
+  unregA();
+  unregB();
+
+  const spokenTexts = [];
+  createVoiceCallHarness({ speakBrowser: async (text) => { spokenTexts.push(text); } });
+  setVoiceSettings({ ttsEnabled: false, ttsEndpointUrl: undefined });
+
+  const unregNew = voiceCallController.registerTarget({
+    scopeKey: 'call:new-thread', taskId: null, isBusy: () => false,
+    onSubmitUtterance: () => ({ taskId: 'hebi8', baselineSeq: 200 }),
+  });
+  await voiceCallController.start('call:new-thread');
+  voiceCallController.prepareHandoff('hebi8', 200);
+  unregNew();
+
+  const unregLoading = voiceCallController.registerTarget({
+    scopeKey: 'call:hebi8:loading', taskId: 'hebi8', disabled: true, isBusy: () => false, onSubmitUtterance: () => {},
+  });
+  expect(voiceCallController.getSnapshot().scopeKey).toBe('call:new-thread');
+  unregLoading();
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+
+  const unregReady = voiceCallController.registerTarget({
+    scopeKey: 'call:hebi8:draft', taskId: 'hebi8', disabled: false, isBusy: () => false, onSubmitUtterance: () => {},
+  });
+  expect(voiceCallController.getSnapshot().scopeKey).toBe('call:hebi8:draft');
+  expect(voiceCallController.getSnapshot().taskId).toBe('hebi8');
+
+  voiceCallController.observeBusReplies('hebi8', [
+    { eventId: 'h1', seq: 10, text: '历史播报一' },
+    { eventId: 'h2', seq: 20, text: '历史播报二' },
+    { eventId: 'h3', seq: 30, text: '历史播报三' },
+    { eventId: 'h_new', seq: 205, text: '新回复正常播报。' },
+  ]);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(spokenTexts).toEqual(['新回复正常播报。']);
+  unregReady();
+});
+
+test('prepareHandoff and isCallGenActive reject stale call generations across hangup and restart', async () => {
+  voiceCallController.setTestHooks({ previewMode: true });
+  let capturedGen = -1;
+  const unreg = voiceCallController.registerTarget({
+    scopeKey: 'call:new-thread', taskId: null, isBusy: () => false,
+    onSubmitUtterance: (_text, callGen) => { capturedGen = callGen; },
+  });
+
+  await voiceCallController.start('call:new-thread');
+  const gen1 = voiceCallController.getCallGen();
+  expect(voiceCallController.isCallGenActive(gen1)).toBe(true);
+
+  voiceCallController.stop();
+  expect(voiceCallController.isCallGenActive(gen1)).toBe(false);
+
+  await voiceCallController.start('call:new-thread');
+  const gen2 = voiceCallController.getCallGen();
+  expect(gen2).toBeGreaterThan(gen1);
+  expect(voiceCallController.isCallGenActive(gen1)).toBe(false);
+  expect(voiceCallController.isCallGenActive(gen2)).toBe(true);
+
+  voiceCallController.prepareHandoff('old-chat', 0, gen1);
+  expect(voiceCallController.getSnapshot().taskId).toBe(null);
+
+  voiceCallController.prepareHandoff('fresh-chat', 12, gen2);
+  expect(voiceCallController.getSnapshot().taskId).toBe('fresh-chat');
+  expect(capturedGen).toBe(-1);
+  unreg();
+});
+
+test('Composer blocks voice auto-submit when needsVerifyAttemptId requires human site verification', async () => {
+  const followupSpy = vi.spyOn(api, 'followup').mockResolvedValue({ mode: 'queue', task: { taskId: 'verify-1' }, dispatched: true });
+  voiceCallController.setTestHooks({ previewMode: true, transcribeAudio: async () => ({ text: '继续帮我跑一下测试' }) });
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const task = {
+    taskId: 'verify-1', projectId: 'orbit', title: 'Interrupted task', goal: 'Check verify gate',
+    requiredCapability: 'code', preferredAdapter: 'agy', state: 'needs_verification',
+    openAnnotationCount: 0, deliveryCount: 0, queuedInputCount: 0, workerCount: 0,
+    version: 1, readyVersion: 1, createdAt: Date.now(), updatedAt: Date.now(),
+  };
+
+  await act(async () => {
+    root.render(createElement(QueryClientProvider, { client: qc }, createElement(Composer, {
+      task, members: [], editing: null, needsVerifyAttemptId: 'att-interrupted-1', onEditDone: () => {}, machines: [], projects: [],
+    })));
+  });
+
+  await act(async () => host.querySelector('button.voice-call-btn').click());
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+  await act(async () => { await feedUtterance(4, 12, VOICE_FRAME, 0); });
+  expect(followupSpy).not.toHaveBeenCalled();
+  followupSpy.mockRestore();
+});
+
+test('full-duplex v2 pure helpers and Segments interrupted bus_say editOf rendering', async () => {
+  const longSpeech = '我已经帮你核对完音频流和队列的源码，接下来准备先补齐协议层字段和存储层接口，然后继续改造前端打断截断逻辑以及全量回归测试，顺便确认一下本地构建和端到端预览都彻底无回归。';
+  const chunks = splitSpokenSentences(longSpeech);
+  expect(chunks.length).toBeGreaterThanOrEqual(3);
+  expect(chunks[0]).toBe('我已经帮你核对完音频流和队列的源码，');
+  expect(chunks[0].length).toBeLessThanOrEqual(36);
+  for (let i = 1; i < chunks.length; i++) expect(chunks[i].length).toBeLessThanOrEqual(64);
+
+  const noPunct = '这是一段完全没有标点符号的连续中文口语播报内容需要保证首句不超过三十六个字并且后续分段都不超过六十四个字避免本地语音合成编译卡顿造成额外延迟';
+  const hardChunks = splitSpokenSentences(noPunct);
+  expect(hardChunks[0].length).toBeLessThanOrEqual(36);
+  for (let i = 1; i < hardChunks.length; i++) expect(hardChunks[i].length).toBeLessThanOrEqual(64);
+  expect(splitSpokenSentences(longSpeech, 220)).toEqual([longSpeech]);
+
+  const monoSentences = ['第一句已经播完。', '第二句正在讲细节。', '第三句还没开始。'];
+  const monoMid = computeInterruptedSayPrefix(monoSentences.join(''), undefined, monoSentences, 1, 0.5);
+  expect(monoMid).toMatchObject({ wasTruncated: true, heardBody: '第一句已经播完。第二句正在…' });
+  expect(monoMid.heardSpoken).toBeUndefined();
+  const monoNearEnd = computeInterruptedSayPrefix(monoSentences.join(''), undefined, monoSentences, 2, 0.97);
+  expect(monoNearEnd.wasTruncated).toBe(false);
+  expect(monoNearEnd.heardBody).not.toMatch(/…$/);
+
+  const biBody = '已经核对完配置。接下来直接启动服务。';
+  const biSpoken = '設定の確認が終わりました。このまま起動して大丈夫ですよ。';
+  const biMid = computeInterruptedSayPrefix(biBody, biSpoken, splitSpokenSentences(biSpoken), 0, 0.5);
+  expect(biMid.wasTruncated).toBe(true);
+  expect(biMid.heardBody.endsWith('…')).toBe(true);
+  expect(biMid.heardBody.length).toBeLessThan(biBody.length);
+  expect(biMid.heardSpoken?.endsWith('…')).toBe(true);
+  expect(biMid.heardSpoken).toContain('設定の確認');
+
+  const rawEvents = [
+    {
+      seq: 10, eventId: 'evt_say_root', streamId: 'task:t1', taskId: 't1', attemptId: 'att1', projectId: 'orbit',
+      actorKind: 'agent', actorId: 'agent:hub', kind: 'acp.message_batch', visibility: 'raw_acp', createdAt: 1700000000000,
+      payload: { source: 'bus_say', phase: 'final_answer', text: '完整原始播报内容。', spoken: '元の発話です。' },
+    },
+    {
+      seq: 12, eventId: 'evt_say_rev_int', streamId: 'task:t1', taskId: 't1', attemptId: 'att1', projectId: 'orbit',
+      actorKind: 'human', actorId: 'voice_interrupt', kind: 'acp.message_batch', visibility: 'raw_acp', createdAt: 1700000002000,
+      payload: { source: 'bus_say', phase: 'final_answer', editOf: 'evt_say_root', interrupted: true, text: '完整原始…', spoken: '元の発…' },
+    },
+  ];
+  const candidates = extractBusReplyCandidates(rawEvents);
+  expect(candidates).toHaveLength(1);
+  expect(candidates[0]).toMatchObject({ eventId: 'evt_say_root', seq: 10, text: '完整原始…', spoken: '元の発…', phase: 'final_answer', edited: true, interrupted: true });
+
+  const segs = buildSegments(rawEvents);
+  await act(async () => { root.render(createElement(Segments, { segs, voiceMode: true })); });
+  const rows = host.querySelectorAll('.bus-reply-seg');
+  expect(rows).toHaveLength(1);
+  expect(rows[0].getAttribute('data-event-id')).toBe('evt_say_root');
+  expect(rows[0].getAttribute('data-interrupted')).toBe('true');
+  expect(rows[0].textContent).toContain('完整原始…');
+  expect(rows[0].querySelector('.say-msg-edited')?.textContent).toBe(' · 已打断');
+});
+
+test('VoiceCallController full-duplex v2: barge-in send/stop_tts/ignore, earcons, progress preemption, and Composer inject-first', async () => {
+  let transcriptQueue = [];
+  const h = createVoiceCallHarness({
+    thinkingPulseInitialMs: 30,
+    thinkingPulseRepeatMs: 40,
+    transcribeAudio: async () => ({ text: transcriptQueue.shift() ?? '' }),
+  });
+  setVoiceSettings();
+
+  let baselineSeq = 10;
+  const submitted = [];
+  const unreg = voiceCallController.registerTarget({
+    scopeKey: 'call:fd-1', taskId: 't_fd', isBusy: () => true, getBaselineSeq: () => baselineSeq,
+    onSubmitUtterance: (text, _gen, viNote) => { submitted.push({ text, viNote }); },
+  });
+  await voiceCallController.start('call:fd-1', [], baselineSeq);
+
+  voiceCallController.observeBusReplies('t_fd', [
+    { eventId: 'prog_1', seq: 11, phase: 'commentary', text: '第一句进展正在播报。第二句进展应该被跳过。第三句进展也跳过。' },
+  ]);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(voiceCallController.getSnapshot().speakingEventId).toBe('prog_1');
+
+  voiceCallController.observeBusReplies('t_fd', [
+    { eventId: 'prog_1', seq: 11, phase: 'commentary', text: '第一句进展正在播报。第二句进展应该被跳过。第三句进展也跳过。' },
+    { eventId: 'prog_stale', seq: 12, phase: 'commentary', text: '排队中的旧进展。' },
+    { eventId: 'final_1', seq: 13, phase: 'final_answer', text: '最新结论直接播报。接下来继续说明细节。' },
+  ]);
+  baselineSeq = 13;
+  h.releasePlayback();
+  await new Promise((r) => setTimeout(r, 15));
+  expect(voiceCallController.getSnapshot().speakingEventId).toBe('final_1');
+  expect(h.synthCalls).not.toContain('第三句进展也跳过。');
+  expect(h.synthCalls).not.toContain('排队中的旧进展。');
+
+  transcriptQueue = ['嗯'];
+  feedFrames(LOUD_FRAME, 4);
+  expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
+  feedFrames(QUIET_FRAME, 12);
+  await new Promise((r) => setTimeout(r, 15));
+  expect(h.interruptCalls).toHaveLength(0);
+  expect(submitted).toHaveLength(0);
+  expect(h.earcons).toEqual([]);
+
+  voiceCallController.observeBusReplies('t_fd', [
+    { eventId: 'say_stop_me', seq: 15, phase: 'final_answer', text: '这里是一段比较长的回复用来测试喊停打断截断功能。' },
+  ]);
+  baselineSeq = 15;
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(voiceCallController.getSnapshot().speakingEventId).toBe('say_stop_me');
+
+  transcriptQueue = ['别说了'];
+  await feedUtterance(4, 12, LOUD_FRAME, 15);
+  expect(h.interruptCalls).toHaveLength(1);
+  expect(h.interruptCalls[0].taskId).toBe('t_fd');
+  expect(h.interruptCalls[0].req.eventId).toBe('say_stop_me');
+  expect(h.interruptCalls[0].req.heardBody.endsWith('…')).toBe(true);
+  expect(submitted).toHaveLength(0);
+  expect(h.earcons).toContain('commit');
+
+  const synthBeforeFold = h.synthCalls.length;
+  voiceCallController.observeBusReplies('t_fd', [
+    { eventId: 'say_stop_me', seq: 15, phase: 'final_answer', edited: true, interrupted: true, text: h.interruptCalls[0].req.heardBody },
+  ]);
+  await Promise.resolve();
+  expect(h.synthCalls.length).toBe(synthBeforeFold);
+
+  voiceCallController.observeBusReplies('t_fd', [
+    { eventId: 'say_barge_send', seq: 20, phase: 'final_answer', text: '我先说明第一点原因，再说明第二点原因。' },
+  ]);
+  baselineSeq = 20;
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(voiceCallController.getSnapshot().speakingEventId).toBe('say_barge_send');
+
+  h.earcons.length = 0;
+  transcriptQueue = ['直接给我改代码吧'];
+  await feedUtterance(4, 12, LOUD_FRAME, 50);
+  expect(submitted).toHaveLength(1);
+  expect(submitted[0].text).toBe('直接给我改代码吧');
+  expect(submitted[0].viNote?.eventId).toBe('say_barge_send');
+  expect(submitted[0].viNote?.heardBody.endsWith('…')).toBe(true);
+  expect(h.earcons[0]).toBe('commit');
+  expect(h.earcons).toContain('thinking_pulse');
+  expect(voiceCallController.getSnapshot().phase).toBe('thinking');
+
+  voiceCallController.observeBusReplies('t_fd', [{ eventId: 'say_after_pulse', seq: 25, phase: 'final_answer', text: '好的，马上改。' }]);
+  await Promise.resolve();
+  const pulseCountAtSpeak = h.earcons.filter((e) => e === 'thinking_pulse').length;
+  await new Promise((r) => setTimeout(r, 60));
+  expect(h.earcons.filter((e) => e === 'thinking_pulse').length).toBe(pulseCountAtSpeak);
+  unreg();
+  voiceCallController.stop();
+
+  const followupSpy = vi.spyOn(api, 'followup').mockResolvedValue({ mode: 'inject', task: { taskId: 'busy-voice-1' }, dispatched: false });
+  voiceCallController.resetForTests();
+  voiceCallController.setTestHooks({
+    previewMode: true, previewSpeakMs: 5000, getPlaybackProgress: () => 0.4,
+    transcribeAudio: async () => ({ text: '插话直接跳过前面的步骤' }),
+  });
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const busyTask = {
+    taskId: 'busy-voice-1', projectId: 'orbit', title: 'Busy voice task', goal: 'Test inject preference',
+    requiredCapability: 'code', preferredAdapter: 'agy', state: 'running', activeAttemptId: 'att-busy-1',
+    openAnnotationCount: 0, deliveryCount: 0, queuedInputCount: 0, workerCount: 0,
+    version: 1, readyVersion: 1, createdAt: Date.now(), updatedAt: Date.now(),
+  };
+
+  await act(async () => {
+    root.render(createElement(QueryClientProvider, { client: qc }, createElement(Composer, {
+      task: busyTask, members: [], editing: null, busy: true, canInjectInTurn: true, onEditDone: () => {}, machines: [], projects: [],
+    })));
+  });
+
+  await act(async () => host.querySelector('button.voice-call-btn').click());
+  await act(async () => {
+    voiceCallController.observeBusReplies('busy-voice-1', [{ eventId: 'evt_busy_say_1', seq: 5, phase: 'commentary', text: '正在检查很长的一段日志输出。' }]);
+    await Promise.resolve();
+  });
+  await act(async () => { await feedUtterance(4, 12, LOUD_FRAME, 15); });
+  expect(followupSpy).toHaveBeenCalledTimes(1);
+  expect(followupSpy.mock.calls[0][1]).toMatchObject({
+    message: '插话直接跳过前面的步骤', mode: 'inject', voiceMode: true,
+    voiceInterrupt: { eventId: 'evt_busy_say_1' },
+  });
+  expect(followupSpy.mock.calls[0][1].voiceInterrupt.heardBody.endsWith('…')).toBe(true);
+  followupSpy.mockRestore();
+
+  const preview = createPreviewApi(Date.now());
+  const boot = await preview.bootstrap();
+  const targetTaskId = boot.activeTasks[0].taskId;
+  const f1 = await preview.followup(targetTaskId, { message: '预览语音测试', voiceMode: true });
+  const voiceSayEv = (await preview.getAttemptRaw(f1.attempt.attemptId, 0)).events.find(
+    (e) => e.kind === 'acp.message_batch' && e.payload?.source === 'bus_say',
+  );
+  expect(voiceSayEv).toBeDefined();
+  const intRes = await preview.interruptVoiceSay(targetTaskId, { eventId: voiceSayEv.eventId, heardBody: '收到，已经记下…' });
+  expect(intRes).toMatchObject({ ok: true, eventId: voiceSayEv.eventId });
+  expect(buildSegments((await preview.getAttemptRaw(f1.attempt.attemptId, 0)).events).find((s) => s.kind === 'busReply' && s.eventId === voiceSayEv.eventId))
+    .toMatchObject({ text: '收到，已经记下…', interrupted: true, phase: 'final_answer' });
+
+  const f2 = await preview.followup(targetTaskId, { message: '继续下一步', voiceMode: true, voiceInterrupt: { eventId: voiceSayEv.eventId, heardBody: '收到…' } });
+  expect(f2.attempt).toBeDefined();
+  expect(buildSegments((await preview.getAttemptRaw(f1.attempt.attemptId, 0)).events).find((s) => s.kind === 'busReply' && s.eventId === voiceSayEv.eventId))
+    .toMatchObject({ text: '收到…', interrupted: true });
+});
+
+test('VoiceCallController review regressions: recording/ASR playback lock, capture-bound interrupt/mode, synthesis-pending guard, manual bilingual replay, and NewThreadPage busy PA inject/steer', async () => {
+  setVoiceSettings({ ttsSpokenLang: 'ja-JP' });
+
+  const wavSizes = [];
+  const submitted = [];
+  let releaseAsr = null;
+  let nextAsrText = '直接继续改接口';
+
+  const h1 = createVoiceCallHarness({
+    playEarcon: () => {},
+    transcribeAudio: async (blob) => {
+      wavSizes.push(blob.size);
+      if (releaseAsr === 'hold') {
+        return await new Promise((resolve) => { releaseAsr = () => resolve({ text: nextAsrText }); });
+      }
+      return { text: nextAsrText };
+    },
+  });
+
+  let baselineSeq = 10;
+  let unreg = voiceCallController.registerTarget({
+    scopeKey: 'call:r2-1', taskId: 't_r2', isBusy: () => true, getBaselineSeq: () => baselineSeq,
+    onSubmitUtterance: (text, _gen, viNote) => { submitted.push({ text, viNote }); },
+  });
+  await voiceCallController.start('call:r2-1', [], baselineSeq);
+
+  nextAsrText = '嗯';
+  await feedUtterance(6, 12, LOUD_FRAME, 15);
+  const controlWavSize = wavSizes[0];
+  expect(controlWavSize).toBeGreaterThan(0);
+
+  voiceCallController.observeBusReplies('t_r2', [{ eventId: 'say_A', seq: 11, phase: 'final_answer', text: '这是第一条长播报内容，用来测试打断目标锁定。' }]);
+  baselineSeq = 11;
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(voiceCallController.getSnapshot().speakingEventId).toBe('say_A');
+
+  releaseAsr = 'hold';
+  nextAsrText = '直接继续改接口';
+  feedFrames(LOUD_FRAME, 4);
+  expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
+
+  const synthCountMidRec = h1.synthCalls.length;
+  voiceCallController.observeBusReplies('t_r2', [{ eventId: 'say_B', seq: 12, phase: 'commentary', text: '录音期间到达的旧进展播报。' }]);
+  baselineSeq = 12;
+  await Promise.resolve();
+  expect(h1.synthCalls.length).toBe(synthCountMidRec);
+
+  feedFrames(LOUD_FRAME, 2);
+  feedFrames(QUIET_FRAME, 12);
+  await Promise.resolve();
+  expect(voiceCallController.getSnapshot().phase).toBe('transcribing');
+  expect(wavSizes[1]).toBe(controlWavSize);
+
+  voiceCallController.observeBusReplies('t_r2', [{ eventId: 'say_C', seq: 13, phase: 'final_answer', text: '转写期间到达的旧总结播报。' }]);
+  baselineSeq = 13;
+  await Promise.resolve();
+  expect(h1.synthCalls.length).toBe(synthCountMidRec);
+
+  releaseAsr();
+  await new Promise((r) => setTimeout(r, 15));
+  expect(submitted).toHaveLength(1);
+  expect(submitted[0].viNote?.eventId).toBe('say_A');
+  expect(h1.synthCalls.length).toBe(synthCountMidRec);
+
+  releaseAsr = 'hold';
+  nextAsrText = '嗯';
+  feedFrames(LOUD_FRAME, 4);
+  voiceCallController.observeBusReplies('t_r2', [{ eventId: 'say_D', seq: 14, phase: 'final_answer', text: '忽略咳嗽后继续播放的回复。' }]);
+  baselineSeq = 14;
+  feedFrames(QUIET_FRAME, 12);
+  await Promise.resolve();
+  expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
+  releaseAsr();
+  await new Promise((r) => setTimeout(r, 15));
+  expect(voiceCallController.getSnapshot().speakingEventId).toBe('say_D');
+
+  feedFrames(LOUD_FRAME, 4);
+  expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
+  voiceCallController.toggleMute();
+  voiceCallController.toggleMute();
+  releaseAsr = null;
+  nextAsrText = '这是一句全新的提问内容';
+  await feedUtterance(4, 12, LOUD_FRAME, 15);
+  expect(submitted).toHaveLength(2);
+  expect(submitted[1].viNote).toBeUndefined();
+
+  voiceCallController.observeBusReplies('t_r2', [{ eventId: 'say_E', seq: 15, phase: 'final_answer', text: '测试切换输入模式期间的咳嗽过滤。' }]);
+  baselineSeq = 15;
+  await Promise.resolve();
+  await Promise.resolve();
+  releaseAsr = 'hold';
+  nextAsrText = '嗯';
+  await feedUtterance(4, 12, LOUD_FRAME, 0);
+  voiceCallController.setInputMode('ptt');
+  releaseAsr();
+  await new Promise((r) => setTimeout(r, 15));
+  expect(submitted).toHaveLength(2);
+  unreg();
+  voiceCallController.stop();
+
+  voiceCallController.resetForTests();
+  const pendingSynthAborts = [];
+  const playedBodies = [];
+  let releasePendingSynth = null;
+  let holdFirstSynth = true;
+  const submitted3 = [];
+
+  createVoiceCallHarness({
+    playEarcon: () => {},
+    transcribeAudio: async () => ({ text: '跳过还没出声的那句' }),
+    synthesizeSpeech: (req, signal) => {
+      if (holdFirstSynth) {
+        holdFirstSynth = false;
+        return new Promise((resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            pendingSynthAborts.push(req.input);
+            reject(new DOMException('aborted', 'AbortError'));
+          }, { once: true });
+          releasePendingSynth = () => resolve(new Blob([new Uint8Array([9, 9])], { type: 'audio/wav' }));
+        });
+      }
+      playedBodies.push(req.input);
+      return Promise.resolve(new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/wav' }));
+    },
+  });
+
+  unreg = voiceCallController.registerTarget({
+    scopeKey: 'call:r2-3', taskId: 't_r2_3', isBusy: () => true,
+    onSubmitUtterance: (text, _gen, viNote) => submitted3.push({ text, viNote }),
+  });
+  await voiceCallController.start('call:r2-3', [], 0);
+  voiceCallController.setInputMode('ptt');
+
+  voiceCallController.observeBusReplies('t_r2_3', [{ eventId: 'say_unstarted', seq: 1, phase: 'final_answer', text: '这段音频还在合成，尚未播放任何声音。' }]);
+  await Promise.resolve();
+  expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
+  await feedPttUtterance(4, LOUD_FRAME, 15);
+  expect(pendingSynthAborts).toHaveLength(1);
+  expect(submitted3).toHaveLength(1);
+  expect(submitted3[0].viNote).toBeUndefined();
+  releasePendingSynth?.();
+
+  holdFirstSynth = true;
+  voiceCallController.observeBusReplies('t_r2_3', [{ eventId: 'prog_unstarted', seq: 2, phase: 'commentary', text: '慢速合成中的旧进展。' }]);
+  await Promise.resolve();
+  expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
+  voiceCallController.observeBusReplies('t_r2_3', [{ eventId: 'final_fresh', seq: 3, phase: 'final_answer', text: '最新结果马上播放。' }]);
+  await new Promise((r) => setTimeout(r, 15));
+  expect(pendingSynthAborts).toContain('慢速合成中的旧进展。');
+  expect(playedBodies).toContain('最新结果马上播放。');
+  expect(voiceCallController.getSnapshot().speakingEventId).toBe('final_fresh');
+  unreg();
+  voiceCallController.stop();
+
+  voiceCallController.resetForTests();
+  const submitted4 = [];
+  createVoiceCallHarness({ playEarcon: () => {}, transcribeAudio: async () => ({ text: '停下来换个做法' }) });
+  unreg = voiceCallController.registerTarget({
+    scopeKey: 'call:r2-4', taskId: 't_bi', isBusy: () => false,
+    onSubmitUtterance: (text, _gen, viNote) => submitted4.push({ text, viNote }),
+  });
+  await voiceCallController.start('call:r2-4', [], 10);
+  voiceCallController.setInputMode('ptt');
+
+  const biSegs = buildSegments([{
+    seq: 5, eventId: 'evt_bi_replay', streamId: 'task:t_bi', taskId: 't_bi', attemptId: 'att_bi', projectId: 'orbit',
+    actorKind: 'agent', actorId: 'agent:hub', kind: 'acp.message_batch', visibility: 'raw_acp', createdAt: 1700000000000,
+    payload: { source: 'bus_say', phase: 'final_answer', text: '已经核对完配置，接下来准备重启服务。', spoken: '設定の確認が終わりました。これから再起動します。' },
+  }]);
+  await act(async () => { root.render(createElement(Segments, { segs: biSegs, voiceMode: true })); });
+  await act(async () => { host.querySelector('button.say-voice-play').click(); await Promise.resolve(); await Promise.resolve(); });
+  expect(voiceCallController.getSnapshot().speakingEventId).toBe('evt_bi_replay');
+
+  await feedPttUtterance(4, LOUD_FRAME, 15);
+  expect(submitted4).toHaveLength(1);
+  expect(submitted4[0].viNote?.eventId).toBe('evt_bi_replay');
+  expect(submitted4[0].viNote?.heardBody).toContain('已经');
+  expect(submitted4[0].viNote?.heardBody).not.toContain('設定');
+  expect(submitted4[0].viNote?.heardSpoken).toContain('設定');
+  unreg();
+  voiceCallController.stop();
+
+  voiceCallController.resetForTests();
+  voiceCallController.setTestHooks({ previewMode: true, transcribeAudio: async () => ({ text: '语音从新建页插话到忙碌助手' }) });
+
+  const paBoot = {
+    workspaceName: 'Orbit', snapshotSeq: 10, projects: [], activeTasks: [], openInboxItems: [], setup: { currentMachineId: 'hub-node' },
+    machines: [{
+      machineId: 'hub-node', displayAlias: 'hub-node', status: 'online', transportMode: 'local_ws',
+      agents: [{ adapter: 'agy', state: 'ready', enabled: true }, { adapter: 'codex', state: 'ready', enabled: true }],
+    }],
+  };
+  const busyPaTimeline = {
+    snapshotSeq: 42,
+    task: {
+      taskId: 'hebi8', projectId: '_pa', title: 'Hebi8', goal: '', requiredCapability: 'chat', preferredAdapter: 'agy',
+      state: 'running', activeAttemptId: 'att_pa_1', openAnnotationCount: 0, deliveryCount: 0, queuedInputCount: 0,
+      workerCount: 0, version: 1, readyVersion: 1, createdAt: Date.now(), updatedAt: Date.now(),
+    },
+    attempts: [{ attemptId: 'att_pa_1', machineId: 'hub-node', adapter: 'agy', state: 'running' }],
+    events: [], pendingInputs: [], inTurnInputs: [], approvals: [], runtimeConfig: {},
+  };
+
+  const getMainSpy = vi.spyOn(api, 'getHebi8Main').mockResolvedValue({ task: busyPaTimeline.task });
+  const getTlSpy = vi.spyOn(api, 'getTaskTimeline').mockResolvedValue(busyPaTimeline);
+  const followupPaSpy = vi.spyOn(api, 'followup').mockResolvedValue({ mode: 'inject', task: busyPaTimeline.task, dispatched: false });
+
+  await act(async () => {
+    root.render(createElement(QueryClientProvider, { client: new QueryClient({ defaultOptions: { queries: { retry: false } } }) },
+      createElement(NewThreadPage, { boot: paBoot, mode: 'pa', initialMachineId: 'hub-node', initialAdapter: 'agy' })));
+  });
+  await act(async () => host.querySelector('button.voice-call-btn').click());
+  await act(async () => { await feedUtterance(4, 12, LOUD_FRAME, 25); });
+  expect(followupPaSpy).toHaveBeenCalledTimes(1);
+  expect(followupPaSpy.mock.calls[0][0]).toBe('hebi8');
+  expect(followupPaSpy.mock.calls[0][1]).toMatchObject({ message: '语音从新建页插话到忙碌助手', mode: 'inject', voiceMode: true });
+  expect(followupPaSpy.mock.calls[0][1].machineId).toBeUndefined();
+  expect(followupPaSpy.mock.calls[0][1].adapter).toBeUndefined();
+  expect(followupPaSpy.mock.calls[0][1].config).toBeUndefined();
+  expect(followupPaSpy.mock.calls[0][1].explicitFullPermission).toBeUndefined();
+
+  voiceCallController.stop();
+  followupPaSpy.mockClear();
+  await act(async () => {
+    root.render(createElement(QueryClientProvider, { client: new QueryClient({ defaultOptions: { queries: { retry: false } } }) },
+      createElement(NewThreadPage, { boot: paBoot, mode: 'pa', initialMachineId: 'hub-node', initialAdapter: 'codex' })));
+  });
+  await act(async () => host.querySelector('button.voice-call-btn').click());
+  await act(async () => { await feedUtterance(4, 12, LOUD_FRAME, 25); });
+  expect(followupPaSpy).toHaveBeenCalledTimes(1);
+  expect(followupPaSpy.mock.calls[0][1]).toMatchObject({ message: '语音从新建页插话到忙碌助手', mode: 'steer', voiceMode: true, adapter: 'codex' });
+  getMainSpy.mockRestore();
+  getTlSpy.mockRestore();
+  followupPaSpy.mockRestore();
+
+  voiceCallController.resetForTests();
+  store.getState().setVoiceSettings({
+    provider: 'external', endpointUrl: 'http://127.0.0.1:8765', ttsEnabled: true,
+    ttsEndpointUrl: 'http://127.0.0.1:8766', ttsModel: 'tts-1', ttsVoice: 'assistant-ja', ttsSpokenLang: 'ja-JP',
+  });
+  const abortedChunks = [];
+  const playedInputs = [];
+  let releaseSecondChunk = null;
+  createVoiceCallHarness({
+    synthesizeSpeech: (req, sig) =>
+      new Promise((resolve) => {
+        sig?.addEventListener('abort', () => { abortedChunks.push(req.input); }, { once: true });
+        if (req.input.includes('二番目')) {
+          releaseSecondChunk = () => resolve(new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/wav' }));
+          return;
+        }
+        resolve(new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/wav' }));
+      }),
+    playAudioBlob: async () => { playedInputs.push('chunk'); },
+  });
+  const unregister6 = voiceCallController.registerTarget({
+    scopeKey: 'preempt-wait-scope', taskId: 'tsk_preempt_wait', isBusy: () => true, onSubmitUtterance: async () => {},
+  });
+  await voiceCallController.start('preempt-wait-scope', [], 10);
+  voiceCallController.observeBusReplies('tsk_preempt_wait', [{
+    eventId: 'evt_prog_wait_1', seq: 11, text: '正在排查两个子模块。',
+    spoken: '最初の確認が終わったよ。二番目の長い合成を待っているところだよ。', phase: 'commentary',
+  }]);
+  await new Promise((r) => setTimeout(r, 25));
+  expect(typeof releaseSecondChunk).toBe('function');
+  voiceCallController.observeBusReplies('tsk_preempt_wait', [{
+    eventId: 'evt_prog_wait_2', seq: 12, text: '已完成定位。', spoken: '原因が特定できたよ。', phase: 'final_answer',
+  }]);
+  await new Promise((r) => setTimeout(r, 30));
+  expect(abortedChunks.some((s) => s.includes('二番目'))).toBe(true);
+  expect(playedInputs.length).toBe(2);
+  unregister6();
+  voiceCallController.resetForTests();
+});

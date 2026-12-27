@@ -15,7 +15,6 @@ export interface SessionScrollSnapshot {
 }
 
 export const AT_BOTTOM_THRESHOLD_PX = 100;
-export const NEW_REPLY_BELOW_FOLD_PX = 24;
 export const MAX_SCROLL_MEMORY_ENTRIES = 100;
 const SCROLL_SAVE_THROTTLE_MS = 140;
 const HUMAN_ACK_DEBOUNCE_MS = 320;

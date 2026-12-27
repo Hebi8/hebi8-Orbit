@@ -1,0 +1,941 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
+import { ChevronDown, RefreshCw, SlidersHorizontal, X } from 'lucide-react';
+import type {
+  AgentModeOption,
+  AgentProbe,
+  AgentSlashCommand,
+  ChildTaskView,
+  ContextUsage,
+  MachineView,
+  ProjectView,
+  PromptAttachment,
+  SessionAdapter,
+  TaskSummary,
+  TaskTokenUsageSummary,
+  VoiceInterruptNote,
+} from '../generated/protocol';
+import { useAllTasks, useMachines } from '../hooks/queries';
+import { MediaAttachButton, MediaDraftChips } from '../components/MediaAttachments';
+import { TaskRefButton, TaskRefChips } from '../components/TaskRefPicker';
+import {
+  ADAPTER_LABELS,
+  classifyPermissionMode,
+  defaultModeDisplayLabel,
+  effortLabel,
+  findAgentProbe,
+  modeLabel,
+} from '../lib/agentCaps';
+import { detectInlineRefTrigger, stripInlineRefToken } from '../lib/inlineRefTrigger';
+import { extractTransferFiles } from '../lib/mediaUpload';
+import type { VoiceCallSubmitResult, VoiceReplyCandidate } from '../lib/voiceCall';
+import { useResting, toast } from '../store/useWorkbenchStore';
+import {
+  ContextUsageMeter,
+  LodyTelemetryControl,
+  PermissionGlyph,
+  PermissionModeControl,
+  QuotaMeterRow,
+  useComposerAutoGrow,
+  useMachineQuotaRefresh,
+  type ComposerIndicatorMode,
+} from './ComposerControls';
+import { buildInlineRefOptions, InlineRefMenu, type InlineRefOption } from './InlineRefMenu';
+import { matchingSlashCommands, SlashCommandMenu } from './SlashCommandMenu';
+import { VoiceCallBar, VoiceCallButton } from './VoiceCallControls';
+import { VoiceInputButton } from './VoiceInputButton';
+
+export interface ComposerViewProps {
+  standalone?: boolean;
+  inDrawer?: boolean;
+  compact?: boolean;
+  editing?: boolean;
+  editingScopeKey?: string;
+  topSlot?: ReactNode;
+  banners?: ReactNode;
+  attachRow?: ReactNode;
+  chipsRow?: ReactNode;
+  value: string;
+  placeholder: string;
+  autoFocus?: boolean;
+  textareaRef: RefObject<HTMLTextAreaElement | null>;
+  onChange: (value: string) => void;
+  onKeyDown: (e: React.KeyboardEvent<HTMLTextAreaElement>) => void;
+  isImeKeyEvent: (e: React.KeyboardEvent<HTMLTextAreaElement>) => boolean;
+  onKeyUp?: () => void;
+  onInput?: (e: React.FormEvent<HTMLTextAreaElement>) => void;
+  onCompositionStart?: () => void;
+  onCompositionEnd?: () => void;
+  availableMcps?: readonly string[];
+  attachedMcps?: readonly string[];
+  onToggleMcp?: (name: string) => void;
+  hideRef?: boolean;
+  hideMcps?: boolean;
+  hideMedia?: boolean;
+  refIds: string[];
+  onRefIdsChange: (ids: string[]) => void;
+  attachments?: readonly PromptAttachment[];
+  uploadingNames?: readonly string[];
+  onUploadFiles?: (files: File[]) => void;
+  onRemoveAttachment?: (sha256: string) => void;
+  projects?: readonly ProjectView[];
+  machines?: readonly MachineView[];
+  machineId?: string;
+  currentTaskId?: string;
+  refProminent?: boolean;
+  controlsDisabled?: boolean;
+  availableAdapters: readonly SessionAdapter[];
+  effectiveAdapter: SessionAdapter | '';
+  onAdapterChange: (adapter: SessionAdapter) => void;
+  activeProbe?: AgentProbe;
+  commands?: AgentSlashCommand[];
+  effectiveModel: string;
+  modelChoices: readonly string[];
+  onModelChange: (model: string) => void;
+  effectiveEffort: string;
+  effortChoices: readonly string[];
+  onEffortChange: (effort: string) => void;
+  effectiveMode: string;
+  modeChoices: readonly AgentModeOption[];
+  onModeChange: (mode: string) => void;
+  indicatorMode: ComposerIndicatorMode;
+  contextUsage?: ContextUsage | null;
+  tokenUsage?: TaskTokenUsageSummary | null;
+  actionSlot: ReactNode;
+  voiceScopeKey?: string;
+  voiceDraftKey?: string;
+  voiceProject?: ProjectView | null;
+  voiceTask?: Pick<TaskSummary, 'projectId' | 'title'> | Pick<ChildTaskView, 'projectId' | 'title'> | null;
+  voiceChangedPaths?: readonly string[];
+  voiceCallTaskId?: string | null;
+  voiceCallBusy?: boolean;
+  getInitialVoiceReplies?: () => VoiceReplyCandidate[];
+  getVoiceBaselineSeq?: () => number;
+  onVoiceInterrupted?: () => void;
+  onVoiceSubmit?: (
+    text: string,
+    callGen: number,
+    voiceInterrupt?: VoiceInterruptNote,
+  ) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
+}
+
+/**
+ * Shared visual shell for all Composer instances across the app (New Thread, Main Session,
+ * Split Child Drawer, Full Child Page, Hebi8, ReviewOverlay, and Mobile).
+ * Guarantees strict left-to-right control order and equal dock height across split views.
+ */
+export function ComposerView({
+  standalone = false,
+  inDrawer = false,
+  compact = false,
+  editing = false,
+  editingScopeKey,
+  topSlot,
+  banners,
+  attachRow,
+  chipsRow,
+  value,
+  placeholder,
+  autoFocus = false,
+  textareaRef,
+  onChange,
+  onKeyDown,
+  isImeKeyEvent,
+  onKeyUp,
+  onInput,
+  onCompositionStart,
+  onCompositionEnd,
+  availableMcps = [],
+  attachedMcps = [],
+  onToggleMcp,
+  hideRef = false,
+  hideMcps = false,
+  hideMedia = false,
+  refIds,
+  onRefIdsChange,
+  attachments = [],
+  uploadingNames = [],
+  onUploadFiles,
+  onRemoveAttachment,
+  projects,
+  machines,
+  machineId,
+  currentTaskId,
+  refProminent = false,
+  controlsDisabled = false,
+  availableAdapters,
+  effectiveAdapter,
+  onAdapterChange,
+  activeProbe,
+  commands,
+  effectiveModel,
+  modelChoices,
+  onModelChange,
+  effectiveEffort,
+  effortChoices,
+  onEffortChange,
+  effectiveMode,
+  modeChoices,
+  onModeChange,
+  indicatorMode,
+  contextUsage,
+  tokenUsage,
+  actionSlot,
+  voiceScopeKey,
+  voiceDraftKey,
+  voiceProject,
+  voiceTask,
+  voiceChangedPaths,
+  voiceCallTaskId,
+  voiceCallBusy,
+  getInitialVoiceReplies,
+  getVoiceBaselineSeq,
+  onVoiceInterrupted,
+  onVoiceSubmit,
+}: ComposerViewProps) {
+  const resting = useResting();
+  const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
+  const [slashSelected, setSlashSelected] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
+  const [caret, setCaret] = useState<number>(value.length);
+  const [refSelected, setRefSelected] = useState(0);
+  const [refDismissedKey, setRefDismissedKey] = useState<string | null>(null);
+  const [debouncedRefQuery, setDebouncedRefQuery] = useState('');
+  const [dragOver, setDragOver] = useState(false);
+  const dragDepthRef = useRef(0);
+  const catalog = useMachines(
+    !commands && !activeProbe?.commands?.length && (standalone || value.startsWith('/')),
+  );
+  const probeCommands = activeProbe?.commands?.length
+    ? activeProbe.commands
+    : findAgentProbe(catalog.data, machineId, effectiveAdapter)?.commands;
+  const slashMatches = matchingSlashCommands(value, commands ?? probeCommands ?? [], {
+    hideRef,
+  });
+  const showSlash = slashDismissed !== value && slashMatches.length > 0;
+  const clampedSlashSelected = slashMatches.length > 0 ? Math.min(slashSelected, slashMatches.length - 1) : 0;
+
+  const effectiveCaret = Math.min(caret, value.length);
+  const rawInlineRefTrigger = !showSlash
+    ? detectInlineRefTrigger(value, effectiveCaret)
+    : null;
+  const rawAtQuery = rawInlineRefTrigger?.kind === 'at' ? rawInlineRefTrigger.query.trim().toLowerCase() : '';
+  const isMcpOnlyQuery = !hideMcps && rawInlineRefTrigger?.kind === 'at' && rawAtQuery.startsWith('mcp:');
+  const canTriggerAtMenu =
+    rawInlineRefTrigger?.kind === 'at' &&
+    (!hideRef || (!hideMcps && (availableMcps.length > 0 || isMcpOnlyQuery)));
+  const inlineRefTrigger =
+    rawInlineRefTrigger && (canTriggerAtMenu || (!hideRef && rawInlineRefTrigger.kind === 'slash-ref'))
+      ? rawInlineRefTrigger
+      : null;
+  const inlineRefTriggerKey = inlineRefTrigger
+    ? `${inlineRefTrigger.kind}:${inlineRefTrigger.start}:${inlineRefTrigger.end}:${inlineRefTrigger.query}`
+    : null;
+  const showInlineRef = Boolean(inlineRefTrigger && inlineRefTriggerKey !== refDismissedKey);
+
+  useEffect(() => {
+    if (!showInlineRef || !inlineRefTrigger || isMcpOnlyQuery) {
+      setDebouncedRefQuery('');
+      return;
+    }
+    const q = inlineRefTrigger.query.trim();
+    if (!q) {
+      setDebouncedRefQuery('');
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedRefQuery(q), 140);
+    return () => window.clearTimeout(timer);
+  }, [showInlineRef, inlineRefTrigger?.query, isMcpOnlyQuery]);
+
+  const refTasksQ = useAllTasks({
+    limit: 80,
+    q: debouncedRefQuery || undefined,
+    enabled: showInlineRef && !hideRef && !isMcpOnlyQuery,
+  });
+
+  const inlineRefOptions = useMemo(() => {
+    if (!showInlineRef || !inlineRefTrigger) return [];
+    return buildInlineRefOptions({
+      query: inlineRefTrigger.query,
+      triggerKind: inlineRefTrigger.kind,
+      availableMcps,
+      attachedMcps,
+      tasks: refTasksQ.data,
+      selectedIds: refIds,
+      currentTaskId,
+      projects,
+      hideTasks: hideRef,
+      hideMcps,
+    });
+  }, [
+    showInlineRef,
+    inlineRefTrigger,
+    availableMcps,
+    attachedMcps,
+    refTasksQ.data,
+    refIds,
+    currentTaskId,
+    projects,
+    hideRef,
+    hideMcps,
+  ]);
+
+  const clampedRefSelected =
+    inlineRefOptions.length > 0 ? Math.min(refSelected, inlineRefOptions.length - 1) : 0;
+
+  const { quota: mobileQuota, refreshing: refreshingMobileQuota, refresh: refreshMobileQuota } =
+    useMachineQuotaRefresh({
+      machines,
+      machineId,
+      adapter: effectiveAdapter,
+      model: effectiveModel || activeProbe?.defaultModel || '',
+    });
+
+  useEffect(() => {
+    setSlashSelected((current) =>
+      slashMatches.length === 0 ? 0 : Math.min(current, slashMatches.length - 1),
+    );
+  }, [slashMatches.length]);
+  useEffect(() => {
+    setRefSelected((current) =>
+      inlineRefOptions.length === 0 ? 0 : Math.min(current, inlineRefOptions.length - 1),
+    );
+  }, [inlineRefOptions.length]);
+  useEffect(() => {
+    setCaret((prev) => Math.min(prev, value.length));
+  }, [value.length]);
+  useEffect(() => {
+    if (resting && mobileSheetOpen) {
+      setMobileSheetOpen(false);
+    }
+  }, [resting, mobileSheetOpen]);
+  useEffect(() => {
+    if (!mobileSheetOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing && !e.defaultPrevented) {
+        e.preventDefault();
+        setMobileSheetOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [mobileSheetOpen]);
+  useComposerAutoGrow(
+    textareaRef,
+    value,
+    standalone ? 96 : 30,
+    standalone ? 220 : 140,
+    resting,
+  );
+  if (resting) {
+    return (
+      <div className={standalone ? 'composer-standalone-wrap is-resting' : 'cwrap is-resting'}>
+        {!standalone && topSlot}
+        <div className="composer rest-rail" role="status">已转入夜间背阳静默 · 明日自动接续</div>
+      </div>
+    );
+  }
+  const focusAtCaret = (nextCaret: number) => {
+    setCaret(nextCaret);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      try {
+        el.setSelectionRange(nextCaret, nextCaret);
+      } catch {
+        // ignore selection errors on detached inputs
+      }
+      el.focus();
+      try {
+        el.setSelectionRange(nextCaret, nextCaret);
+      } catch {
+        // ignore selection errors on detached inputs
+      }
+      setCaret(nextCaret);
+    });
+  };
+  const selectSlash = (command: AgentSlashCommand) => {
+    const next = `/${command.name} `;
+    onChange(next);
+    setSlashDismissed(next);
+    setSlashSelected(0);
+    setRefDismissedKey(null);
+    setRefSelected(0);
+    focusAtCaret(next.length);
+  };
+  const selectInlineRefOption = (option: InlineRefOption) => {
+    if (!inlineRefTrigger) return;
+    if (option.kind === 'mcp') {
+      const { text: nextText, caret: nextCaret } = stripInlineRefToken(
+        value,
+        inlineRefTrigger.start,
+        inlineRefTrigger.end,
+      );
+      onChange(nextText);
+      setRefSelected(0);
+      setRefDismissedKey(null);
+      onToggleMcp?.(option.mcpName);
+      focusAtCaret(nextCaret);
+      return;
+    }
+    if (option.disabled) {
+      toast('最多同时引用 6 个对话', 'err');
+      return;
+    }
+    if (option.checked) {
+      onRefIdsChange(refIds.filter((id) => id !== option.task.taskId));
+    } else if (refIds.length < 6) {
+      onRefIdsChange([...refIds, option.task.taskId]);
+    }
+    const { text: nextText, caret: nextCaret } = stripInlineRefToken(
+      value,
+      inlineRefTrigger.start,
+      inlineRefTrigger.end,
+    );
+    onChange(nextText);
+    setRefSelected(0);
+    setRefDismissedKey(null);
+    focusAtCaret(nextCaret);
+  };
+  const syncCaretFromTarget = (el: HTMLTextAreaElement) => {
+    const pos = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
+    setCaret(pos);
+  };
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isImeKeyEvent(e)) return;
+    if (showSlash) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSlashSelected((current) => {
+          const base = Math.min(current, slashMatches.length - 1);
+          return (base + (e.key === 'ArrowDown' ? 1 : -1) + slashMatches.length) % slashMatches.length;
+        });
+        return;
+      }
+      if (e.key === 'Escape') { e.preventDefault(); setSlashDismissed(value); return; }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.shiftKey)) {
+        e.preventDefault();
+        selectSlash(slashMatches[clampedSlashSelected]);
+        return;
+      }
+    }
+    if (showInlineRef) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setRefDismissedKey(inlineRefTriggerKey);
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        if (inlineRefOptions.length > 0) {
+          e.preventDefault();
+          setRefSelected((current) => {
+            const base = Math.min(current, inlineRefOptions.length - 1);
+            return (base + (e.key === 'ArrowDown' ? 1 : -1) + inlineRefOptions.length) % inlineRefOptions.length;
+          });
+        }
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.shiftKey)) {
+        e.preventDefault();
+        if (inlineRefOptions.length > 0) {
+          selectInlineRefOption(inlineRefOptions[clampedRefSelected]);
+        }
+        return;
+      }
+    }
+    onKeyDown(e);
+  };
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (hideMedia || !onUploadFiles || controlsDisabled) return;
+    const files = extractTransferFiles(e.clipboardData);
+    if (files.length === 0) return;
+    const plain = e.clipboardData?.getData('text/plain') ?? '';
+    const trimmedPlain = plain.trim();
+    const plainIsJustFilename = !trimmedPlain || files.some((f) => f.name && f.name === trimmedPlain);
+    if (plainIsJustFilename) {
+      e.preventDefault();
+    }
+    onUploadFiles(files);
+  };
+  const canDropFiles = !hideMedia && !controlsDisabled && Boolean(onUploadFiles);
+  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!canDropFiles) return;
+    const types = Array.from(e.dataTransfer?.types ?? []);
+    if (!types.includes('Files')) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setDragOver(true);
+  };
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!canDropFiles) return;
+    const types = Array.from(e.dataTransfer?.types ?? []);
+    if (!types.includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!canDropFiles || dragDepthRef.current <= 0) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragOver(false);
+  };
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!canDropFiles) return;
+    const files = extractTransferFiles(e.dataTransfer);
+    dragDepthRef.current = 0;
+    setDragOver(false);
+    if (files.length === 0) return;
+    e.preventDefault();
+    onUploadFiles?.(files);
+  };
+  const agentDisplay = effectiveAdapter ? ADAPTER_LABELS[effectiveAdapter] ?? effectiveAdapter : '无可用 Agent';
+  const modelDisplay = effectiveModel || activeProbe?.defaultModel || '默认模型';
+  const effortDisplay = effectiveEffort ? effortLabel(effectiveEffort) : '默认';
+  const resolvedPermModeId = effectiveMode || activeProbe?.defaultMode || '';
+  const permIconKind = classifyPermissionMode(resolvedPermModeId);
+  const activePermOpt = effectiveMode ? modeChoices.find((o) => o.id === effectiveMode) : undefined;
+  const defaultPermLabel = defaultModeDisplayLabel(activeProbe, modeChoices);
+  const currentPermLabel = activePermOpt ? modeLabel(activePermOpt) : effectiveMode || defaultPermLabel;
+
+  const hasContext = !!contextUsage && contextUsage.size > 0;
+  const ctxPct = hasContext
+    ? Math.min(100, Math.max(0, Math.round((contextUsage.used / contextUsage.size) * 100)))
+    : null;
+  const ctxIsWarn = indicatorMode !== 'quota' && ctxPct !== null && ctxPct >= 80;
+  const hasMobileBadge = permIconKind === 'yolo' || refIds.length > 0 || attachments.length > 0 || ctxIsWarn;
+  const mobileQuotaOffline = !mobileQuota.machineOnline && Boolean(mobileQuota.machineId);
+
+  const effectiveVoiceScopeKey =
+    voiceScopeKey ??
+    `${currentTaskId ?? 'standalone'}:${editingScopeKey ?? 'draft'}`;
+  const effectiveVoiceCallScopeKey =
+    !editing && onVoiceSubmit ? `call:${effectiveVoiceScopeKey}` : undefined;
+
+  const box = (
+    <div
+      className={`composer ${standalone ? 'is-standalone' : ''} ${editing ? 'editing' : ''} ${inDrawer ? 'in-drawer' : ''} ${compact ? 'is-compact' : ''} ${dragOver ? 'is-drag-over' : ''}`}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      <VoiceCallBar scopeKey={effectiveVoiceCallScopeKey} />
+      {banners}
+      {attachRow}
+      {!hideMedia && (attachments.length > 0 || uploadingNames.length > 0) && onRemoveAttachment && (
+        <MediaDraftChips
+          attachments={attachments}
+          uploadingNames={uploadingNames}
+          onRemove={onRemoveAttachment}
+        />
+      )}
+      {chipsRow}
+
+      {showSlash && <SlashCommandMenu commands={slashMatches} selected={clampedSlashSelected} adapter={effectiveAdapter} onSelect={selectSlash} />}
+      {showInlineRef && inlineRefTrigger && (
+        <InlineRefMenu
+          options={inlineRefOptions}
+          selected={clampedRefSelected}
+          selectedCount={refIds.length}
+          loading={refTasksQ.isLoading}
+          query={inlineRefTrigger.query}
+          availableMcpCount={hideMcps ? 0 : availableMcps.length}
+          onSelect={selectInlineRefOption}
+        />
+      )}
+
+      <button
+        type="button"
+        className={`composer-mobile-tune only-mobile ${permIconKind === 'yolo' ? 'is-yolo' : ''} ${mobileSheetOpen ? 'open' : ''}`}
+        title={`${agentDisplay} · ${modelDisplay} · ${effortDisplay} · ${currentPermLabel}`}
+        aria-label="会话运行配置"
+        aria-haspopup="dialog"
+        aria-expanded={mobileSheetOpen}
+        onClick={() => setMobileSheetOpen(true)}
+      >
+        {permIconKind === 'yolo' ? (
+          <PermissionGlyph kind="yolo" size={15} />
+        ) : (
+          <SlidersHorizontal size={15} strokeWidth={1.75} />
+        )}
+        {hasMobileBadge && permIconKind !== 'yolo' && (
+          <span className={`composer-tune-dot ${ctxIsWarn ? 'is-warn' : ''}`} aria-hidden="true" />
+        )}
+      </button>
+
+      <textarea
+        ref={textareaRef}
+        className={standalone ? 'composer-ta-standalone' : 'composer-ta-dock'}
+        value={value}
+        rows={1}
+        autoFocus={autoFocus}
+        placeholder={placeholder}
+        onChange={(e) => {
+          setSlashSelected(0);
+          setSlashDismissed(null);
+          setRefSelected(0);
+          setRefDismissedKey(null);
+          syncCaretFromTarget(e.target);
+          onChange(e.target.value);
+        }}
+        onClick={(e) => syncCaretFromTarget(e.currentTarget)}
+        onSelect={(e) => syncCaretFromTarget(e.currentTarget)}
+        onPaste={handlePaste}
+        onInput={onInput}
+        onCompositionStart={onCompositionStart}
+        onCompositionEnd={onCompositionEnd}
+        onKeyDown={handleKeyDown}
+        onKeyUp={(e) => {
+          syncCaretFromTarget(e.currentTarget);
+          onKeyUp?.();
+        }}
+        aria-label="输入"
+      />
+
+      <div className="composer-meta-bar">
+        <div className="runtime-controls" aria-label="会话运行配置">
+          {!hideMedia && onUploadFiles && (
+            <>
+              <MediaAttachButton
+                count={attachments.length}
+                uploading={uploadingNames.length > 0}
+                disabled={controlsDisabled}
+                onSelectFiles={onUploadFiles}
+              />
+              <span className="rt-sep">·</span>
+            </>
+          )}
+
+          <div className="rt-scroll">
+            <label className={`rt-pill rt-pill-agent ${controlsDisabled ? 'is-disabled' : ''}`} title={`Agent：${agentDisplay}`}>
+              <span className="rt-pill-val">{agentDisplay}</span>
+              <ChevronDown size={10} strokeWidth={1.8} className="rt-pill-chev" aria-hidden="true" />
+              <select
+                value={effectiveAdapter}
+                disabled={controlsDisabled || availableAdapters.length === 0}
+                onChange={(e) => onAdapterChange(e.target.value as SessionAdapter)}
+                aria-label="Agent"
+              >
+                {availableAdapters.length === 0 ? (
+                  <option value="">无可用 Agent</option>
+                ) : (
+                  availableAdapters.map((a) => (
+                    <option key={a} value={a}>
+                      {ADAPTER_LABELS[a] ?? a}
+                    </option>
+                  ))
+                )}
+              </select>
+            </label>
+
+            <span className="rt-sep">·</span>
+
+            <label className={`rt-pill rt-pill-model ${controlsDisabled ? 'is-disabled' : ''}`} title={`模型：${modelDisplay}`}>
+              <span className="rt-pill-val">{modelDisplay}</span>
+              <ChevronDown size={10} strokeWidth={1.8} className="rt-pill-chev" aria-hidden="true" />
+              <select
+                value={effectiveModel}
+                disabled={controlsDisabled}
+                onChange={(e) => onModelChange(e.target.value)}
+                aria-label="模型"
+              >
+                <option value="">
+                  {activeProbe?.defaultModel ? `默认 (${activeProbe.defaultModel})` : '跟随 Agent 默认值'}
+                </option>
+                {modelChoices.map((mc) => (
+                  <option key={mc} value={mc}>
+                    {mc}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {effortChoices.length > 0 && (
+              <>
+                <span className="rt-sep">·</span>
+                <label className={`rt-pill rt-pill-effort ${controlsDisabled ? 'is-disabled' : ''}`} title={`思考强度：${effortDisplay}`}>
+                  <span className="rt-pill-val">{effortDisplay}</span>
+                  <ChevronDown size={10} strokeWidth={1.8} className="rt-pill-chev" aria-hidden="true" />
+                  <select
+                    value={effectiveEffort}
+                    disabled={controlsDisabled}
+                    onChange={(e) => onEffortChange(e.target.value)}
+                    aria-label="思考强度"
+                  >
+                    <option value="">跟随 Agent 默认值</option>
+                    {effortChoices.map((eff) => (
+                      <option key={eff} value={eff}>
+                        {effortLabel(eff)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </>
+            )}
+          </div>
+
+          <span className="rt-sep">·</span>
+
+          <PermissionModeControl
+            effectiveMode={effectiveMode}
+            activeProbe={activeProbe}
+            modeChoices={modeChoices}
+            disabled={controlsDisabled}
+            onChange={onModeChange}
+          />
+        </div>
+
+        <div className="cfoot-acts">
+          {!editing && (
+            <LodyTelemetryControl
+              indicatorMode={indicatorMode}
+              contextUsage={contextUsage}
+              tokenUsage={tokenUsage}
+              agentLabel={effectiveAdapter ? ADAPTER_LABELS[effectiveAdapter] ?? effectiveAdapter : ''}
+              adapter={effectiveAdapter}
+              model={effectiveModel || activeProbe?.defaultModel || ''}
+              machines={machines}
+              machineId={machineId}
+            />
+          )}
+          <VoiceInputButton
+            scopeKey={effectiveVoiceScopeKey}
+            persistentDraftKey={voiceDraftKey}
+            inDrawer={inDrawer}
+            project={voiceProject}
+            task={voiceTask}
+            changedPaths={voiceChangedPaths}
+            value={value}
+            onChange={onChange}
+            textareaRef={textareaRef}
+            disabled={controlsDisabled}
+          />
+          {effectiveVoiceCallScopeKey && onVoiceSubmit && (
+            <VoiceCallButton
+              scopeKey={effectiveVoiceCallScopeKey}
+              taskId={voiceCallTaskId ?? null}
+              inDrawer={inDrawer}
+              ready={!controlsDisabled}
+              disabled={controlsDisabled || resting}
+              busy={Boolean(voiceCallBusy)}
+              project={voiceProject}
+              task={voiceTask}
+              changedPaths={voiceChangedPaths}
+              getInitialReplies={getInitialVoiceReplies}
+              getBaselineSeq={getVoiceBaselineSeq}
+              onVoiceInterrupted={onVoiceInterrupted}
+              onSubmitUtterance={onVoiceSubmit}
+            />
+          )}
+          <span className="cfoot-send-slot">{actionSlot}</span>
+        </div>
+      </div>
+
+      {mobileSheetOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="mobile-sheet-scrim"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setMobileSheetOpen(false);
+            }}
+          >
+            <div className="mobile-sheet" role="dialog" aria-modal="true" aria-label="会话运行配置">
+              <div className="mobile-sheet-grabber" aria-hidden="true" />
+              <div className="mobile-sheet-hd">
+                <span className="mobile-sheet-title">运行与上下文</span>
+                <button
+                  type="button"
+                  className="ib"
+                  aria-label="关闭会话配置"
+                  onClick={() => setMobileSheetOpen(false)}
+                >
+                  <X size={16} strokeWidth={1.8} />
+                </button>
+              </div>
+
+              <div className="mobile-sheet-body">
+                {!hideMedia && onUploadFiles && (
+                  <div className="mobile-sheet-sec">
+                    <div className="mobile-sheet-row">
+                      <span className="mobile-sheet-lbl">媒体与文件</span>
+                      <MediaAttachButton
+                        count={attachments.length}
+                        uploading={uploadingNames.length > 0}
+                        disabled={controlsDisabled}
+                        prominent
+                        onSelectFiles={(files) => {
+                          onUploadFiles(files);
+                          setMobileSheetOpen(false);
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {!hideRef && (
+                  <div className="mobile-sheet-sec">
+                    <div className="mobile-sheet-row">
+                      <span className="mobile-sheet-lbl">上下文引用</span>
+                      <TaskRefButton
+                        selectedIds={refIds}
+                        onChange={onRefIdsChange}
+                        projects={projects}
+                        currentTaskId={currentTaskId}
+                        prominent={refProminent || true}
+                        placement="down"
+                        disabled={controlsDisabled}
+                      />
+                    </div>
+                    {refIds.length > 0 && (
+                      <TaskRefChips
+                        selectedIds={refIds}
+                        onRemove={(id) => onRefIdsChange(refIds.filter((x) => x !== id))}
+                        projects={projects}
+                      />
+                    )}
+                  </div>
+                )}
+
+                <div className="mobile-sheet-sec">
+                  <span className="mobile-sheet-lbl">Agent</span>
+                  <div className="mobile-sheet-pills">
+                    {availableAdapters.length === 0 ? (
+                      <span className="faint" style={{ fontSize: 12 }}>无可用 Agent</span>
+                    ) : (
+                      availableAdapters.map((a) => (
+                        <button
+                          key={a}
+                          type="button"
+                          disabled={controlsDisabled}
+                          className={`mobile-sheet-pill ${effectiveAdapter === a ? 'on' : ''}`}
+                          onClick={() => onAdapterChange(a)}
+                        >
+                          {ADAPTER_LABELS[a] ?? a}
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                <label className="mobile-sheet-sec">
+                  <span className="mobile-sheet-lbl">模型</span>
+                  <select
+                    className="field mobile-sheet-select"
+                    value={effectiveModel}
+                    disabled={controlsDisabled}
+                    onChange={(e) => onModelChange(e.target.value)}
+                  >
+                    <option value="">
+                      {activeProbe?.defaultModel ? `默认 (${activeProbe.defaultModel})` : '跟随 Agent 默认值'}
+                    </option>
+                    {modelChoices.map((mc) => (
+                      <option key={mc} value={mc}>
+                        {mc}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                {effortChoices.length > 0 && (
+                  <div className="mobile-sheet-sec">
+                    <span className="mobile-sheet-lbl">思考强度</span>
+                    <div className="mobile-sheet-pills">
+                      <button
+                        type="button"
+                        disabled={controlsDisabled}
+                        className={`mobile-sheet-pill ${!effectiveEffort ? 'on' : ''}`}
+                        onClick={() => onEffortChange('')}
+                      >
+                        默认
+                      </button>
+                      {effortChoices.map((eff) => (
+                        <button
+                          key={eff}
+                          type="button"
+                          disabled={controlsDisabled}
+                          className={`mobile-sheet-pill ${effectiveEffort === eff ? 'on' : ''}`}
+                          onClick={() => onEffortChange(eff)}
+                        >
+                          {effortLabel(eff)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="mobile-sheet-sec">
+                  <span className="mobile-sheet-lbl">权限模式</span>
+                  <div className="mobile-sheet-pills">
+                    <button
+                      type="button"
+                      disabled={controlsDisabled}
+                      className={`mobile-sheet-pill ${!effectiveMode ? 'on' : ''} ${classifyPermissionMode(activeProbe?.defaultMode) === 'yolo' ? 'is-yolo' : ''}`}
+                      onClick={() => onModeChange('')}
+                    >
+                      <PermissionGlyph kind={classifyPermissionMode(activeProbe?.defaultMode)} size={13} />
+                      <span>{defaultPermLabel}</span>
+                    </button>
+                    {modeChoices.map((opt) => {
+                      const k = classifyPermissionMode(opt.id);
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={controlsDisabled}
+                          className={`mobile-sheet-pill ${effectiveMode === opt.id ? 'on' : ''} ${k === 'yolo' ? 'is-yolo' : ''}`}
+                          onClick={() => onModeChange(opt.id)}
+                        >
+                          <PermissionGlyph kind={k} size={13} />
+                          <span>{modeLabel(opt)}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {!editing && (
+                  <div className="mobile-sheet-sec mobile-sheet-telemetry">
+                    <ContextUsageMeter indicatorMode={indicatorMode} contextUsage={contextUsage} />
+                    <div className="tel-pop-hd" style={{ marginTop: 8 }}>
+                      <span>Agent 额度 ({agentDisplay})</span>
+                      {mobileQuota.machineId && (
+                        <button
+                          type="button"
+                          className="tel-refresh-btn"
+                          disabled={!mobileQuota.machineOnline || !mobileQuota.canRefresh || refreshingMobileQuota}
+                          aria-label="刷新 Agent 额度"
+                          onClick={() => void refreshMobileQuota(false)}
+                        >
+                          <RefreshCw size={12} strokeWidth={1.8} className={refreshingMobileQuota ? 'spin-ico' : ''} />
+                        </button>
+                      )}
+                    </div>
+                    <QuotaMeterRow title="5 小时额度" win={mobileQuota.win5h} offline={mobileQuotaOffline} />
+                    <QuotaMeterRow title="7 天额度" win={mobileQuota.win7d} offline={mobileQuotaOffline} />
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+    </div>
+  );
+
+  if (standalone) {
+    return (
+      <div className="composer-standalone-wrap">
+        {topSlot}
+        {box}
+      </div>
+    );
+  }
+
+  return (
+    <div className={`cwrap ${inDrawer ? 'in-drawer' : ''} ${compact ? 'is-compact' : ''}`}>
+      {topSlot}
+      {box}
+    </div>
+  );
+}

@@ -21,7 +21,6 @@ import { isApprovalTerminal } from '../lib/approvalCache';
 import { resolveActiveGenerationContextUsage } from '../lib/contextUsage';
 import { htmlSurfaceStore } from '../lib/htmlSurface';
 import { orbitUiStore } from '../lib/orbitUi';
-import { aggregateReactions } from '../lib/segments';
 import { getAttemptRawSyncController, hydrateAttemptRawUntilEvent, useMdLinkRecommendedSshHost } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import { HISTORICAL_RAW_CONCURRENCY, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
@@ -677,10 +676,6 @@ export function SessionConversation({
     return { foldDividersByAttemptId: byId, orphanFoldDividers: orphans };
   }, [tl.events, tl.attempts]);
 
-  const reactionsMap = useMemo(
-    () => aggregateReactions(tl.reactionEvents?.length ? [...tl.reactionEvents, ...tl.events] : tl.events),
-    [tl.reactionEvents, tl.events],
-  );
   const effectiveContextUsage = useMemo(() => resolveActiveGenerationContextUsage(tl), [tl]);
   const [jumpFallbacks, setJumpFallbacks] = useState<Record<string, string>>({});
 
@@ -1153,7 +1148,6 @@ export function SessionConversation({
       activeNativeMember={activeNativeMember}
       onOpenChild={onOpenChild}
       onOpenNativeMember={onOpenNativeMember}
-      reactions={reactionsMap}
       onJumpToAnchor={handleJumpToAnchor}
       jumpFallbackByEventId={jumpFallbacks}
       inspectedAttemptId={inspectedAttemptId}
@@ -1218,7 +1212,7 @@ export function SessionConversation({
             )}
             <div className="tl" ref={tlRef}>
               {!task.parentTaskId && task.projectId !== PA_PROJECT_ID && !compact && !inDrawer && (
-                <GoalTrailPanel taskId={taskId} events={tl.events} displayOnly={displayOnly || !!task.archivedAt} />
+                <GoalTrailPanel taskId={taskId} displayOnly={displayOnly || !!task.archivedAt} />
               )}
               {tl.attempts.length === 0 && (
                 emptySlot ? (

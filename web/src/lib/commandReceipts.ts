@@ -74,7 +74,3 @@ export function shouldClearStopping(
   if (!attempts || attempts.length === 0) return false;
   return !attempts.some((a) => a.state === 'running' || a.state === 'queued' || a.state === 'leased' || a.state === 'preparing');
 }
-
-export function dispatchReceiptToast(dispatched: boolean | undefined, dispatchedText: string): string {
-  return dispatched === false ? STAGE2_LABELS.queuedUndispatched : dispatchedText;
-}

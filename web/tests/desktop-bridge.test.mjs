@@ -3,6 +3,11 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import {
   api, detectAndRememberDesktopShell, getDesktopHelperPort, hasDesktopBridge, isDesktopShell,
 } from '../src/lib/api';
+import {
+  buildDesktopHelperEndpoint,
+  parseDesktopHelperPort,
+  parseLocalCoreHelperResponse,
+} from '../src/lib/v41';
 
 let call;
 beforeEach(() => {
@@ -85,4 +90,36 @@ test('preview never invokes mygo or loopback even inside the shell', async () =>
   await expect(preview.api.getDesktopUpdateStatus()).rejects.toThrow();
   expect(call).not.toHaveBeenCalled();
   expect(fetch).not.toHaveBeenCalled();
+});
+
+test('desktop helper strict port validation, endpoint builder, and local core response parser', () => {
+  expect(parseDesktopHelperPort('49123')).toBe(49123);
+  expect(parseDesktopHelperPort('1')).toBe(1);
+  expect(parseDesktopHelperPort('65535')).toBe(65535);
+  for (const bad of ['4310abc', '+4310', ' 4310', '0', '65536', '', null]) {
+    expect(parseDesktopHelperPort(bad)).toBeNull();
+  }
+  expect(buildDesktopHelperEndpoint(49123, '/api/local-core')).toBe('http://127.0.0.1:49123/api/local-core');
+  expect(buildDesktopHelperEndpoint(49123, '/api/local-core/stop')).toBe('http://127.0.0.1:49123/api/local-core/stop');
+  expect(buildDesktopHelperEndpoint(49123, '/api/install-cli')).toBe('http://127.0.0.1:49123/api/install-cli');
+  expect(buildDesktopHelperEndpoint(0, '/api/local-core')).toBeNull();
+  expect(buildDesktopHelperEndpoint(70000, '/api/local-core')).toBeNull();
+
+  expect(
+    parseLocalCoreHelperResponse({
+      running: true,
+      hubRunning: true,
+      runnerRunning: false,
+      cliInstalled: true,
+      cliPath: '/home/orbit/.local/bin/h8o',
+      cliVersion: '0.3.1',
+    }),
+  ).toEqual({
+    running: true,
+    hubRunning: true,
+    runnerRunning: false,
+    cliInstalled: true,
+    cliPath: '/home/orbit/.local/bin/h8o',
+    cliVersion: '0.3.1',
+  });
 });

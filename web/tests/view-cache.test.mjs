@@ -4,10 +4,10 @@ import { afterEach, expect, test, vi } from 'vitest';
 import {
   readBootSnapshot, saveBootSnapshot, readHebi8Main, saveHebi8Main, readProjectTasks, saveProjectTasks,
   readTimeline, saveTimeline, setStoredClientToken, setStoredDevToken,
-} from './viewCache';
+} from '../src/lib/viewCache';
 
 const mode = vi.hoisted(() => ({ isPreview: false, workspaceKey: (key) => key }));
-vi.mock('../preview/mode', () => mode);
+vi.mock('../src/preview/mode', () => mode);
 const boot = { setup: { discoveryId: 'ws-1' }, activeTasks: [], machines: [], projects: [], openInboxItems: [] };
 const task = (id) => ({ taskId: 't-' + id, projectId: 'p', goal: 'Sample', updatedAt: id });
 const timeline = (id) => ({

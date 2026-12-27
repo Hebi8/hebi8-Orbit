@@ -21,8 +21,8 @@ export function isValidContextUsageSample(cu: ContextUsage | null | undefined): 
 
 /**
  * Filters a task timeline's contextUsage to the active generation/session instance only.
- * Late usage arriving from an attempt before the latest Hebi8 fold or completed (:renew done)
- * linear rollover is suppressed so the 14px ring stays empty (—) until the new instance samples.
+ * Late usage arriving from an attempt before the latest Hebi8 fold is suppressed so the
+ * 14px ring stays empty (—) until the new instance samples.
  */
 export function resolveActiveGenerationContextUsage(tl: TaskTimelineResponse | undefined): ContextUsage | null {
   if (!tl || !isValidContextUsageSample(tl.contextUsage)) return null;
@@ -30,14 +30,9 @@ export function resolveActiveGenerationContextUsage(tl: TaskTimelineResponse | u
   const attemptById = new Map(tl.attempts.map((a) => [a.attemptId, a]));
   const srcAttempt = cu.attemptId ? attemptById.get(cu.attemptId) : undefined;
 
-  if (srcAttempt?.triggerKind === 'rollover_seal') {
-    return null;
-  }
-
   let maxFoldedAttemptNo = 0;
   let latestFoldSeq = 0;
   let latestFoldMs = 0;
-  let latestDoneRolloverAnchorMs = 0;
 
   for (const ev of tl.events) {
     if (ev.kind === 'hebi8.folded') {
@@ -45,11 +40,6 @@ export function resolveActiveGenerationContextUsage(tl: TaskTimelineResponse | u
       if (endNo > maxFoldedAttemptNo) maxFoldedAttemptNo = endNo;
       if (ev.seq > latestFoldSeq) latestFoldSeq = ev.seq;
       if (ev.createdAt > latestFoldMs) latestFoldMs = ev.createdAt;
-    } else if (ev.kind === 'session.rollover') {
-      const st = typeof ev.payload?.status === 'string' ? ev.payload.status : '';
-      if (st === 'done' && ev.createdAt > latestDoneRolloverAnchorMs) {
-        latestDoneRolloverAnchorMs = ev.createdAt;
-      }
     }
   }
 
@@ -61,17 +51,6 @@ export function resolveActiveGenerationContextUsage(tl: TaskTimelineResponse | u
   }
   if (latestFoldSeq > 0 && !srcAttempt && cu.attemptId && (!cu.updatedAt || (latestFoldMs > 0 && cu.updatedAt < latestFoldMs))) {
     return null;
-  }
-  if (latestDoneRolloverAnchorMs > 0) {
-    if (cu.updatedAt > 0 && cu.updatedAt < latestDoneRolloverAnchorMs) {
-      return null;
-    }
-    if (srcAttempt) {
-      const finishedAt = srcAttempt.finishedAt ?? 0;
-      if (finishedAt > 0 && finishedAt <= latestDoneRolloverAnchorMs && srcAttempt.triggerKind !== 'rollover_renew') {
-        return null;
-      }
-    }
   }
   return cu;
 }

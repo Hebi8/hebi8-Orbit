@@ -1,5 +1,4 @@
 import type {
-  ApprovalState,
   AttemptState,
   BoardMemberState,
   ChildTaskView,
@@ -623,14 +622,6 @@ export function isChildStateLive(s: TaskState): boolean {
   return s === 'running' || s === 'queued' || s === 'waiting_approval' || s === 'waiting_resource';
 }
 
-export function childStateDot(s: TaskState, openApprovals = 0): 'approval' | 'run' | 'done' | 'bad' | 'idle' {
-  if (isChildStateLive(s) && (openApprovals > 0 || s === 'waiting_approval')) return 'approval';
-  if (s === 'running' || s === 'queued' || s === 'waiting_resource') return 'run';
-  if (s === 'done' || s === 'in_review') return 'done';
-  if (s === 'failed' || s === 'cancelled') return 'bad';
-  return 'idle';
-}
-
 export function childStateLabel(s: TaskState, openApprovals = 0): string {
   if (isChildStateLive(s) && openApprovals > 0) return '待审批';
   const m: Record<TaskState, string> = {
@@ -656,32 +647,6 @@ export function sourceLabel(s: PendingInputSource): string {
     system: '系统',
   };
   return m[s] ?? s;
-}
-
-export function approvalStateLabel(s: ApprovalState): string {
-  const m: Record<ApprovalState, string> = {
-    pending: '等你确认',
-    approved_pending_delivery: '已批准 · 送达中',
-    rejected_pending_delivery: '已拒绝 · 送达中',
-    consumed_allowed: '已批准',
-    consumed_rejected: '已拒绝',
-    uncertain: '结果未知',
-    expired: '已过期',
-  };
-  return m[s] ?? s;
-}
-
-export function memberDot(s: BoardMemberState): string {
-  switch (s) {
-    case 'working':
-      return 'run';
-    case 'waiting':
-      return 'wait';
-    case 'killed':
-      return 'block';
-    default:
-      return 'idle';
-  }
 }
 
 export function memberStateLabel(s: BoardMemberState): string {

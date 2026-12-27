@@ -19,6 +19,7 @@ import {
 } from './desktopSpeech';
 import { buildDictationContext, localeToIso639, type DictationContextInput } from './dictationContext';
 import { composerDrafts } from './drafts';
+import { shouldRunVoicePolish } from './voice/speechText';
 
 export type VoiceDictationPhase =
   | 'idle'
@@ -292,12 +293,6 @@ const PREVIEW_SAMPLE_TRANSCRIPT: Record<OrbitLocale, string> = {
   'ja-JP': 'hebi8-Orbit の worktree 音声入力を確認する',
   'en-US': 'Check hebi8-Orbit worktree voice dictation flow',
 };
-
-function shouldRunPolish(vs: VoiceSettingsView | null, previewMode: boolean): boolean {
-  if (!vs?.polishEnabled) return false;
-  if (previewMode) return true;
-  return Boolean(vs.polishEndpointUrl?.trim() || vs.endpointUrl?.trim());
-}
 
 class VoiceDictationController {
   private listeners = new Set<() => void>();
@@ -1196,7 +1191,7 @@ class VoiceDictationController {
 
     const rawSpan = joinTranscriptParts(anchor.committedText, anchor.currentLegText);
     const vs = useWorkbenchStore.getState().voiceSettings;
-    if (rawSpan && shouldRunPolish(vs, this.isPreviewMode())) {
+    if (rawSpan && shouldRunVoicePolish(vs, this.isPreviewMode())) {
       this.setSnapshot({ phase: 'polishing', level: 0 });
       const polishFn = this.hooks.polishAudioText ?? ((req) => api.polishAudioText(req));
       try {

@@ -5,7 +5,10 @@ import { QueryClient } from '@tanstack/react-query';
 import { expect, it, vi } from 'vitest';
 import { seedTimelineAttemptRaw } from '../src/hooks/queries';
 import { api } from '../src/lib/api';
+import { buildSegments } from '../src/lib/segments';
+import { Segments } from '../src/session/Segments';
 import { SessionConversation } from '../src/session/SessionConversation';
+import { Turn } from '../src/session/Turn';
 import { extractBusReplyCandidates } from '../src/session/VoiceCallControls';
 import { createPreviewApi } from '../src/preview/api';
 import { mountWithQuery } from './support/queryView.mjs';
@@ -591,5 +594,212 @@ it('renders unified Say + Detail full-width open in both normal sessions and Heb
     } finally {
       view.unmount();
     }
+  }
+});
+
+it('renders de-labeled Say flow, merged chunk data-event-ids, and reply anchor in Segments', () => {
+  const segs = buildSegments([
+    {
+      seq: 1,
+      eventId: 'evt_th_1',
+      streamId: 'task:tsk_1',
+      projectId: 'orbit',
+      taskId: 'tsk_1',
+      attemptId: 'att_1',
+      actorKind: 'agent',
+      actorId: 'agy',
+      kind: 'acp.thought_batch',
+      visibility: 'raw_acp',
+      payload: { text: '核对进度' },
+      createdAt: 1_700_000_000_000,
+    },
+    {
+      seq: 2,
+      eventId: 'evt_bus_mid',
+      streamId: 'task:tsk_1',
+      projectId: 'orbit',
+      taskId: 'tsk_1',
+      attemptId: 'att_1',
+      actorKind: 'agent',
+      actorId: 'agy',
+      kind: 'acp.message_batch',
+      visibility: 'raw_acp',
+      payload: { text: '中途阶段播报\n\n', source: 'bus_say', replyTo: 'msg_orig_9' },
+      createdAt: 1_700_000_003_000,
+    },
+    {
+      seq: 3,
+      eventId: 'evt_final_prose',
+      streamId: 'task:tsk_1',
+      projectId: 'orbit',
+      taskId: 'tsk_1',
+      attemptId: 'att_1',
+      actorKind: 'agent',
+      actorId: 'agy',
+      kind: 'acp.message_batch',
+      visibility: 'raw_acp',
+      payload: { text: '最终完整回复' },
+      createdAt: 1_700_000_006_000,
+    },
+    {
+      seq: 4,
+      eventId: 'evt_final_prose_chunk2',
+      streamId: 'task:tsk_1',
+      projectId: 'orbit',
+      taskId: 'tsk_1',
+      attemptId: 'att_1',
+      actorKind: 'agent',
+      actorId: 'agy',
+      kind: 'acp.message_batch',
+      visibility: 'raw_acp',
+      payload: { text: '（续篇）' },
+      createdAt: 1_700_000_007_000,
+    },
+  ]);
+
+  const onJump = vi.fn();
+  const view = mountWithQuery(
+    createElement(Segments, {
+      segs,
+      live: false,
+      taskId: 'tsk_1',
+      onJumpToAnchor: onJump,
+      jumpFallbackByEventId: { evt_bus_mid: 'human:owner: 原始跨目录提问摘要' },
+    }),
+  );
+
+  try {
+    const sayRows = view.container.querySelectorAll('.bus-reply-seg');
+    expect(sayRows).toHaveLength(1);
+    expect(sayRows[0].textContent).toContain('中途阶段播报');
+    expect(sayRows[0].textContent).not.toContain('实时');
+    expect(sayRows[0].textContent).not.toContain('答复');
+    expect(view.container.textContent).toContain('原始跨目录提问摘要');
+
+    const mergedProseNode = view.container.querySelector('[data-event-id="evt_final_prose"]');
+    expect(mergedProseNode?.classList.contains('turn-response-card')).toBe(true);
+    expect(mergedProseNode?.getAttribute('data-event-ids')).toBe('evt_final_prose evt_final_prose_chunk2');
+
+    const anchorBtn = view.container.querySelector('.bus-reply-anchor');
+    expect(anchorBtn).toBeTruthy();
+    act(() => anchorBtn.click());
+    expect(onJump).toHaveBeenCalledWith('msg_orig_9', 'evt_bus_mid');
+  } finally {
+    view.unmount();
+  }
+});
+
+it('renders archived session answer in Turn and closes live disclosure on completion', async () => {
+  const boot = await createPreviewApi().bootstrap();
+  const archivedQc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  archivedQc.setQueryData(['bootstrap'], { ...boot, busEnabled: true });
+  archivedQc.setQueryData(['attempt-raw', 'att_arch_1'], [
+    {
+      seq: 1,
+      eventId: 'evt_arch_prose',
+      streamId: 'task:tsk_arch',
+      projectId: 'orbit',
+      taskId: 'tsk_arch',
+      attemptId: 'att_arch_1',
+      actorKind: 'agent',
+      actorId: 'agy',
+      kind: 'acp.message_batch',
+      visibility: 'raw_acp',
+      payload: { text: '已归档会话的历史回复' },
+      createdAt: 2000,
+    },
+  ]);
+  const archivedTl = makeBaseTl({
+    task: { ...boot.activeTasks[0], taskId: 'tsk_arch', state: 'done', archivedAt: 3000 },
+    attempts: [
+      {
+        attemptId: 'att_arch_1',
+        taskId: 'tsk_arch',
+        attemptNo: 1,
+        adapter: 'agy',
+        state: 'succeeded',
+        promptText: '测试归档历史回复',
+        startedAt: 1500,
+        finishedAt: 2500,
+      },
+    ],
+  });
+  const turnView = mountWithQuery(
+    createElement(Turn, {
+      tl: archivedTl,
+      attempt: archivedTl.attempts[0],
+      index: 0,
+      total: 1,
+      boot: { ...boot, busEnabled: true },
+      displayOnly: false,
+    }),
+    archivedQc,
+  );
+  try {
+    expect(turnView.container.querySelector('.turn-response-card.turn-answer')?.textContent).toContain('已归档会话的历史回复');
+  } finally {
+    turnView.unmount();
+  }
+
+  const events = [
+    { seq: 1, eventId: 'th', kind: 'acp.thought_batch', payload: { text: 'Check the file' } },
+    { seq: 2, eventId: 'note', kind: 'acp.message_batch', payload: { text: 'Checking progress', phase: 'commentary' } },
+    { seq: 3, eventId: 'call', kind: 'acp.tool_call', payload: { toolCallId: 'tc', title: 'read', status: 'completed' } },
+  ];
+  const render = (live) => createElement(Segments, { taskId: 't', live, segs: buildSegments(events) });
+  const view = mountWithQuery(render(true));
+  try {
+    const { container } = view;
+    act(() => container.querySelector('.proc-summary').click());
+    expect(container.querySelector('.proc-progress').textContent).toContain('Checking progress');
+    events.push({ seq: 4, eventId: 'reply', kind: 'acp.message_batch', payload: { text: 'Checks passed' } });
+    view.rerender(render(false));
+    expect(container.querySelectorAll('.proc-summary')).toHaveLength(1);
+    expect(container.querySelector('.proc-summary').getAttribute('aria-expanded')).toBe('false');
+    expect(container.textContent).not.toContain('Checking progress');
+    expect(container.querySelector('.turn-response-card.turn-answer').textContent).toContain('Checks passed');
+  } finally {
+    view.unmount();
+  }
+});
+
+it('keeps Say flow in Hebi8 without tag labels and renders late Say/prose without promoting them', () => {
+  const paSegs = buildSegments([
+    { seq: 1, eventId: 'start', kind: 'acp.message_batch', payload: { text: 'Initial notes' } },
+    { seq: 2, eventId: 'say', kind: 'acp.message_batch', payload: { source: 'bus_say', text: 'First update' } },
+    { seq: 3, eventId: 'answer', kind: 'acp.message_batch', payload: { source: 'bus_say', phase: 'final_answer', text: 'All done' } },
+    { seq: 4, eventId: 'echo', kind: 'acp.message_batch', payload: { text: 'Provider echo' } },
+  ]);
+  const paView = mountWithQuery(createElement(Segments, { taskId: 'pa', segs: paSegs, isPA: true }));
+  try {
+    const { container } = paView;
+    expect(container.querySelectorAll('.say-msg.bus-reply-seg')).toHaveLength(2);
+    expect(container.querySelectorAll('.turn-response-card')).toHaveLength(0);
+    expect(container.querySelectorAll('.turn-answer')).toHaveLength(1);
+    expect(container.querySelector('.turn-answer').dataset.eventId).toBe('answer');
+    expect(container.textContent).not.toMatch(/Initial notes|Provider echo|实时|答复/);
+  } finally {
+    paView.unmount();
+  }
+
+  const lateSegs = buildSegments([
+    { seq: 1, eventId: 'original', kind: 'acp.message_batch', payload: { text: 'Original result' } },
+    { seq: 2, eventId: 'replay', kind: 'acp.message_batch', payload: {
+      source: 'bus_say', phase: 'final_answer', late_arrival: true, text: 'Replayed Say',
+    } },
+    { seq: 3, eventId: 'late', kind: 'acp.message_batch', payload: { text: 'Late prose', late_arrival: true } },
+  ]);
+  const lateView = mountWithQuery(createElement(Segments, { taskId: 't', segs: lateSegs }));
+  try {
+    const { container } = lateView;
+    expect(container.querySelector('.turn-answer').dataset.eventId).toBe('original');
+    const lateRows = [...container.querySelectorAll('[aria-label="迟到记录"]')];
+    expect(lateRows).toHaveLength(2);
+    expect(lateRows[0].textContent).toContain('Replayed Say');
+    expect(lateRows[1].textContent).toContain('Late prose');
+  } finally {
+    lateView.unmount();
   }
 });

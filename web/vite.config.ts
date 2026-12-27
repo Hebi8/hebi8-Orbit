@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -131,6 +132,11 @@ const { httpTarget, wsTarget } = resolveDevHubProxyTargets();
 
 export default defineConfig({
   plugins: [react(), tailwindcss(), prefetchReviewShell()],
+  test: {
+    css: {
+      include: [/\?raw$/],
+    },
+  },
   server: {
     port: 5173,
     proxy: {

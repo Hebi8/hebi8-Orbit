@@ -921,28 +921,6 @@ export function useDelivery(deliveryId: string | undefined) {
   });
 }
 
-/** Recent approvals (any state) so inbox rows can tell "still pending" from "already decided / expired". */
-export function useRecentApprovals(enabled = true) {
-  const qc = useQueryClient();
-  return useQuery({
-    queryKey: ['approvals', 'recent'],
-    queryFn: async () => mergeApprovalsListMonotonic(qc, undefined, await api.listApprovals()),
-    enabled,
-  });
-}
-
-export function usePAThreads() {
-  return useQuery({ queryKey: ['pa-threads'], queryFn: api.listPAThreads });
-}
-
-export function usePAThread(threadId: string | undefined) {
-  return useQuery({
-    queryKey: ['pa-thread', threadId],
-    queryFn: () => api.getPAThread(threadId!),
-    enabled: !!threadId,
-  });
-}
-
 function loadHebi8Main() {
   return api.getHebi8Main().then(snapshotWriter(saveHebi8Main));
 }
@@ -976,15 +954,6 @@ export function useHebi8Main(enabled = true) {
   );
   useTrackSnapshotQuery('hebi8-main', displayed, savedAt, enabled && !isPreview);
   return displayed;
-}
-
-export function useHebi8Line(enabled = true) {
-  return useQuery({
-    queryKey: ['hebi8-line'],
-    queryFn: api.getHebi8Line,
-    enabled,
-    staleTime: 10_000,
-  });
 }
 
 export function useHebi8Expand(nodeId: string | undefined, opts?: { offset?: number; limit?: number; enabled?: boolean }) {

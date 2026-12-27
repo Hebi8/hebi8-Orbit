@@ -576,4 +576,130 @@ describe('Composer multimedia upload, queue mode, and @ / /ref reference selecti
     await flush();
     expect(followupSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('auto-grows StandaloneComposer (/new) textarea within bounds and fetches fresh timeline to inject busy Hebi8 even with stale idle cache', async () => {
+    composerDrafts.clear('new-thread');
+
+    const hebi8Main = await mock.getHebi8Main();
+    const baseTl = await mock.getTaskTimeline(hebi8Main.task.taskId);
+    const staleIdleTask = {
+      ...hebi8Main.task,
+      state: 'done',
+      activeAttemptId: undefined,
+      activeAttemptState: undefined,
+      preferredAdapter: 'agy',
+    };
+    const staleIdleTl = {
+      ...baseTl,
+      task: staleIdleTask,
+      attempts: [],
+      runtimeConfig: {},
+    };
+    const busyHebi8Task = {
+      ...hebi8Main.task,
+      state: 'running',
+      activeAttemptId: 'h8-busy-1',
+      activeAttemptState: 'running',
+      preferredAdapter: 'agy',
+    };
+    const busyHebi8Tl = {
+      ...baseTl,
+      task: busyHebi8Task,
+      runtimeConfig: { model: 'gemini-4-carbon', thought_level: 'high', mode: 'auto' },
+      attempts: [
+        {
+          attemptId: 'h8-busy-1',
+          taskId: busyHebi8Task.taskId,
+          projectId: '_pa',
+          attemptNo: 1,
+          machineId: 'hub-node',
+          adapter: 'agy',
+          triggerKind: 'initial',
+          initiatorActorKind: 'human',
+          promptText: 'Running check',
+          state: 'running',
+          startedAt: Date.now() - 1000,
+        },
+      ],
+    };
+    // Seed BOTH caches with stale idle state while the live timeline endpoint reports Hebi8 is busy.
+    qc.setQueryData(['hebi8-main'], { ...hebi8Main, task: staleIdleTask });
+    qc.setQueryData(['task-timeline', busyHebi8Task.taskId], staleIdleTl);
+    const getTlSpy = vi.spyOn(api, 'getTaskTimeline').mockResolvedValue(busyHebi8Tl);
+    const followupSpy = vi.spyOn(api, 'followup').mockResolvedValue({
+      input: {
+        inputId: 'inp_h8_1',
+        taskId: busyHebi8Task.taskId,
+        mode: 'inject',
+        text: 'line 1\nline 2\nline 3\nline 4\nline 5',
+        createdAt: Date.now(),
+      },
+      dispatched: false,
+      injected: true,
+    });
+
+    await act(async () =>
+      root.render(
+        h(
+          QueryClientProvider,
+          { client: qc },
+          h(NewThreadPage, { boot, mode: 'pa', initialMachineId: 'hub-node', initialAdapter: 'agy' }),
+        ),
+      ),
+    );
+    await flush();
+
+    const ta = host.querySelector('.composer textarea');
+    expect(ta).not.toBeNull();
+    Object.defineProperty(ta, 'scrollHeight', { configurable: true, get: () => 40 });
+    await setTextarea(ta, 'short');
+    expect(ta.style.height).toBe('96px');
+
+    Object.defineProperty(ta, 'scrollHeight', { configurable: true, get: () => 180 });
+    await setTextarea(ta, 'line 1\nline 2\nline 3\nline 4\nline 5');
+    expect(ta.style.height).toBe('180px');
+
+    Object.defineProperty(ta, 'scrollHeight', { configurable: true, get: () => 340 });
+    await setTextarea(ta, 'line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8');
+    expect(ta.style.height).toBe('220px');
+
+    // Submit text to live-busy Hebi8 despite stale idle cache -> refreshes timeline and injects without unchanged runtime.
+    const sendBtn = host.querySelector('.composer .send-icon-btn');
+    expect(sendBtn?.disabled).toBe(false);
+    await act(async () => sendBtn.click());
+    await flush();
+
+    expect(getTlSpy).toHaveBeenCalledWith(busyHebi8Task.taskId);
+    expect(followupSpy).toHaveBeenCalledTimes(1);
+    const [calledTaskId, calledPayload] = followupSpy.mock.calls[0];
+    expect(calledTaskId).toBe(busyHebi8Task.taskId);
+    expect(calledPayload.mode).toBe('inject');
+    expect(calledPayload.machineId).toBeUndefined();
+    expect(calledPayload.adapter).toBeUndefined();
+    expect(calledPayload.config).toBeUndefined();
+    expect(calledPayload.explicitFullPermission).toBeUndefined();
+
+    // Changing runtime (e.g., switching to codex while live Hebi8 runs agy) queues with explicit adapter override.
+    followupSpy.mockClear();
+    await act(async () =>
+      root.render(
+        h(
+          QueryClientProvider,
+          { client: qc },
+          h(NewThreadPage, { key: 'pa-codex', boot, mode: 'pa', initialMachineId: 'hub-node', initialAdapter: 'codex' }),
+        ),
+      ),
+    );
+    await flush();
+    const taCodex = host.querySelector('.composer textarea');
+    await setTextarea(taCodex, 'switch adapter on next turn');
+    await act(async () => host.querySelector('.composer .send-icon-btn').click());
+    await flush();
+
+    expect(followupSpy).toHaveBeenCalledTimes(1);
+    expect(followupSpy.mock.calls[0][1]).toMatchObject({
+      mode: 'queue',
+      adapter: 'codex',
+    });
+  });
 });

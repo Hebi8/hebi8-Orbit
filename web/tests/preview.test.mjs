@@ -232,28 +232,18 @@ test('preview archived counts precede filters and follow the last execution mach
   expect((await mock.getDelivery(artifact.deliveryId)).annotations).toEqual([]);
 });
 
-test('keeps goal, reaction and fold previews offline', async () => {
+test('keeps goal, file preview and fold previews offline', async () => {
   const live = { ...api };
   try {
     installPreviewApi();
     const goals = await api.getTaskGoals('hebi8');
     expect(goals.activeGoalId).toBeTruthy();
-    const pivoted = await api.updateTaskGoals('hebi8', { action: 'pivot', title: '核对折叠圆环与表态预览' });
-    expect(pivoted.goalTrail.at(-1)?.title).toBe('核对折叠圆环与表态预览');
-    const r1 = await api.postTaskReaction('hebi8', {
-      targetId: 'event-1',
-      emoji: '👍',
-      active: true,
-      actionId: 'prev-act-1',
-    });
-    const r2 = await api.postTaskReaction('hebi8', {
-      targetId: 'event-1',
-      emoji: '👍',
-      active: true,
-      actionId: 'prev-act-1',
-    });
-    expect(r1.deduplicated).toBe(false);
-    expect(r2.deduplicated).toBe(true);
+    const pivoted = await api.updateTaskGoals('hebi8', { action: 'pivot', title: '核对折叠圆环与文件预览' });
+    expect(pivoted.goalTrail.at(-1)?.title).toBe('核对折叠圆环与文件预览');
+    const previewFile = await api.fetchFileForPreview({ path: '/home/orbit/docs/spec.md', taskId: mainId });
+    expect(previewFile.filename).toBe('spec.md');
+    expect(previewFile.contentType).toContain('text/markdown');
+    expect(await previewFile.blob.text()).toContain('Preview fixture for `/home/orbit/docs/spec.md`');
     await api.foldHebi8();
     expect((await api.getTaskTimeline('hebi8')).contextUsage).toBeNull();
   } finally {

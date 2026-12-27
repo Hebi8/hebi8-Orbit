@@ -1,4 +1,4 @@
-import type { AssistantPhase, AttemptView, EventRecord, InTurnInput, ReactionEmoji } from '../generated/protocol.ts';
+import type { AssistantPhase, EventRecord, InTurnInput } from '../generated/protocol.ts';
 import { toolVerb } from './format.ts';
 import { thoughtParagraphs } from './thoughtPreview.ts';
 
@@ -23,18 +23,8 @@ export type Segment =
       messageId?: string; phase?: AssistantPhase; createdAt?: number; unsolicited?: boolean; late?: boolean }
   | { kind: 'busReply'; key: string; eventId: string; seq: number; text: string; detail?: string; spoken?: string; createdAt: number; editedAt?: number; interrupted?: boolean; replyTo?: string; phase?: AssistantPhase; late?: boolean }
   | { kind: 'compact'; key: string; status: string; summary: string; usedBefore?: number; usedAfter?: number }
-  | { kind: 'rollover'; key: string; generation?: number; usedBefore?: number; usedAfter?: number }
   | { kind: 'board'; key: string; author: string; mention: string; body: string; seq: number }
   | { kind: 'note'; key: string; text: string };
-
-export interface TargetReactionSummary {
-  targetId: string;
-  humanActive: ReactionEmoji[];
-  agentActive: ReactionEmoji[];
-}
-
-const VALID_REACTION_EMOJIS = new Set<ReactionEmoji>(['👍', '👀', '❌']);
-const REACTION_ORDER: readonly ReactionEmoji[] = ['👍', '👀', '❌'];
 
 const str = (v: unknown) => (typeof v === 'string' ? v : '');
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
@@ -59,68 +49,21 @@ export function groupReadSteps(items: WorkItem[]): (WorkItem | { kind: 'read_gro
   return rows;
 }
 
-const ATTEMPT_TIMELINE_SEGMENT_KINDS = new Set<string>([
-  'acp.compact_done',
-  'session.rollover',
-  'session_context_rollover',
-]);
-
-function isCompletedRolloverEvent(event: EventRecord): boolean {
-  if (event.kind !== 'session.rollover' && (event.kind as string) !== 'session_context_rollover') {
-    return false;
-  }
-  const status = typeof event.payload?.status === 'string' ? event.payload.status.trim() : '';
-  return !status || status === 'done';
-}
-
-function resolveTaskLevelRolloverAnchorAttemptId(
-  event: EventRecord,
-  attempts: readonly Pick<AttemptView, 'attemptId' | 'startedAt'>[],
-): string | undefined {
-  if (attempts.length === 0) return undefined;
-  if (event.createdAt > 0) {
-    let matched: string | undefined;
-    for (const a of attempts) {
-      if (a.startedAt > 0 && a.startedAt < event.createdAt) {
-        matched = a.attemptId;
-      }
-    }
-    if (matched) return matched;
-  }
-  return attempts[0]?.attemptId;
-}
-
 /**
- * Merges attempt-scoped timeline compact/rollover markers (plus task-level historical completed
- * `session.rollover` events anchored by timestamp to the preceding visible attempt) with raw ACP
- * frames in O(N) time, with a zero-allocation fast-path when no matching timeline events exist.
+ * Merges attempt-scoped timeline `acp.compact_done` markers with raw ACP frames in O(N) time,
+ * with a zero-allocation fast-path when no matching timeline events exist.
  */
 export function mergeTurnSegmentEvents(
   rawEvents: readonly EventRecord[] | undefined,
   timelineEvents: readonly EventRecord[],
   attemptId: string,
-  attempts?: readonly Pick<AttemptView, 'attemptId' | 'startedAt'>[],
 ): EventRecord[] {
   const base = rawEvents ?? [];
   let extra: EventRecord[] | null = null;
-  let visibleAttemptIds: Set<string> | null = null;
   for (const event of timelineEvents) {
-    if (!ATTEMPT_TIMELINE_SEGMENT_KINDS.has(event.kind)) continue;
-    const isRollover = event.kind === 'session.rollover' || (event.kind as string) === 'session_context_rollover';
-    if (isRollover && !isCompletedRolloverEvent(event)) continue;
-    let matches = event.attemptId === attemptId;
-    if (!matches && isRollover && attempts && attempts.length > 0) {
-      if (event.attemptId) {
-        visibleAttemptIds ??= new Set(attempts.map((a) => a.attemptId));
-      }
-      if (!event.attemptId || !visibleAttemptIds?.has(event.attemptId)) {
-        matches = resolveTaskLevelRolloverAnchorAttemptId(event, attempts) === attemptId;
-      }
-    }
-    if (matches) {
-      if (extra === null) extra = [event];
-      else extra.push(event);
-    }
+    if (event.kind !== 'acp.compact_done' || event.attemptId !== attemptId) continue;
+    if (extra === null) extra = [event];
+    else extra.push(event);
   }
   if (extra === null) {
     return base as EventRecord[];
@@ -141,53 +84,6 @@ export function mergeTurnSegmentEvents(
     merged.push(event);
   }
   return merged;
-}
-
-/**
- * Aggregates bus.reaction timeline events by (targetId, sender, emoji), taking the latest
- * seq-ordered state for each combination.
- */
-export function aggregateReactions(events: readonly EventRecord[] | undefined): Map<string, TargetReactionSummary> {
-  const out = new Map<string, TargetReactionSummary>();
-  if (!events || events.length === 0) return out;
-
-  const sorted = [...events]
-    .filter((ev) => ev.kind === 'bus.reaction')
-    .sort((a, b) => a.seq - b.seq);
-  if (sorted.length === 0) return out;
-
-  const latest = new Map<string, { targetId: string; sender: 'human' | 'agent'; emoji: ReactionEmoji; active: boolean }>();
-  for (const ev of sorted) {
-    const p = ev.payload ?? {};
-    const targetId = str(p.targetId).trim();
-    const emojiRaw = str(p.emoji).trim() as ReactionEmoji;
-    if (!targetId || !VALID_REACTION_EMOJIS.has(emojiRaw)) continue;
-    const senderRaw = str(p.sender).trim();
-    const sender: 'human' | 'agent' = senderRaw === 'agent' || ev.actorKind === 'agent' ? 'agent' : 'human';
-    const active = typeof p.active === 'boolean' ? p.active : true;
-    latest.set(`${targetId}\0${sender}\0${emojiRaw}`, { targetId, sender, emoji: emojiRaw, active });
-  }
-
-  const byTarget = new Map<string, { human: Set<ReactionEmoji>; agent: Set<ReactionEmoji> }>();
-  for (const item of latest.values()) {
-    if (!item.active) continue;
-    let rec = byTarget.get(item.targetId);
-    if (!rec) {
-      rec = { human: new Set(), agent: new Set() };
-      byTarget.set(item.targetId, rec);
-    }
-    if (item.sender === 'agent') rec.agent.add(item.emoji);
-    else rec.human.add(item.emoji);
-  }
-
-  for (const [targetId, rec] of byTarget) {
-    const humanActive = REACTION_ORDER.filter((e) => rec.human.has(e));
-    const agentActive = REACTION_ORDER.filter((e) => rec.agent.has(e));
-    if (humanActive.length > 0 || agentActive.length > 0) {
-      out.set(targetId, { targetId, humanActive, agentActive });
-    }
-  }
-  return out;
 }
 
 /** Merge tool updates into their original position while preserving ACP event order and separating mid-turn bus_say replies. */
@@ -328,14 +224,6 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
       case 'acp.compact_done':
         segs.push({ kind: 'compact', key: `c${ev.seq}`, status: str(p.status), summary: str(p.summary), usedBefore: num(p.usedBefore), usedAfter: num(p.usedAfter) });
         break;
-      case 'session.rollover':
-      case 'session_context_rollover': {
-        const status = str(p.status);
-        if (!status || status === 'done') {
-          segs.push({ kind: 'rollover', key: `r${ev.seq}`, generation: num(p.generation) ?? num(p.newGeneration), usedBefore: num(p.usedBefore) ?? num(p.tokensBefore), usedAfter: num(p.usedAfter) ?? num(p.tokensAfter) });
-        }
-        break;
-      }
       case 'board.message_posted':
         segs.push({ kind: 'board', key: `b${ev.seq}`, author: str(p.authorName) || ev.actorId, mention: str(p.targetMention), body: str(p.body), seq: num(p.seq) ?? ev.seq });
         break;

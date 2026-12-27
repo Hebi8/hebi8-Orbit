@@ -1,8 +1,7 @@
 // @vitest-environment happy-dom
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { Window as HappyWindow } from 'happy-dom';
+import indexCss from '../src/index.css?raw';
 import { act, createElement as h } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -235,13 +234,9 @@ test('timeline keeps child without delegatedByAttemptId pinned on historical tur
   expect(get('.proc-timer.mono', procTrail)?.textContent).toBe('4s');
   expect(procTrail.lastElementChild?.classList.contains('proc-chev')).toBe(true);
 
-  // Response card renders low-contrast right-aligned mono timestamp using attempt.finishedAt,
-  // with 7px extra right inset so card (1px border + 16px padding + 7px = 24px) aligns on the
-  // exact same 24px right vertical axis as WakeupRail, InboundCommRail, and ProcessGroup trails.
+  // Response card renders low-contrast right-aligned mono timestamp using attempt.finishedAt.
   expect(get('.turn-response-card .turn-response-time.mono', turn1)?.textContent).toBe(hhmm(t1Finish));
   expect(get('.turn-response-card .turn-response-time.mono', turn3)?.textContent).toBe(hhmm(t3Finish));
-  const indexCss = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
-  expect(indexCss).toMatch(/\.turn-response-time\s*\{[^}]*padding-right:\s*7px;/);
 
   // InboundCommRail collapsed summary shows .wakeup-time.mono left of .comm-chev, matching WakeupRail.
   const inTrail = get('details.comm-in > summary .comm-trail', turn2);
@@ -555,13 +550,7 @@ test('Say bubble coexists with full-width Response card in same turn, end=true f
   expect(all('.turn-response-card', turn2)).toHaveLength(0);
   expect(get('.proc-details', turn2)).toBeTruthy();
 
-  // Verify Say bubble & unchanged Response card CSS rules + real computed widths across viewports.
-  const indexCss = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
-  expect(indexCss).toMatch(/\.say-msg\s*\{[^}]*align-items:\s*flex-start;/);
-  expect(indexCss).toMatch(/\.say-msg-body\s*\{[^}]*width:\s*fit-content;[^}]*border-radius:\s*14px 14px 14px 4px;/);
-  expect(indexCss).toMatch(/\.sess-body:not\(\.in-drawer\):not\(\.compact\)\s+\.say-msg-body\s*\{[^}]*max-width:\s*68%;/);
-  expect(indexCss).toMatch(/\.turn-response-card\s*\{[^}]*padding:\s*14px 16px;[^}]*border-radius:\s*10px;/);
-
+  // Verify real computed Say bubble max-widths across mobile and desktop viewports.
   const measureWidthsAt = (width) => {
     const win = new HappyWindow({ width, height: 800 });
     try {
@@ -571,19 +560,30 @@ test('Say bubble coexists with full-width Response card in same turn, end=true f
       win.document.body.innerHTML = `
         <div class="sess-body"><div class="say-msg"><div class="say-msg-body" id="b-main">Hi</div></div></div>
         <div class="sess-body in-drawer"><div class="say-msg"><div class="say-msg-body" id="b-drawer">Hi</div></div></div>
+        <div class="arch-drop-menu" id="drop-default"></div>
+        <div class="arch-drop-menu align-left" id="drop-left"></div>
       `;
       return {
         main: win.getComputedStyle(win.document.getElementById('b-main')).maxWidth,
         drawer: win.getComputedStyle(win.document.getElementById('b-drawer')).maxWidth,
+        dropDefaultRight: win.getComputedStyle(win.document.getElementById('drop-default')).right,
+        dropLeftLeft: win.getComputedStyle(win.document.getElementById('drop-left')).left,
+        dropLeftRight: win.getComputedStyle(win.document.getElementById('drop-left')).right,
       };
     } finally {
       win.happyDOM.close();
     }
   };
 
-  expect(measureWidthsAt(390)).toEqual({ main: '92%', drawer: '92%' });
-  expect(measureWidthsAt(767)).toEqual({ main: '92%', drawer: '92%' });
-  expect(measureWidthsAt(1024)).toEqual({ main: '68%', drawer: '82%' });
+  expect(measureWidthsAt(390)).toEqual({
+    main: '92%', drawer: '92%', dropDefaultRight: '0px', dropLeftLeft: '0px', dropLeftRight: 'auto',
+  });
+  expect(measureWidthsAt(767)).toEqual({
+    main: '92%', drawer: '92%', dropDefaultRight: '0px', dropLeftLeft: '0px', dropLeftRight: 'auto',
+  });
+  expect(measureWidthsAt(1024)).toEqual({
+    main: '68%', drawer: '82%', dropDefaultRight: '0px', dropLeftLeft: '0px', dropLeftRight: 'auto',
+  });
 });
 
 test('SettingsGeneralSection recognizes native desktop notification support even when window.Notification is unavailable', async () => {

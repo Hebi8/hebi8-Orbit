@@ -3,7 +3,7 @@ import { act, createElement as h } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { collectInvalidations, useRealtimeSync } from './useRealtimeSync';
+import { collectInvalidations, useRealtimeSync } from '../src/hooks/useRealtimeSync';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
