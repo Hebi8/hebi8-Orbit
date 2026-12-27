@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { Plus, Trash2 } from 'lucide-react';
+import { Pin, Plus, Trash2 } from 'lucide-react';
 import type { BootstrapResponse, TaskSummary } from '../generated/protocol';
 import { GitZshBadge } from '../components/GitZshBadge';
 import { IdeOpenButton } from '../components/IdeOpenButton';
@@ -33,6 +33,8 @@ function ThreadRow({ t, mark }: { t: TaskSummary; mark: SessionMark }) {
 export function ProjectPage({ boot, projectId, tab }: { boot: BootstrapResponse; projectId: string; tab: ProjectTab }) {
   const qc = useQueryClient();
   const project = boot.projects.find((p) => p.projectId === projectId);
+  const isPinned = useWorkbenchStore((s) => Boolean(s.pinnedProjects[projectId]));
+  const toggleProjectPinned = useWorkbenchStore((s) => s.toggleProjectPinned);
   const [threadScope, setThreadScope] = useState<'active' | 'archived'>('active');
   const resting = useResting();
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -142,6 +144,16 @@ export function ProjectPage({ boot, projectId, tab }: { boot: BootstrapResponse;
               </div>
             </div>
             <div className="r">
+              <button
+                type="button"
+                className={`btn ghost ${isPinned ? 'on' : ''}`}
+                title={isPinned ? '取消侧栏置顶' : '置顶在侧栏（无会话时也常驻显示）'}
+                aria-pressed={isPinned}
+                onClick={() => toggleProjectPinned(project.projectId)}
+              >
+                <Pin size={12.5} strokeWidth={1.6} fill={isPinned ? 'currentColor' : 'none'} />
+                {isPinned ? '已置顶' : '置顶'}
+              </button>
               <button
                 type="button"
                 className="btn ghost"

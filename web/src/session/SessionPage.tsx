@@ -220,6 +220,16 @@ export function SessionPage({
   }, [parentTaskId, ensureParentExpanded]);
 
   useEffect(() => {
+    const pid = task?.projectId ?? summary?.projectId;
+    if (!pid) return;
+    if (!isVirtualProject(pid)) {
+      useWorkbenchStore.getState().setLastNewEnv(pid);
+    } else if (pid === SCRATCH_PROJECT_ID) {
+      useWorkbenchStore.getState().setLastNewEnv('');
+    }
+  }, [task?.projectId, summary?.projectId]);
+
+  useEffect(() => {
     setMobileDock(false);
     setManualCardOpen(false);
     setArtMenuOpen(false);

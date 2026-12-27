@@ -89,11 +89,13 @@ test('desktop and mobile navigation share the single mark, stay independent of s
     h(Sidebar, { boot, route: current }), h(HomePage, { boot }), h(MobileTabs, { route: current, hasUrgent: false })));
   const read = vi.spyOn(api, 'getBusBackplane');
   await nav({ name: 'home' });
-  expect(all('.quick .qi').map((b) => b.textContent.replace('⌘N', ''))).toEqual(['总览', 'Hebi8', 'Artifacts', '管道', '新建线程']);
-  expect(all('.mtabs button').map((b) => b.textContent)).toEqual(['总览', 'Hebi8', 'Artifacts', '新建']);
+  expect(all('.quick .qi').map((b) => b.textContent.replace('⌘N', ''))).toEqual(['新建线程', 'Hebi8', '管道']);
+  expect(all('.side-scroll-nav .qi').map((b) => b.textContent)).toEqual(['总览', '产物']);
+  expect(all('.mtabs button').map((b) => b.textContent)).toEqual(['总览', 'Hebi8', '产物', '新建']);
   expect(get('.home-header .hact').firstElementChild.classList.contains('only-mobile')).toBe(true);
   expect(get('.home-pipelines svg').getAttribute('width')).toBe('17');
-  expect(get('.quick .qi:nth-child(4) svg').getAttribute('width')).toBe('15');
+  const pipeNavBtn = () => all('.quick .qi').find((b) => b.textContent.includes('管道'));
+  expect(pipeNavBtn().querySelector('svg').getAttribute('width')).toBe('15');
   const sessionMarks = () => all('.projects [data-status-mark]').map((item) => item.dataset.statusMark);
   const initial = sessionMarks();
   expect(read).toHaveBeenCalledTimes(1);
@@ -104,7 +106,7 @@ test('desktop and mobile navigation share the single mark, stay independent of s
   for (const [preset, mark] of [['failed', 'failed'], ['hop', 'needs-you'], ['normal', undefined], ['rss', 'failed']]) {
     mock.setBusPreset(preset);
     await refresh();
-    const item = all('.quick .qi')[3];
+    const item = pipeNavBtn();
     expect(all('.smark', item)).toHaveLength(1);
     expect(get('.smark', item).dataset.statusMark).toBe(mark);
     expect(get('.home-pipelines .smark')?.dataset.statusMark).toBe(mark);

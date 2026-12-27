@@ -10,7 +10,7 @@ export const routes = [
   ['主+子分屏', paths.session(mainId, undefined, 'cache')],
   ['普通目录', paths.session('field')],
   ['Source Review', paths.session(mainId) + '?review=code'],
-  ['Artifacts', paths.artifacts()],
+  ['产物', paths.artifacts()],
   ...pipelineViews.map(([view, label]) => ['管道 · ' + label, paths.pipelines(view)] as const),
   ['已归档', paths.archived()],
   ['Hebi8', paths.hebi8()],

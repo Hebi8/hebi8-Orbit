@@ -29,7 +29,7 @@ import {
   setStoredDevToken,
 } from './lib/api';
 import { recheckAppShell } from './lib/appShell';
-import { cleanMachineName, hasUrgentSession } from './lib/format';
+import { cleanMachineName, hasUrgentSession, isVirtualProject } from './lib/format';
 import {
   isDesktopRemoteViewerOnly,
   isValidIDEScheme,
@@ -513,6 +513,11 @@ export function App() {
     window.addEventListener('hashchange', closeNav);
     return () => window.removeEventListener('hashchange', closeNav);
   }, [setMobileNavOpen]);
+  useEffect(() => {
+    if (route.name === 'project' && !isVirtualProject(route.projectId)) {
+      useWorkbenchStore.getState().setLastNewEnv(route.projectId);
+    }
+  }, [route]);
 
   const boot = bootQ.data;
   const storedLocalMachineId = useWorkbenchStore((s) => s.localMachineId);
@@ -665,6 +670,7 @@ export function App() {
           projectId={route.projectId}
           initialMachineId={route.machineId}
           initialAdapter={route.adapter}
+          onAddProject={() => setAddProjectOpen(true)}
         />
       );
       break;

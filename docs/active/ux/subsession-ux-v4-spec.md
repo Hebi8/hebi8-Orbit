@@ -22,18 +22,18 @@
 
 > [ADE Wave 2 方案 A](ade-roadmap-and-pipeline-spec.md#nav) 的「管道」共用一个入口，默认打开待处理，另有自动化、运行记录与诊断，子会话树的方案 A 展收规则不变。
 
-- **桌面主导航固定 5 项**，依次为 `总览` · `Hebi8` · `Artifacts` · `管道` · `新建线程`。「管道」行尾共用 14×14 单槽，优先级为死信或启用的 RSS / GitHub 源连续失败至少三次、未解除的防环告警、留白。其状态独立于任务树。
+- **Desktop fixed top `.quick` (3 items) + scrollable secondary entries**: Fixed top navigation keeps `新建线程` (`⌘N`) · `Hebi8` · `管道` (`14×14` single trailing slot: dead letters or enabled RSS/GitHub source failing `>= 3` times > unresolved loop alert > blank, independent of the task tree). Directly below `管道` at the top of the scrollable `.projects` container (with zero horizontal divider line), `总览` and `产物` scroll away naturally along with the project and session list.
 - **侧栏会话行单槽位待命微标 `armed`**：每行尾部严格保持最多 1 个 `StatusMark` 槽位，优先级为 **`failed > needs-you > running > ready > armed > null`**。仅当会话无更高优先级状态且无未读通知点、且绑定了活跃定时调度 / 唤醒态外部订阅 / 待命门闩时，显示极轻静态 `Clock` 微标（`var(--faint)`，零动画/零胶囊/零发光）并在 tooltip 中给出直观提示（如 `挂有 1 项定时 · 下次 HH:MM`）；严格遵守父子会话方案 A 条件状态穿透（父分支收起时子会话 `armed` 按最低优先级上浮，展开时父行仅展示自身状态）。
-- **移动端保留 4 个底栏入口**，依次为 `总览` · `Hebi8` · `Artifacts` · `新建`。总览顶栏搜索前提供「管道」，进入后底栏无选中项，点总览直接返回。
+- **移动端保留 4 个底栏入口**，依次为 `总览` · `Hebi8` · `产物` · `新建`。总览顶栏搜索前提供「管道」，进入后底栏无选中项，点总览直接返回。
 - **`Hebi8` 导航项同构单槽 `StatusMark`（v4.1 · `#8`）**：在不增加任何新导航项与数字角标的前提下，在左侧主导航 `Hebi8` 项右侧放置与普通会话行完全同构的 `14×14` 单槽 `<StatusMark />`（`failed > approval > running > ready 6px 蓝点 > resting 留白`）：
   - 当 Hebi8 在后台完成新回复或存在未读结果时，显示克制的 **`6px` 未读蓝点（`ready`）**；
   - 点击进入 Hebi8 视图后，自动标记已读并消除蓝点（恢复纯留白 `resting` 态）；
   - 移动端底部导航 `Hebi8` Tab 同步展示极克制未读蓝点，切入后自动消点。
-- **「已归档」入口迁至左下角**：从顶部主导航移除「已归档」，改为替换侧栏左下角原深浅主题切换图标；点击直达已归档页（深浅色主题切换保留在设置页与 `⌘K`）。
-- **主次层级与项目分组区分**：
-  - 项目组之间增加 **`12px` 呼吸间距 + `1px` 顶部分隔线**；
-  - 项目标题行配**文件夹微标**并适当提亮色阶与字重；
-  - 下属会话行整体向内清晰缩进 **`8px`**，使悬停子会话轻箭头与项目折叠箭头一目了然区分。
+- **Sidebar footer (`设置` & `已归档`)**: Bottom-left `.sfoot` exposes direct icon buttons for `设置` (`Settings`) and `已归档` (`Archive`) alongside the workspace status button on both desktop and mobile (theme switching stays in Settings and `⌘K`).
+- **Proximity hierarchy, active/pinned filtering & leading-slot Pin**:
+  - **Zero horizontal divider lines** inside the sidebar scroll list: groups separate strictly via Cuvii proximity spacing (`15px` between project groups, `2px` between project header and threads, `24px` before unpinned unbound sessions without any `"自由对话"` group header) under a `项目与会话` micro-header (`#/projects`) with a trailing `+` add-project button;
+  - Idle unpinned projects stay hidden from the sidebar by default; pinned projects (even with 0 active sessions) and pinned individual unbound sessions float to the top;
+  - Project rows differentiate Git repositories (`GitBranch`) vs plain folders (`Folder` rail) in their leading icon slot and swap to a `Pin` toggle on hover; unbound root session rows align with project session indentation (`8px` + `18px`) and expose an individual `Pin` toggle in their leading blank gutter on hover.
 - **会话行悬停原地两步归档**：
   - 彻底取消会话行悬停 `···` 二级菜单；
   - 悬停时行尾直接浮现**归档图标按钮**，执行**两步原地确认**：首次点击切为红色确认态，再次点击直接归档并弹出可撤销 Toast；点击外部区域自动复位取消确认态。
@@ -79,7 +79,7 @@
 
 ## 三、新建线程页（New Thread）
 
-- **固定三轨**：`项目 / Hebi8 / 对话`（固定标题区高度，`0px` 零位移）。
+- **Unified environment selector (zero mode tabs)**: `/new` omits `项目 / Hebi8 / 对话` tabs (`Hebi8` is accessed directly from primary navigation) and merges project/part selection with `自由对话 · 不绑定项目` in a single `.nt-ctx-bar` dropdown (`0px` vertical shift), defaulting on global `⌘N` / `新建线程` to the current or most recently used project/unbound environment.
 - **项目轨右侧开关固定文案**：统一写直白小字 **`Worktree`**，仅通过开关亮/暗态表示是否开启，不再随状态来回切换文字。
 - **左下附件与引用**：保留 `＋ 附加参考`、左下 `[媒体]` 附件上传以及行内 `@` / `/ref` 对话引用入口，且**提交创建会话后自动清空已选参考与媒体芯片**，避免残留到下一次新建。
 - 新建与右栏共用链接、文件、h8s 决策、h8c 原片四项菜单，支持方向键选择和 Esc 返回。来源显示标签，可复制完整引用。历史 nmem 只读。含旧引用的草稿在移除或重选后才可发送，创建失败保留草稿。

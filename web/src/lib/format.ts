@@ -4,6 +4,7 @@ import type {
   ChildTaskView,
   InboxItemView,
   PendingInputSource,
+  ProjectView,
   SessionResetReason,
   TaskState,
   TaskSummary,
@@ -16,6 +17,13 @@ export const PA_PROJECT_ID = '_pa';
 
 export function isVirtualProject(projectId?: string | null): boolean {
   return projectId === SCRATCH_PROJECT_ID || projectId === PA_PROJECT_ID;
+}
+
+export function isPlainFolderProject(p: Pick<ProjectView, 'parts' | 'repoIdentity'>): boolean {
+  if (p.parts && p.parts.length > 0) {
+    return p.parts.every((pt) => pt.kind === 'folder');
+  }
+  return Boolean(p.repoIdentity?.startsWith('folder:'));
 }
 
 export function shortSha(sha?: string | null): string {

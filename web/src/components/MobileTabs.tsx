@@ -4,7 +4,7 @@ import { navigate, paths, type Route } from '../lib/router';
 import { PAIcon } from './Icons';
 import { StatusMark } from './StatusMark';
 
-/** < 768px: fixed 4-tab bar (总览 / Hebi8 / Artifacts / 新建), aligned with v4.1 mobile spec. */
+/** < 768px: fixed 4-tab bar (总览 / Hebi8 / 产物 / 新建), aligned with v4.1 mobile spec. */
 export function MobileTabs({
   route,
   hasUrgent,
@@ -60,7 +60,7 @@ export function MobileTabs({
         onClick={() => navigate(paths.artifacts())}
       >
         <Layers size={17} strokeWidth={1.6} />
-        Artifacts
+        产物
       </button>
       <button
         type="button"

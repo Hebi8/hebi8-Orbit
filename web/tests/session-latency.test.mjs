@@ -185,7 +185,8 @@ test('hover and focus prefetch once per fresh interval for project, child and He
   await draw(h(Sidebar, { boot, route: { name: 'home' } }));
   await tick();
   const hover = (el) => act(async () => el.dispatchEvent(new PointerEvent('pointerover', { bubbles: true })));
-  const nodes = [get('.projects .th'), get('.th-child'), get('.quick .qi:nth-child(2)')];
+  const hebi8Nav = [...host.querySelectorAll('.quick .qi')].find((b) => b.textContent.includes('Hebi8'));
+  const nodes = [get('.projects .th'), get('.th-child'), hebi8Nav];
   for (const node of nodes) {
     await hover(node);
     await tick();

@@ -125,6 +125,8 @@ export function previewWorkspace(now: number, pureHub = false) {
     project('orbit', 'hebi8-Orbit', [core, part('orbit', 'Style studies', 'folder', home + '/Studio/Color')]),
     project('atlas', 'Tidal Atlas', [part('atlas', 'Atlas', 'git', home + '/Projects/TidalAtlas', 'hub-node')]),
     project('notes', 'Field Notes', [part('notes', 'Field Notes', 'folder', home + '/Documents/Field Notes', 'hub-node')]),
+    project('weather', 'Weather Station', [part('weather', 'Weather Station', 'git', home + '/Projects/WeatherStation', 'hub-node')]),
+    project('readings', 'Reading Archive', [part('readings', 'Readings', 'folder', home + '/Documents/Readings', 'hub-node')]),
     project('_pa', 'Hebi8', []), project('_scratch', '自由对话', []),
   ];
   const controller = pureHub ? 'pure-hub-node' : 'hub-node';

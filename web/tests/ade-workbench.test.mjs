@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { MachinesPopover } from '../src/components/MachinesPopover';
+import { Sidebar } from '../src/components/Sidebar';
 import { api } from '../src/lib/api';
 import { composerDrafts } from '../src/lib/drafts';
 import { ArchivedPage } from '../src/pages/ArchivedPage';
@@ -46,7 +47,7 @@ beforeEach(async () => {
   document.body.appendChild(host);
   root = createRoot(host);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  store.setState({ curfewActive: false, previewPhase: null, wsStatus: 'live', review: null });
+  store.setState({ curfewActive: false, previewPhase: null, wsStatus: 'live', review: null, pinnedProjects: {}, pinnedTasks: {}, lastNewEnv: null });
   Object.assign(api, createPreviewApi(Date.now(), true));
   boot = await api.bootstrap();
   client.setQueryData(['bootstrap'], boot);
@@ -90,7 +91,7 @@ test('artifact project, kind and case-folded path/title filters intersect withou
   expect(read).toHaveBeenCalledTimes(1);
   await act(async () => client.setQueryData(['global-artifacts'], []));
   await tick();
-  expect(host.textContent).toContain('还没有归档的 Artifacts');
+  expect(host.textContent).toContain('还没有归档的产物');
   expect(get('.quiet-alone button')).toBeNull();
 });
 
@@ -497,4 +498,69 @@ test('CodeReviewPane pins draft/inline SHAs against displayed diff, keeps pendin
   });
   await tick();
   expect(get('.diffpane .bad-t').textContent).toContain('载入 Diff 失败：git diff failed');
+});
+
+test('Sidebar places 总览/产物 directly below 新建线程, hides idle unpinned projects, differentiates git/folder leading icons, and pins projects or individual root chats', async () => {
+  const onAddProject = vi.fn();
+  await render(h(Sidebar, { boot, route: { name: 'home' }, onAddProject }));
+  await tick(20);
+
+  expect(all('.quick .qi').map((b) => b.textContent.replace('⌘N', '').trim())).toEqual(['新建线程', 'Hebi8', '管道']);
+  // 总览 & 产物 sit at the very top of the scrollable container right below 新建线程.
+  expect(get('.projects').firstElementChild.classList.contains('side-scroll-nav')).toBe(true);
+  expect(all('.side-scroll-nav .qi').map((b) => b.textContent.trim())).toEqual(['总览', '产物']);
+  expect(get('.sfoot [aria-label="设置"]')).not.toBeNull();
+  expect(get('.sfoot [aria-label="设置"]').classList.contains('only-mobile')).toBe(false);
+
+  expect(get('.projects > .slabel-row .slabel-link').textContent).toBe('项目与会话');
+  const addBtn = get('.projects > .slabel-row [aria-label="添加项目"]');
+  expect(addBtn).not.toBeNull();
+  await click(addBtn);
+  expect(onAddProject).toHaveBeenCalledTimes(1);
+
+  // Idle unpinned projects stay hidden, and there is no "自由对话" group header—individual unbound chats render directly below projects.
+  const visibleProjNames = () => all('.projects > .pgroup .ph .pn').map((el) => el.textContent);
+  expect(visibleProjNames()).toEqual(['hebi8-Orbit', 'Tidal Atlas', 'Field Notes']);
+  expect(host.textContent).not.toContain('自由对话');
+  expect(all('.root-chats-list:not(.is-pinned-chats) .th .tt').map((el) => el.textContent)).toEqual(['衬线数字的选择']);
+
+  // Leading icon slot distinguishes git vs plain-folder projects, while individual root chat rows expose Pin at the same leading column.
+  expect(get('[aria-label="置顶 hebi8-Orbit"]').dataset.projKind).toBe('git');
+  expect(get('[aria-label="置顶 Tidal Atlas"]').dataset.projKind).toBe('git');
+  expect(get('[aria-label="置顶 Field Notes"]').dataset.projKind).toBe('folder');
+  expect(get('[aria-label="置顶 衬线数字的选择"]')).not.toBeNull();
+
+  // Clicking the leading icon slot pins Field Notes above unpinned projects; pinning an individual root chat floats that single session into the top pinned zone.
+  await click('[aria-label="置顶 Field Notes"]');
+  expect(visibleProjNames()).toEqual(['Field Notes', 'hebi8-Orbit', 'Tidal Atlas']);
+
+  await act(async () => store.getState().setProjectPinned('weather', true));
+  expect(visibleProjNames()).toEqual(['Field Notes', 'Weather Station', 'hebi8-Orbit', 'Tidal Atlas']);
+
+  await click('[aria-label="置顶 衬线数字的选择"]');
+  expect(all('.root-chats-list.is-pinned-chats .th .tt').map((el) => el.textContent)).toEqual(['衬线数字的选择']);
+  expect(get('.root-chats-list:not(.is-pinned-chats)')).toBeNull();
+});
+
+test('NewThreadPage merges project and free chat without tabs and follows remembered project or unbound state', async () => {
+  const create = vi.spyOn(api, 'createTask');
+  store.getState().setLastNewEnv('atlas');
+  composerDrafts.set('new-thread', { text: 'Check tidal harmonic drift', refIds: [] });
+
+  await render(h(NewThreadPage, { boot }));
+  expect(get('.nt-tabs')).toBeNull();
+  expect(get('[aria-label="选择项目与目录"]').textContent).toContain('Tidal Atlas');
+
+  // Switch environment directly to unbound free chat via the unified dropdown.
+  await click('[aria-label="选择项目与目录"]');
+  const unboundOpt = all('.nt-pop-item').find((el) => el.textContent.includes('自由对话 · 不绑定项目'));
+  expect(unboundOpt).toBeTruthy();
+  await click(unboundOpt);
+  expect(store.getState().lastNewEnv).toBe('');
+  expect(get('[aria-label="选择项目与目录"]').textContent).toContain('自由对话 · 不绑定项目');
+  expect(get('.nt-wt-toggle')).toBeNull();
+
+  await click('.send-icon-btn');
+  await tick();
+  expect(create).toHaveBeenCalledWith('_scratch', expect.objectContaining({ goal: 'Check tidal harmonic drift' }));
 });

@@ -103,8 +103,18 @@ const PROMPT_CACHE_KEY = 'orbit.promptCache';
 const PROMPT_CACHE_MAX = 400;
 const FOLDER_CHANGES_COLLAPSED_KEY = 'orbit.folderChangesCollapsed';
 const FOLDER_CHANGES_COLLAPSED_MAX = 200;
+const PINNED_PROJECTS_KEY = 'orbit.pinnedProjects';
+const PINNED_TASKS_KEY = 'orbit.pinnedTasks';
+const LAST_NEW_ENV_KEY = 'orbit.lastNewEnv';
+const UNBOUND_NEW_ENV_SENTINEL = '__unbound__';
 const REVIEW_RATIO_MIN = 36;
 const REVIEW_RATIO_MAX = 78;
+
+function readInitialLastNewEnv(): string | null {
+  const raw = readLS(LAST_NEW_ENV_KEY, '').trim();
+  if (!raw) return null;
+  return raw === UNBOUND_NEW_ENV_SENTINEL ? '' : raw;
+}
 
 function getBrowserLocalStorage(): Storage | null {
   try {
@@ -189,6 +199,9 @@ interface WorkbenchState {
   sshAliasRev: number;
   workspaceNameOverride: string;
   expandedProjects: Record<string, boolean>;
+  pinnedProjects: Record<string, boolean>;
+  pinnedTasks: Record<string, boolean>;
+  lastNewEnv: string | null;
   expandedParents: Record<string, boolean>;
   folderChangesCollapsed: Record<string, boolean>;
   failoverBannerDismissedKey: string | null;
@@ -238,6 +251,11 @@ interface WorkbenchState {
   bumpSshAliasRev: () => void;
   setWorkspaceNameOverride: (name: string) => void;
   setProjectExpanded: (projectId: string, open: boolean) => void;
+  setProjectPinned: (projectId: string, pinned: boolean) => void;
+  toggleProjectPinned: (projectId: string) => void;
+  setTaskPinned: (taskId: string, pinned: boolean) => void;
+  toggleTaskPinned: (taskId: string) => void;
+  setLastNewEnv: (projectId: string) => void;
   setParentExpanded: (parentTaskId: string, open: boolean) => void;
   toggleParentExpanded: (parentTaskId: string) => void;
   ensureParentExpanded: (parentTaskId: string) => void;
@@ -323,6 +341,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   sshAliasRev: 0,
   workspaceNameOverride: readLS('orbit.workspaceName', ''),
   expandedProjects: readJSON<Record<string, boolean>>('orbit.expandedProjects', {}),
+  pinnedProjects: readJSON<Record<string, boolean>>(PINNED_PROJECTS_KEY, {}),
+  pinnedTasks: readJSON<Record<string, boolean>>(PINNED_TASKS_KEY, {}),
+  lastNewEnv: readInitialLastNewEnv(),
   expandedParents: readJSON<Record<string, boolean>>('orbit.expandedParents', {}),
   folderChangesCollapsed: readJSON<Record<string, boolean>>(FOLDER_CHANGES_COLLAPSED_KEY, {}),
   failoverBannerDismissedKey: null,
@@ -497,6 +518,40 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const next = { ...get().expandedProjects, [projectId]: open };
     writeLS('orbit.expandedProjects', JSON.stringify(next));
     set({ expandedProjects: next });
+  },
+  setProjectPinned: (projectId, pinned) => {
+    if (!projectId) return;
+    const cur = get().pinnedProjects;
+    if (Boolean(cur[projectId]) === pinned) return;
+    const next = { ...cur };
+    if (pinned) next[projectId] = true;
+    else delete next[projectId];
+    writeLS(PINNED_PROJECTS_KEY, JSON.stringify(next));
+    set({ pinnedProjects: next });
+  },
+  toggleProjectPinned: (projectId) => {
+    if (!projectId) return;
+    get().setProjectPinned(projectId, !get().pinnedProjects[projectId]);
+  },
+  setTaskPinned: (taskId, pinned) => {
+    if (!taskId) return;
+    const cur = get().pinnedTasks;
+    if (Boolean(cur[taskId]) === pinned) return;
+    const next = { ...cur };
+    if (pinned) next[taskId] = true;
+    else delete next[taskId];
+    writeLS(PINNED_TASKS_KEY, JSON.stringify(next));
+    set({ pinnedTasks: next });
+  },
+  toggleTaskPinned: (taskId) => {
+    if (!taskId) return;
+    get().setTaskPinned(taskId, !get().pinnedTasks[taskId]);
+  },
+  setLastNewEnv: (projectId) => {
+    const normalized = projectId.trim();
+    if (get().lastNewEnv === normalized) return;
+    writeLS(LAST_NEW_ENV_KEY, normalized || UNBOUND_NEW_ENV_SENTINEL);
+    set({ lastNewEnv: normalized });
   },
   setParentExpanded: (parentTaskId, open) => {
     if (!parentTaskId) return;

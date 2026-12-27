@@ -1,6 +1,6 @@
 import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowUpRight, Layers, LayoutGrid, MessageSquare, Plus, SlidersHorizontal, SunMoon, Zap } from 'lucide-react';
+import { ArrowUpRight, GitBranch, Layers, LayoutGrid, MessageSquare, Plus, SlidersHorizontal, SunMoon, Zap } from 'lucide-react';
 import { WorkbenchIcon } from './WorkbenchIcon';
 import type { BootstrapResponse, PABriefResponse } from '../generated/protocol';
 import { WorkspaceReady, useManyProjectTasks } from '../hooks/queries';
@@ -10,6 +10,7 @@ import {
   SCRATCH_PROJECT_ID,
   displayMarkRank,
   indexInboxByTask,
+  isPlainFolderProject,
   isVirtualProject,
   relTime,
   rootSessionMark,
@@ -126,7 +127,7 @@ export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
       list.push({
         key: `p:${p.projectId}`,
         group: '项目',
-        icon: <WorkbenchIcon name="FolderGit2" size={14} />,
+        icon: isPlainFolderProject(p) ? <WorkbenchIcon name="Folder" size={14} /> : <GitBranch size={14} strokeWidth={1.6} />,
         label: p.displayName,
         run: () => go(paths.project(p.projectId)),
       });
@@ -137,7 +138,7 @@ export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
       { key: 'new', group: '动作', icon: <Plus size={14} strokeWidth={1.6} />, label: '新建线程', trail: <span className="d">⌘N</span>, run: () => go(paths.newThread()) },
       { key: 'home', group: '动作', icon: <LayoutGrid size={14} strokeWidth={1.6} />, label: '总览', run: () => go(paths.home()) },
       { key: 'pa', group: '动作', icon: <PAIcon />, label: 'Hebi8', run: () => go(paths.hebi8()) },
-      { key: 'artifacts', group: '动作', icon: <Layers size={14} strokeWidth={1.6} />, label: 'Artifacts', run: () => go(paths.artifacts()) },
+      { key: 'artifacts', group: '动作', icon: <Layers size={14} strokeWidth={1.6} />, label: '产物', run: () => go(paths.artifacts()) },
       ...pipelineViews.map(([view, label]) => ({
         key: 'pipeline-' + view, group: '动作', icon: <WorkbenchIcon name="Pipelines" size={15} />,
         label: '管道 · ' + label, run: () => go(paths.pipelines(view)),

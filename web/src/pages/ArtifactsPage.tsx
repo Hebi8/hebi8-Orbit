@@ -62,7 +62,7 @@ export function ArtifactsPage({ projects }: { projects: ProjectView[] }) {
   return (
     <main className="main">
       <PageHeader>
-        <h1 className="ttl">Artifacts</h1>
+        <h1 className="ttl">产物</h1>
       </PageHeader>
       <div className="page-scroll">
         <div className="page art-page">
@@ -104,12 +104,12 @@ export function ArtifactsPage({ projects }: { projects: ProjectView[] }) {
           )}
 
           {q.isLoading ? (
-            <div className="empty">载入 Artifacts…</div>
+            <div className="empty">载入产物…</div>
           ) : items.length === 0 ? (
-            <div className="quiet-alone">还没有归档的 Artifacts</div>
+            <div className="quiet-alone">还没有归档的产物</div>
           ) : visible.length === 0 ? (
             <div className="quiet-alone">
-              没有匹配的 Artifacts
+              没有匹配的产物
               <button type="button" className="btn ghost sm" onClick={() => {
                 setProjectId('');
                 setSearch('');

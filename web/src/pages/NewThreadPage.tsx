@@ -6,6 +6,7 @@ import {
   ChevronDown,
   GitBranch,
   Link2,
+  MessageSquare,
   Plus,
   X,
 } from 'lucide-react';
@@ -112,17 +113,21 @@ export function NewThreadPage({
   projectId,
   initialMachineId,
   initialAdapter,
+  onAddProject,
 }: {
   boot: BootstrapResponse;
   mode?: NewMode;
   projectId?: string;
   initialMachineId?: string;
   initialAdapter?: string;
+  onAddProject?: () => void;
 }) {
   const qc = useQueryClient();
   const resting = useResting();
   const ready = useContext(WorkspaceReady);
   const storedLocalId = useWorkbenchStore((s) => s.localMachineId);
+  const lastNewEnv = useWorkbenchStore((s) => s.lastNewEnv);
+  const setLastNewEnv = useWorkbenchStore((s) => s.setLastNewEnv);
   const projects = useMemo(
     () => boot.projects.filter((p) => !isVirtualProject(p.projectId) && !p.archived),
     [boot.projects],
@@ -143,8 +148,13 @@ export function NewThreadPage({
   );
   const activeDutyId = boot.setup?.activeDutyMachineId ?? '';
 
-  const [m, setM] = useState<NewMode>(mode ?? (projects.length ? 'project' : 'chat'));
-  const [pid, setPid] = useState<string>(projectId ?? projects[0]?.projectId ?? '');
+  const [pid, setPid] = useState<string>(() => {
+    if (projectId && projects.some((p) => p.projectId === projectId)) return projectId;
+    if (mode === 'chat') return '';
+    if (lastNewEnv === '') return '';
+    if (lastNewEnv && projects.some((p) => p.projectId === lastNewEnv)) return lastNewEnv;
+    return projects[0]?.projectId ?? '';
+  });
   const [partId, setPartId] = useState<string>('');
   const [initialDraft] = useState(() => composerDrafts.get('new-thread'));
   const [text, setText] = useState(initialDraft.text);
@@ -194,14 +204,13 @@ export function NewThreadPage({
   }, []);
 
   useEffect(() => {
-    if (mode) setM(mode);
-  }, [mode]);
-  useEffect(() => {
-    if (projectId) {
+    if (projectId && projects.some((p) => p.projectId === projectId)) {
       setPid(projectId);
-      setM('project');
+      setLastNewEnv(projectId);
+    } else if (mode === 'chat') {
+      setPid('');
     }
-  }, [projectId]);
+  }, [projectId, mode, projects, setLastNewEnv]);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -231,7 +240,8 @@ export function NewThreadPage({
     };
   }, [openMenu]);
 
-  const project = projects.find((p) => p.projectId === pid);
+  const project = pid ? projects.find((p) => p.projectId === pid) : undefined;
+  const m: NewMode = mode === 'pa' ? 'pa' : project ? 'project' : 'chat';
   const parts: ProjectPartView[] = project?.parts ?? [];
   const activePart: ProjectPartView | undefined =
     parts.find((pt) => pt.partId === partId) ?? parts[0];
@@ -722,36 +732,6 @@ export function NewThreadPage({
       <div className="page-scroll">
         <div className="nt-wrap">
           <div className="nt-head">
-            <div className="nt-tabs" role="tablist" aria-label="线程类型">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={m === 'project'}
-                className={`nt-tab ${m === 'project' ? 'active' : ''}`}
-                disabled={projects.length === 0}
-                onClick={() => setM('project')}
-              >
-                {MODE_COPY.project.tab}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={m === 'pa'}
-                className={`nt-tab ${m === 'pa' ? 'active' : ''}`}
-                onClick={() => setM('pa')}
-              >
-                {MODE_COPY.pa.tab}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={m === 'chat'}
-                className={`nt-tab ${m === 'chat' ? 'active' : ''}`}
-                onClick={() => setM('chat')}
-              >
-                {MODE_COPY.chat.tab}
-              </button>
-            </div>
             <h1 className="nt-heading">{copy.heading}</h1>
             <p className="nt-hint">{copy.hint}</p>
           </div>
@@ -766,10 +746,10 @@ export function NewThreadPage({
           )}
 
           <div className="nt-lody-stack" ref={composerWrapRef}>
-            {/* Fixed-height context strip kept across all 3 tracks for 0px vertical shift */}
+            {/* Fixed-height context strip unifying bound project vs unbound free chat */}
             <div className="nt-ctx-bar" inert={resting}>
               <div className="nt-ctx-left">
-                {m === 'project' && project && (
+                {m !== 'pa' && (
                   <div className="relpos">
                     <button
                       type="button"
@@ -777,27 +757,52 @@ export function NewThreadPage({
                       onClick={() => setOpenMenu(openMenu === 'project' ? null : 'project')}
                       aria-label="选择项目与目录"
                     >
-                      {isPlainFolder ? (
-                        <WorkbenchIcon name="Folder" size={13} className="muted" />
+                      {project ? (
+                        <>
+                          {isPlainFolder ? (
+                            <WorkbenchIcon name="Folder" size={13} className="muted" />
+                          ) : (
+                            <GitBranch size={13} strokeWidth={1.7} className="muted" />
+                          )}
+                          <span className="ell">
+                            {project.displayName}
+                            {parts.length > 1 && activePart && activePart.name !== project.displayName
+                              ? ` · ${activePart.name}`
+                              : ''}
+                          </span>
+                          <GitZshBadge
+                            runtime={matchedLocation?.runtime}
+                            fallbackBranch={project.defaultBranch}
+                            isGit={!isPlainFolder}
+                          />
+                        </>
                       ) : (
-                        <GitBranch size={13} strokeWidth={1.7} className="muted" />
+                        <>
+                          <MessageSquare size={13} strokeWidth={1.65} className="muted" />
+                          <span className="ell">自由对话 · 不绑定项目</span>
+                        </>
                       )}
-                      <span className="ell">
-                        {project.displayName}
-                        {parts.length > 1 && activePart && activePart.name !== project.displayName
-                          ? ` · ${activePart.name}`
-                          : ''}
-                      </span>
-                      <GitZshBadge
-                        runtime={matchedLocation?.runtime}
-                        fallbackBranch={project.defaultBranch}
-                        isGit={!isPlainFolder}
-                      />
                       <ChevronDown size={11} strokeWidth={1.8} className="muted" />
                     </button>
                     {openMenu === 'project' && (
                       <div className="nt-pop nt-pop-wide" role="menu" style={{ left: 0, top: 'calc(100% + 6px)' }}>
-                        <div className="nt-pop-hd">项目与目录</div>
+                        <div className="nt-pop-hd">项目与环境</div>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={`nt-pop-item ${!project ? 'on' : ''}`}
+                          onClick={() => {
+                            setPid('');
+                            setPartId('');
+                            setLastNewEnv('');
+                            setOpenMenu(null);
+                          }}
+                        >
+                          <MessageSquare size={12.5} strokeWidth={1.65} className="muted" />
+                          <span className="ell grow">自由对话 · 不绑定项目</span>
+                          {!project && <Check size={12.5} strokeWidth={2.2} className="ok-t" />}
+                        </button>
+                        {projects.length > 0 && <div className="nt-pop-div" />}
                         {projects.map((p) => {
                           const pParts = p.parts ?? [];
                           if (pParts.length > 1) {
@@ -815,6 +820,7 @@ export function NewThreadPage({
                                       onClick={() => {
                                         setPid(p.projectId);
                                         setPartId(pt.partId);
+                                        setLastNewEnv(p.projectId);
                                         const defLoc = pt.locations.find((l) => l.isDefault) ?? pt.locations[0];
                                         if (defLoc) setMachineId(defLoc.machineId);
                                         setOpenMenu(null);
@@ -846,6 +852,7 @@ export function NewThreadPage({
                               onClick={() => {
                                 setPid(p.projectId);
                                 setPartId(singlePart?.partId ?? '');
+                                setLastNewEnv(p.projectId);
                                 const defLoc =
                                   singlePart?.locations.find((l) => l.isDefault) ?? singlePart?.locations[0];
                                 if (defLoc) setMachineId(defLoc.machineId);
@@ -862,13 +869,26 @@ export function NewThreadPage({
                             </button>
                           );
                         })}
+                        {onAddProject && (
+                          <>
+                            <div className="nt-pop-div" />
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="nt-pop-item muted"
+                              onClick={() => {
+                                setOpenMenu(null);
+                                onAddProject();
+                              }}
+                            >
+                              <Plus size={12.5} strokeWidth={1.7} className="muted" />
+                              <span className="ell grow">添加项目…</span>
+                            </button>
+                          </>
+                        )}
                       </div>
                     )}
                   </div>
-                )}
-
-                {m === 'chat' && (
-                  <span className="muted ell" style={{ fontSize: 12 }}>自由对话 · 不绑定项目</span>
                 )}
 
                 {m === 'pa' && (
