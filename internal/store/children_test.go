@@ -556,21 +556,12 @@ func TestSubsession_TimelineChildrenTranscriptAndClaimNotification(t *testing.T)
 	}
 }
 
-func TestSubsession_LegacyAttemptsTriggerKindMigration(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	tmp := t.TempDir()
-	dbPath := filepath.Join(tmp, "legacy-v6.sqlite")
-
-	// Open normally first, then downgrade attempts table CHECK constraint to simulate a pre-v7 database
-	// (using legacy_alter_table=ON so referencing tables stay clean as in a genuine pre-v7 DB).
-	st1, err := store.Open(ctx, dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = st1.WriteDB().ExecContext(ctx, `
+func downgradeAttemptsToPreV7(t *testing.T, ctx context.Context, db *sql.DB, extraPrefixSQL string) {
+	t.Helper()
+	_, err := db.ExecContext(ctx, `
 		PRAGMA foreign_keys = OFF;
 		PRAGMA legacy_alter_table = ON;
+		`+extraPrefixSQL+`
 		ALTER TABLE attempts RENAME TO attempts_bak;
 		CREATE TABLE attempts (
 			attempt_id TEXT PRIMARY KEY,
@@ -620,8 +611,23 @@ func TestSubsession_LegacyAttemptsTriggerKindMigration(t *testing.T) {
 		PRAGMA foreign_keys = ON;
 	`)
 	if err != nil {
-		t.Fatalf("simulate legacy attempts table: %v", err)
+		t.Fatalf("simulate legacy pre-v7 attempts table: %v", err)
 	}
+}
+
+func TestSubsession_LegacyAttemptsTriggerKindMigration(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "legacy-v6.sqlite")
+
+	// Open normally first, then downgrade attempts table CHECK constraint to simulate a pre-v7 database
+	// (using legacy_alter_table=ON so referencing tables stay clean as in a genuine pre-v7 DB).
+	st1, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	downgradeAttemptsToPreV7(t, ctx, st1.WriteDB(), "")
 	_ = st1.Close()
 
 	// Re-open -> ensureAttemptsTriggerKindCheck should migrate seamlessly WITHOUT corrupting referencing FKs
@@ -1124,62 +1130,10 @@ func TestSubsession_V7MigrationFKViolationRollsBackAtomically(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Downgrade to a genuine pre-v7 database (no schema_migrations v7, no child_parent_notifications, legacy attempts DDL)
-	_, err = st1.WriteDB().ExecContext(ctx, `
-		PRAGMA foreign_keys = OFF;
-		PRAGMA legacy_alter_table = ON;
+	downgradeAttemptsToPreV7(t, ctx, st1.WriteDB(), `
 		DELETE FROM schema_migrations WHERE version = 7;
 		DROP TABLE IF EXISTS child_parent_notifications;
-		ALTER TABLE attempts RENAME TO attempts_bak;
-		CREATE TABLE attempts (
-			attempt_id TEXT PRIMARY KEY,
-			task_id TEXT NOT NULL,
-			project_id TEXT NOT NULL,
-			attempt_no INTEGER NOT NULL,
-			machine_id TEXT NOT NULL,
-			adapter TEXT NOT NULL,
-			wb_session_id TEXT,
-			trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('initial','followup','annotation_batch','retry','deploy','workspace_import','manual_import')),
-			trigger_payload_json TEXT NOT NULL DEFAULT '{}',
-			worktree_path TEXT,
-			input_delivery_id TEXT,
-			base_sha TEXT,
-			output_delivery_id TEXT,
-			target_env TEXT,
-			deploy_phase TEXT,
-			state TEXT NOT NULL,
-			resume_state TEXT,
-			completion_source TEXT,
-			lease_token TEXT NOT NULL,
-			lease_expires_at INTEGER NOT NULL,
-			last_acked_outbox INTEGER NOT NULL DEFAULT 0,
-			error_code TEXT,
-			error_detail TEXT,
-			token_usage_json TEXT,
-			started_at INTEGER NOT NULL,
-			finished_at INTEGER,
-			runner_instance_id TEXT,
-			cancel_requested INTEGER NOT NULL DEFAULT 0,
-			cancel_reason_kind TEXT,
-			steer_input_id TEXT,
-			desired_config_json TEXT,
-			required_resources_json TEXT,
-			anchor_json TEXT,
-			part_id TEXT,
-			location_id TEXT,
-			isolation TEXT,
-			folder_changes_json TEXT
-		);
-		DROP TABLE attempts_bak;
-		CREATE UNIQUE INDEX idx_attempts_one_active_per_task ON attempts(task_id) WHERE state IN ('leased', 'preparing', 'waiting_resource', 'running', 'waiting_approval', 'swarm_monitoring');
-		CREATE UNIQUE INDEX idx_attempts_one_active_per_session ON attempts(wb_session_id) WHERE wb_session_id IS NOT NULL AND state IN ('leased', 'preparing', 'waiting_resource', 'running', 'waiting_approval', 'swarm_monitoring');
-		CREATE UNIQUE INDEX idx_attempts_one_running_deploy_per_env ON attempts(project_id, target_env) WHERE adapter = 'ssh_deploy' AND state IN ('leased', 'preparing', 'waiting_resource', 'running', 'waiting_approval');
-		CREATE INDEX idx_attempts_machine_active ON attempts(machine_id, state) WHERE state IN ('leased', 'preparing', 'waiting_resource', 'running', 'waiting_approval', 'swarm_monitoring');
-		PRAGMA legacy_alter_table = OFF;
-		PRAGMA foreign_keys = ON;
 	`)
-	if err != nil {
-		t.Fatal(err)
-	}
 	snapshotSchema := func(db *sql.DB) []string {
 		rows, err := db.QueryContext(ctx, `
 			SELECT type, name, tbl_name, COALESCE(sql, '')

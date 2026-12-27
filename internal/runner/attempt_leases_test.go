@@ -46,7 +46,20 @@ type runnerLeaseEnv struct {
 
 func setupLeaseEnv(t *testing.T, transport protocol.TransportMode, hbInterval, leaseTTL, maintInterval time.Duration) *runnerLeaseEnv {
 	t.Helper()
-	busBin := buildBusdForRunnerLeaseTest(t)
+	return setupLeaseEnvOptions(t, transport, hbInterval, leaseTTL, maintInterval, true)
+}
+
+func setupLeaseEnvNoBus(t *testing.T, transport protocol.TransportMode, hbInterval, leaseTTL, maintInterval time.Duration) *runnerLeaseEnv {
+	t.Helper()
+	return setupLeaseEnvOptions(t, transport, hbInterval, leaseTTL, maintInterval, false)
+}
+
+func setupLeaseEnvOptions(t *testing.T, transport protocol.TransportMode, hbInterval, leaseTTL, maintInterval time.Duration, withBus bool) *runnerLeaseEnv {
+	t.Helper()
+	busBin := ""
+	if withBus {
+		busBin = buildBusdForRunnerLeaseTest(t)
+	}
 	ctx := context.Background()
 	tmp, err := os.MkdirTemp("", "h8o3cl*")
 	if err != nil {
@@ -978,7 +991,7 @@ func TestRunnerReconnectsWhenHubStopsAcknowledgingHeartbeats(t *testing.T) {
 func TestHeartbeatReleasesExpiredPermissionWithoutStoppingPrompt(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	env := setupLeaseEnv(t, protocol.TransportLocalWS, 160*time.Millisecond, 3*time.Second, 30*time.Second)
+	env := setupLeaseEnvNoBus(t, protocol.TransportLocalWS, 160*time.Millisecond, 3*time.Second, 30*time.Second)
 	drv := NewFakeAcpDriver()
 	released := make(chan bool, 1)
 	drv.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, prompt string) (acp.PromptResponse, error) {
@@ -1032,7 +1045,7 @@ func TestOutboxPumpHoldsPastLocalDeadlineUntilHeartbeatRenews(t *testing.T) {
 	ctx := t.Context()
 	// Use a short lease TTL (400ms) and a longer heartbeat interval (1200ms) so local leaseDeadline
 	// expires while the WS socket stays open, forcing outboxPumpLoop to wake an immediate heartbeat first.
-	env := setupLeaseEnv(t, protocol.TransportLocalWS, 1200*time.Millisecond, 400*time.Millisecond, 30*time.Second)
+	env := setupLeaseEnvNoBus(t, protocol.TransportLocalWS, 1200*time.Millisecond, 400*time.Millisecond, 30*time.Second)
 	drv := NewFakeAcpDriver()
 	finishTurn := make(chan struct{})
 	drv.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, prompt string) (acp.PromptResponse, error) {

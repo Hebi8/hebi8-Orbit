@@ -51,12 +51,10 @@ type ChunkFlushFunc func(attemptID, leaseToken string, kind protocol.EventKind, 
 // ChunkCoalescer merges consecutive same-kind agent_message_chunk or agent_thought_chunk updates
 // over a fixed 60ms deadline window while guaranteeing strict per-attempt chronological order
 // across kind switches, unsolicited switches, tool calls, state transitions, and shutdown (B15).
-// Lock ordering discipline: ALWAYS acquire flushMu before mu.
 type ChunkCoalescer struct {
 	window  time.Duration
 	onFlush ChunkFlushFunc
 
-	flushMu sync.Mutex
 	mu      sync.Mutex
 	closed  bool
 	gen     uint64
@@ -79,38 +77,24 @@ func (c *ChunkCoalescer) Append(attemptID, leaseToken string, kind protocol.Even
 		return
 	}
 
-	c.flushMu.Lock()
-	defer c.flushMu.Unlock()
-
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return
-	}
-
-	var toFlush *attemptChunkBuffer
-	buf := c.buffers[attemptID]
-	if buf != nil && (buf.kind != kind || buf.meta != meta) {
-		toFlush = buf
-		delete(c.buffers, attemptID)
-		if toFlush.timer != nil {
-			toFlush.timer.Stop()
-		}
-		buf = nil
-	}
-	c.mu.Unlock()
-
-	if toFlush != nil && toFlush.text.Len() > 0 && c.onFlush != nil {
-		c.onFlush(attemptID, toFlush.leaseToken, toFlush.kind, toFlush.text.String(), toFlush.meta)
-	}
-
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return
 	}
 
-	buf = c.buffers[attemptID]
+	buf := c.buffers[attemptID]
+	if buf != nil && (buf.kind != kind || buf.meta != meta) {
+		delete(c.buffers, attemptID)
+		if buf.timer != nil {
+			buf.timer.Stop()
+		}
+		if buf.text.Len() > 0 && c.onFlush != nil {
+			c.onFlush(attemptID, buf.leaseToken, buf.kind, buf.text.String(), buf.meta)
+		}
+		buf = nil
+	}
+
 	if buf == nil {
 		c.gen++
 		gen := c.gen
@@ -130,47 +114,37 @@ func (c *ChunkCoalescer) Append(attemptID, leaseToken string, kind protocol.Even
 }
 
 func (c *ChunkCoalescer) flushAttemptGen(attemptID string, gen uint64) {
-	c.flushMu.Lock()
-	defer c.flushMu.Unlock()
-
 	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	buf := c.buffers[attemptID]
 	if buf == nil || buf.gen != gen {
-		c.mu.Unlock()
 		return
 	}
 	delete(c.buffers, attemptID)
 	if buf.timer != nil {
 		buf.timer.Stop()
 	}
-	text := buf.text.String()
-	leaseToken := buf.leaseToken
-	kind := buf.kind
-	meta := buf.meta
-	c.mu.Unlock()
-
-	if text != "" && c.onFlush != nil {
-		c.onFlush(attemptID, leaseToken, kind, text, meta)
+	if buf.text.Len() > 0 && c.onFlush != nil {
+		c.onFlush(attemptID, buf.leaseToken, buf.kind, buf.text.String(), buf.meta)
 	}
 }
 
 // FlushAttempt synchronously flushes any buffered message/thought chunk for attemptID
 // so no raw_acp chunks reorder past tool calls, approvals, state transitions, or delivery publication.
 func (c *ChunkCoalescer) FlushAttempt(attemptID string) {
-	c.flushMu.Lock()
-	defer c.flushMu.Unlock()
-
 	c.mu.Lock()
-	buf := c.buffers[attemptID]
-	if buf != nil {
-		delete(c.buffers, attemptID)
-		if buf.timer != nil {
-			buf.timer.Stop()
-		}
-	}
-	c.mu.Unlock()
+	defer c.mu.Unlock()
 
-	if buf != nil && buf.text.Len() > 0 && c.onFlush != nil {
+	buf := c.buffers[attemptID]
+	if buf == nil {
+		return
+	}
+	delete(c.buffers, attemptID)
+	if buf.timer != nil {
+		buf.timer.Stop()
+	}
+	if buf.text.Len() > 0 && c.onFlush != nil {
 		c.onFlush(attemptID, buf.leaseToken, buf.kind, buf.text.String(), buf.meta)
 	}
 }
@@ -178,16 +152,14 @@ func (c *ChunkCoalescer) FlushAttempt(attemptID string) {
 // Close stops all pending timers and synchronously flushes ALL remaining buffered segments
 // so tail output is never dropped on shutdown.
 func (c *ChunkCoalescer) Close() {
-	c.flushMu.Lock()
-	defer c.flushMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	type pending struct {
 		attemptID string
 		buf       *attemptChunkBuffer
 	}
-	var drained []pending
-
-	c.mu.Lock()
+	drained := make([]pending, 0, len(c.buffers))
 	c.closed = true
 	for attemptID, buf := range c.buffers {
 		if buf.timer != nil {
@@ -196,7 +168,6 @@ func (c *ChunkCoalescer) Close() {
 		drained = append(drained, pending{attemptID: attemptID, buf: buf})
 		delete(c.buffers, attemptID)
 	}
-	c.mu.Unlock()
 
 	sort.Slice(drained, func(i, j int) bool {
 		return drained[i].attemptID < drained[j].attemptID

@@ -13,7 +13,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
@@ -1015,5 +1017,79 @@ func TestLoopbackGatewayIndexDoesNotMixIdentitiesAcrossHubSwitch(t *testing.T) {
 	if !strings.Contains(s2, `<meta name="orbit-hub-origin" content="`+hubRunner+`">`) ||
 		!strings.Contains(s2, `<meta name="orbit-local-machine-id" content="mac-node">`) {
 		t.Fatalf("expected hubRunner origin and mac-node meta after switch, got: %s", s2)
+	}
+}
+
+func TestLoopbackGatewayConcurrentDynamicAssetFetchAtomic(t *testing.T) {
+	payload := strings.Repeat("export const chunk = 'orbit-atomic-payload-0123456789';\n", 4096) // ~224 KiB
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index.html":
+			w.WriteHeader(http.StatusNotFound)
+		case "/assets/shiki-concurrent.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = io.WriteString(w, payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hub.Close()
+
+	cacheDir := t.TempDir()
+	gw, err := NewLoopbackGateway(LoopbackGatewayOptions{CacheDir: cacheDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	gw.SetTarget(hub.URL, "ock_tok", "remote")
+
+	const workers = 16
+	start := make(chan struct{})
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			resp, err := http.Get(gw.Origin() + "/assets/shiki-concurrent.js")
+			if err != nil {
+				errCh <- err
+				return
+			}
+			body, rErr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if rErr != nil {
+				errCh <- rErr
+				return
+			}
+			if resp.StatusCode != http.StatusOK || string(body) != payload {
+				errCh <- fmt.Errorf("status=%d len=%d want len=%d", resp.StatusCode, len(body), len(payload))
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent fetch failed: %v", err)
+	}
+
+	assetDir := filepath.Join(gw.hubCacheDir(hub.URL), "gen-fallback", "assets")
+	cached, err := os.ReadFile(filepath.Join(assetDir, "shiki-concurrent.js"))
+	if err != nil {
+		t.Fatalf("read cached asset: %v", err)
+	}
+	if string(cached) != payload {
+		t.Fatalf("cached asset corrupted: len=%d want %d", len(cached), len(payload))
+	}
+	entries, err := os.ReadDir(assetDir)
+	if err != nil {
+		t.Fatalf("read asset cache dir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Fatalf("leftover temp file in cache dir: %s", entry.Name())
+		}
 	}
 }

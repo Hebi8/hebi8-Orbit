@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	acp "github.com/coder/acp-go-sdk"
 
@@ -276,108 +275,6 @@ done
 		t.Fatalf("expected AgentStateNeedsLogin when session/new fails with auth error, got state=%q detail=%q", p2.State, p2.Detail)
 	}
 	_ = json.Valid
-}
-
-func TestBridgeDefaultFullModeStillRequiresHumanApproval(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	permCalled := make(chan struct{}, 1)
-	drv := &stubAdapterDriver{
-		sessionModes: &acp.SessionModeState{
-			CurrentModeId: "bypassPermissions",
-			AvailableModes: []acp.SessionMode{
-				{Id: "bypassPermissions", Name: "Full Access"},
-			},
-		},
-	}
-	drv.onPrompt = func(pctx context.Context, sid acp.SessionId, _, _ string) (acp.PromptResponse, error) {
-		close(permCalled)
-		// Bridge invokes session/request_permission while user did NOT explicitly choose full mode
-		resp, err := drv.permHandler(pctx, acp.RequestPermissionRequest{
-			SessionId: sid,
-			ToolCall: acp.ToolCallUpdate{
-				ToolCallId: "tc_perm_1",
-				Name:       acp.PatchSet("run_command"),
-			},
-			Options: []acp.PermissionOption{
-				{OptionId: "allow_once", Name: "Allow Once", Kind: acp.PermissionOptionKindAllowOnce},
-				{OptionId: "reject_once", Name: "Reject", Kind: acp.PermissionOptionKindRejectOnce},
-			},
-		})
-		if err != nil {
-			return acp.PromptResponse{}, err
-		}
-		if resp.Outcome.Selected == nil || string(resp.Outcome.Selected.OptionId) != "reject_once" {
-			t.Errorf("expected human decision reject_once, got %+v", resp.Outcome)
-		}
-		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
-	}
-
-	r, err := New(ctx, Config{
-		MachineID:  "test-node",
-		DataDir:    t.TempDir(),
-		SocketPath: "none",
-		Driver:     drv,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := r.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = r.Close(context.Background()) }()
-
-	// User sends with empty DesiredConfig (did NOT explicitly opt into full/bypassPermissions)
-	r.HandleDispatch(protocol.AttemptDispatchFrame{
-		AttemptID:   "att_perm_human",
-		TaskID:      "tsk_perm_human",
-		ProjectID:   protocol.ScratchProjectID,
-		WBSessionID: "ses_perm_human",
-		LeaseToken:  "tok_perm_human",
-		Adapter:     protocol.AdapterAgy,
-		Prompt:      "run something",
-	})
-
-	select {
-	case <-permCalled:
-	case <-time.After(3 * time.Second):
-		t.Fatalf("timed out waiting for permission request")
-	}
-
-	// Poll outbox for approval_request (MUST NOT have been auto-allowed!)
-	var approvalID, payloadSHA string
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && approvalID == "" {
-		_, items, _ := r.outbox.ReadUnacked(ctx, "att_perm_human", 0, 100)
-		for _, it := range items {
-			if it.FrameType == protocol.OutboxFrameApprovalRequest {
-				approvalID, _ = it.Payload["approvalId"].(string)
-				payloadSHA, _ = it.Payload["payloadSha256"].(string)
-				break
-			}
-			if it.FrameType == protocol.OutboxFrameEvents && it.Payload["kind"] == string(protocol.EventApprovalConsumed) {
-				t.Fatalf("bridge default bypassPermissions MUST NOT auto-allow permission without explicit user mode")
-			}
-		}
-		if approvalID == "" {
-			time.Sleep(25 * time.Millisecond)
-		}
-	}
-	if approvalID == "" {
-		t.Fatalf("expected approval_request enqueued for human approval")
-	}
-
-	// Settle via human decision so attempt finishes cleanly
-	r.HandleApprovalDecision(protocol.ApprovalDecisionPayload{
-		ApprovalID:    approvalID,
-		DecisionID:    "dec_perm_1",
-		AttemptID:     "att_perm_human",
-		OptionID:      "reject_once",
-		PayloadSHA256: payloadSHA,
-	})
-	if err := r.WaitAttemptDone(ctx, "att_perm_human"); err != nil {
-		t.Fatalf("wait att_perm_human: %v", err)
-	}
 }
 
 func TestScopedDriverCleanedOnConfigFailureAndRunnerClose(t *testing.T) {

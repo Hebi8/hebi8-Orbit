@@ -937,6 +937,62 @@ func isHumanProtectedPendingInput(pi protocol.PendingInput, rt *PendingInputRout
 	return false
 }
 
+func authorizeDelegatePendingTargetTx(ctx context.Context, tx *sql.Tx, guard *RunnerParentControlGuard, targetTaskID string) (bool, error) {
+	if err := verifyRunnerParentControlTx(ctx, tx, guard); err != nil {
+		return false, err
+	}
+	isParent, err := isDirectChildTaskTx(ctx, tx, guard.ParentTaskID, targetTaskID)
+	if err != nil {
+		return false, err
+	}
+	isSibling := false
+	if !isParent {
+		isSibling, err = isSiblingTaskTx(ctx, tx, guard.ParentTaskID, targetTaskID)
+		if err != nil {
+			return false, err
+		}
+	}
+	if !isParent && !isSibling {
+		return false, fmt.Errorf("%w: task %s is neither a direct child nor a sibling of %s", ErrForbidden, targetTaskID, guard.ParentTaskID)
+	}
+	return isSibling, nil
+}
+
+func loadMutableDelegatePendingInputTx(ctx context.Context, tx *sql.Tx, guard *RunnerParentControlGuard, targetTaskID, inputID, humanVerb, siblingVerb string) (protocol.PendingInput, error) {
+	isSibling, err := authorizeDelegatePendingTargetTx(ctx, tx, guard, targetTaskID)
+	if err != nil {
+		return protocol.PendingInput{}, err
+	}
+	row := tx.QueryRowContext(ctx, `
+		SELECT input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at, dispatched_attempt_id
+		FROM task_pending_inputs
+		WHERE input_id = ? AND task_id = ?
+	`, inputID, targetTaskID)
+	cur, routeRaw, err := scanPendingInputWithRoute(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return protocol.PendingInput{}, fmt.Errorf("%w: pending input %s", ErrNotFound, inputID)
+	}
+	if err != nil {
+		return protocol.PendingInput{}, err
+	}
+	rt := parsePendingInputRoute(routeRaw)
+	if isHumanProtectedPendingInput(cur, rt) {
+		return protocol.PendingInput{}, fmt.Errorf("%w: agents cannot %s human-queued input %s", ErrForbidden, humanVerb, inputID)
+	}
+	if isSibling && stringField(cur.Payload, "delegatedFromTaskId") != strings.TrimSpace(guard.ParentTaskID) {
+		return protocol.PendingInput{}, fmt.Errorf("%w: sibling session %s can only %s inputs it queued itself", ErrForbidden, guard.ParentTaskID, siblingVerb)
+	}
+	if cur.State != protocol.PendingInputQueued {
+		return protocol.PendingInput{}, fmt.Errorf("%w: pending input %s is already %s", ErrConflict, inputID, cur.State)
+	}
+	if inFlight, fErr := isPendingInputSteeringInFlightTx(ctx, tx, cur.TaskID, cur.Payload); fErr != nil {
+		return protocol.PendingInput{}, fErr
+	} else if inFlight {
+		return protocol.PendingInput{}, fmt.Errorf("%w: pending input %s is currently being injected into the active turn", ErrConflict, inputID)
+	}
+	return cur, nil
+}
+
 // ListDelegatePendingInputs returns queued pending inputs on targetTaskID visible to caller
 // under strict parent/sibling delegate scope:
 //   - Parent on direct child: all queued inputs.
@@ -948,22 +1004,9 @@ func (s *Store) ListDelegatePendingInputs(ctx context.Context, guard *RunnerPare
 	targetTaskID = strings.TrimSpace(targetTaskID)
 	out := []protocol.PendingInput{}
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
-		if err := verifyRunnerParentControlTx(ctx, tx, guard); err != nil {
-			return err
-		}
-		isParent, err := isDirectChildTaskTx(ctx, tx, guard.ParentTaskID, targetTaskID)
+		isSibling, err := authorizeDelegatePendingTargetTx(ctx, tx, guard, targetTaskID)
 		if err != nil {
 			return err
-		}
-		isSibling := false
-		if !isParent {
-			isSibling, err = isSiblingTaskTx(ctx, tx, guard.ParentTaskID, targetTaskID)
-			if err != nil {
-				return err
-			}
-		}
-		if !isParent && !isSibling {
-			return fmt.Errorf("%w: task %s is neither a direct child nor a sibling of %s", ErrForbidden, targetTaskID, guard.ParentTaskID)
 		}
 		rows, err := tx.QueryContext(ctx, `
 			SELECT input_id, task_id, project_id, kind, source, body, payload_json, position, state, created_at, updated_at, dispatched_attempt_id
@@ -1008,50 +1051,9 @@ func (s *Store) WithdrawDelegatePendingInput(ctx context.Context, guard *RunnerP
 	now := time.Now().UnixMilli()
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		if err := verifyRunnerParentControlTx(ctx, tx, guard); err != nil {
-			return err
-		}
-		isParent, err := isDirectChildTaskTx(ctx, tx, guard.ParentTaskID, targetTaskID)
+		cur, err := loadMutableDelegatePendingInputTx(ctx, tx, guard, targetTaskID, inputID, "withdraw", "withdraw")
 		if err != nil {
 			return err
-		}
-		isSibling := false
-		if !isParent {
-			isSibling, err = isSiblingTaskTx(ctx, tx, guard.ParentTaskID, targetTaskID)
-			if err != nil {
-				return err
-			}
-		}
-		if !isParent && !isSibling {
-			return fmt.Errorf("%w: task %s is neither a direct child nor a sibling of %s", ErrForbidden, targetTaskID, guard.ParentTaskID)
-		}
-
-		row := tx.QueryRowContext(ctx, `
-			SELECT input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at, dispatched_attempt_id
-			FROM task_pending_inputs
-			WHERE input_id = ? AND task_id = ?
-		`, inputID, targetTaskID)
-		cur, routeRaw, err := scanPendingInputWithRoute(row)
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("%w: pending input %s", ErrNotFound, inputID)
-		}
-		if err != nil {
-			return err
-		}
-		rt := parsePendingInputRoute(routeRaw)
-		if isHumanProtectedPendingInput(cur, rt) {
-			return fmt.Errorf("%w: agents cannot withdraw human-queued input %s", ErrForbidden, inputID)
-		}
-		if isSibling && stringField(cur.Payload, "delegatedFromTaskId") != strings.TrimSpace(guard.ParentTaskID) {
-			return fmt.Errorf("%w: sibling session %s can only withdraw inputs it queued itself", ErrForbidden, guard.ParentTaskID)
-		}
-		if cur.State != protocol.PendingInputQueued {
-			return fmt.Errorf("%w: pending input %s is already %s", ErrConflict, inputID, cur.State)
-		}
-		if inFlight, fErr := isPendingInputSteeringInFlightTx(ctx, tx, cur.TaskID, cur.Payload); fErr != nil {
-			return fErr
-		} else if inFlight {
-			return fmt.Errorf("%w: pending input %s is currently being injected into the active turn", ErrConflict, inputID)
 		}
 
 		if _, err := tx.ExecContext(ctx, `
@@ -1172,50 +1174,9 @@ func (s *Store) ReplaceDelegatePendingInput(ctx context.Context, guard *RunnerPa
 	now := time.Now().UnixMilli()
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		if err := verifyRunnerParentControlTx(ctx, tx, guard); err != nil {
-			return err
-		}
-		isParent, err := isDirectChildTaskTx(ctx, tx, guard.ParentTaskID, targetTaskID)
+		cur, err := loadMutableDelegatePendingInputTx(ctx, tx, guard, targetTaskID, inputID, "modify", "replace")
 		if err != nil {
 			return err
-		}
-		isSibling := false
-		if !isParent {
-			isSibling, err = isSiblingTaskTx(ctx, tx, guard.ParentTaskID, targetTaskID)
-			if err != nil {
-				return err
-			}
-		}
-		if !isParent && !isSibling {
-			return fmt.Errorf("%w: task %s is neither a direct child nor a sibling of %s", ErrForbidden, targetTaskID, guard.ParentTaskID)
-		}
-
-		row := tx.QueryRowContext(ctx, `
-			SELECT input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at, dispatched_attempt_id
-			FROM task_pending_inputs
-			WHERE input_id = ? AND task_id = ?
-		`, inputID, targetTaskID)
-		cur, routeRaw, err := scanPendingInputWithRoute(row)
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("%w: pending input %s", ErrNotFound, inputID)
-		}
-		if err != nil {
-			return err
-		}
-		rt := parsePendingInputRoute(routeRaw)
-		if isHumanProtectedPendingInput(cur, rt) {
-			return fmt.Errorf("%w: agents cannot modify human-queued input %s", ErrForbidden, inputID)
-		}
-		if isSibling && stringField(cur.Payload, "delegatedFromTaskId") != strings.TrimSpace(guard.ParentTaskID) {
-			return fmt.Errorf("%w: sibling session %s can only replace inputs it queued itself", ErrForbidden, guard.ParentTaskID)
-		}
-		if cur.State != protocol.PendingInputQueued {
-			return fmt.Errorf("%w: pending input %s is already %s", ErrConflict, inputID, cur.State)
-		}
-		if inFlight, fErr := isPendingInputSteeringInFlightTx(ctx, tx, cur.TaskID, cur.Payload); fErr != nil {
-			return fErr
-		} else if inFlight {
-			return fmt.Errorf("%w: pending input %s is currently being injected into the active turn", ErrConflict, inputID)
 		}
 
 		merged := cur.Payload

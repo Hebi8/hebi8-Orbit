@@ -337,14 +337,6 @@ func (m *AgentManager) storeCachedCapsLocked(adp protocol.Adapter, capKey string
 	m.capCache[capKey] = cloneCachedAgentCaps(caps)
 }
 
-func (m *AgentManager) probeOneForRevWithKey(ctx context.Context, adp protocol.Adapter, expectedRev int64) (protocol.AgentProbe, string, bool) {
-	m.mu.RLock()
-	startEpoch := m.cacheEpoch[adp]
-	m.mu.RUnlock()
-	p, k, ok, _ := m.probeOneForRevWithEpoch(ctx, adp, expectedRev, startEpoch)
-	return p, k, ok
-}
-
 func (m *AgentManager) probeOneForRevWithEpoch(ctx context.Context, adp protocol.Adapter, expectedRev int64, startEpoch uint64) (protocol.AgentProbe, string, bool, bool) {
 	now := m.now().UnixMilli()
 	m.mu.RLock()
@@ -1153,12 +1145,6 @@ func readPackageVersion(path string) string {
 		return strings.TrimSpace(doc.Version)
 	}
 	return ""
-}
-
-func (m *AgentManager) storeProbe(adp protocol.Adapter, p protocol.AgentProbe) {
-	m.mu.Lock()
-	m.probes[adp] = p
-	m.mu.Unlock()
 }
 
 func (m *AgentManager) storeProbeIfRev(adp protocol.Adapter, p protocol.AgentProbe, expectedRev int64) {

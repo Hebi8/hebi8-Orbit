@@ -180,9 +180,9 @@ func TestStore_OutboxGapAndLateHistoryIsolation(t *testing.T) {
 }
 
 func TestStore_LateCancelUsageAndConditionalSessionLock(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
-	setupRealMirror(t, s, "proj-a")
 
 	created, err := s.CreateTask(ctx, store.CreateTaskParams{
 		ProjectID:     "proj-a",

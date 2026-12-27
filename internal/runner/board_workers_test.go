@@ -3,12 +3,39 @@ package runner_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	acp "github.com/coder/acp-go-sdk"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/runner"
 )
+
+func startStandaloneRunner(t *testing.T, drv *FakeAcpDriver, mutate func(*runner.Config)) *runner.Runner {
+	t.Helper()
+	cfg := runner.Config{
+		MachineID:  "hub-node",
+		DataDir:    t.TempDir(),
+		SocketPath: "none",
+		Driver:     drv,
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	r, err := runner.New(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	if err := r.Start(context.Background()); err != nil {
+		t.Fatalf("runner.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = r.Close(ctx)
+	})
+	return r
+}
 
 // ============================================================================
 // B18, S1: Unsupported Adapter + MaxLiveWorkers
@@ -18,9 +45,8 @@ func TestUnsupportedAdapterAndMaxWorkers(t *testing.T) {
 
 	t.Run("RunnerRejectsUnsupportedAdapter", func(t *testing.T) {
 		t.Parallel()
-		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
-		r := env.startRunner("hub-node", "", "", drv, nil)
+		r := startStandaloneRunner(t, drv, nil)
 
 		r.HandleDispatch(protocol.AttemptDispatchFrame{
 			AttemptID:  "att_bad_adapter",
@@ -43,9 +69,8 @@ func TestUnsupportedAdapterAndMaxWorkers(t *testing.T) {
 
 	t.Run("MaxLiveWorkersEvictsIdleSession", func(t *testing.T) {
 		t.Parallel()
-		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
-		r := env.startRunner("hub-node", "", "", drv, func(c *runner.Config) {
+		r := startStandaloneRunner(t, drv, func(c *runner.Config) {
 			c.MaxLiveWorkers = 1
 		})
 

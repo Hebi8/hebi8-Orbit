@@ -159,48 +159,7 @@ func (s *Store) CancelActiveAttemptIfArchivable(ctx context.Context, taskID, act
 		if err != nil {
 			return err
 		}
-		res.Attempt = att
-
-		// Only cancel immediately without runner confirmation when the leased attempt
-		// has NEVER been dispatched to any runner_instance_id.
-		neverDispatched := att.State == protocol.AttemptLeased && att.RunnerInstanceID == ""
-		if !neverDispatched {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE attempts
-				SET cancel_requested = 1,
-				    cancel_reason_kind = 'human',
-				    steer_input_id = NULL
-				WHERE attempt_id = ?
-			`, att.AttemptID); err != nil {
-				return err
-			}
-			res.Attempt.CancelRequested = true
-			res.Attempt.CancelReasonKind = "human"
-			res.Attempt.SteerInputID = ""
-			res.NeedsRunnerSend = true
-		} else {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE attempts
-				SET cancel_requested = 1,
-				    cancel_reason_kind = 'human',
-				    steer_input_id = NULL
-				WHERE attempt_id = ?
-			`, att.AttemptID); err != nil {
-				return err
-			}
-			att.CancelRequested = true
-			att.CancelReasonKind = "human"
-			att.SteerInputID = ""
-			res.Attempt = att
-			affected, _, err := cancelAttemptWithAffectedTx(ctx, tx, att, actorID, reason, now, &res.Events)
-			if err != nil {
-				return err
-			}
-			res.AffectedTaskIDs = affected
-			res.CancelledNow = true
-			res.NeedsRunnerSend = false
-		}
-		return nil
+		return persistHumanCancelIntentTx(ctx, tx, att, actorID, reason, now, false, &res)
 	})
 	return res, err
 }

@@ -1086,62 +1086,6 @@ func (s *Store) ListRegistryMachines(ctx context.Context) (map[string]protocol.M
 	return out, rows.Err()
 }
 
-// ListRemovedRegistryMachineIDs returns the set of soft-removed dynamic machine IDs.
-func (s *Store) ListRemovedRegistryMachineIDs(ctx context.Context) (map[string]bool, error) {
-	out := map[string]bool{}
-	rows, err := s.ro.QueryContext(ctx, `SELECT machine_id FROM registry_machines WHERE removed_at IS NOT NULL`)
-	if err != nil {
-		return out, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return out, err
-		}
-		out[id] = true
-	}
-	return out, rows.Err()
-}
-
-// UpdateMachineAlias updates display_alias for a machine and emits machine.state_changed.
-func (s *Store) UpdateMachineAlias(ctx context.Context, machineID, alias, actorID string) (protocol.EventRecord, error) {
-	now := time.Now().UnixMilli()
-	alias = strings.TrimSpace(alias)
-	var ev protocol.EventRecord
-	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `
-			UPDATE machines SET display_alias = ?, updated_at = ? WHERE machine_id = ?
-		`, alias, now, machineID)
-		if err != nil {
-			return err
-		}
-		if aff, _ := res.RowsAffected(); aff == 0 {
-			return fmt.Errorf("%w: machine %s", ErrNotFound, machineID)
-		}
-		var err2 error
-		ev, err2 = insertEventTx(ctx, tx, eventInsert{
-			StreamID:   "global",
-			ActorKind:  protocol.ActorHuman,
-			ActorID:    actorID,
-			Kind:       protocol.EventMachineStateChanged,
-			Visibility: protocol.VisibilityTimeline,
-			Payload: map[string]any{
-				"machineId":    machineID,
-				"displayAlias": alias,
-			},
-			CreatedAt: now,
-		})
-		return err2
-	})
-	return ev, err
-}
-
-// RemovePairedMachine delegates to RemoveMachine for backwards compatibility.
-func (s *Store) RemovePairedMachine(ctx context.Context, machineID, actorID string) (protocol.EventRecord, []string, error) {
-	return s.RemoveMachine(ctx, machineID, actorID)
-}
-
 // RemoveMachine revokes credentials, removes the machine from dutyPriority, records a durable
 // tombstone in network_settings.removedMachines (and registry_machines.removed_at when present)
 // so YAML reload or Hub restart never resurrects it, and marks the machine offline.
@@ -1351,24 +1295,6 @@ func (s *Store) SaveMachineAgentQuotas(ctx context.Context, machineID string, qu
 		return nil, nil, err
 	}
 	return merged, emitted, nil
-}
-
-// GetMachineAgentQuotas returns the persisted AgentQuotaSnapshot slice for one machine.
-func (s *Store) GetMachineAgentQuotas(ctx context.Context, machineID string) ([]protocol.AgentQuotaSnapshot, error) {
-	var raw string
-	err := s.ro.QueryRowContext(ctx, `SELECT agent_quotas_json FROM machines WHERE machine_id = ?`, machineID).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	var quotas []protocol.AgentQuotaSnapshot
-	_ = json.Unmarshal([]byte(raw), &quotas)
-	if quotas == nil {
-		quotas = []protocol.AgentQuotaSnapshot{}
-	}
-	return quotas, nil
 }
 
 // SaveMachineAgentProbes stores the latest AgentProbes reported by a Runner and updates ready adapters.

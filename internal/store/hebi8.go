@@ -451,6 +451,7 @@ func clearStaleActionRequiredNotifyTx(
 	var nextAckSeq, nextNotifySeq int64
 	var nextKind, nextSummary string
 
+	restoredLive := false
 	if liveErr == nil {
 		var liveReqSeq int64
 		if err := tx.QueryRowContext(ctx, `
@@ -486,40 +487,10 @@ func clearStaleActionRequiredNotifyTx(
 			`, nextNotifySeq, nextKind, nextSummary, taskID); err != nil {
 				return err
 			}
-		} else {
-			prevSeq, prevKind, prevSummary, hasPrior, pErr := findPriorUnreadHumanNotifyTx(ctx, tx, taskID, ackSeq, clearedActionSeq)
-			if pErr != nil {
-				return pErr
-			}
-			if hasPrior {
-				nextAckSeq = ackSeq
-				nextNotifySeq = prevSeq
-				nextKind = prevKind
-				nextSummary = prevSummary
-				if _, err := tx.ExecContext(ctx, `
-					UPDATE human_participated_tasks
-					SET human_notify_seq = ?,
-					    human_notify_kind = ?,
-					    human_notify_summary = ?
-					WHERE task_id = ?
-				`, nextNotifySeq, nextKind, nextSummary, taskID); err != nil {
-					return err
-				}
-			} else {
-				nextAckSeq = max(ackSeq, clearedActionSeq)
-				nextNotifySeq = clearedActionSeq
-				if _, err := tx.ExecContext(ctx, `
-					UPDATE human_participated_tasks
-					SET human_ack_seq = MAX(human_ack_seq, ?),
-					    human_notify_kind = '',
-					    human_notify_summary = ''
-					WHERE task_id = ?
-				`, nextAckSeq, taskID); err != nil {
-					return err
-				}
-			}
+			restoredLive = true
 		}
-	} else {
+	}
+	if !restoredLive {
 		prevSeq, prevKind, prevSummary, hasPrior, pErr := findPriorUnreadHumanNotifyTx(ctx, tx, taskID, ackSeq, clearedActionSeq)
 		if pErr != nil {
 			return pErr
@@ -915,22 +886,6 @@ func buildAttemptFinishedParticipatedSummaryTx(ctx context.Context, tx *sql.Tx, 
 	}
 }
 
-func hebi8InboxStatePriority(st protocol.TaskState, latestDeliveryID string) int {
-	switch st {
-	case protocol.TaskStateWaitingApproval, protocol.TaskStateWaitingResource, protocol.TaskStateFailed:
-		return 0
-	case protocol.TaskStateInReview:
-		if strings.TrimSpace(latestDeliveryID) != "" {
-			return 1
-		}
-		return 2
-	case protocol.TaskStateDone, protocol.TaskStateRunning, protocol.TaskStateQueued, protocol.TaskStateCancelled:
-		return 3
-	default:
-		return 4
-	}
-}
-
 // GetHumanParticipatedTask returns the participation record for taskID if enrolled and active.
 func (s *Store) GetHumanParticipatedTask(ctx context.Context, taskID string) (protocol.Hebi8InboxItem, bool, error) {
 	var out protocol.Hebi8InboxItem
@@ -1276,15 +1231,6 @@ func (s *Store) AckHebi8InboxWithEvent(ctx context.Context, req protocol.Hebi8In
 		return nil
 	})
 	return resp, evPtr, err
-}
-
-// AckHebi8InboxUpToSeq atomically advances hebi8_ack_seq up to upToSeq while preserving any
-// concurrent events with seq > upToSeq for the next turn.
-func (s *Store) AckHebi8InboxUpToSeq(ctx context.Context, upToSeq int64) (protocol.Hebi8InboxAckResponse, error) {
-	if upToSeq <= 0 {
-		return protocol.Hebi8InboxAckResponse{}, nil
-	}
-	return s.AckHebi8Inbox(ctx, protocol.Hebi8InboxAckRequest{UpToSeq: upToSeq})
 }
 
 // GetHebi8MainTaskID returns the persisted main Hebi8 task ID if configured.

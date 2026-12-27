@@ -13,7 +13,6 @@ func TestAtomicPAIdempotencyReplayAndParamConflict(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	s := openTestStore(t)
-	_, _, _ = setupRealMirror(t, s, "proj-a")
 	cr, _ := s.CreateTask(ctx, store.CreateTaskParams{
 		ProjectID: "proj-a", Goal: "cancel me", MachineID: "hub-node", Adapter: protocol.AdapterAgy,
 		CreateAttempt: true, LeaseTTLMs: 45000,

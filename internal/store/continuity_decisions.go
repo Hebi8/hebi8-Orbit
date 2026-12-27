@@ -992,27 +992,3 @@ func (s *Store) GetTaskContextDecisions(ctx context.Context, taskID string) (pro
 	})
 	return resp, err
 }
-
-// FilterContextDecisionsAfterResetFloor removes pre-reset decisions anchored strictly at or before
-// the task's effective reset floor (delta_floor_attempt_no / delta_floor_event_seq / minAttemptNo).
-func (s *Store) FilterContextDecisionsAfterResetFloor(
-	ctx context.Context,
-	taskID string,
-	decisions []protocol.ContextDecision,
-	minAttemptNo int,
-) []protocol.ContextDecision {
-	if len(decisions) == 0 {
-		return decisions
-	}
-	var effAttemptFloor int
-	var effEventFloor int64
-	var inputOrders map[string]decisionInputOrder
-	_ = s.WithReadTx(ctx, func(tx *sql.Tx) error {
-		effAttemptFloor, effEventFloor = loadTaskEffectiveResetFloorTx(ctx, tx, taskID, minAttemptNo)
-		if effAttemptFloor > 0 || effEventFloor > 0 {
-			inputOrders, _ = loadTaskDecisionInputOrdersTx(ctx, tx, taskID)
-		}
-		return nil
-	})
-	return filterDecisionSliceAfterResetFloor(decisions, effAttemptFloor, effEventFloor, inputOrders)
-}

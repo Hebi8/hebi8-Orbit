@@ -251,46 +251,8 @@ func (s *Store) CancelTaskActiveAttemptWithGuard(ctx context.Context, taskID, ac
 		if err != nil {
 			return err
 		}
-		res.Attempt = att
-
-		// B10: Only cancel immediately without runner confirmation when explicitly forced
-		// OR when the leased attempt has NEVER been dispatched to any runner_instance_id.
-		neverDispatched := att.State == protocol.AttemptLeased && att.RunnerInstanceID == ""
-		if !forceImmediate && !neverDispatched {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE attempts
-				SET cancel_requested = 1,
-				    cancel_reason_kind = 'human',
-				    steer_input_id = NULL
-				WHERE attempt_id = ?
-			`, att.AttemptID); err != nil {
-				return err
-			}
-			res.Attempt.CancelRequested = true
-			res.Attempt.CancelReasonKind = "human"
-			res.Attempt.SteerInputID = ""
-			res.NeedsRunnerSend = true
-		} else {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE attempts
-				SET cancel_requested = 1,
-				    cancel_reason_kind = 'human',
-				    steer_input_id = NULL
-				WHERE attempt_id = ?
-			`, att.AttemptID); err != nil {
-				return err
-			}
-			att.CancelRequested = true
-			att.CancelReasonKind = "human"
-			att.SteerInputID = ""
-			res.Attempt = att
-			affected, _, err := cancelAttemptWithAffectedTx(ctx, tx, att, actorID, reason, now, &res.Events)
-			if err != nil {
-				return err
-			}
-			res.AffectedTaskIDs = affected
-			res.CancelledNow = true
-			res.NeedsRunnerSend = !neverDispatched
+		if err := persistHumanCancelIntentTx(ctx, tx, att, actorID, reason, now, forceImmediate, &res); err != nil {
+			return err
 		}
 
 		if idemp != nil && strings.TrimSpace(idemp.Key) != "" {
@@ -310,6 +272,46 @@ func (s *Store) CancelTaskActiveAttemptWithGuard(ctx context.Context, taskID, ac
 		return nil
 	})
 	return res, err
+}
+
+func persistHumanCancelIntentTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	att AttemptRecord,
+	actorID, reason string,
+	now int64,
+	forceImmediate bool,
+	res *CancelTaskResult,
+) error {
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE attempts
+		SET cancel_requested = 1,
+		    cancel_reason_kind = 'human',
+		    steer_input_id = NULL
+		WHERE attempt_id = ?
+	`, att.AttemptID); err != nil {
+		return err
+	}
+	att.CancelRequested = true
+	att.CancelReasonKind = "human"
+	att.SteerInputID = ""
+	res.Attempt = att
+
+	// B10: Only cancel immediately without runner confirmation when explicitly forced
+	// OR when the leased attempt has NEVER been dispatched to any runner_instance_id.
+	neverDispatched := att.State == protocol.AttemptLeased && att.RunnerInstanceID == ""
+	if !forceImmediate && !neverDispatched {
+		res.NeedsRunnerSend = true
+		return nil
+	}
+	affected, _, err := cancelAttemptWithAffectedTx(ctx, tx, att, actorID, reason, now, &res.Events)
+	if err != nil {
+		return err
+	}
+	res.AffectedTaskIDs = affected
+	res.CancelledNow = true
+	res.NeedsRunnerSend = !neverDispatched
+	return nil
 }
 
 func cancelAttemptTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID, reason string, now int64, events *[]protocol.EventRecord) error {

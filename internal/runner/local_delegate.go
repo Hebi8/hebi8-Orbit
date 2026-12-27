@@ -78,33 +78,25 @@ type hubDelegateSpawnPayload struct {
 type hubDelegateListPayload struct {
 	ParentTaskID    string `json:"parentTaskId"`
 	ParentAttemptID string `json:"parentAttemptId"`
-	IncludeArchived bool   `json:"includeArchived,omitempty"`
-	IncludeTargets  bool   `json:"includeTargets,omitempty"`
+	localDelegateListInput
 }
 
 type hubDelegateSendPayload struct {
-	ParentTaskID    string                `json:"parentTaskId"`
-	ParentAttemptID string                `json:"parentAttemptId"`
-	ChildTaskID     string                `json:"childTaskId"`
-	Action          string                `json:"action,omitempty"`
-	InputID         string                `json:"inputId,omitempty"`
-	Message         string                `json:"message"`
-	Mode            protocol.FollowupMode `json:"mode,omitempty"`
-	IdempotencyKey  string                `json:"idempotencyKey,omitempty"`
+	ParentTaskID    string `json:"parentTaskId"`
+	ParentAttemptID string `json:"parentAttemptId"`
+	localDelegateSendInput
 }
 
 type hubDelegateReadPayload struct {
 	ParentTaskID    string `json:"parentTaskId"`
 	ParentAttemptID string `json:"parentAttemptId"`
-	ChildTaskID     string `json:"childTaskId"`
-	Limit           int    `json:"limit,omitempty"`
+	localDelegateReadInput
 }
 
 type hubDelegateCancelPayload struct {
 	ParentTaskID    string `json:"parentTaskId"`
 	ParentAttemptID string `json:"parentAttemptId"`
-	ChildTaskID     string `json:"childTaskId"`
-	Reason          string `json:"reason,omitempty"`
+	localDelegateCancelInput
 }
 
 type localDelegateBusSayInput struct {
@@ -123,20 +115,9 @@ type localDelegateBusSayInput struct {
 }
 
 type hubDelegateBusSayPayload struct {
-	End             bool            `json:"end,omitempty"`
-	CallerTaskID    string          `json:"callerTaskId"`
-	CallerAttemptID string          `json:"callerAttemptId"`
-	To              string          `json:"to"`
-	Body            string          `json:"body,omitempty"`
-	Detail          string          `json:"detail,omitempty"`
-	EditOf          string          `json:"edit_of,omitempty"`
-	Spoken          string          `json:"spoken,omitempty"`
-	ReplyTo         string          `json:"reply_to,omitempty"`
-	Priority        string          `json:"priority,omitempty"`
-	IdempotencyKey  string          `json:"idempotency_key,omitempty"`
-	Wake            bool            `json:"wake,omitempty"`
-	ClaimCheck      map[string]any  `json:"claim_check,omitempty"`
-	Meta            json.RawMessage `json:"meta,omitempty"`
+	CallerTaskID    string `json:"callerTaskId"`
+	CallerAttemptID string `json:"callerAttemptId"`
+	localDelegateBusSayInput
 }
 
 type localDelegateBusReadInput struct {
@@ -148,13 +129,9 @@ type localDelegateBusReadInput struct {
 }
 
 type hubDelegateBusReadPayload struct {
-	DeferAck        bool                       `json:"defer_ack,omitempty"`
-	Ack             []protocol.BusInputReceipt `json:"ack,omitempty"`
-	CallerTaskID    string                     `json:"callerTaskId"`
-	CallerAttemptID string                     `json:"callerAttemptId"`
-	Limit           int                        `json:"limit,omitempty"`
-	IncludeRead     bool                       `json:"include_read,omitempty"`
-	MsgID           string                     `json:"msg_id,omitempty"`
+	CallerTaskID    string `json:"callerTaskId"`
+	CallerAttemptID string `json:"callerAttemptId"`
+	localDelegateBusReadInput
 }
 
 type localDelegateBusNewsInput struct {
@@ -166,9 +143,7 @@ type localDelegateBusNewsInput struct {
 type hubDelegateBusNewsPayload struct {
 	CallerTaskID    string `json:"callerTaskId"`
 	CallerAttemptID string `json:"callerAttemptId"`
-	TopicID         string `json:"topic_id,omitempty"`
-	Limit           int    `json:"limit,omitempty"`
-	Peek            bool   `json:"peek,omitempty"`
+	localDelegateBusNewsInput
 }
 
 type localDelegateBusSubscribeInput struct {
@@ -189,22 +164,9 @@ type localDelegateBusSubscribeInput struct {
 }
 
 type hubDelegateBusSubscribePayload struct {
-	CallerTaskID    string   `json:"callerTaskId"`
-	CallerAttemptID string   `json:"callerAttemptId"`
-	Action          string   `json:"action"`
-	TopicID         string   `json:"topic_id,omitempty"`
-	TopicKind       string   `json:"topic_kind,omitempty"`
-	FeedURL         string   `json:"feed_url,omitempty"`
-	Repo            string   `json:"repo,omitempty"`
-	Events          []string `json:"events,omitempty"`
-	PollIntervalSec int      `json:"poll_interval_sec,omitempty"`
-	WakeMode        string   `json:"wake_mode,omitempty"`
-	WakeFilter      string   `json:"wake_filter,omitempty"`
-	Title           string   `json:"title,omitempty"`
-	Summary         string   `json:"summary,omitempty"`
-	URL             string   `json:"url,omitempty"`
-	Severity        string   `json:"severity,omitempty"`
-	DedupKey        string   `json:"dedup_key,omitempty"`
+	CallerTaskID    string `json:"callerTaskId"`
+	CallerAttemptID string `json:"callerAttemptId"`
+	localDelegateBusSubscribeInput
 }
 
 type localDelegateBusScheduleInput struct {
@@ -227,24 +189,9 @@ type localDelegateBusScheduleInput struct {
 }
 
 type hubDelegateBusSchedulePayload struct {
-	CallerTaskID    string          `json:"callerTaskId"`
-	CallerAttemptID string          `json:"callerAttemptId"`
-	Action          string          `json:"action"`
-	ScheduleID      string          `json:"schedule_id,omitempty"`
-	TargetKind      string          `json:"target_kind,omitempty"`
-	TargetID        string          `json:"target_id,omitempty"`
-	RuleKind        string          `json:"rule_kind,omitempty"`
-	DelaySec        *int            `json:"delay_sec,omitempty"`
-	RunAt           string          `json:"run_at,omitempty"`
-	IntervalSec     *int            `json:"interval_sec,omitempty"`
-	CronExpr        string          `json:"cron_expr,omitempty"`
-	Timezone        string          `json:"timezone,omitempty"`
-	Priority        string          `json:"priority,omitempty"`
-	Title           string          `json:"title,omitempty"`
-	Body            string          `json:"body,omitempty"`
-	Meta            json.RawMessage `json:"meta,omitempty"`
-	MaxRuns         int             `json:"max_runs,omitempty"`
-	IdempotencyKey  string          `json:"idempotency_key,omitempty"`
+	CallerTaskID    string `json:"callerTaskId"`
+	CallerAttemptID string `json:"callerAttemptId"`
+	localDelegateBusScheduleInput
 }
 
 type localDelegateBusHookCheckInput struct {
@@ -462,10 +409,9 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate list JSON: %w", err)
 		}
 		upstreamPayload = hubDelegateListPayload{
-			ParentTaskID:    snap.TaskID,
-			ParentAttemptID: snap.AttemptID,
-			IncludeArchived: in.IncludeArchived,
-			IncludeTargets:  in.IncludeTargets,
+			ParentTaskID:           snap.TaskID,
+			ParentAttemptID:        snap.AttemptID,
+			localDelegateListInput: in,
 		}
 	case "send":
 		var in localDelegateSendInput
@@ -490,15 +436,11 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			// if the original HTTP response was dropped after Hub committed.
 			noAutoRetry = true
 		}
+		in.IdempotencyKey = sendIdem
 		upstreamPayload = hubDelegateSendPayload{
-			ParentTaskID:    snap.TaskID,
-			ParentAttemptID: snap.AttemptID,
-			ChildTaskID:     in.ChildTaskID,
-			Action:          in.Action,
-			InputID:         in.InputID,
-			Message:         in.Message,
-			Mode:            in.Mode,
-			IdempotencyKey:  sendIdem,
+			ParentTaskID:           snap.TaskID,
+			ParentAttemptID:        snap.AttemptID,
+			localDelegateSendInput: in,
 		}
 	case "read":
 		var in localDelegateReadInput
@@ -506,10 +448,9 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate read JSON: %w", err)
 		}
 		upstreamPayload = hubDelegateReadPayload{
-			ParentTaskID:    snap.TaskID,
-			ParentAttemptID: snap.AttemptID,
-			ChildTaskID:     in.ChildTaskID,
-			Limit:           in.Limit,
+			ParentTaskID:           snap.TaskID,
+			ParentAttemptID:        snap.AttemptID,
+			localDelegateReadInput: in,
 		}
 	case "cancel":
 		var in localDelegateCancelInput
@@ -517,10 +458,9 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate cancel JSON: %w", err)
 		}
 		upstreamPayload = hubDelegateCancelPayload{
-			ParentTaskID:    snap.TaskID,
-			ParentAttemptID: snap.AttemptID,
-			ChildTaskID:     in.ChildTaskID,
-			Reason:          in.Reason,
+			ParentTaskID:             snap.TaskID,
+			ParentAttemptID:          snap.AttemptID,
+			localDelegateCancelInput: in,
 		}
 	case "bus-say":
 		var in localDelegateBusSayInput
@@ -568,25 +508,19 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			spoolTarget = normalizeBusSpoolMailboxTarget(normalizedTo)
 			spoolRowKey = buildBusSpoolDedupKey("bus-say", spoolTarget, snap.TaskID, idemKey)
 		}
-		spokenText := ""
+		in.To = normalizedTo
+		in.Detail = trimmedDetail
+		in.EditOf = trimmedEditOf
 		if normalizedTo == "user" {
-			spokenText = strings.TrimSpace(in.Spoken)
+			in.Spoken = strings.TrimSpace(in.Spoken)
+		} else {
+			in.Spoken = ""
 		}
+		in.IdempotencyKey = idemKey
 		upstreamPayload = hubDelegateBusSayPayload{
-			End:             in.End,
-			CallerTaskID:    snap.TaskID,
-			CallerAttemptID: snap.AttemptID,
-			To:              normalizedTo,
-			Body:            in.Body,
-			Detail:          trimmedDetail,
-			EditOf:          trimmedEditOf,
-			Spoken:          spokenText,
-			ReplyTo:         in.ReplyTo,
-			Priority:        in.Priority,
-			IdempotencyKey:  idemKey,
-			Wake:            in.Wake,
-			ClaimCheck:      in.ClaimCheck,
-			Meta:            in.Meta,
+			CallerTaskID:             snap.TaskID,
+			CallerAttemptID:          snap.AttemptID,
+			localDelegateBusSayInput: in,
 		}
 	case "bus-read":
 		var in localDelegateBusReadInput
@@ -597,13 +531,11 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			return http.StatusBadRequest, nil, errors.New("invalid input receipt count")
 		}
 		noAutoRetry = len(in.Ack) == 0
+		in.MsgID = strings.TrimSpace(in.MsgID)
 		upstreamPayload = hubDelegateBusReadPayload{
-			DeferAck: in.DeferAck, Ack: in.Ack,
-			CallerTaskID:    snap.TaskID,
-			CallerAttemptID: snap.AttemptID,
-			Limit:           in.Limit,
-			IncludeRead:     in.IncludeRead,
-			MsgID:           strings.TrimSpace(in.MsgID),
+			CallerTaskID:              snap.TaskID,
+			CallerAttemptID:           snap.AttemptID,
+			localDelegateBusReadInput: in,
 		}
 	case "bus-news":
 		var in localDelegateBusNewsInput
@@ -614,11 +546,9 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			noAutoRetry = true
 		}
 		upstreamPayload = hubDelegateBusNewsPayload{
-			CallerTaskID:    snap.TaskID,
-			CallerAttemptID: snap.AttemptID,
-			TopicID:         in.TopicID,
-			Limit:           in.Limit,
-			Peek:            in.Peek,
+			CallerTaskID:              snap.TaskID,
+			CallerAttemptID:           snap.AttemptID,
+			localDelegateBusNewsInput: in,
 		}
 	case "bus-subscribe":
 		var in localDelegateBusSubscribeInput
@@ -652,23 +582,11 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 				spoolRowKey = buildBusSpoolDedupKey("bus-subscribe:"+subAct, spoolTarget, snap.TaskID, spoolID)
 			}
 		}
+		in.DedupKey = dedupKey
 		upstreamPayload = hubDelegateBusSubscribePayload{
-			CallerTaskID:    snap.TaskID,
-			CallerAttemptID: snap.AttemptID,
-			Action:          in.Action,
-			TopicID:         in.TopicID,
-			TopicKind:       in.TopicKind,
-			FeedURL:         in.FeedURL,
-			Repo:            in.Repo,
-			Events:          in.Events,
-			PollIntervalSec: in.PollIntervalSec,
-			WakeMode:        in.WakeMode,
-			WakeFilter:      in.WakeFilter,
-			Title:           in.Title,
-			Summary:         in.Summary,
-			URL:             in.URL,
-			Severity:        in.Severity,
-			DedupKey:        dedupKey,
+			CallerTaskID:                   snap.TaskID,
+			CallerAttemptID:                snap.AttemptID,
+			localDelegateBusSubscribeInput: in,
 		}
 	case "bus-schedule":
 		var in localDelegateBusScheduleInput
@@ -713,25 +631,11 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 				spoolRowKey = buildBusSpoolDedupKey("bus-schedule:cancel", spoolTarget, snap.TaskID, keyPart)
 			}
 		}
+		in.IdempotencyKey = idemKey
 		upstreamPayload = hubDelegateBusSchedulePayload{
-			CallerTaskID:    snap.TaskID,
-			CallerAttemptID: snap.AttemptID,
-			Action:          in.Action,
-			ScheduleID:      in.ScheduleID,
-			TargetKind:      in.TargetKind,
-			TargetID:        in.TargetID,
-			RuleKind:        in.RuleKind,
-			DelaySec:        in.DelaySec,
-			RunAt:           in.RunAt,
-			IntervalSec:     in.IntervalSec,
-			CronExpr:        in.CronExpr,
-			Timezone:        in.Timezone,
-			Priority:        in.Priority,
-			Title:           in.Title,
-			Body:            in.Body,
-			Meta:            in.Meta,
-			MaxRuns:         in.MaxRuns,
-			IdempotencyKey:  idemKey,
+			CallerTaskID:                  snap.TaskID,
+			CallerAttemptID:               snap.AttemptID,
+			localDelegateBusScheduleInput: in,
 		}
 	case "bus-hook-check":
 		var in localDelegateBusHookCheckInput

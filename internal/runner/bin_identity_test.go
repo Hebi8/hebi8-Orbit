@@ -1210,6 +1210,95 @@ func TestTestAgentClearsStaleV1BridgeVersionWhenV2OmitsAgentInfo(t *testing.T) {
 	}
 }
 
+type raceRetryHarness struct {
+	t       *testing.T
+	ctx     context.Context
+	tmp     string
+	binPath string
+	logFile string
+	mgr     *AgentManager
+	sig     string
+	r       *Runner
+}
+
+func startRaceRetryHarness(t *testing.T, ctx context.Context, logName string, withSocket bool, opts fakeACPScriptOpts) *raceRetryHarness {
+	t.Helper()
+	tmp := testutil.TempDir(t)
+	binPath := filepath.Join(tmp, "agy")
+	logFile := filepath.Join(tmp, logName)
+	opts.LogFile = logFile
+	if err := os.WriteFile(binPath, []byte(buildFakeACPScript(t, opts)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mgr := newIsolatedAgyAgentManager(tmp, binPath)
+	sig, ok := mgr.DriverSignatureFor(protocol.AdapterAgy)
+	if !ok {
+		t.Fatal("expected sig")
+	}
+	cfg := Config{
+		MachineID:    "hub-node",
+		DataDir:      t.TempDir(),
+		SocketPath:   "none",
+		AgentManager: mgr,
+	}
+	if withSocket {
+		fakeOrbitBin := filepath.Join(tmp, "h8o")
+		if err := os.WriteFile(fakeOrbitBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg.SocketPath = filepath.Join(tmp, "runner.sock")
+		cfg.OrbitBinPath = fakeOrbitBin
+	}
+	r, err := New(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close(context.Background()) })
+	_ = os.Truncate(logFile, 0)
+	return &raceRetryHarness{
+		t: t, ctx: ctx, tmp: tmp, binPath: binPath, logFile: logFile,
+		mgr: mgr, sig: sig, r: r,
+	}
+}
+
+func (h *raceRetryHarness) installDriver(drv AcpAdapterDriver, started bool) {
+	if started {
+		_ = drv.Start(h.ctx, h.r.handleSessionUpdate, h.r.handlePermissionRequest)
+	}
+	h.r.driverMu.Lock()
+	h.r.drivers[protocol.AdapterAgy] = drv
+	h.r.driverBins[protocol.AdapterAgy] = h.sig
+	h.r.driverStarted[protocol.AdapterAgy] = started
+	h.r.supportedAdps = []protocol.Adapter{protocol.AdapterAgy}
+	h.r.driverMu.Unlock()
+}
+
+func (h *raceRetryHarness) dispatchAndRead(frame protocol.AttemptDispatchFrame) (protocol.AttemptState, acp.SessionId, string) {
+	h.t.Helper()
+	h.r.HandleDispatch(frame)
+	if err := h.r.WaitAttemptDone(h.ctx, frame.AttemptID); err != nil {
+		h.t.Fatalf("attempt %s failed: %v", frame.AttemptID, err)
+	}
+	h.r.mu.Lock()
+	att := h.r.attempts[frame.AttemptID]
+	h.r.mu.Unlock()
+	att.mu.Lock()
+	defer att.mu.Unlock()
+	return att.state, att.providerSessionID, att.appliedMode
+}
+
+func (h *raceRetryHarness) readLog() string {
+	h.t.Helper()
+	b, err := os.ReadFile(h.logFile)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return string(b)
+}
+
 func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -1220,41 +1309,7 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 
 	t.Run("NewSession_RetriesOnceAndRevokesFailedDelegateToken", func(t *testing.T) {
 		t.Parallel()
-		tmp := testutil.TempDir(t)
-		binPath := filepath.Join(tmp, "agy")
-		logFile := filepath.Join(tmp, "new_retry.log")
-		fakeOrbitBin := filepath.Join(tmp, "h8o")
-		if err := os.WriteFile(fakeOrbitBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(binPath, []byte(buildFakeACPScript(t, fakeACPScriptOpts{
-			Tag:     "fresh",
-			LogFile: logFile,
-		})), 0o755); err != nil {
-			t.Fatal(err)
-		}
-
-		mgr := newIsolatedAgyAgentManager(tmp, binPath)
-		sig, ok := mgr.DriverSignatureFor(protocol.AdapterAgy)
-		if !ok {
-			t.Fatal("expected sig")
-		}
-
-		sockPath := filepath.Join(tmp, "runner.sock")
-		r, err := New(ctx, Config{
-			MachineID:    "hub-node",
-			DataDir:      t.TempDir(),
-			SocketPath:   sockPath,
-			OrbitBinPath: fakeOrbitBin,
-			AgentManager: mgr,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := r.Start(ctx); err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = r.Close(context.Background()) }()
+		h := startRaceRetryHarness(t, ctx, "new_retry.log", true, fakeACPScriptOpts{Tag: "fresh"})
 
 		var mu sync.Mutex
 		var failedTok string
@@ -1275,30 +1330,20 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 				return acp.NewSessionResponse{}, staleErr
 			},
 		}
-		_ = staleDrv.Start(ctx, r.handleSessionUpdate, r.handlePermissionRequest)
-		r.driverMu.Lock()
-		r.drivers[protocol.AdapterAgy] = staleDrv
-		r.driverBins[protocol.AdapterAgy] = sig
-		r.driverStarted[protocol.AdapterAgy] = true
-		r.supportedAdps = []protocol.Adapter{protocol.AdapterAgy}
-		r.driverMu.Unlock()
+		h.installDriver(staleDrv, true)
 
-		r.HandleDispatch(protocol.AttemptDispatchFrame{
+		st, gotSID, _ := h.dispatchAndRead(protocol.AttemptDispatchFrame{
 			AttemptID: "att_new_retry", TaskID: "tsk_new_retry", ProjectID: protocol.ScratchProjectID,
 			WBSessionID: "ses_new_retry", LeaseToken: "tok_nr", Adapter: protocol.AdapterAgy,
 			Prompt: "hello fresh",
 		})
-		if err := r.WaitAttemptDone(ctx, "att_new_retry"); err != nil {
-			t.Fatalf("expected NewSession race-window retry to succeed, got: %v", err)
-		}
 
-		r.mu.Lock()
-		att := r.attempts["att_new_retry"]
+		h.r.mu.Lock()
 		mu.Lock()
 		tok1 := failedTok
 		mu.Unlock()
-		_, failedTokStillLive := r.delegateTokens[tok1]
-		r.mu.Unlock()
+		_, failedTokStillLive := h.r.delegateTokens[tok1]
+		h.r.mu.Unlock()
 
 		if tok1 == "" {
 			t.Fatal("expected failed NewSession attempt to receive an MCP delegate token")
@@ -1306,14 +1351,10 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 		if failedTokStillLive {
 			t.Fatalf("delegate token %q from failed stale-binary NewSession was NOT revoked", tok1)
 		}
-		activeTok := r.DelegateTokenForSession("ses_new_retry")
+		activeTok := h.r.DelegateTokenForSession("ses_new_retry")
 		if activeTok == "" || activeTok == tok1 {
 			t.Fatalf("expected fresh distinct delegate token on retry, got active=%q old=%q", activeTok, tok1)
 		}
-		att.mu.Lock()
-		st := att.state
-		gotSID := att.providerSessionID
-		att.mu.Unlock()
 		if st != protocol.AttemptSucceeded || !strings.HasPrefix(string(gotSID), "sid_fresh_") {
 			t.Fatalf("unexpected retry outcome: state=%q sid=%q", st, gotSID)
 		}
@@ -1327,35 +1368,7 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 
 	t.Run("ResumeSession_RetriesBeforeNewSessionFallback", func(t *testing.T) {
 		t.Parallel()
-		tmp := t.TempDir()
-		binPath := filepath.Join(tmp, "agy")
-		logFile := filepath.Join(tmp, "resume_retry.log")
-		if err := os.WriteFile(binPath, []byte(buildFakeACPScript(t, fakeACPScriptOpts{
-			Tag:     "fresh",
-			LogFile: logFile,
-		})), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		mgr := newIsolatedAgyAgentManager(tmp, binPath)
-		sig, ok := mgr.DriverSignatureFor(protocol.AdapterAgy)
-		if !ok {
-			t.Fatal("expected sig")
-		}
-
-		r, err := New(ctx, Config{
-			MachineID:    "hub-node",
-			DataDir:      t.TempDir(),
-			SocketPath:   "none",
-			AgentManager: mgr,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := r.Start(ctx); err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = r.Close(context.Background()) }()
-		_ = os.Truncate(logFile, 0)
+		h := startRaceRetryHarness(t, ctx, "resume_retry.log", false, fakeACPScriptOpts{Tag: "fresh"})
 
 		staleDrv := &hookableStubDriver{
 			stubAdapterDriver: &stubAdapterDriver{},
@@ -1363,32 +1376,15 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 				return acp.ResumeSessionResponse{}, staleErr
 			},
 		}
-		_ = staleDrv.Start(ctx, r.handleSessionUpdate, r.handlePermissionRequest)
-		r.driverMu.Lock()
-		r.drivers[protocol.AdapterAgy] = staleDrv
-		r.driverBins[protocol.AdapterAgy] = sig
-		r.driverStarted[protocol.AdapterAgy] = true
-		r.supportedAdps = []protocol.Adapter{protocol.AdapterAgy}
-		r.driverMu.Unlock()
+		h.installDriver(staleDrv, true)
 
 		workDir := t.TempDir()
-		r.HandleDispatch(protocol.AttemptDispatchFrame{
+		st, gotSID, _ := h.dispatchAndRead(protocol.AttemptDispatchFrame{
 			AttemptID: "att_resume_retry", TaskID: "tsk_resume_retry", ProjectID: protocol.ScratchProjectID,
 			WBSessionID: "ses_resume_retry", WorktreePath: workDir,
 			ProviderSessionID: "sid_existing_42", ExpectedSessionCWD: workDir,
 			LeaseToken: "tok_rr", Adapter: protocol.AdapterAgy, Prompt: "continue",
 		})
-		if err := r.WaitAttemptDone(ctx, "att_resume_retry"); err != nil {
-			t.Fatalf("expected ResumeSession race-window retry to succeed, got: %v", err)
-		}
-
-		r.mu.Lock()
-		att := r.attempts["att_resume_retry"]
-		r.mu.Unlock()
-		att.mu.Lock()
-		st := att.state
-		gotSID := att.providerSessionID
-		att.mu.Unlock()
 		if st != protocol.AttemptSucceeded || gotSID != "sid_existing_42" {
 			t.Fatalf("expected resumed sid_existing_42 with AttemptSucceeded, got state=%q sid=%q", st, gotSID)
 		}
@@ -1399,11 +1395,7 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 			t.Fatalf("unexpected staleDrv stats: resume=%d new=%d close=%d", rCalls, nCalls, closes)
 		}
 
-		logTextBytes, err := os.ReadFile(logFile)
-		if err != nil {
-			t.Fatal(err)
-		}
-		logText := string(logTextBytes)
+		logText := h.readLog()
 		if !strings.Contains(logText, "fresh|session/resume|") {
 			t.Fatalf("expected fresh driver to execute session/resume, log:\n%s", logText)
 		}
@@ -1417,36 +1409,17 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 	// also try LoadSession if ResumeSession fails.
 	t.Run("UnrelatedForkExecErrorProceedsToLoadSessionAndFreshDriverTriesLoad", func(t *testing.T) {
 		t.Parallel()
-		tmp := t.TempDir()
-		binPath := filepath.Join(tmp, "agy")
-		logFile := filepath.Join(tmp, "unrelated_fork.log")
-		if err := os.WriteFile(binPath, []byte(buildFakeACPScript(t, fakeACPScriptOpts{
+		h := startRaceRetryHarness(t, ctx, "unrelated_fork.log", false, fakeACPScriptOpts{
 			Tag:        "fresh",
-			LogFile:    logFile,
 			FailResume: "resume unavailable for legacy session",
-		})), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		mgr := newIsolatedAgyAgentManager(tmp, binPath)
-		sig, _ := mgr.DriverSignatureFor(protocol.AdapterAgy)
-		r, err := New(ctx, Config{
-			MachineID: "hub-node", DataDir: t.TempDir(), SocketPath: "none", AgentManager: mgr,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := r.Start(ctx); err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = r.Close(context.Background()) }()
-		_ = os.Truncate(logFile, 0)
 
 		unrelatedErr := errors.New("fork/exec /opt/project/restore-hook: no such file or directory")
 		unrelatedWorkerErr := errors.New("starting worker: fork/exec /opt/project/restore-hook: no such file or directory")
-		if isStaleExecutableSessionError(unrelatedErr, binPath) {
+		if isStaleExecutableSessionError(unrelatedErr, h.binPath) {
 			t.Fatal("unrelated restore-hook fork/exec error must NOT match isStaleExecutableSessionError")
 		}
-		if isStaleExecutableSessionError(unrelatedWorkerErr, binPath) {
+		if isStaleExecutableSessionError(unrelatedWorkerErr, h.binPath) {
 			t.Fatal("starting worker + unrelated restore-hook fork/exec error must NOT match isStaleExecutableSessionError")
 		}
 
@@ -1469,31 +1442,16 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 					return acp.ResumeSessionResponse{}, tc.resErr
 				},
 			}
-			_ = drv.Start(ctx, r.handleSessionUpdate, r.handlePermissionRequest)
-			r.driverMu.Lock()
-			r.drivers[protocol.AdapterAgy] = drv
-			r.driverBins[protocol.AdapterAgy] = sig
-			r.driverStarted[protocol.AdapterAgy] = true
-			r.supportedAdps = []protocol.Adapter{protocol.AdapterAgy}
-			r.driverMu.Unlock()
+			h.installDriver(drv, true)
 
 			workDir := t.TempDir()
-			r.HandleDispatch(protocol.AttemptDispatchFrame{
+			st, gotSID, _ := h.dispatchAndRead(protocol.AttemptDispatchFrame{
 				AttemptID: tc.attID, TaskID: "tsk_" + tc.name, ProjectID: protocol.ScratchProjectID,
 				WBSessionID: tc.sesID, WorktreePath: workDir,
 				ProviderSessionID: tc.sid, ExpectedSessionCWD: workDir,
 				TriggerKind: tc.trigger,
 				LeaseToken:  "tok_" + tc.name, Adapter: protocol.AdapterAgy, Prompt: "hi",
 			})
-			if err := r.WaitAttemptDone(ctx, tc.attID); err != nil {
-				t.Fatalf("%s: %v", tc.name, err)
-			}
-			r.mu.Lock()
-			att := r.attempts[tc.attID]
-			r.mu.Unlock()
-			att.mu.Lock()
-			st, gotSID := att.state, att.providerSessionID
-			att.mu.Unlock()
 			drv.mu.Lock()
 			rCalls, lCalls, nCalls, closes := drv.resumeCalls, drv.loadCalls, drv.newSessions, drv.closeCount
 			drv.mu.Unlock()
@@ -1511,35 +1469,20 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 				return acp.ResumeSessionResponse{}, staleErr
 			},
 		}
-		_ = staleDrv.Start(ctx, r.handleSessionUpdate, r.handlePermissionRequest)
-		r.driverMu.Lock()
-		r.drivers[protocol.AdapterAgy] = staleDrv
-		r.driverBins[protocol.AdapterAgy] = sig
-		r.driverStarted[protocol.AdapterAgy] = true
-		r.driverMu.Unlock()
+		h.installDriver(staleDrv, true)
 
 		workDir := t.TempDir()
-		r.HandleDispatch(protocol.AttemptDispatchFrame{
+		st, gotSID, _ := h.dispatchAndRead(protocol.AttemptDispatchFrame{
 			AttemptID: "att_stale_then_load", TaskID: "tsk_stl", ProjectID: protocol.ScratchProjectID,
 			WBSessionID: "ses_stl", WorktreePath: workDir,
 			ProviderSessionID: "sid_legacy_55", ExpectedSessionCWD: workDir,
 			TriggerKind: protocol.TriggerFollowup,
 			LeaseToken:  "tok_stl", Adapter: protocol.AdapterAgy, Prompt: "continue",
 		})
-		if err := r.WaitAttemptDone(ctx, "att_stale_then_load"); err != nil {
-			t.Fatal(err)
-		}
-		r.mu.Lock()
-		att := r.attempts["att_stale_then_load"]
-		r.mu.Unlock()
-		att.mu.Lock()
-		st, gotSID := att.state, att.providerSessionID
-		att.mu.Unlock()
 		if st != protocol.AttemptSucceeded || gotSID != "sid_legacy_55" {
 			t.Fatalf("expected fresh driver to proceed from ResumeSession to LoadSession, got state=%q sid=%q", st, gotSID)
 		}
-		logBytes, _ := os.ReadFile(logFile)
-		logText := string(logBytes)
+		logText := h.readLog()
 		if !strings.Contains(logText, "fresh|session/resume|") || !strings.Contains(logText, "fresh|session/load|") || strings.Contains(logText, "fresh|session/new|") {
 			t.Fatalf("expected fresh driver resume->load without new, log:\n%s", logText)
 		}
@@ -1550,28 +1493,7 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 	// loop back and try ResumeSession/LoadSession for expectedSID on the fresh driver FIRST!
 	t.Run("ColdRecoveryFallbackNewSessionRebuildRetriesResumeBeforeNewSession", func(t *testing.T) {
 		t.Parallel()
-		tmp := t.TempDir()
-		binPath := filepath.Join(tmp, "agy")
-		logFile := filepath.Join(tmp, "cold_fallback_rebuild.log")
-		if err := os.WriteFile(binPath, []byte(buildFakeACPScript(t, fakeACPScriptOpts{
-			Tag:     "fresh",
-			LogFile: logFile,
-		})), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		mgr := newIsolatedAgyAgentManager(tmp, binPath)
-		sig, _ := mgr.DriverSignatureFor(protocol.AdapterAgy)
-		r, err := New(ctx, Config{
-			MachineID: "hub-node", DataDir: t.TempDir(), SocketPath: "none", AgentManager: mgr,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := r.Start(ctx); err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = r.Close(context.Background()) }()
-		_ = os.Truncate(logFile, 0)
+		h := startRaceRetryHarness(t, ctx, "cold_fallback_rebuild.log", false, fakeACPScriptOpts{Tag: "fresh"})
 
 		staleDrv := &hookableStubDriver{
 			stubAdapterDriver: &stubAdapterDriver{metaSP: false},
@@ -1585,37 +1507,20 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 				return acp.NewSessionResponse{}, staleErr
 			},
 		}
-		_ = staleDrv.Start(ctx, r.handleSessionUpdate, r.handlePermissionRequest)
-		r.driverMu.Lock()
-		r.drivers[protocol.AdapterAgy] = staleDrv
-		r.driverBins[protocol.AdapterAgy] = sig
-		r.driverStarted[protocol.AdapterAgy] = true
-		r.supportedAdps = []protocol.Adapter{protocol.AdapterAgy}
-		r.driverMu.Unlock()
+		h.installDriver(staleDrv, true)
 
 		workDir := t.TempDir()
-		r.HandleDispatch(protocol.AttemptDispatchFrame{
+		st, gotSID, _ := h.dispatchAndRead(protocol.AttemptDispatchFrame{
 			AttemptID: "att_cold_fb", TaskID: "tsk_cold_fb", ProjectID: protocol.ScratchProjectID,
 			WBSessionID: "ses_cold_fb", WorktreePath: workDir,
 			ProviderSessionID: "sid_cold_77", ExpectedSessionCWD: workDir,
 			SystemPromptAppend: "system contract",
 			LeaseToken:         "tok_cold_fb", Adapter: protocol.AdapterAgy, Prompt: "continue cold",
 		})
-		if err := r.WaitAttemptDone(ctx, "att_cold_fb"); err != nil {
-			t.Fatal(err)
-		}
-
-		r.mu.Lock()
-		att := r.attempts["att_cold_fb"]
-		r.mu.Unlock()
-		att.mu.Lock()
-		st, gotSID := att.state, att.providerSessionID
-		att.mu.Unlock()
 		if st != protocol.AttemptSucceeded || gotSID != "sid_cold_77" {
 			t.Fatalf("expected cold-recovery rebuild to resume sid_cold_77 on fresh driver, got state=%q sid=%q", st, gotSID)
 		}
-		logBytes, _ := os.ReadFile(logFile)
-		logText := string(logBytes)
+		logText := h.readLog()
 		if !strings.Contains(logText, "fresh|session/resume|") {
 			t.Fatalf("expected fresh driver to try session/resume first, log:\n%s", logText)
 		}
@@ -1626,143 +1531,83 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 
 	t.Run("PersistentFailure_StrictlyCappedAtOneRetry", func(t *testing.T) {
 		t.Parallel()
-		tmp := testutil.TempDir(t)
-		binPath := filepath.Join(tmp, "agy")
-		logFile := filepath.Join(tmp, "persist_fail.log")
-		fakeOrbitBin := filepath.Join(tmp, "h8o")
-		if err := os.WriteFile(fakeOrbitBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
 		errMsg := "starting worker: fork/exec /tmp/agy.dead.old: no such file or directory"
-		if err := os.WriteFile(binPath, []byte(buildFakeACPScript(t, fakeACPScriptOpts{
+		h := startRaceRetryHarness(t, ctx, "persist_fail.log", true, fakeACPScriptOpts{
 			Tag:            "broken",
-			LogFile:        logFile,
 			FailNewSession: errMsg,
 			FailResume:     errMsg,
 			FailLoad:       errMsg,
-		})), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		mgr := newIsolatedAgyAgentManager(tmp, binPath)
-		sig, ok := mgr.DriverSignatureFor(protocol.AdapterAgy)
-		if !ok {
-			t.Fatal("expected sig")
-		}
-		r, err := New(ctx, Config{
-			MachineID:    "hub-node",
-			DataDir:      t.TempDir(),
-			SocketPath:   filepath.Join(tmp, "runner.sock"),
-			OrbitBinPath: fakeOrbitBin,
-			AgentManager: mgr,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := r.Start(ctx); err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = r.Close(context.Background()) }()
 
 		// Manually register broken driver (ProbeAll reported init_error on broken session/new).
-		drv0, _, ok := mgr.BuildDriverFor(protocol.AdapterAgy)
+		drv0, _, ok := h.mgr.BuildDriverFor(protocol.AdapterAgy)
 		if !ok {
 			t.Fatal("expected driver")
 		}
-		r.driverMu.Lock()
-		r.drivers[protocol.AdapterAgy] = drv0
-		r.driverBins[protocol.AdapterAgy] = sig
-		r.supportedAdps = []protocol.Adapter{protocol.AdapterAgy}
-		r.driverMu.Unlock()
-		_ = os.Truncate(logFile, 0)
+		h.installDriver(drv0, false)
+		_ = os.Truncate(h.logFile, 0)
 
 		// 1. NewSession persistent failure: initial driver + strictly 1 rebuild = 2 session/new calls.
-		r.HandleDispatch(protocol.AttemptDispatchFrame{
+		st1, _, _ := h.dispatchAndRead(protocol.AttemptDispatchFrame{
 			AttemptID: "att_persist_new", TaskID: "tsk_pnew", ProjectID: protocol.ScratchProjectID,
 			WBSessionID: "ses_pnew", LeaseToken: "tok_pn", Adapter: protocol.AdapterAgy, Prompt: "hi",
 		})
-		if err := r.WaitAttemptDone(ctx, "att_persist_new"); err != nil {
-			t.Fatal(err)
-		}
-		r.mu.Lock()
-		st1 := r.attempts["att_persist_new"].state
-		leakedTokens1 := len(r.delegateTokens)
-		r.mu.Unlock()
+		h.r.mu.Lock()
+		leakedTokens1 := len(h.r.delegateTokens)
+		h.r.mu.Unlock()
 		if st1 != protocol.AttemptFailed {
 			t.Fatalf("expected AttemptFailed on persistent broken binary, got %q", st1)
 		}
 		if leakedTokens1 != 0 {
 			t.Fatalf("expected 0 leaked delegate tokens after failed NewSession retry, got %d", leakedTokens1)
 		}
-		rawLog1, _ := os.ReadFile(logFile)
-		if got := strings.Count(string(rawLog1), "broken|session/new|"); got != 2 {
-			t.Fatalf("expected strictly 2 session/new calls (initial + 1 retry), got %d; log:\n%s", got, string(rawLog1))
+		rawLog1 := h.readLog()
+		if got := strings.Count(rawLog1, "broken|session/new|"); got != 2 {
+			t.Fatalf("expected strictly 2 session/new calls (initial + 1 retry), got %d; log:\n%s", got, rawLog1)
 		}
-		if got := strings.Count(string(rawLog1), "broken|initialize|"); got != 2 {
-			t.Fatalf("expected strictly 2 driver initializations (initial + 1 rebuild), got %d; log:\n%s", got, string(rawLog1))
+		if got := strings.Count(rawLog1, "broken|initialize|"); got != 2 {
+			t.Fatalf("expected strictly 2 driver initializations (initial + 1 rebuild), got %d; log:\n%s", got, rawLog1)
 		}
 
 		// 2. ResumeSession persistent failure: initial driver + strictly 1 rebuild (2 resume + 1 load on rebuilt driver, 0 session/new!).
-		_ = os.Truncate(logFile, 0)
+		_ = os.Truncate(h.logFile, 0)
 		workDir := t.TempDir()
-		r.HandleDispatch(protocol.AttemptDispatchFrame{
+		st2, _, _ := h.dispatchAndRead(protocol.AttemptDispatchFrame{
 			AttemptID: "att_persist_resume", TaskID: "tsk_presume", ProjectID: protocol.ScratchProjectID,
 			WBSessionID: "ses_presume", WorktreePath: workDir,
 			ProviderSessionID: "sid_existing_99", ExpectedSessionCWD: workDir,
 			LeaseToken: "tok_pr", Adapter: protocol.AdapterAgy, Prompt: "hi",
 		})
-		if err := r.WaitAttemptDone(ctx, "att_persist_resume"); err != nil {
-			t.Fatal(err)
-		}
-		r.mu.Lock()
-		st2 := r.attempts["att_persist_resume"].state
-		leakedTokens2 := len(r.delegateTokens)
-		r.mu.Unlock()
+		h.r.mu.Lock()
+		leakedTokens2 := len(h.r.delegateTokens)
+		h.r.mu.Unlock()
 		if st2 != protocol.AttemptFailed {
 			t.Fatalf("expected AttemptFailed on persistent broken resume, got %q", st2)
 		}
 		if leakedTokens2 != 0 {
 			t.Fatalf("expected 0 leaked delegate tokens after failed ResumeSession retry, got %d", leakedTokens2)
 		}
-		rawLog2, _ := os.ReadFile(logFile)
-		if got := strings.Count(string(rawLog2), "broken|initialize|"); got != 1 {
-			t.Fatalf("expected strictly 1 driver rebuild during persistent resume failure, got %d; log:\n%s", got, string(rawLog2))
+		rawLog2 := h.readLog()
+		if got := strings.Count(rawLog2, "broken|initialize|"); got != 1 {
+			t.Fatalf("expected strictly 1 driver rebuild during persistent resume failure, got %d; log:\n%s", got, rawLog2)
 		}
-		if got := strings.Count(string(rawLog2), "broken|session/resume|"); got != 2 {
-			t.Fatalf("expected strictly 2 session/resume calls (initial + 1 retry), got %d; log:\n%s", got, string(rawLog2))
+		if got := strings.Count(rawLog2, "broken|session/resume|"); got != 2 {
+			t.Fatalf("expected strictly 2 session/resume calls (initial + 1 retry), got %d; log:\n%s", got, rawLog2)
 		}
-		if got := strings.Count(string(rawLog2), "broken|session/load|"); got != 1 {
-			t.Fatalf("expected 1 session/load call on rebuilt driver, got %d; log:\n%s", got, string(rawLog2))
+		if got := strings.Count(rawLog2, "broken|session/load|"); got != 1 {
+			t.Fatalf("expected 1 session/load call on rebuilt driver, got %d; log:\n%s", got, rawLog2)
 		}
-		if strings.Contains(string(rawLog2), "broken|session/new|") {
-			t.Fatalf("expected 0 session/new fallback calls after persistent stale-binary resume failure, log:\n%s", string(rawLog2))
+		if strings.Contains(rawLog2, "broken|session/new|") {
+			t.Fatalf("expected 0 session/new fallback calls after persistent stale-binary resume failure, log:\n%s", rawLog2)
 		}
 	})
 
 	t.Run("YoloAndScoped_RaceWindowRetryPreservesModeAndEnv", func(t *testing.T) {
 		t.Parallel()
-		tmp := t.TempDir()
-		binPath := filepath.Join(tmp, "agy")
-		logFile := filepath.Join(tmp, "yolo_scoped_retry.log")
-		if err := os.WriteFile(binPath, []byte(buildFakeACPScript(t, fakeACPScriptOpts{
+		h := startRaceRetryHarness(t, ctx, "yolo_scoped_retry.log", false, fakeACPScriptOpts{
 			Tag:       "fresh",
-			LogFile:   logFile,
 			EnvLogVar: "ORBIT_TEST_SCOPE",
-		})), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		mgr := newIsolatedAgyAgentManager(tmp, binPath)
-		sig, _ := mgr.DriverSignatureFor(protocol.AdapterAgy)
-		r, err := New(ctx, Config{
-			MachineID: "hub-node", DataDir: t.TempDir(), SocketPath: "none", AgentManager: mgr,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := r.Start(ctx); err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = r.Close(context.Background()) }()
-		_ = os.Truncate(logFile, 0)
 
 		// 1. agyYoloDriver race-window retry preserves YOLO (--dangerously-skip-permissions).
 		staleYolo := &hookableStubDriver{
@@ -1772,27 +1617,18 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 				return acp.NewSessionResponse{}, staleErr
 			},
 		}
-		_ = staleYolo.Start(ctx, r.handleSessionUpdate, r.handlePermissionRequest)
-		r.driverMu.Lock()
-		r.agyYoloDriver = staleYolo
-		r.agyYoloStarted = true
-		r.driverBins[protocol.AdapterAgy] = sig
-		r.driverMu.Unlock()
+		_ = staleYolo.Start(ctx, h.r.handleSessionUpdate, h.r.handlePermissionRequest)
+		h.r.driverMu.Lock()
+		h.r.agyYoloDriver = staleYolo
+		h.r.agyYoloStarted = true
+		h.r.driverBins[protocol.AdapterAgy] = h.sig
+		h.r.driverMu.Unlock()
 
-		r.HandleDispatch(protocol.AttemptDispatchFrame{
+		stY, _, modeY := h.dispatchAndRead(protocol.AttemptDispatchFrame{
 			AttemptID: "att_yolo_retry", TaskID: "tsk_yolo_r", ProjectID: protocol.ScratchProjectID,
 			WBSessionID: "ses_yolo_r", LeaseToken: "tok_yr", Adapter: protocol.AdapterAgy,
 			Prompt: "yolo retry", DesiredConfig: map[string]string{"mode": "yolo"}, ExplicitFullPermission: true,
 		})
-		if err := r.WaitAttemptDone(ctx, "att_yolo_retry"); err != nil {
-			t.Fatalf("YOLO race-window retry failed: %v", err)
-		}
-		r.mu.Lock()
-		attY := r.attempts["att_yolo_retry"]
-		r.mu.Unlock()
-		attY.mu.Lock()
-		stY, modeY := attY.state, attY.appliedMode
-		attY.mu.Unlock()
 		if stY != protocol.AttemptSucceeded || modeY != "yolo" {
 			t.Fatalf("expected YOLO retry AttemptSucceeded+yolo, got state=%q mode=%q", stY, modeY)
 		}
@@ -1806,28 +1642,28 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 		// 2. Project-scoped driver race-window retry preserves ProjectEnv and updates slot.driverSig.
 		failScopedScript := buildFakeACPScript(t, fakeACPScriptOpts{
 			Tag:        "stale-scoped",
-			LogFile:    logFile,
+			LogFile:    h.logFile,
 			EnvLogVar:  "ORBIT_TEST_SCOPE",
 			FailResume: "starting worker: fork/exec /tmp/agy.scoped.old: no such file or directory",
 		})
-		atomicReplaceExecutable(t, binPath, failScopedScript, nil)
+		atomicReplaceExecutable(t, h.binPath, failScopedScript, nil)
 		workDir := t.TempDir()
 		scopedEnv := map[string]string{"ORBIT_TEST_SCOPE": "beta"}
-		slot := r.getOrCreateSessionSlot("ses_scoped_retry")
+		slot := h.r.getOrCreateSessionSlot("ses_scoped_retry")
 		staleScoped := &hookableStubDriver{
 			stubAdapterDriver: &stubAdapterDriver{},
 			onResume: func(_ context.Context, _ acp.SessionId, _ string) (acp.ResumeSessionResponse, error) {
 				// Simulate atomic replacement in the exact race window!
-				atomicReplaceExecutable(t, binPath, buildFakeACPScript(t, fakeACPScriptOpts{
+				atomicReplaceExecutable(t, h.binPath, buildFakeACPScript(t, fakeACPScriptOpts{
 					Tag:       "fresh-scoped",
-					LogFile:   logFile,
+					LogFile:   h.logFile,
 					EnvLogVar: "ORBIT_TEST_SCOPE",
 				}), nil)
 				return acp.ResumeSessionResponse{}, staleErr
 			},
 		}
-		_ = staleScoped.Start(ctx, r.handleSessionUpdate, r.handlePermissionRequest)
-		curSig, _ := mgr.DriverSignatureFor(protocol.AdapterAgy)
+		_ = staleScoped.Start(ctx, h.r.handleSessionUpdate, h.r.handlePermissionRequest)
+		curSig, _ := h.mgr.DriverSignatureFor(protocol.AdapterAgy)
 		slot.mu.Lock()
 		slot.adapter = protocol.AdapterAgy
 		slot.driver = staleScoped
@@ -1839,22 +1675,19 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 		slot.runtimeState = protocol.SessionIdleClosed
 		slot.mu.Unlock()
 
-		r.HandleDispatch(protocol.AttemptDispatchFrame{
+		_, _, _ = h.dispatchAndRead(protocol.AttemptDispatchFrame{
 			AttemptID: "att_scoped_retry", TaskID: "tsk_scoped_r", ProjectID: protocol.ScratchProjectID,
 			WBSessionID: "ses_scoped_retry", WorktreePath: workDir,
 			ProviderSessionID: "sid_scoped_existing", ExpectedSessionCWD: workDir,
 			LeaseToken: "tok_sr", Adapter: protocol.AdapterAgy, ProjectEnv: scopedEnv, Prompt: "scoped retry",
 		})
-		if err := r.WaitAttemptDone(ctx, "att_scoped_retry"); err != nil {
-			t.Fatalf("scoped race-window retry failed: %v", err)
-		}
 		staleScoped.mu.Lock()
 		scopedClosed := staleScoped.closeCount
 		staleScoped.mu.Unlock()
 		if scopedClosed == 0 {
 			t.Fatal("expected stale scoped driver to be closed during race-window retry")
 		}
-		newSig, _ := mgr.DriverSignatureFor(protocol.AdapterAgy)
+		newSig, _ := h.mgr.DriverSignatureFor(protocol.AdapterAgy)
 		slot.mu.Lock()
 		gotScopedSig := slot.driverSig
 		gotScopedSID := slot.providerSessionID
@@ -1863,16 +1696,158 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 			t.Fatalf("expected updated slot.driverSig and resumed sid, got sigMatch=%v sid=%q", gotScopedSig == newSig, gotScopedSID)
 		}
 
-		logBytes, err := os.ReadFile(logFile)
-		if err != nil {
-			t.Fatal(err)
-		}
-		logText := string(logBytes)
+		logText := h.readLog()
 		if !strings.Contains(logText, "fresh|session/new|acp --stdio --process-per-session --dangerously-skip-permissions|") {
 			t.Fatalf("expected rebuilt YOLO driver to pass --dangerously-skip-permissions, log:\n%s", logText)
 		}
 		if !strings.Contains(logText, "fresh-scoped|session/resume|acp --stdio --process-per-session|beta") {
 			t.Fatalf("expected rebuilt scoped driver to resume with ORBIT_TEST_SCOPE=beta, log:\n%s", logText)
+		}
+	})
+}
+
+func TestAgyDriverCloseReapsGrandchildrenAndBoundsStderr(t *testing.T) {
+	t.Parallel()
+
+	t.Run("bounded_tail_buffer_retains_trailing_bytes", func(t *testing.T) {
+		var nilBuf *boundedTailBuffer
+		if got := nilBuf.String(); got != "" {
+			t.Fatalf("nil buffer String() = %q, want empty", got)
+		}
+		if n, err := nilBuf.Write([]byte("abc")); n != 3 || err != nil {
+			t.Fatalf("nil buffer Write = (%d, %v), want (3, nil)", n, err)
+		}
+
+		buf := newBoundedTailBuffer(8)
+		_, _ = buf.Write([]byte("ab"))
+		if got := buf.String(); got != "ab" {
+			t.Fatalf("got %q, want %q", got, "ab")
+		}
+		_, _ = buf.Write([]byte("cdefgh"))
+		if got := buf.String(); got != "abcdefgh" {
+			t.Fatalf("got %q, want %q", got, "abcdefgh")
+		}
+		_, _ = buf.Write([]byte("ijk"))
+		if got := buf.String(); got != "defghijk" {
+			t.Fatalf("got %q, want %q", got, "defghijk")
+		}
+		_, _ = buf.Write([]byte("0123456789ABCDEF"))
+		if got := buf.String(); got != "89ABCDEF" {
+			t.Fatalf("got %q, want %q", got, "89ABCDEF")
+		}
+		if cap(buf.buf) > 8 {
+			t.Fatalf("buffer backing cap %d exceeded limit 8", cap(buf.buf))
+		}
+
+		// Segmented 24 KiB + 8 KiB write at the default 32 KiB limit must keep exact 32 KiB capacity.
+		segBuf := newBoundedTailBuffer(driverStderrMaxBytes)
+		part1 := strings.Repeat("a", 24*1024)
+		part2 := strings.Repeat("b", 8*1024)
+		_, _ = segBuf.Write([]byte(part1))
+		_, _ = segBuf.Write([]byte(part2))
+		if cap(segBuf.buf) != driverStderrMaxBytes {
+			t.Fatalf("segmented 24KiB+8KiB cap = %d, want exact %d", cap(segBuf.buf), driverStderrMaxBytes)
+		}
+		if got := segBuf.String(); got != part1+part2 {
+			t.Fatalf("segmented 24KiB+8KiB content mismatch (len=%d)", len(got))
+		}
+		_, _ = segBuf.Write([]byte("TAIL"))
+		if cap(segBuf.buf) != driverStderrMaxBytes {
+			t.Fatalf("post-wrap cap = %d, want exact %d", cap(segBuf.buf), driverStderrMaxBytes)
+		}
+		if got := segBuf.String(); len(got) != driverStderrMaxBytes || !strings.HasSuffix(got, "TAIL") {
+			t.Fatalf("post-wrap tail mismatch (len=%d)", len(got))
+		}
+	})
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	t.Run("reaps_background_grandchild_on_clean_close", func(t *testing.T) {
+		tmp := testutil.TempDir(t)
+		pidFile := filepath.Join(tmp, "grandchild.pid")
+		scriptPath := filepath.Join(tmp, "fake-agy-orphan")
+		script := fmt.Sprintf(`#!/bin/sh
+while IFS= read -r line; do
+  rest=${line#*\"id\":}
+  id=${rest%%%%[!0-9]*}
+  case "$line" in
+    *'"initialize"'*)
+      sleep 60 >/dev/null 2>&1 &
+      printf '%%s\n' "$!" > %q
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"sessionCapabilities":{}},"agentInfo":{"name":"fake-agy","version":"1.0.0"}}}\n' "$id"
+      ;;
+  esac
+done
+exit 0
+`, pidFile)
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		drv := NewAgyAcpDriver(AgyDriverConfig{Bin: scriptPath})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := drv.Start(ctx, nil, nil); err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+		grandchildPID := readPIDFile(t, pidFile)
+
+		if err := drv.Close(ctx); err != nil {
+			t.Fatalf("Close failed: %v", err)
+		}
+		waitProcessDead(t, grandchildPID, 3*time.Second)
+	})
+
+	t.Run("bounds_stderr_memory_without_blocking", func(t *testing.T) {
+		tmp := testutil.TempDir(t)
+		scriptPath := filepath.Join(tmp, "fake-agy-stderr")
+		// Emit ~256 KiB on stderr (well above both 32 KiB buffer cap and 64 KiB OS pipe buffer)
+		// before replying to initialize so any stalled stderr reader would hang Start.
+		script := `#!/bin/sh
+chunk="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+line="${chunk}${chunk}${chunk}${chunk}${chunk}${chunk}${chunk}${chunk}"
+while IFS= read -r req; do
+  rest=${req#*\"id\":}
+  id=${rest%%[!0-9]*}
+  case "$req" in
+    *'"initialize"'*)
+      i=0
+      while [ "$i" -lt 512 ]; do
+        printf '%s\n' "$line" >&2
+        i=$((i + 1))
+      done
+      printf 'STDERR_TAIL_SENTINEL\n' >&2
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"sessionCapabilities":{}},"agentInfo":{"name":"fake-agy","version":"1.0.0"}}}\n' "$id"
+      ;;
+  esac
+done
+exit 0
+`
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		drv := NewAgyAcpDriver(AgyDriverConfig{Bin: scriptPath})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := drv.Start(ctx, nil, nil); err != nil {
+			t.Fatalf("Start failed under heavy stderr: %v", err)
+		}
+		if err := drv.Close(ctx); err != nil {
+			t.Fatalf("Close failed: %v", err)
+		}
+
+		captured := drv.stderrBuf.String()
+		if len(captured) > driverStderrMaxBytes {
+			t.Fatalf("captured stderr len=%d exceeds max=%d", len(captured), driverStderrMaxBytes)
+		}
+		if cap(drv.stderrBuf.buf) > driverStderrMaxBytes {
+			t.Fatalf("stderr backing buffer cap=%d exceeds max=%d", cap(drv.stderrBuf.buf), driverStderrMaxBytes)
+		}
+		if !strings.Contains(captured, "STDERR_TAIL_SENTINEL") {
+			t.Fatalf("expected bounded tail buffer to preserve trailing sentinel, len=%d", len(captured))
 		}
 	})
 }

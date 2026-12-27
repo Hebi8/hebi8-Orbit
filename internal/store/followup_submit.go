@@ -569,6 +569,146 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			return err
 		}
 
+		type enqueueFollowupOpts struct {
+			prepend          bool
+			queueAction      string
+			steerAttempt     *AttemptRecord
+			activeAttempt    *AttemptRecord
+			markChildNotif   bool
+			paReceiptSummary string
+			paReceiptAttID   string
+		}
+		enqueuePendingFollowupTx := func(opts enqueueFollowupOpts) error {
+			if err := incrementPromptAttachmentBlobRefsTx(ctx, tx, userPayload); err != nil {
+				return err
+			}
+			var pos int
+			if opts.prepend {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE task_pending_inputs SET position = position + 1, updated_at = ?
+					WHERE task_id = ? AND state = 'queued'
+				`, now, p.TaskID); err != nil {
+					return err
+				}
+				pos = 1
+			} else {
+				if err := reserveQueuePositionTx(ctx, tx, p.TaskID, IsDirectHumanFollowup(p.ActorKind, p.Source, userPayload), &pos); err != nil {
+					return err
+				}
+			}
+			payloadBytes, err := json.Marshal(userPayload)
+			if err != nil {
+				return err
+			}
+			inputID := newID("inp")
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO task_pending_inputs (
+					input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at
+				) VALUES (?, ?, ?, 'followup', ?, ?, ?, ?, ?, 'queued', ?, ?)
+			`, inputID, p.TaskID, projectID, string(p.Source), p.Body, string(payloadBytes), routeVal, pos, now, now); err != nil {
+				return err
+			}
+			if err := recordFollowupContextAndPromoteTx(inputID, ""); err != nil {
+				return err
+			}
+			if opts.steerAttempt != nil {
+				// B9: Persist explicit steer cancellation intent on the active attempt.
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE attempts
+					SET cancel_requested = 1, cancel_reason_kind = 'steer', steer_input_id = ?
+					WHERE attempt_id = ?
+				`, inputID, opts.steerAttempt.AttemptID); err != nil {
+					return err
+				}
+				steerCopy := *opts.steerAttempt
+				steerCopy.CancelRequested = true
+				steerCopy.CancelReasonKind = "steer"
+				steerCopy.SteerInputID = inputID
+				res.ActiveToCancel = &steerCopy
+			}
+
+			ev, err := insertEventTx(ctx, tx, eventInsert{
+				StreamID:   "task:" + p.TaskID,
+				ProjectID:  projectID,
+				TaskID:     p.TaskID,
+				ActorKind:  p.ActorKind,
+				ActorID:    p.ActorID,
+				Kind:       protocol.EventQueueUpdated,
+				Visibility: protocol.VisibilityTimeline,
+				Payload: map[string]any{
+					"action":  opts.queueAction,
+					"inputId": inputID,
+					"kind":    protocol.PendingInputFollowup,
+					"source":  p.Source,
+				},
+				CreatedAt: now,
+			})
+			if err != nil {
+				return err
+			}
+			if isHumanParticipated {
+				if err := advanceHumanAckSeqTx(ctx, tx, p.TaskID, ev.Seq); err != nil {
+					return err
+				}
+			}
+			res.Events = append(res.Events, ev)
+			res.PendingInput = &protocol.PendingInput{
+				InputID:   inputID,
+				TaskID:    p.TaskID,
+				ProjectID: projectID,
+				Kind:      protocol.PendingInputFollowup,
+				Source:    p.Source,
+				Body:      p.Body,
+				Payload:   userPayload,
+				Position:  pos,
+				State:     protocol.PendingInputQueued,
+				CreatedAt: now,
+				UpdatedAt: now,
+			}
+			if opts.activeAttempt != nil {
+				actCopy := *opts.activeAttempt
+				res.ActiveAttempt = &actCopy
+				if _, ok, eligErr := pendingInputConsumableByAttemptTx(ctx, tx, p.TaskID, inputID, actCopy.AttemptID); eligErr == nil {
+					res.InjectEligible = ok
+				}
+			}
+			if err := clearReviewGateStepTx(inputID, ""); err != nil {
+				return err
+			}
+			if opts.markChildNotif {
+				if err := markChildNotificationDeliveredTx(); err != nil {
+					return err
+				}
+			}
+			if err := recordDelegationSentTx(); err != nil {
+				return err
+			}
+			res.Task, err = loadTaskSummaryTx(ctx, tx, p.TaskID)
+			if err != nil {
+				return err
+			}
+			if p.PAIdempotency != nil && strings.TrimSpace(p.PAIdempotency.Key) != "" {
+				data := map[string]any{
+					"taskId":  p.TaskID,
+					"mode":    p.Mode,
+					"inputId": inputID,
+				}
+				if opts.paReceiptAttID != "" {
+					data["attemptId"] = opts.paReceiptAttID
+				}
+				receipt := protocol.PAActionResult{
+					Action:  p.PAIdempotency.Action,
+					Status:  "ok",
+					Summary: opts.paReceiptSummary,
+					Data:    data,
+				}
+				if err := savePAActionReceiptTx(ctx, tx, p.PAIdempotency, receipt, now); err != nil {
+					return err
+				}
+			}
+			return saveBusWakeReceiptTx(ctx, tx, busWakeReceipt, now)
+		}
+
 		if activeAtt.Valid && activeAtt.String != "" {
 			actRec, err := loadAttemptRecordTx(ctx, tx, activeAtt.String)
 			if err != nil {
@@ -596,211 +736,22 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 					activeAtt.String = ""
 				} else {
 					// Shift all existing queued inputs down by +1 and insert steered input at position 1.
-					if _, err := tx.ExecContext(ctx, `
-						UPDATE task_pending_inputs SET position = position + 1, updated_at = ?
-						WHERE task_id = ? AND state = 'queued'
-					`, now, p.TaskID); err != nil {
-						return err
-					}
-					if err := incrementPromptAttachmentBlobRefsTx(ctx, tx, userPayload); err != nil {
-						return err
-					}
-					payloadBytes, err := json.Marshal(userPayload)
-					if err != nil {
-						return err
-					}
-					inputID := newID("inp")
-					if _, err := tx.ExecContext(ctx, `
-						INSERT INTO task_pending_inputs (
-							input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at
-						) VALUES (?, ?, ?, 'followup', ?, ?, ?, ?, 1, 'queued', ?, ?)
-					`, inputID, p.TaskID, projectID, string(p.Source), p.Body, string(payloadBytes), routeVal, now, now); err != nil {
-						return err
-					}
-					if err := recordFollowupContextAndPromoteTx(inputID, ""); err != nil {
-						return err
-					}
-					// B9: Persist explicit steer cancellation intent on the active attempt.
-					if _, err := tx.ExecContext(ctx, `
-						UPDATE attempts
-						SET cancel_requested = 1, cancel_reason_kind = 'steer', steer_input_id = ?
-						WHERE attempt_id = ?
-					`, inputID, actRec.AttemptID); err != nil {
-						return err
-					}
-					actRec.CancelRequested = true
-					actRec.CancelReasonKind = "steer"
-					actRec.SteerInputID = inputID
-
-					ev, err := insertEventTx(ctx, tx, eventInsert{
-						StreamID:   "task:" + p.TaskID,
-						ProjectID:  projectID,
-						TaskID:     p.TaskID,
-						ActorKind:  p.ActorKind,
-						ActorID:    p.ActorID,
-						Kind:       protocol.EventQueueUpdated,
-						Visibility: protocol.VisibilityTimeline,
-						Payload: map[string]any{
-							"action":  "steered",
-							"inputId": inputID,
-							"kind":    protocol.PendingInputFollowup,
-							"source":  p.Source,
-						},
-						CreatedAt: now,
+					return enqueuePendingFollowupTx(enqueueFollowupOpts{
+						prepend:          true,
+						queueAction:      "steered",
+						steerAttempt:     &actRec,
+						paReceiptSummary: fmt.Sprintf("已向任务 %s 发送追问（mode=%s）", p.TaskID, p.Mode),
+						paReceiptAttID:   actRec.AttemptID,
 					})
-					if err != nil {
-						return err
-					}
-					if isHumanParticipated {
-						if err := advanceHumanAckSeqTx(ctx, tx, p.TaskID, ev.Seq); err != nil {
-							return err
-						}
-					}
-					res.Events = append(res.Events, ev)
-					res.PendingInput = &protocol.PendingInput{
-						InputID:   inputID,
-						TaskID:    p.TaskID,
-						ProjectID: projectID,
-						Kind:      protocol.PendingInputFollowup,
-						Source:    p.Source,
-						Body:      p.Body,
-						Payload:   userPayload,
-						Position:  1,
-						State:     protocol.PendingInputQueued,
-						CreatedAt: now,
-						UpdatedAt: now,
-					}
-					res.ActiveToCancel = &actRec
-					if err := clearReviewGateStepTx(inputID, ""); err != nil {
-						return err
-					}
-					if err := recordDelegationSentTx(); err != nil {
-						return err
-					}
-					res.Task, err = loadTaskSummaryTx(ctx, tx, p.TaskID)
-					if err != nil {
-						return err
-					}
-					if p.PAIdempotency != nil && strings.TrimSpace(p.PAIdempotency.Key) != "" {
-						receipt := protocol.PAActionResult{
-							Action:  p.PAIdempotency.Action,
-							Status:  "ok",
-							Summary: fmt.Sprintf("已向任务 %s 发送追问（mode=%s）", p.TaskID, p.Mode),
-							Data: map[string]any{
-								"taskId":    p.TaskID,
-								"mode":      p.Mode,
-								"inputId":   inputID,
-								"attemptId": actRec.AttemptID,
-							},
-						}
-						if err := savePAActionReceiptTx(ctx, tx, p.PAIdempotency, receipt, now); err != nil {
-							return err
-						}
-					}
-					if err := saveBusWakeReceiptTx(ctx, tx, busWakeReceipt, now); err != nil {
-						return err
-					}
-					return nil
 				}
 			} else {
 				// Queue or fork_new_session while busy -> enqueue into task_pending_inputs
-				if err := incrementPromptAttachmentBlobRefsTx(ctx, tx, userPayload); err != nil {
-					return err
-				}
-				var nextPos int
-				if err := reserveQueuePositionTx(ctx, tx, p.TaskID, IsDirectHumanFollowup(p.ActorKind, p.Source, userPayload), &nextPos); err != nil {
-					return err
-				}
-				payloadBytes, err := json.Marshal(userPayload)
-				if err != nil {
-					return err
-				}
-				inputID := newID("inp")
-				if _, err := tx.ExecContext(ctx, `
-					INSERT INTO task_pending_inputs (
-						input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at
-					) VALUES (?, ?, ?, 'followup', ?, ?, ?, ?, ?, 'queued', ?, ?)
-				`, inputID, p.TaskID, projectID, string(p.Source), p.Body, string(payloadBytes), routeVal, nextPos, now, now); err != nil {
-					return err
-				}
-				if err := recordFollowupContextAndPromoteTx(inputID, ""); err != nil {
-					return err
-				}
-				ev, err := insertEventTx(ctx, tx, eventInsert{
-					StreamID:   "task:" + p.TaskID,
-					ProjectID:  projectID,
-					TaskID:     p.TaskID,
-					ActorKind:  p.ActorKind,
-					ActorID:    p.ActorID,
-					Kind:       protocol.EventQueueUpdated,
-					Visibility: protocol.VisibilityTimeline,
-					Payload: map[string]any{
-						"action":  "enqueued",
-						"inputId": inputID,
-						"kind":    protocol.PendingInputFollowup,
-						"source":  p.Source,
-					},
-					CreatedAt: now,
+				return enqueuePendingFollowupTx(enqueueFollowupOpts{
+					queueAction:      "enqueued",
+					activeAttempt:    &actRec,
+					markChildNotif:   true,
+					paReceiptSummary: fmt.Sprintf("已向任务 %s 发送追问（mode=%s）", p.TaskID, p.Mode),
 				})
-				if err != nil {
-					return err
-				}
-				if isHumanParticipated {
-					if err := advanceHumanAckSeqTx(ctx, tx, p.TaskID, ev.Seq); err != nil {
-						return err
-					}
-				}
-				res.Events = append(res.Events, ev)
-				res.PendingInput = &protocol.PendingInput{
-					InputID:   inputID,
-					TaskID:    p.TaskID,
-					ProjectID: projectID,
-					Kind:      protocol.PendingInputFollowup,
-					Source:    p.Source,
-					Body:      p.Body,
-					Payload:   userPayload,
-					Position:  nextPos,
-					State:     protocol.PendingInputQueued,
-					CreatedAt: now,
-					UpdatedAt: now,
-				}
-				actCopy := actRec
-				res.ActiveAttempt = &actCopy
-				if _, ok, eligErr := pendingInputConsumableByAttemptTx(ctx, tx, p.TaskID, inputID, actRec.AttemptID); eligErr == nil {
-					res.InjectEligible = ok
-				}
-				res.Task, err = loadTaskSummaryTx(ctx, tx, p.TaskID)
-				if err != nil {
-					return err
-				}
-				if err := clearReviewGateStepTx(inputID, ""); err != nil {
-					return err
-				}
-				if err := markChildNotificationDeliveredTx(); err != nil {
-					return err
-				}
-				if err := recordDelegationSentTx(); err != nil {
-					return err
-				}
-				if p.PAIdempotency != nil && strings.TrimSpace(p.PAIdempotency.Key) != "" {
-					receipt := protocol.PAActionResult{
-						Action:  p.PAIdempotency.Action,
-						Status:  "ok",
-						Summary: fmt.Sprintf("已向任务 %s 发送追问（mode=%s）", p.TaskID, p.Mode),
-						Data: map[string]any{
-							"taskId":  p.TaskID,
-							"mode":    p.Mode,
-							"inputId": inputID,
-						},
-					}
-					if err := savePAActionReceiptTx(ctx, tx, p.PAIdempotency, receipt, now); err != nil {
-						return err
-					}
-				}
-				if err := saveBusWakeReceiptTx(ctx, tx, busWakeReceipt, now); err != nil {
-					return err
-				}
-				return nil
 			}
 		}
 
@@ -813,108 +764,12 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				return wErr
 			}
 			if waitingOnPipeline {
-				if err := incrementPromptAttachmentBlobRefsTx(ctx, tx, userPayload); err != nil {
-					return err
-				}
-				var pos int
-				if p.Mode == protocol.FollowupModeSteer {
-					if _, err := tx.ExecContext(ctx, `
-						UPDATE task_pending_inputs SET position = position + 1, updated_at = ?
-						WHERE task_id = ? AND state = 'queued'
-					`, now, p.TaskID); err != nil {
-						return err
-					}
-					pos = 1
-				} else {
-					if err := reserveQueuePositionTx(ctx, tx, p.TaskID, IsDirectHumanFollowup(p.ActorKind, p.Source, userPayload), &pos); err != nil {
-						return err
-					}
-				}
-				payloadBytes, err := json.Marshal(userPayload)
-				if err != nil {
-					return err
-				}
-				inputID := newID("inp")
-				if _, err := tx.ExecContext(ctx, `
-					INSERT INTO task_pending_inputs (
-						input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at
-					) VALUES (?, ?, ?, 'followup', ?, ?, ?, ?, ?, 'queued', ?, ?)
-				`, inputID, p.TaskID, projectID, string(p.Source), p.Body, string(payloadBytes), routeVal, pos, now, now); err != nil {
-					return err
-				}
-				if err := recordFollowupContextAndPromoteTx(inputID, ""); err != nil {
-					return err
-				}
-				ev, err := insertEventTx(ctx, tx, eventInsert{
-					StreamID:   "task:" + p.TaskID,
-					ProjectID:  projectID,
-					TaskID:     p.TaskID,
-					ActorKind:  p.ActorKind,
-					ActorID:    p.ActorID,
-					Kind:       protocol.EventQueueUpdated,
-					Visibility: protocol.VisibilityTimeline,
-					Payload: map[string]any{
-						"action":  "enqueued",
-						"inputId": inputID,
-						"kind":    protocol.PendingInputFollowup,
-						"source":  p.Source,
-					},
-					CreatedAt: now,
+				return enqueuePendingFollowupTx(enqueueFollowupOpts{
+					prepend:          p.Mode == protocol.FollowupModeSteer,
+					queueAction:      "enqueued",
+					markChildNotif:   true,
+					paReceiptSummary: fmt.Sprintf("已向等待前置流水线的任务 %s 排队追问", p.TaskID),
 				})
-				if err != nil {
-					return err
-				}
-				if isHumanParticipated {
-					if err := advanceHumanAckSeqTx(ctx, tx, p.TaskID, ev.Seq); err != nil {
-						return err
-					}
-				}
-				res.Events = append(res.Events, ev)
-				res.PendingInput = &protocol.PendingInput{
-					InputID:   inputID,
-					TaskID:    p.TaskID,
-					ProjectID: projectID,
-					Kind:      protocol.PendingInputFollowup,
-					Source:    p.Source,
-					Body:      p.Body,
-					Payload:   userPayload,
-					Position:  pos,
-					State:     protocol.PendingInputQueued,
-					CreatedAt: now,
-					UpdatedAt: now,
-				}
-				res.Task, err = loadTaskSummaryTx(ctx, tx, p.TaskID)
-				if err != nil {
-					return err
-				}
-				if err := clearReviewGateStepTx(inputID, ""); err != nil {
-					return err
-				}
-				if err := markChildNotificationDeliveredTx(); err != nil {
-					return err
-				}
-				if err := recordDelegationSentTx(); err != nil {
-					return err
-				}
-				if p.PAIdempotency != nil && strings.TrimSpace(p.PAIdempotency.Key) != "" {
-					receipt := protocol.PAActionResult{
-						Action:  p.PAIdempotency.Action,
-						Status:  "ok",
-						Summary: fmt.Sprintf("已向等待前置流水线的任务 %s 排队追问", p.TaskID),
-						Data: map[string]any{
-							"taskId":  p.TaskID,
-							"mode":    p.Mode,
-							"inputId": inputID,
-						},
-					}
-					if err := savePAActionReceiptTx(ctx, tx, p.PAIdempotency, receipt, now); err != nil {
-						return err
-					}
-				}
-				if err := saveBusWakeReceiptTx(ctx, tx, busWakeReceipt, now); err != nil {
-					return err
-				}
-				return nil
 			}
 		}
 

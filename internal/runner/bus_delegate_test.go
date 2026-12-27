@@ -20,25 +20,22 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/runner"
 )
 
-func TestRunner_BusDelegateSocketPlanGuardAndAntiSpoofing(t *testing.T) {
-	t.Parallel()
+type busDelegateHarness struct {
+	t          *testing.T
+	tmp        string
+	outboxPath string
+	r          *runner.Runner
+	tok        string
+	client     *http.Client
+}
+
+func startBusDelegateHarness(t *testing.T, handler http.HandlerFunc, dispatch protocol.AttemptDispatchFrame) *busDelegateHarness {
+	t.Helper()
 	ctx := context.Background()
 	tmp := t.TempDir()
 
-	var mu sync.Mutex
-	var capturedPath string
-	var capturedBody map[string]any
-	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		capturedPath = r.URL.Path
-		capturedBody = map[string]any{}
-		_ = json.NewDecoder(r.Body).Decode(&capturedBody)
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "path": r.URL.Path})
-	}))
-	defer hubSrv.Close()
+	hubSrv := httptest.NewServer(handler)
+	t.Cleanup(hubSrv.Close)
 
 	fakeOrbitBin := filepath.Join(tmp, "h8o")
 	if err := os.WriteFile(fakeOrbitBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
@@ -60,11 +57,13 @@ func TestRunner_BusDelegateSocketPlanGuardAndAntiSpoofing(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
 	sockPath := filepath.Join(sockDir, "r.sock")
+	outboxPath := filepath.Join(tmp, "outbox.db")
 	r, err := runner.New(ctx, runner.Config{
 		MachineID:    "hub-node",
 		HubHTTPURL:   hubSrv.URL,
 		BearerToken:  "runner-tok-bus",
 		DataDir:      tmp,
+		OutboxDBPath: outboxPath,
 		SocketPath:   sockPath,
 		OrbitBinPath: fakeOrbitBin,
 		Driver:       drv,
@@ -75,13 +74,65 @@ func TestRunner_BusDelegateSocketPlanGuardAndAntiSpoofing(t *testing.T) {
 	if err := r.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		close(releasePrompt)
 		_ = r.Close(context.Background())
-	}()
+	})
 
-	// Dispatch attempt in PLAN (read-only) mode.
-	r.HandleDispatch(protocol.AttemptDispatchFrame{
+	r.HandleDispatch(dispatch)
+	select {
+	case <-promptStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for prompt to start")
+	}
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+	return &busDelegateHarness{
+		t:          t,
+		tmp:        tmp,
+		outboxPath: outboxPath,
+		r:          r,
+		tok:        r.DelegateTokenForSession(dispatch.WBSessionID),
+		client:     client,
+	}
+}
+
+func (h *busDelegateHarness) post(action, body string) (int, map[string]any) {
+	h.t.Helper()
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://orbit-runner/delegate/"+action, strings.NewReader(body))
+	req.Header.Set("X-Orbit-Delegate-Token", h.tok)
+	resp, err := h.client.Do(req)
+	if err != nil {
+		h.t.Fatalf("POST /delegate/%s failed: %v", action, err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func TestRunner_BusDelegateSocketPlanGuardAndAntiSpoofing(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var capturedPath string
+	var capturedBody map[string]any
+
+	h := startBusDelegateHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		capturedPath = r.URL.Path
+		capturedBody = map[string]any{}
+		_ = json.NewDecoder(r.Body).Decode(&capturedBody)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "path": r.URL.Path})
+	}, protocol.AttemptDispatchFrame{
 		AttemptID:     "att_plan_1",
 		TaskID:        "tsk_plan_1",
 		ProjectID:     protocol.ScratchProjectID,
@@ -91,30 +142,9 @@ func TestRunner_BusDelegateSocketPlanGuardAndAntiSpoofing(t *testing.T) {
 		DesiredConfig: map[string]string{"mode": "plan"},
 		Prompt:        "plan only",
 	})
-	select {
-	case <-promptStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for plan prompt to start")
-	}
-
-	tok := r.DelegateTokenForSession("ses_plan_1")
-	unixClient := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
-			},
-		},
-	}
 	postSock := func(action, body string) int {
-		t.Helper()
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://orbit-runner/delegate/"+action, bytes.NewReader([]byte(body)))
-		req.Header.Set("X-Orbit-Delegate-Token", tok)
-		resp, err := unixClient.Do(req)
-		if err != nil {
-			t.Fatalf("POST /delegate/%s failed: %v", action, err)
-		}
-		resp.Body.Close()
-		return resp.StatusCode
+		st, _ := h.post(action, body)
+		return st
 	}
 
 	// Anti-spoofing: callerTaskId/callerAttemptId supplied by caller MUST return 400.
@@ -597,7 +627,6 @@ func TestRunner_TokenlessBusHookCheckMatchesCWDAndRejectsAmbiguity(t *testing.T)
 func TestRunner_BusSaySpokenOnlineAndOfflineOutboxFallback(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	tmp := t.TempDir()
 
 	var (
 		mu             sync.Mutex
@@ -605,7 +634,7 @@ func TestRunner_BusSaySpokenOnlineAndOfflineOutboxFallback(t *testing.T) {
 		capturedTo     string
 		capturedSpoken string
 	)
-	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := startBusDelegateHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		shouldFail := failHub
 		mu.Unlock()
@@ -621,52 +650,7 @@ func TestRunner_BusSaySpokenOnlineAndOfflineOutboxFallback(t *testing.T) {
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"delivered": "user"})
-	}))
-	defer hubSrv.Close()
-
-	fakeOrbitBin := filepath.Join(tmp, "h8o")
-	if err := os.WriteFile(fakeOrbitBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	promptStarted := make(chan struct{})
-	releasePrompt := make(chan struct{})
-	drv := NewFakeAcpDriver()
-	drv.OnPrompt = func(pctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
-		close(promptStarted)
-		<-releasePrompt
-		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
-	}
-
-	sockDir, err := os.MkdirTemp("", "h8ospoken*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	sockPath := filepath.Join(sockDir, "r.sock")
-	outboxPath := filepath.Join(tmp, "outbox.db")
-	r, err := runner.New(ctx, runner.Config{
-		MachineID:    "hub-node",
-		HubHTTPURL:   hubSrv.URL,
-		BearerToken:  "runner-tok-spoken",
-		DataDir:      tmp,
-		OutboxDBPath: outboxPath,
-		SocketPath:   sockPath,
-		OrbitBinPath: fakeOrbitBin,
-		Driver:       drv,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := r.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		close(releasePrompt)
-		_ = r.Close(context.Background())
-	}()
-
-	r.HandleDispatch(protocol.AttemptDispatchFrame{
+	}, protocol.AttemptDispatchFrame{
 		AttemptID:   "att_spoken_1",
 		TaskID:      "tsk_spoken_1",
 		ProjectID:   protocol.ScratchProjectID,
@@ -675,32 +659,10 @@ func TestRunner_BusSaySpokenOnlineAndOfflineOutboxFallback(t *testing.T) {
 		WBSessionID: "ses_spoken_1",
 		Prompt:      "voice turn",
 	})
-	select {
-	case <-promptStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for prompt to start")
-	}
-
-	tok := r.DelegateTokenForSession("ses_spoken_1")
-	unixClient := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
-			},
-		},
-	}
 
 	// 1. Online forwarding carries spoken through strict decoder to Hub.
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://orbit-runner/delegate/bus-say",
-		strings.NewReader(`{"to":"user","body":"已完成检查","spoken":"チェックが完了しました。","end":true}`))
-	req.Header.Set("X-Orbit-Delegate-Token", tok)
-	resp, err := unixClient.Do(req)
-	if err != nil {
-		t.Fatalf("online bus-say: %v", err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("online bus-say status=%d", resp.StatusCode)
+	if st, _ := h.post("bus-say", `{"to":"user","body":"已完成检查","spoken":"チェックが完了しました。","end":true}`); st != http.StatusOK {
+		t.Fatalf("online bus-say status=%d", st)
 	}
 	mu.Lock()
 	gotSpoken := capturedSpoken
@@ -711,16 +673,8 @@ func TestRunner_BusSaySpokenOnlineAndOfflineOutboxFallback(t *testing.T) {
 	}
 
 	// 1b. Non-reserved task ID target preserves original case when forwarded.
-	reqTask, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://orbit-runner/delegate/bus-say",
-		strings.NewReader(`{"to":" tsk_MixedCase_01 ","body":"ping"}`))
-	reqTask.Header.Set("X-Orbit-Delegate-Token", tok)
-	respTask, err := unixClient.Do(reqTask)
-	if err != nil {
-		t.Fatalf("online bus-say taskId: %v", err)
-	}
-	respTask.Body.Close()
-	if respTask.StatusCode != http.StatusOK {
-		t.Fatalf("online bus-say taskId status=%d", respTask.StatusCode)
+	if st, _ := h.post("bus-say", `{"to":" tsk_MixedCase_01 ","body":"ping"}`); st != http.StatusOK {
+		t.Fatalf("online bus-say taskId status=%d", st)
 	}
 	mu.Lock()
 	gotTaskTo := capturedTo
@@ -731,20 +685,11 @@ func TestRunner_BusSaySpokenOnlineAndOfflineOutboxFallback(t *testing.T) {
 	}
 
 	// 2. Offline Category A fallback queues local SQLite outbox event preserving spoken.
-	req2, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://orbit-runner/delegate/bus-say",
-		strings.NewReader(`{"to":"user","body":"离线缓冲消息","spoken":"オフラインで保存しました。"}`))
-	req2.Header.Set("X-Orbit-Delegate-Token", tok)
-	resp2, err := unixClient.Do(req2)
-	if err != nil {
-		t.Fatalf("offline bus-say: %v", err)
+	st2, out2 := h.post("bus-say", `{"to":"user","body":"离线缓冲消息","spoken":"オフラインで保存しました。"}`)
+	if st2 != http.StatusOK || out2["queued_local_outbox"] != true {
+		t.Fatalf("expected offline outbox queue response, got %d %+v", st2, out2)
 	}
-	var out2 map[string]any
-	_ = json.NewDecoder(resp2.Body).Decode(&out2)
-	resp2.Body.Close()
-	if resp2.StatusCode != http.StatusOK || out2["queued_local_outbox"] != true {
-		t.Fatalf("expected offline outbox queue response, got %d %+v", resp2.StatusCode, out2)
-	}
-	ob, err := runner.OpenLocalOutbox(ctx, outboxPath)
+	ob, err := runner.OpenLocalOutbox(ctx, h.outboxPath)
 	if err != nil {
 		t.Fatalf("open outbox db: %v", err)
 	}
@@ -768,13 +713,11 @@ func TestRunner_BusSaySpokenOnlineAndOfflineOutboxFallback(t *testing.T) {
 
 func TestRunner_BusSubscribeForwardsGitHubRepoAndEvents(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-	tmp := t.TempDir()
-
 	var mu sync.Mutex
 	var capturedPath string
 	var capturedBody map[string]any
-	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+	h := startBusDelegateHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		capturedPath = r.URL.Path
 		capturedBody = map[string]any{}
@@ -782,50 +725,7 @@ func TestRunner_BusSubscribeForwardsGitHubRepoAndEvents(t *testing.T) {
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"source_active": true})
-	}))
-	defer hubSrv.Close()
-
-	fakeOrbitBin := filepath.Join(tmp, "h8o")
-	if err := os.WriteFile(fakeOrbitBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	promptStarted := make(chan struct{})
-	releasePrompt := make(chan struct{})
-	drv := NewFakeAcpDriver()
-	drv.OnPrompt = func(pctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
-		close(promptStarted)
-		<-releasePrompt
-		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
-	}
-
-	sockDir, err := os.MkdirTemp("", "h8oghsub*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	sockPath := filepath.Join(sockDir, "r.sock")
-	r, err := runner.New(ctx, runner.Config{
-		MachineID:    "hub-node",
-		HubHTTPURL:   hubSrv.URL,
-		BearerToken:  "runner-tok-gh",
-		DataDir:      tmp,
-		SocketPath:   sockPath,
-		OrbitBinPath: fakeOrbitBin,
-		Driver:       drv,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := r.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		close(releasePrompt)
-		_ = r.Close(context.Background())
-	}()
-
-	r.HandleDispatch(protocol.AttemptDispatchFrame{
+	}, protocol.AttemptDispatchFrame{
 		AttemptID:     "att_gh_1",
 		TaskID:        "tsk_gh_1",
 		ProjectID:     protocol.ScratchProjectID,
@@ -835,31 +735,9 @@ func TestRunner_BusSubscribeForwardsGitHubRepoAndEvents(t *testing.T) {
 		DesiredConfig: map[string]string{"mode": "auto"},
 		Prompt:        "watch github",
 	})
-	select {
-	case <-promptStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for prompt to start")
-	}
 
-	tok := r.DelegateTokenForSession("ses_gh_1")
-	unixClient := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
-			},
-		},
-	}
-
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://orbit-runner/delegate/bus-subscribe",
-		strings.NewReader(`{"action":"add_github","repo":"example-org/orbit-app","events":["workflow_runs","pulls"],"wake_mode":"always"}`))
-	req.Header.Set("X-Orbit-Delegate-Token", tok)
-	resp, err := unixClient.Do(req)
-	if err != nil {
-		t.Fatalf("POST bus-subscribe add_github: %v", err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 for add_github, got %d", resp.StatusCode)
+	if st, _ := h.post("bus-subscribe", `{"action":"add_github","repo":"example-org/orbit-app","events":["workflow_runs","pulls"],"wake_mode":"always"}`); st != http.StatusOK {
+		t.Fatalf("expected 200 for add_github, got %d", st)
 	}
 
 	mu.Lock()

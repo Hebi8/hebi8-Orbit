@@ -524,6 +524,74 @@ type AgyDriverConfig struct {
 	ExtraEnv      []string
 }
 
+const driverStderrMaxBytes = 32 * 1024
+
+// boundedTailBuffer retains at most max trailing bytes of subprocess stderr
+// without ever blocking writers or growing memory unboundedly.
+type boundedTailBuffer struct {
+	mu      sync.Mutex
+	max     int
+	buf     []byte
+	pos     int
+	wrapped bool
+}
+
+func newBoundedTailBuffer(max int) *boundedTailBuffer {
+	if max <= 0 {
+		max = driverStderrMaxBytes
+	}
+	return &boundedTailBuffer{max: max}
+}
+
+func (b *boundedTailBuffer) Write(p []byte) (int, error) {
+	if b == nil || len(p) == 0 {
+		return len(p), nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.buf == nil {
+		b.buf = make([]byte, b.max)
+	}
+	n := len(p)
+	if n >= b.max {
+		copy(b.buf, p[n-b.max:])
+		b.pos = 0
+		b.wrapped = true
+		return n, nil
+	}
+	first := copy(b.buf[b.pos:], p)
+	if first < n {
+		copy(b.buf, p[first:])
+		b.pos = n - first
+		b.wrapped = true
+	} else {
+		b.pos += first
+		if b.pos == b.max {
+			b.pos = 0
+			b.wrapped = true
+		}
+	}
+	return n, nil
+}
+
+func (b *boundedTailBuffer) String() string {
+	if b == nil {
+		return ""
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.buf == nil {
+		return ""
+	}
+	if !b.wrapped {
+		return string(b.buf[:b.pos])
+	}
+	out := make([]byte, b.max)
+	n := copy(out, b.buf[b.pos:])
+	copy(out[n:], b.buf[:b.pos])
+	return string(out)
+}
+
 // AgyAcpDriver implements AcpAdapterDriver over `github.com/coder/acp-go-sdk` v0.20.0.
 type AgyAcpDriver struct {
 	cfg               AgyDriverConfig
@@ -536,13 +604,14 @@ type AgyAcpDriver struct {
 	cancelGrace    atomic.Int64
 	mu             sync.Mutex
 	cmd            *exec.Cmd
+	tree           *managedProcessTree
 	conn           *acp.ClientSideConnection
 	stdin          io.WriteCloser
 	stdout         io.ReadCloser
 	customStdin    io.WriteCloser
 	customStdout   io.ReadCloser
 	permTracker    *rpcPermTracker
-	stderrBuf      bytes.Buffer
+	stderrBuf      *boundedTailBuffer
 	started        bool
 	agentVersion   string
 	supportsResume   bool
@@ -650,20 +719,22 @@ func (d *AgyAcpDriver) Start(ctx context.Context, onUpdate SessionUpdateHandler,
 
 	var (
 		cmd       *exec.Cmd
+		tree      *managedProcessTree
 		rawStdin  io.WriteCloser
 		rawStdout io.ReadCloser
 		err       error
 	)
 
+	d.stderrBuf = newBoundedTailBuffer(driverStderrMaxBytes)
 	if d.customStdin != nil && d.customStdout != nil {
 		rawStdin = d.customStdin
 		rawStdout = d.customStdout
 	} else {
 		cmd = exec.Command(d.cfg.Bin, d.cfg.Args...)
-		setProcessGroup(cmd)
+		prepareManagedProcessTree(cmd)
 		cmd.WaitDelay = 300 * time.Millisecond
 		cmd.Env = d.buildEnv()
-		cmd.Stderr = &d.stderrBuf
+		cmd.Stderr = d.stderrBuf
 
 		rawStdin, err = cmd.StdinPipe()
 		if err != nil {
@@ -674,7 +745,8 @@ func (d *AgyAcpDriver) Start(ctx context.Context, onUpdate SessionUpdateHandler,
 			_ = rawStdin.Close()
 			return fmt.Errorf("agy stdout pipe: %w", err)
 		}
-		if err := cmd.Start(); err != nil {
+		tree, err = startManagedProcessTree(cmd)
+		if err != nil {
 			_ = rawStdin.Close()
 			_ = rawStdout.Close()
 			return fmt.Errorf("start %s: %w", d.cfg.Bin, err)
@@ -719,13 +791,16 @@ func (d *AgyAcpDriver) Start(ctx context.Context, onUpdate SessionUpdateHandler,
 		_ = stdin.Close()
 		_ = stdout.Close()
 		if cmd != nil {
-			killProcessGroup(cmd)
-			_ = cmd.Wait()
+			if tree != nil {
+				tree.Terminate()
+			}
+			reapCommandBounded(cmd, tree, 2*time.Second)
 		}
 		return fmt.Errorf("acp initialize: %w (stderr=%s)", err, strings.TrimSpace(d.stderrBuf.String()))
 	}
 
 	d.cmd = cmd
+	d.tree = tree
 	d.conn = conn
 	d.stdin = stdin
 	d.stdout = stdout
@@ -810,8 +885,11 @@ func (d *AgyAcpDriver) Close(ctx context.Context) error {
 	}
 	conn := d.conn
 	cmd := d.cmd
+	tree := d.tree
 	stdin := d.stdin
 	d.started = false
+	d.cmd = nil
+	d.tree = nil
 	d.liveSessions = map[acp.SessionId]bool{}
 	d.pendingCommands = map[acp.SessionId][]acp.AvailableCommand{}
 	d.pendingTitles = map[acp.SessionId]string{}
@@ -829,17 +907,10 @@ func (d *AgyAcpDriver) Close(ctx context.Context) error {
 		_ = stdin.Close()
 	}
 	if cmd != nil && cmd.Process != nil {
-		done := make(chan struct{})
-		go func() {
-			_ = cmd.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			killProcessGroup(cmd)
-			<-done
-		}
+		reapCommandBounded(cmd, tree, 2*time.Second)
+	} else if tree != nil {
+		tree.Terminate()
+		tree.Release()
 	}
 	return nil
 }

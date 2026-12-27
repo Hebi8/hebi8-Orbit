@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"errors"
 	"os/exec"
 	"sync"
 	"syscall"
@@ -25,7 +26,9 @@ func processGroupID(cmd *exec.Cmd) int {
 
 func killProcessGroupByID(cmd *exec.Cmd, pgid int) {
 	if pgid > 0 {
-		_ = syscall.Kill(-pgid, syscall.SIGTERM)
+		if err := syscall.Kill(-pgid, syscall.SIGTERM); errors.Is(err, syscall.ESRCH) {
+			return
+		}
 		time.Sleep(100 * time.Millisecond)
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		return

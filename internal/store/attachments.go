@@ -11,16 +11,11 @@ import (
 )
 
 func extractPromptAttachments(triggerPayloadJSON string) []protocol.PromptAttachment {
-	if strings.TrimSpace(triggerPayloadJSON) == "" {
+	atts := parseAttemptTriggerPayload(triggerPayloadJSON).Attachments
+	if len(atts) == 0 {
 		return nil
 	}
-	var doc struct {
-		Attachments []protocol.PromptAttachment `json:"attachments"`
-	}
-	if err := json.Unmarshal([]byte(triggerPayloadJSON), &doc); err != nil || len(doc.Attachments) == 0 {
-		return nil
-	}
-	return doc.Attachments
+	return atts
 }
 
 func extractPromptAttachmentsFromMap(payload map[string]any) []protocol.PromptAttachment {

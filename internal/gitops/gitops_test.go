@@ -878,3 +878,59 @@ func TestResolveWorktreeTotalBaseAndAdvanceBasePastUpstream(t *testing.T) {
 		t.Fatalf("expected IsCommitAncestor false for descendant->ancestor")
 	}
 }
+
+func TestExportFrozenSnapshot_EarlyExtractErrorDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
+	mirror := filepath.Join(t.TempDir(), "oversize.git")
+	env := testGitEnv()
+	runCmd(t, filepath.Dir(mirror), env, "git", "init", "--bare", mirror)
+
+	hashBlob := func(data []byte) string {
+		t.Helper()
+		cmd := exec.Command("git", "--git-dir", mirror, "hash-object", "-w", "--stdin")
+		cmd.Env = env
+		cmd.Stdin = bytes.NewReader(data)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git hash-object failed: %v\n%s", err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	smallSHA := hashBlob([]byte("small\n"))
+	// Exceed typical 64 KiB OS pipe capacity so git archive blocks writing if stdout stays unread.
+	bigSHA := hashBlob(bytes.Repeat([]byte("A"), 512*1024))
+
+	tooLongName := "000_" + strings.Repeat("a", 280) + ".txt"
+	treeSpec := "100644 blob " + smallSHA + "\t" + tooLongName + "\n" +
+		"100644 blob " + bigSHA + "\tzzzz_payload.bin\n"
+	mkTree := exec.Command("git", "--git-dir", mirror, "mktree")
+	mkTree.Env = env
+	mkTree.Stdin = strings.NewReader(treeSpec)
+	treeOut, err := mkTree.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git mktree failed: %v\n%s", err, string(treeOut))
+	}
+	treeSHA := strings.TrimSpace(string(treeOut))
+	commitSHA := runCmd(t, mirror, env, "git", "--git-dir", mirror, "commit-tree", treeSHA, "-m", "oversize tar entry")
+
+	snapDir := filepath.Join(t.TempDir(), "snap")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, err = gitops.ExportFrozenSnapshot(ctx, mirror, commitSHA, "dlv_01DEADLOCK0000000001", snapDir)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("expected ExportFrozenSnapshot to fail on >NAME_MAX tar entry")
+	}
+	if errors.Is(err, context.DeadlineExceeded) || elapsed > 3*time.Second {
+		t.Fatalf("ExportFrozenSnapshot deadlocked on early tar extract error (elapsed=%v): %v", elapsed, err)
+	}
+	if !strings.Contains(err.Error(), "extract snapshot tar") {
+		t.Fatalf("expected original extractTarSafe error, got: %v", err)
+	}
+	if _, statErr := os.Stat(snapDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected target snapshot dir %s to remain absent after failed export", snapDir)
+	}
+}

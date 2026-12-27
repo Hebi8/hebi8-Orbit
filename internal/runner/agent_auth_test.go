@@ -764,15 +764,18 @@ wait
 		return p
 	}
 
-	t.Run("timeout_before_register", func(t *testing.T) {
-		pidFile := filepath.Join(t.TempDir(), "timeout-race.pid")
+	startPreRegisterSession := func(t *testing.T, pidName string, timeout, cancelGrace time.Duration, autoClose bool) (*AgentAuthManager, protocol.AgentAuthSessionView, int, chan struct{}) {
+		t.Helper()
+		pidFile := filepath.Join(t.TempDir(), pidName)
 		script := makeSleepScript(t, pidFile)
 		entered := make(chan struct{})
 		release := make(chan struct{})
+		var hookOnce sync.Once
 
 		mgr := NewAgentAuthManager(AgentAuthManagerConfig{
 			MachineID:       "dev-node",
-			Timeout:         200 * time.Millisecond,
+			Timeout:         timeout,
+			CancelGrace:     cancelGrace,
 			OnAuthenticated: readyReprobeFn,
 			ProbeACPFn: func(context.Context, protocol.Adapter) (ACPAuthHandle, error) {
 				return nil, errors.New("skip acp")
@@ -781,18 +784,25 @@ wait
 				return CLIAuthLaunchSpec{Bin: script}, nil
 			},
 			OnBeforeRegisterProcess: func() {
-				close(entered)
-				<-release
+				hookOnce.Do(func() {
+					close(entered)
+					<-release
+				})
 			},
 		})
-		defer mgr.Close()
-
+		if autoClose {
+			t.Cleanup(mgr.Close)
+		}
 		s, err := mgr.Start(context.Background(), protocol.AdapterCodex, "")
 		if err != nil {
 			t.Fatalf("Start failed: %v", err)
 		}
 		<-entered
-		pid := readPIDFile(t, pidFile)
+		return mgr, s, readPIDFile(t, pidFile), release
+	}
+
+	t.Run("timeout_before_register", func(t *testing.T) {
+		mgr, s, pid, release := startPreRegisterSession(t, "timeout-race.pid", 200*time.Millisecond, 0, true)
 		time.Sleep(260 * time.Millisecond)
 		close(release)
 
@@ -804,34 +814,7 @@ wait
 	})
 
 	t.Run("cancel_before_register", func(t *testing.T) {
-		pidFile := filepath.Join(t.TempDir(), "cancel-race.pid")
-		script := makeSleepScript(t, pidFile)
-		entered := make(chan struct{})
-		release := make(chan struct{})
-
-		mgr := NewAgentAuthManager(AgentAuthManagerConfig{
-			MachineID:       "dev-node",
-			Timeout:         15 * time.Second,
-			OnAuthenticated: readyReprobeFn,
-			ProbeACPFn: func(context.Context, protocol.Adapter) (ACPAuthHandle, error) {
-				return nil, errors.New("skip acp")
-			},
-			ResolveCLILoginFn: func(protocol.Adapter, string) (CLIAuthLaunchSpec, error) {
-				return CLIAuthLaunchSpec{Bin: script}, nil
-			},
-			OnBeforeRegisterProcess: func() {
-				close(entered)
-				<-release
-			},
-		})
-		defer mgr.Close()
-
-		s, err := mgr.Start(context.Background(), protocol.AdapterCodex, "")
-		if err != nil {
-			t.Fatalf("Start failed: %v", err)
-		}
-		<-entered
-		pid := readPIDFile(t, pidFile)
+		mgr, s, pid, release := startPreRegisterSession(t, "cancel-race.pid", 15*time.Second, 0, true)
 
 		cancelDone := make(chan protocol.AgentAuthSessionView, 1)
 		go func() {
@@ -853,32 +836,7 @@ wait
 	})
 
 	t.Run("close_before_register_and_reject_new_start", func(t *testing.T) {
-		pidFile := filepath.Join(t.TempDir(), "close-race.pid")
-		script := makeSleepScript(t, pidFile)
-		entered := make(chan struct{})
-		release := make(chan struct{})
-
-		mgr := NewAgentAuthManager(AgentAuthManagerConfig{
-			MachineID:       "dev-node",
-			Timeout:         15 * time.Second,
-			OnAuthenticated: readyReprobeFn,
-			ProbeACPFn: func(context.Context, protocol.Adapter) (ACPAuthHandle, error) {
-				return nil, errors.New("skip acp")
-			},
-			ResolveCLILoginFn: func(protocol.Adapter, string) (CLIAuthLaunchSpec, error) {
-				return CLIAuthLaunchSpec{Bin: script}, nil
-			},
-			OnBeforeRegisterProcess: func() {
-				close(entered)
-				<-release
-			},
-		})
-
-		if _, err := mgr.Start(context.Background(), protocol.AdapterCodex, ""); err != nil {
-			t.Fatalf("Start failed: %v", err)
-		}
-		<-entered
-		pid := readPIDFile(t, pidFile)
+		mgr, _, pid, release := startPreRegisterSession(t, "close-race.pid", 15*time.Second, 0, false)
 
 		closeDone := make(chan struct{})
 		go func() {
@@ -900,38 +858,7 @@ wait
 	})
 
 	t.Run("concurrent_second_start_refuses_double_start_when_stuck", func(t *testing.T) {
-		pidFile := filepath.Join(t.TempDir(), "stuck-race.pid")
-		script := makeSleepScript(t, pidFile)
-		entered := make(chan struct{})
-		release := make(chan struct{})
-		var hookOnce sync.Once
-
-		mgr := NewAgentAuthManager(AgentAuthManagerConfig{
-			MachineID:       "dev-node",
-			Timeout:         15 * time.Second,
-			CancelGrace:     120 * time.Millisecond,
-			OnAuthenticated: readyReprobeFn,
-			ProbeACPFn: func(context.Context, protocol.Adapter) (ACPAuthHandle, error) {
-				return nil, errors.New("skip acp")
-			},
-			ResolveCLILoginFn: func(protocol.Adapter, string) (CLIAuthLaunchSpec, error) {
-				return CLIAuthLaunchSpec{Bin: script}, nil
-			},
-			OnBeforeRegisterProcess: func() {
-				hookOnce.Do(func() {
-					close(entered)
-					<-release
-				})
-			},
-		})
-		defer mgr.Close()
-
-		s1, err := mgr.Start(context.Background(), protocol.AdapterCodex, "")
-		if err != nil {
-			t.Fatalf("Start #1 failed: %v", err)
-		}
-		<-entered
-		pid1 := readPIDFile(t, pidFile)
+		mgr, s1, pid1, release := startPreRegisterSession(t, "stuck-race.pid", 15*time.Second, 120*time.Millisecond, true)
 
 		if _, err := mgr.Start(context.Background(), protocol.AdapterCodex, ""); !errors.Is(err, ErrAgentAuthConflict) {
 			t.Fatalf("expected ErrAgentAuthConflict while previous session is stuck, got %v", err)

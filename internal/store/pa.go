@@ -507,44 +507,6 @@ func savePAActionReceiptTx(ctx context.Context, tx *sql.Tx, spec *PAActionIdempo
 	return err
 }
 
-// GetPAActionReceipt looks up a persisted PA write action receipt by idempotencyKey (S5).
-func (s *Store) GetPAActionReceipt(ctx context.Context, idempotencyKey string) (string, protocol.PAActionResult, bool, error) {
-	var action, resultJSON string
-	var out protocol.PAActionResult
-	err := s.ro.QueryRowContext(ctx, `
-		SELECT action, result_json FROM pa_action_receipts WHERE idempotency_key = ?
-	`, idempotencyKey).Scan(&action, &resultJSON)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", out, false, nil
-	}
-	if err != nil {
-		return "", out, false, err
-	}
-	if err := json.Unmarshal([]byte(resultJSON), &out); err != nil {
-		return action, out, true, err
-	}
-	return action, out, true, nil
-}
-
-// SavePAActionReceipt records the outcome of an idempotent PA write action (S5).
-func (s *Store) SavePAActionReceipt(ctx context.Context, idempotencyKey, action string, result protocol.PAActionResult) error {
-	if strings.TrimSpace(idempotencyKey) == "" {
-		return nil
-	}
-	b, err := json.Marshal(result)
-	if err != nil {
-		return err
-	}
-	now := time.Now().UnixMilli()
-	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `
-			INSERT OR IGNORE INTO pa_action_receipts (idempotency_key, action, param_hash, result_json, created_at)
-			VALUES (?, ?, '', ?, ?)
-		`, idempotencyKey, action, string(b), now)
-		return err
-	})
-}
-
 // BuildPABrief aggregates inbox_items, active/blocked tasks, recent deliveries, machines,
 // and recent non-raw events in a single read-only SQLite snapshot (<10ms, zero mutation).
 func (s *Store) BuildPABrief(

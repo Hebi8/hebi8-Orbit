@@ -457,16 +457,6 @@ func (o *LocalOutbox) RecordHandledApproval(ctx context.Context, decisionID, app
 	return err
 }
 
-// HasCursor reports whether attemptID has ever written to this Runner's local outbox (B10).
-func (o *LocalOutbox) HasCursor(ctx context.Context, attemptID string) (bool, error) {
-	var exists string
-	err := o.db.QueryRowContext(ctx, `SELECT attempt_id FROM attempt_cursors WHERE attempt_id = ?`, attemptID).Scan(&exists)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return err == nil, err
-}
-
 // HasUnackedItems reports whether attemptID still has any unacknowledged outbox rows (B3, S1).
 func (o *LocalOutbox) HasUnackedItems(ctx context.Context, attemptID string) (bool, error) {
 	var cnt int

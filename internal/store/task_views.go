@@ -671,85 +671,61 @@ func stripChildReceiptRefsForDisplay(raw string) string {
 	return joined
 }
 
-func extractBoundedPromptText(triggerPayloadJSON string) string {
-	return extractBoundedPromptTextForTrigger("", triggerPayloadJSON)
+type attemptTriggerPayload struct {
+	Prompt                   string                        `json:"prompt"`
+	Goal                     string                        `json:"goal"`
+	Attachments              []protocol.PromptAttachment   `json:"attachments"`
+	RefTasks                 []protocol.ReferencedTaskMeta `json:"refTasks"`
+	ChildResult              *protocol.ChildResultMeta     `json:"childResult"`
+	ChildResults             []protocol.ChildResultMeta    `json:"childResults"`
+	DelegatedFromTaskID      string                        `json:"delegatedFromTaskId"`
+	DelegatedRelation        string                        `json:"delegatedRelation"`
+	VoiceMode                bool                          `json:"voiceMode"`
+	BusWakeReason            string                        `json:"busWakeReason"`
+	BusWakeTicketID          string                        `json:"busWakeTicketId"`
+	InitiatorActorKind       string                        `json:"initiatorActorKind"`
+	InitiatorActorID         string                        `json:"initiatorActorId"`
+	InitiatorSource          string                        `json:"initiatorSource"`
+	ReviewGateWorkerTaskID   string                        `json:"reviewGateWorkerTaskId"`
+	ReviewGateReviewerTaskID string                        `json:"reviewGateReviewerTaskId"`
 }
 
-func extractBoundedPromptTextForTrigger(trigger protocol.TriggerKind, triggerPayloadJSON string) string {
-	if strings.TrimSpace(triggerPayloadJSON) == "" {
-		return ""
+func parseAttemptTriggerPayload(raw string) attemptTriggerPayload {
+	if strings.TrimSpace(raw) == "" {
+		return attemptTriggerPayload{}
 	}
-	var tp map[string]any
-	if err := json.Unmarshal([]byte(triggerPayloadJSON), &tp); err != nil {
-		return ""
-	}
-	prompt, _ := tp["prompt"].(string)
-	prompt = strings.TrimSpace(prompt)
-	if prompt == "" {
-		prompt, _ = tp["goal"].(string)
-		prompt = strings.TrimSpace(prompt)
-	}
-	if trigger != protocol.TriggerChildResult && prompt != "" {
-		_, hasCR := tp["childResults"]
-		_, hasSingleCR := tp["childResult"]
-		if hasCR || hasSingleCR {
-			prompt = stripChildReceiptRefsForDisplay(prompt)
+	var p attemptTriggerPayload
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		var syntaxErr *json.SyntaxError
+		if errors.As(err, &syntaxErr) {
+			return attemptTriggerPayload{}
 		}
+	}
+	return p
+}
+
+func (p attemptTriggerPayload) fullPromptText() string {
+	if s := strings.TrimSpace(p.Prompt); s != "" {
+		return s
+	}
+	return strings.TrimSpace(p.Goal)
+}
+
+func (p attemptTriggerPayload) boundedPromptText(trigger protocol.TriggerKind) string {
+	prompt := p.fullPromptText()
+	if trigger != protocol.TriggerChildResult && prompt != "" && (p.ChildResult != nil || p.ChildResults != nil) {
+		prompt = stripChildReceiptRefsForDisplay(prompt)
 	}
 	return truncatePromptText(prompt)
 }
 
-func extractReferencedTasks(triggerPayloadJSON string) []protocol.ReferencedTaskMeta {
-	if strings.TrimSpace(triggerPayloadJSON) == "" {
-		return nil
-	}
-	var doc struct {
-		RefTasks []protocol.ReferencedTaskMeta `json:"refTasks"`
-	}
-	if err := json.Unmarshal([]byte(triggerPayloadJSON), &doc); err != nil || len(doc.RefTasks) == 0 {
-		return nil
-	}
-	return doc.RefTasks
+func (p attemptTriggerPayload) hasReviewGate() bool {
+	return strings.TrimSpace(p.ReviewGateWorkerTaskID) != "" ||
+		strings.TrimSpace(p.ReviewGateReviewerTaskID) != ""
 }
 
-func extractChildResultMeta(triggerPayloadJSON string) *protocol.ChildResultMeta {
-	if strings.TrimSpace(triggerPayloadJSON) == "" {
-		return nil
-	}
-	var doc struct {
-		ChildResult *protocol.ChildResultMeta `json:"childResult"`
-	}
-	if err := json.Unmarshal([]byte(triggerPayloadJSON), &doc); err != nil || doc.ChildResult == nil || doc.ChildResult.ChildTaskID == "" {
-		return nil
-	}
-	return doc.ChildResult
-}
-
-func extractChildResultsMeta(triggerPayloadJSON string) []protocol.ChildResultMeta {
-	if strings.TrimSpace(triggerPayloadJSON) == "" {
-		return nil
-	}
-	var doc struct {
-		ChildResults []protocol.ChildResultMeta `json:"childResults"`
-	}
-	if err := json.Unmarshal([]byte(triggerPayloadJSON), &doc); err != nil || len(doc.ChildResults) == 0 {
-		return nil
-	}
-	return doc.ChildResults
-}
-
-func extractDelegatedOrigin(triggerPayloadJSON string) (string, string) {
-	if strings.TrimSpace(triggerPayloadJSON) == "" {
-		return "", ""
-	}
-	var doc struct {
-		DelegatedFromTaskID string `json:"delegatedFromTaskId"`
-		DelegatedRelation   string `json:"delegatedRelation"`
-	}
-	if err := json.Unmarshal([]byte(triggerPayloadJSON), &doc); err != nil {
-		return "", ""
-	}
-	return strings.TrimSpace(doc.DelegatedFromTaskID), strings.TrimSpace(doc.DelegatedRelation)
+func extractBoundedPromptText(triggerPayloadJSON string) string {
+	return parseAttemptTriggerPayload(triggerPayloadJSON).boundedPromptText("")
 }
 
 func parseBusWakePromptPrefix(prompt string) (reason string, matched bool) {
@@ -772,10 +748,10 @@ func parseBusWakePromptPrefix(prompt string) (reason string, matched bool) {
 	return "", false
 }
 
-func extractBusWakeMeta(tp map[string]any, promptText string) (reason, ticketID string, hasBusPrefix bool) {
-	reason = strings.TrimSpace(stringField(tp, "busWakeReason"))
-	ticketID = strings.TrimSpace(stringField(tp, "busWakeTicketId"))
-	actorID := strings.TrimSpace(stringField(tp, "initiatorActorId"))
+func (p attemptTriggerPayload) busWakeMeta(promptText string) (reason, ticketID string, hasBusPrefix bool) {
+	reason = strings.TrimSpace(p.BusWakeReason)
+	ticketID = strings.TrimSpace(p.BusWakeTicketID)
+	actorID := strings.TrimSpace(p.InitiatorActorID)
 	if reason == "" {
 		if rest, ok := strings.CutPrefix(actorID, "bus:spawn:"); ok {
 			reason = strings.TrimSpace(rest)
@@ -785,10 +761,7 @@ func extractBusWakeMeta(tp map[string]any, promptText string) (reason, ticketID 
 	}
 	checkPrompt := strings.TrimSpace(promptText)
 	if checkPrompt == "" {
-		checkPrompt = strings.TrimSpace(stringField(tp, "prompt"))
-		if checkPrompt == "" {
-			checkPrompt = strings.TrimSpace(stringField(tp, "goal"))
-		}
+		checkPrompt = p.fullPromptText()
 	}
 	promptReason, prefix := parseBusWakePromptPrefix(checkPrompt)
 	hasBusPrefix = prefix
@@ -798,21 +771,17 @@ func extractBusWakeMeta(tp map[string]any, promptText string) (reason, ticketID 
 	return reason, ticketID, hasBusPrefix
 }
 
-func projectAttemptInitiator(a *protocol.AttemptView, triggerPayloadJSON string) {
-	var tp map[string]any
-	if strings.TrimSpace(triggerPayloadJSON) != "" {
-		_ = json.Unmarshal([]byte(triggerPayloadJSON), &tp)
-	}
-	if boolField(tp, "voiceMode") {
+func (p attemptTriggerPayload) applyInitiator(a *protocol.AttemptView) {
+	if p.VoiceMode {
 		a.VoiceMode = true
 	}
-	reason, ticketID, hasBusPrefix := extractBusWakeMeta(tp, a.PromptText)
+	reason, ticketID, hasBusPrefix := p.busWakeMeta(a.PromptText)
 	a.BusWakeReason = reason
 	a.BusWakeTicketID = ticketID
 
-	initActorKind := protocol.ActorKind(strings.TrimSpace(stringField(tp, "initiatorActorKind")))
-	initActorID := strings.TrimSpace(stringField(tp, "initiatorActorId"))
-	initSource := strings.TrimSpace(stringField(tp, "initiatorSource"))
+	initActorKind := protocol.ActorKind(strings.TrimSpace(p.InitiatorActorKind))
+	initActorID := strings.TrimSpace(p.InitiatorActorID)
+	initSource := strings.TrimSpace(p.InitiatorSource)
 
 	switch {
 	case a.TriggerKind == protocol.TriggerChildResult ||
@@ -849,28 +818,28 @@ func projectAttemptInitiator(a *protocol.AttemptView, triggerPayloadJSON string)
 	}
 }
 
-// ExtractInitiatorActorID extracts the initiatorActorId field from an attempt's trigger_payload_json.
-func ExtractInitiatorActorID(triggerPayloadJSON string) string {
-	if strings.TrimSpace(triggerPayloadJSON) == "" {
-		return ""
+func (p attemptTriggerPayload) applyToView(a *protocol.AttemptView) {
+	a.PromptText = p.boundedPromptText(a.TriggerKind)
+	if len(p.Attachments) > 0 {
+		a.Attachments = p.Attachments
 	}
-	var tp map[string]any
-	if json.Unmarshal([]byte(triggerPayloadJSON), &tp) != nil {
-		return ""
+	if len(p.RefTasks) > 0 {
+		a.RefTasks = p.RefTasks
 	}
-	return strings.TrimSpace(stringField(tp, "initiatorActorId"))
+	if p.ChildResult != nil && p.ChildResult.ChildTaskID != "" {
+		a.ChildResult = p.ChildResult
+	}
+	if len(p.ChildResults) > 0 {
+		a.ChildResults = p.ChildResults
+	}
+	a.DelegatedFromTaskID = strings.TrimSpace(p.DelegatedFromTaskID)
+	a.DelegatedRelation = strings.TrimSpace(p.DelegatedRelation)
+	p.applyInitiator(a)
 }
 
-func hasReviewGateTriggerPayload(triggerPayloadJSON string) bool {
-	if strings.TrimSpace(triggerPayloadJSON) == "" {
-		return false
-	}
-	var tp map[string]any
-	if json.Unmarshal([]byte(triggerPayloadJSON), &tp) != nil {
-		return false
-	}
-	return strings.TrimSpace(stringField(tp, "reviewGateWorkerTaskId")) != "" ||
-		strings.TrimSpace(stringField(tp, "reviewGateReviewerTaskId")) != ""
+// ExtractInitiatorActorID extracts the initiatorActorId field from an attempt's trigger_payload_json.
+func ExtractInitiatorActorID(triggerPayloadJSON string) string {
+	return strings.TrimSpace(parseAttemptTriggerPayload(triggerPayloadJSON).InitiatorActorID)
 }
 
 func hasBusWakePromptMarker(text string) bool {
@@ -887,11 +856,22 @@ func ResolveTurnPresenceMode(
 	humanSubscribed bool,
 	promptOverride string,
 ) string {
+	return resolveTurnPresenceModeParsed(view, parseAttemptTriggerPayload(triggerPayloadJSON), parentTaskID, humanSubscribed, promptOverride)
+}
+
+func resolveTurnPresenceModeParsed(
+	view protocol.AttemptView,
+	tp attemptTriggerPayload,
+	parentTaskID string,
+	humanSubscribed bool,
+	promptOverride string,
+) string {
 	if view.TriggerKind.IsInternalRollover() || view.TriggerKind == protocol.TriggerManualImport {
 		return ""
 	}
 	if view.InitiatorActorKind == "" {
-		ProjectAttemptInitiatorForView(&view, triggerPayloadJSON, parentTaskID, "", "", "")
+		tp.applyInitiator(&view)
+		refineAttemptInitiatorFromTask(&view, parentTaskID, "", "", "")
 	}
 	isChildInitial := strings.TrimSpace(parentTaskID) != "" && (view.AttemptNo <= 1 || view.TriggerKind == protocol.TriggerInitial)
 	isHumanTurn := view.TriggerKind != protocol.TriggerChildResult &&
@@ -911,15 +891,15 @@ func ResolveTurnPresenceMode(
 	}
 	if humanSubscribed &&
 		!isChildInitial &&
-		!strings.HasPrefix(ExtractInitiatorActorID(triggerPayloadJSON), "review_gate:") &&
-		!hasReviewGateTriggerPayload(triggerPayloadJSON) &&
+		!strings.HasPrefix(strings.TrimSpace(tp.InitiatorActorID), "review_gate:") &&
+		!tp.hasReviewGate() &&
 		strings.TrimSpace(view.DelegatedFromTaskID) == "" {
 		isBackgroundWakeup := view.TriggerKind == protocol.TriggerChildResult ||
 			strings.TrimSpace(view.BusWakeReason) != "" ||
 			strings.TrimSpace(view.BusWakeTicketID) != "" ||
 			hasBusWakePromptMarker(promptOverride) ||
 			hasBusWakePromptMarker(view.PromptText) ||
-			hasBusWakePromptMarker(extractFullPromptText(triggerPayloadJSON))
+			hasBusWakePromptMarker(tp.fullPromptText())
 		if isBackgroundWakeup {
 			return protocol.TurnPresenceSubscribedWakeup
 		}
@@ -984,7 +964,7 @@ func ProjectAttemptInitiatorForView(
 	createdBy protocol.TaskCreatedBy,
 	goal string,
 ) {
-	projectAttemptInitiator(a, triggerPayloadJSON)
+	parseAttemptTriggerPayload(triggerPayloadJSON).applyInitiator(a)
 	refineAttemptInitiatorFromTask(a, parentTaskID, delegatedByAttemptID, createdBy, goal)
 }
 
@@ -1206,19 +1186,13 @@ func scanAttemptView(scanner interface{ Scan(...any) error }) (protocol.AttemptV
 		}
 	}
 	a.TriggerKind = protocol.TriggerKind(trigger)
-	a.PromptText = extractBoundedPromptTextForTrigger(a.TriggerKind, triggerPayloadJSON)
-	a.Attachments = extractPromptAttachments(triggerPayloadJSON)
+	parseAttemptTriggerPayload(triggerPayloadJSON).applyToView(&a)
 	if desiredCfgJSON.Valid && strings.TrimSpace(desiredCfgJSON.String) != "" {
 		var cfg map[string]string
 		if json.Unmarshal([]byte(desiredCfgJSON.String), &cfg) == nil {
 			a.MCPs = protocol.NormalizeMCPNamesCSV(cfg["mcps"])
 		}
 	}
-	a.RefTasks = extractReferencedTasks(triggerPayloadJSON)
-	a.ChildResult = extractChildResultMeta(triggerPayloadJSON)
-	a.ChildResults = extractChildResultsMeta(triggerPayloadJSON)
-	a.DelegatedFromTaskID, a.DelegatedRelation = extractDelegatedOrigin(triggerPayloadJSON)
-	projectAttemptInitiator(&a, triggerPayloadJSON)
 	a.State = protocol.AttemptState(state)
 	if worktree.Valid {
 		a.WorktreePath = worktree.String

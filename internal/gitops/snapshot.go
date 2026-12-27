@@ -113,6 +113,10 @@ func ExportFrozenSnapshot(ctx context.Context, mirrorPath, headSHA, deliveryID, 
 	}
 
 	if err := extractTarSafe(stdout, stagingDir); err != nil {
+		_ = stdout.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
 		_ = cmd.Wait()
 		return nil, fmt.Errorf("extract snapshot tar: %w", err)
 	}

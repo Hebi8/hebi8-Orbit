@@ -838,27 +838,26 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 		isoVal = string(p.Isolation)
 	}
 
+	tp := parseAttemptTriggerPayload(string(payloadBytes))
 	previewAtt := protocol.AttemptView{
 		AttemptID:   attemptID,
 		TaskID:      p.TaskID,
 		ProjectID:   p.ProjectID,
 		AttemptNo:   nextAttemptNo,
 		TriggerKind: p.TriggerKind,
-		PromptText:  extractBoundedPromptTextForTrigger(p.TriggerKind, string(payloadBytes)),
 	}
+	tp.applyToView(&previewAtt)
 	if previewAtt.PromptText == "" && p.TriggerKind == protocol.TriggerInitial && taskGoal.Valid {
 		previewAtt.PromptText = truncatePromptText(taskGoal.String)
 	}
-	previewAtt.DelegatedFromTaskID, previewAtt.DelegatedRelation = extractDelegatedOrigin(string(payloadBytes))
-	ProjectAttemptInitiatorForView(
+	refineAttemptInitiatorFromTask(
 		&previewAtt,
-		string(payloadBytes),
 		taskParentID.String,
 		taskDelegatedByAttID.String,
 		protocol.TaskCreatedBy(taskCreatedBy.String),
 		taskGoal.String,
 	)
-	turnPresenceMode := ResolveTurnPresenceMode(previewAtt, string(payloadBytes), taskParentID.String, humanSubInt != 0, p.Prompt)
+	turnPresenceMode := resolveTurnPresenceModeParsed(previewAtt, tp, taskParentID.String, humanSubInt != 0, p.Prompt)
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO attempts (
@@ -1026,22 +1025,17 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	}
 	a.TriggerKind = protocol.TriggerKind(trigger)
 	a.State = protocol.AttemptState(state)
-	a.PromptText = extractBoundedPromptTextForTrigger(a.TriggerKind, a.TriggerPayloadJSON)
+	tp := parseAttemptTriggerPayload(a.TriggerPayloadJSON)
+	tp.applyToView(&a.AttemptView)
 	if a.PromptText == "" && a.TriggerKind == protocol.TriggerInitial && taskGoal.Valid {
 		a.PromptText = truncatePromptText(taskGoal.String)
 	}
-	a.Attachments = extractPromptAttachments(a.TriggerPayloadJSON)
-	a.RefTasks = extractReferencedTasks(a.TriggerPayloadJSON)
-	a.ChildResult = extractChildResultMeta(a.TriggerPayloadJSON)
-	a.ChildResults = extractChildResultsMeta(a.TriggerPayloadJSON)
-	a.DelegatedFromTaskID, a.DelegatedRelation = extractDelegatedOrigin(a.TriggerPayloadJSON)
-	a.InitiatorActorID = ExtractInitiatorActorID(a.TriggerPayloadJSON)
+	a.InitiatorActorID = strings.TrimSpace(tp.InitiatorActorID)
 	if turnPresenceMode.Valid && strings.TrimSpace(turnPresenceMode.String) != "" {
 		a.TurnPresenceMode = strings.TrimSpace(turnPresenceMode.String)
 	}
-	ProjectAttemptInitiatorForView(
+	refineAttemptInitiatorFromTask(
 		&a.AttemptView,
-		a.TriggerPayloadJSON,
 		taskParentID.String,
 		taskDelegatedByAttID.String,
 		protocol.TaskCreatedBy(taskCreatedBy.String),
