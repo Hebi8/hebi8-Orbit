@@ -306,6 +306,46 @@ function DuetSayBubbleBody({
   );
 }
 
+function TurnDetailBlock({
+  text,
+  surfaceContext,
+  className = '',
+  ariaLabel,
+  eventId,
+  eventIds,
+  busReplySeq,
+  detailOf,
+  header,
+  footer,
+}: {
+  text: string;
+  surfaceContext?: MdSurfaceContext;
+  className?: string;
+  ariaLabel?: string;
+  eventId?: string;
+  eventIds?: string;
+  busReplySeq?: number;
+  detailOf?: string;
+  header?: ReactNode;
+  footer?: ReactNode;
+}) {
+  return (
+    <div
+      className={`it turn-response-card turn-detail-card${className ? ` ${className}` : ''}`}
+      aria-label={ariaLabel}
+      data-detail-surface="true"
+      data-event-id={eventId || undefined}
+      data-event-ids={eventIds || undefined}
+      data-bus-reply-seq={busReplySeq}
+      data-detail-of={detailOf || undefined}
+    >
+      {header}
+      <Md text={text} surfaceContext={surfaceContext} />
+      {footer}
+    </div>
+  );
+}
+
 function MsgSegmentRow({
   segment,
   answer,
@@ -401,15 +441,15 @@ function MsgSegmentRow({
   }
   const timeMs = (answer && attemptFinishedAt ? attemptFinishedAt : segment.createdAt) || segment.createdAt || attemptFinishedAt || 0;
   return (
-    <div
-      className={`it turn-response-card ${answer ? 'turn-answer' : 'turn-draft is-draft'}`}
-      aria-label={answer ? '最终答复' : '正在回复'}
-      data-event-id={targetId || undefined}
-      data-event-ids={eventIdsAttr}
-    >
-      <Md text={segment.text} surfaceContext={surfaceContext} />
-      {timeMs > 0 && <div className="turn-response-time mono">{hhmm(timeMs)}</div>}
-    </div>
+    <TurnDetailBlock
+      className={answer ? 'turn-answer' : 'turn-draft is-draft'}
+      ariaLabel={answer ? '最终答复' : '正在回复'}
+      eventId={targetId}
+      eventIds={eventIdsAttr}
+      text={segment.text}
+      surfaceContext={surfaceContext}
+      footer={timeMs > 0 ? <div className="turn-response-time mono">{hhmm(timeMs)}</div> : null}
+    />
   );
 }
 
@@ -434,6 +474,9 @@ function BusReplyRow({
   streaming: boolean;
   isLatestTurn: boolean;
 }) {
+  const hasText = segment.text.trim().length > 0;
+  const detailText = segment.detail?.trim() ?? '';
+  const hasDetail = detailText.length > 0;
   const spokenRail = !answer && !segment.late;
   const isEdited = segment.editedAt !== undefined;
   const surfaceContext = useMemo<MdSurfaceContext | undefined>(
@@ -453,6 +496,23 @@ function BusReplyRow({
         : undefined,
     [taskId, segment.eventId, streaming, isLatestTurn, isEdited, segment.seq, segment.createdAt],
   );
+  const detailSurfaceContext = useMemo<MdSurfaceContext | undefined>(
+    () =>
+      taskId && hasDetail
+        ? {
+            taskId,
+            rootMessageId: `${segment.eventId}~detail`,
+            eventIds: [segment.eventId],
+            isBubble: false,
+            streaming,
+            isLatestTurn,
+            isEdited,
+            orderSeq: segment.seq > 0 ? segment.seq : undefined,
+            createdAt: segment.createdAt,
+          }
+        : undefined,
+    [taskId, hasDetail, segment.eventId, streaming, isLatestTurn, isEdited, segment.seq, segment.createdAt],
+  );
   const isInterrupted = segment.interrupted === true;
   const editedTime = segment.editedAt !== undefined ? hhmm(segment.editedAt) : '';
   const timeTitle = isInterrupted
@@ -460,26 +520,8 @@ function BusReplyRow({
     : segment.editedAt !== undefined
       ? (editedTime ? `已编辑于 ${editedTime}` : '已编辑')
       : undefined;
-  const timeEl = (
-    <div className="say-msg-time mono" title={timeTitle}>
-      {hhmm(segment.createdAt)}
-      {isInterrupted ? (
-        <span className="say-msg-edited"> · 已打断</span>
-      ) : (
-        segment.editedAt !== undefined && <span className="say-msg-edited"> · 已编辑</span>
-      )}
-    </div>
-  );
-  return (
-    <div
-      className={`it say-msg bus-reply-seg${answer ? ' turn-answer' : ''}${spokenRail ? ' is-spoken-rail' : ''}${segment.late ? ' is-late' : ''}`}
-      aria-label={segment.late ? '迟到记录' : answer ? '最终答复' : '会话消息'}
-      data-event-id={segment.eventId}
-      data-bus-reply-seq={segment.seq}
-      data-interrupted={isInterrupted ? 'true' : undefined}
-      data-duplex-rail={spokenRail ? 'spoken' : undefined}
-      data-spoken-seq={spokenRail ? segment.seq : undefined}
-    >
+  const metaHeader = (segment.late || segment.replyTo || fallbackSummary) ? (
+    <>
       {(segment.late || segment.replyTo) && (
         <div className="say-msg-meta">
           {segment.late && <span className="say-late-tag">迟到记录</span>}
@@ -501,6 +543,64 @@ function BusReplyRow({
           引用摘要：{fallbackSummary}
         </div>
       )}
+    </>
+  ) : null;
+
+  if (!hasText && hasDetail) {
+    const detailTimeEl = (
+      <div className="turn-response-time mono" title={timeTitle}>
+        {hhmm(segment.createdAt)}
+        {isInterrupted ? (
+          <span className="say-msg-edited"> · 已打断</span>
+        ) : (
+          segment.editedAt !== undefined && <span className="say-msg-edited"> · 已编辑</span>
+        )}
+      </div>
+    );
+    return (
+      <TurnDetailBlock
+        className={`bus-reply-seg bus-detail-only${answer ? ' turn-answer' : ''}${segment.late ? ' is-late' : ''}`}
+        ariaLabel={segment.late ? '迟到记录' : answer ? '最终答复' : '详细内容'}
+        eventId={segment.eventId}
+        busReplySeq={segment.seq}
+        header={metaHeader}
+        text={detailText}
+        surfaceContext={detailSurfaceContext}
+        footer={
+          runTrigger ? (
+            <div className="turn-detail-foot is-with-action">
+              {runTrigger}
+              {detailTimeEl}
+            </div>
+          ) : (
+            detailTimeEl
+          )
+        }
+      />
+    );
+  }
+
+  const timeEl = (
+    <div className="say-msg-time mono" title={timeTitle}>
+      {hhmm(segment.createdAt)}
+      {isInterrupted ? (
+        <span className="say-msg-edited"> · 已打断</span>
+      ) : (
+        segment.editedAt !== undefined && <span className="say-msg-edited"> · 已编辑</span>
+      )}
+    </div>
+  );
+  const bubbleEl = (
+    <div
+      className={`it say-msg bus-reply-seg${answer ? ' turn-answer' : ''}${spokenRail ? ' is-spoken-rail' : ''}${segment.late ? ' is-late' : ''}`}
+      aria-label={segment.late ? '迟到记录' : answer ? '最终答复' : '会话消息'}
+      data-event-id={segment.eventId}
+      data-bus-reply-seq={segment.seq}
+      data-interrupted={isInterrupted ? 'true' : undefined}
+      data-duplex-rail={spokenRail ? 'spoken' : undefined}
+      data-spoken-seq={spokenRail ? segment.seq : undefined}
+    >
+      {metaHeader}
       <DuetSayBubbleBody
         eventId={segment.eventId}
         text={segment.text}
@@ -511,7 +611,7 @@ function BusReplyRow({
         bodyClass="say-msg-body bus-reply-body"
         surfaceContext={surfaceContext}
       />
-      {runTrigger ? (
+      {!hasDetail && runTrigger ? (
         <div className="say-msg-foot">
           {timeEl}
           {runTrigger}
@@ -520,6 +620,22 @@ function BusReplyRow({
         timeEl
       )}
     </div>
+  );
+  if (!hasDetail) {
+    return bubbleEl;
+  }
+  return (
+    <>
+      {bubbleEl}
+      <TurnDetailBlock
+        className={`is-attached${segment.late ? ' is-late' : ''}`}
+        ariaLabel="详细内容"
+        detailOf={segment.eventId}
+        text={detailText}
+        surfaceContext={detailSurfaceContext}
+        footer={runTrigger ? <div className="turn-detail-foot">{runTrigger}</div> : null}
+      />
+    </>
   );
 }
 

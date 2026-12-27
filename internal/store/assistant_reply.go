@@ -25,11 +25,23 @@ type attemptReplyDetail struct {
 
 type assistantChunk struct {
 	Text        string                  `json:"text"`
+	Detail      string                  `json:"detail"`
 	MessageID   string                  `json:"messageId"`
 	Phase       protocol.AssistantPhase `json:"phase"`
 	Source      string                  `json:"source"`
 	EditOf      string                  `json:"editOf"`
 	Unsolicited bool                    `json:"unsolicited"`
+}
+
+func busSayCombinedText(text, detail string) string {
+	var parts []string
+	if t := strings.TrimSpace(text); t != "" {
+		parts = append(parts, t)
+	}
+	if d := strings.TrimSpace(detail); d != "" {
+		parts = append(parts, d)
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 type replyProjection struct {
@@ -81,7 +93,7 @@ func (p *replyProjection) resetForHumanInput() {
 func (p *replyProjection) append(id string, m assistantChunk) {
 	if m.Source == "bus_say" {
 		p.flush()
-		text := strings.TrimSpace(m.Text)
+		text := busSayCombinedText(m.Text, m.Detail)
 		if text == "" {
 			return
 		}
@@ -185,7 +197,7 @@ func selectAttemptReplyDetailTx(ctx context.Context, tx *sql.Tx, attemptID strin
 		}
 		var chunk assistantChunk
 		if json.Unmarshal([]byte(raw), &chunk) == nil {
-			if chunk.Source == "bus_say" && strings.TrimSpace(chunk.Text) != "" {
+			if chunk.Source == "bus_say" && (strings.TrimSpace(chunk.Text) != "" || strings.TrimSpace(chunk.Detail) != "") {
 				detail.hasBusSay = true
 			}
 			p.append(id, chunk)

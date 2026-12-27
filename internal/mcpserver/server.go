@@ -265,16 +265,17 @@ func allToolDefinitions(profile string) []mcpToolDef {
 	}
 	busSayDef := mcpToolDef{
 		Name:        "bus_say",
-		Description: "Send a live message without ending your turn: to=\"user\" (timeline bubble), \"@parent\", \"@root\" (urgent leaf escalation), an authorized taskId, or fanout selector (@all/@alls/@proj:<id>/@tag:<tag>).",
+		Description: "Send a live message without ending your turn: to=\"user\" (timeline Say bubble and/or full-width Detail block), \"@parent\", \"@root\" (urgent leaf escalation), an authorized taskId, or fanout selector (@all/@alls/@proj:<id>/@tag:<tag>).",
 		Annotations: coord(),
 		Meta:        alwaysLoadMeta(),
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"to":              map[string]any{"type": "string", "description": "Target: user, @parent, @root, taskId, or fanout selector"},
-				"end":             map[string]any{"type": "boolean", "description": "Mark to=user bubble as final answer (omit for progress)"},
-				"body":            map[string]any{"type": "string", "description": "Message body"},
-				"edit_of":         map[string]any{"type": "string", "description": "Optional event_id (evt_...) of an earlier to=\"user\" bus_say bubble in this session to edit in place"},
+				"end":             map[string]any{"type": "boolean", "description": "Mark to=user message as final answer (omit for progress)"},
+				"body":            map[string]any{"type": "string", "description": "Short conversational chat bubble (1-3 natural sentences for conclusions, progress, or questions; spoken by TTS in Voice Mode). Optional when detail is set for to=user."},
+				"detail":          map[string]any{"type": "string", "description": "Optional full-width Detail block (to=\"user\" only; repeatable mid-turn) for structured long-form content: multi-section breakdowns, Markdown tables, code blocks, mermaid diagrams, orbit-ui controls, or orbit-html surfaces. Keep long content here instead of bloating body."},
+				"edit_of":         map[string]any{"type": "string", "description": "Optional event_id (evt_...) of an earlier to=\"user\" bus_say message in this session to edit in place"},
 				"spoken":          map[string]any{"type": "string", "description": "Optional TTS spoken script (to=user only; set in Voice Mode when spoken language differs from written body, e.g. Japanese spoken line with Chinese body)"},
 				"reply_to":        map[string]any{"type": "string", "description": "Optional msg_id being replied to"},
 				"priority":        map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Priority (default normal)"},
@@ -282,7 +283,7 @@ func allToolDefinitions(profile string) []mcpToolDef {
 				"wake":            map[string]any{"type": "boolean", "description": "Wake idle targets on fanout (default false)"},
 				"claim_check":     map[string]any{"type": "object", "description": "Claim Check pointer (delivery_id, blob_sha256, artifact_path, ref, uri)"},
 			},
-			"required": []string{"to", "body"},
+			"required": []string{"to"},
 		},
 	}
 	if !isTopOrPA {
@@ -800,17 +801,33 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 	case "bus_say":
 		to := strArg(args, "to")
 		body := strArg(args, "body")
-		if to == "" || body == "" {
-			return "to and body are required", true
+		detail := strArg(args, "detail")
+		if to == "" {
+			return "to is required", true
 		}
 		switch strings.ToLower(to) {
 		case "user", "@parent", "@root":
 			to = strings.ToLower(to)
 		}
+		if detail != "" && to != "user" {
+			return "detail requires to=user", true
+		}
+		if to == "user" {
+			if body == "" && detail == "" {
+				return "body or detail is required", true
+			}
+		} else if body == "" {
+			return "to and body are required", true
+		}
 		action = "bus-say"
 		payload = map[string]any{
-			"to":   to,
-			"body": body,
+			"to": to,
+		}
+		if body != "" {
+			payload["body"] = body
+		}
+		if detail != "" {
+			payload["detail"] = detail
 		}
 		if end, _ := boolArg(args, "end"); end {
 			if to != "user" {

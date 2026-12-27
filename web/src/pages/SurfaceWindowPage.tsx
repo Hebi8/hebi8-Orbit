@@ -42,16 +42,25 @@ function parseMessageSeq(key: string): number | undefined {
   return m ? Number(m[1]) : undefined;
 }
 
+const DETAIL_SCOPE_SUFFIX = '~detail';
+
+function stripDetailScope(rootMessageId: string): string {
+  return rootMessageId.endsWith(DETAIL_SCOPE_SUFFIX)
+    ? rootMessageId.slice(0, -DETAIL_SCOPE_SUFFIX.length)
+    : rootMessageId;
+}
+
 function attemptMentionsEvent(
   tl: TaskTimelineResponse,
   attemptId: string,
   rootMessageId: string,
   cachedRaw: readonly EventRecord[] | undefined,
 ): boolean {
-  if (tl.replyEventIds?.[attemptId] === rootMessageId) return true;
-  if (cachedRaw?.some((e) => e.eventId === rootMessageId)) return true;
-  if (tl.recentAttemptRaw?.[attemptId]?.some((e) => e.eventId === rootMessageId)) return true;
-  return tl.events.some((e) => e.attemptId === attemptId && e.eventId === rootMessageId);
+  const baseRootId = stripDetailScope(rootMessageId);
+  if (tl.replyEventIds?.[attemptId] === baseRootId) return true;
+  if (cachedRaw?.some((e) => e.eventId === baseRootId)) return true;
+  if (tl.recentAttemptRaw?.[attemptId]?.some((e) => e.eventId === baseRootId)) return true;
+  return tl.events.some((e) => e.attemptId === attemptId && e.eventId === baseRootId);
 }
 
 function extractProjectedSurfaceFromAttempt(
@@ -80,15 +89,23 @@ function extractProjectedSurfaceFromAttempt(
     isSubscribedWakeup,
   });
 
+  const isDetailScope = rootMessageId.endsWith(DETAIL_SCOPE_SUFFIX);
+  const baseRootId = isDetailScope ? rootMessageId.slice(0, -DETAIL_SCOPE_SUFFIX.length) : rootMessageId;
+
   for (const seg of projected) {
     if (seg.kind !== 'msg' && seg.kind !== 'busReply') continue;
     const msgId = seg.kind === 'busReply' ? seg.eventId : seg.targetId || seg.messageId || seg.key;
     const matchesRoot =
-      msgId === rootMessageId ||
-      (seg.kind === 'msg' && Boolean(seg.eventIds?.includes(rootMessageId)));
+      msgId === baseRootId ||
+      (seg.kind === 'msg' && Boolean(seg.eventIds?.includes(baseRootId)));
     if (!matchesRoot) continue;
-    const fences = scanOrbitHtmlFences(seg.text);
-    const match = fences.find((f) => f.meta.blockId === blockId);
+    const primaryText = isDetailScope && seg.kind === 'busReply' ? (seg.detail ?? '') : seg.text;
+    let fences = scanOrbitHtmlFences(primaryText);
+    let match = fences.find((f) => f.meta.blockId === blockId);
+    if (!match && !isDetailScope && seg.kind === 'busReply' && seg.detail) {
+      fences = scanOrbitHtmlFences(seg.detail);
+      match = fences.find((f) => f.meta.blockId === blockId);
+    }
     if (!match) {
       return rawComplete ? { status: 'not_found' } : { status: 'hydrating' };
     }
@@ -200,12 +217,13 @@ export function SurfaceWindowPage({
     if (record || !parsed || !tl || matchedAttemptId) return;
     let cancelled = false;
     setProbingAttempts(true);
+    const baseRootId = stripDetailScope(parsed.rootMessageId);
     void (async () => {
       for (let i = tl.attempts.length - 1; i >= 0; i--) {
         if (cancelled) return;
         const att = tl.attempts[i];
         try {
-          const hit = await hydrateAttemptRawUntilEvent(qc, att.attemptId, parsed.rootMessageId, {
+          const hit = await hydrateAttemptRawUntilEvent(qc, att.attemptId, baseRootId, {
             live: isAttemptLive(att.state),
           });
           if (cancelled) return;

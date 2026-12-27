@@ -795,10 +795,10 @@ export const Turn = memo(function Turn({
     const cards: CrossDirSessionItem[] = [];
     const seen = new Set<string>();
 
-    // Extract cross-directory top-level sessions explicitly linked (`#/t/<taskId>`) in visible bus_say replies.
+    // Extract cross-directory top-level sessions explicitly linked (`#/t/<taskId>`) in visible bus_say replies (body or detail).
     const proseLines = projectedSegs
       .filter((s): s is Extract<typeof s, { kind: 'busReply' }> => s.kind === 'busReply' && !s.late)
-      .flatMap((s) => s.text.split('\n'));
+      .flatMap((s) => [s.text, s.detail ?? ''].filter(Boolean).flatMap((part) => part.split('\n')));
 
     const matchedIds: { taskId: string; line?: string }[] = [];
     const hashLinkRe = /#\/t\/([A-Za-z0-9_-]+)/g;

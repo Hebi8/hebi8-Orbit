@@ -991,7 +991,7 @@ func formatVoiceBargeInPrefix(vi *protocol.VoiceInterruptNote) string {
 func formatVoiceInTurnPromptFields(body string, voiceMode bool, vi *protocol.VoiceInterruptNote, spokenLang string) string {
 	var prefixes []string
 	if voiceMode {
-		cue := "[Voice Mode active: reply in 1-2 short spoken bus_say sentences (<=45 chars / <=25 words per beat; send a <=15-char spoken ack before calling tools; no code blocks or tables in bus_say)"
+		cue := "[Voice Mode active: reply in 1-2 short spoken bus_say sentences (<=45 chars / <=25 words per beat; send a <=15-char spoken ack before calling tools; no code blocks or tables in bus_say.body — put visual structure in detail)"
 		if lang := strings.TrimSpace(spokenLang); lang != "" {
 			cue += fmt.Sprintf("; write concise screen text in body and natural spoken %s in spoken when languages differ", lang)
 		}

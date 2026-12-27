@@ -3063,6 +3063,29 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 }
 .turn-response-card > .md > :first-child { margin-top: 0; }
 .turn-response-card > .md > :last-child { margin-bottom: 0; }
+.turn-detail-card.is-attached {
+  margin-top: 4px;
+}
+.say-msg:has(+ .turn-detail-card.is-attached) {
+  margin-bottom: 6px;
+}
+.turn-detail-card > .say-msg-meta,
+.turn-detail-card > .bus-reply-ref-fallback {
+  margin-bottom: 8px;
+}
+.turn-detail-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+.turn-detail-foot.is-with-action {
+  justify-content: space-between;
+}
+.turn-detail-foot > .turn-response-time {
+  margin-top: 0;
+}
 .turn-response-time {
   font-size: 10.5px;
   line-height: 1.2;

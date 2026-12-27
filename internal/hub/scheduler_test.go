@@ -727,72 +727,82 @@ machines:
 func TestConversationalUISystemPromptContract(t *testing.T) {
 	t.Parallel()
 
-	const maxHintBytes = 650
+	const maxHintBytes = 1100
 	if got := len(topLevelConversationalUIHint); got == 0 || got > maxHintBytes {
 		t.Fatalf("topLevelConversationalUIHint byte budget out of bounds: got %d, want (0, %d]", got, maxHintBytes)
 	}
+	if strings.Contains(strings.ToLower(topLevelConversationalUIHint), "popout") {
+		t.Fatalf("topLevelConversationalUIHint must NOT expose invalid slot=\"popout\":\n%s", topLevelConversationalUIHint)
+	}
 
-	requiredTokens := []string{"{{ui:", "```orbit-ui", "```orbit-html", "window.orbit"}
+	requiredTokens := []string{
+		"detail",
+		"{{ui:",
+		"```orbit-ui",
+		"```mermaid",
+		"```orbit-html",
+		`slot="right|top"`,
+		"window.orbit",
+	}
 	topCases := []struct {
 		name          string
 		projectID     string
 		isPlainFolder bool
-		turnMode      string
+		customPrompt  string
 	}{
-		{name: "pa-human", projectID: protocol.PAProjectID, turnMode: protocol.TurnPresenceHebi8Human},
-		{name: "pa-patrol", projectID: protocol.PAProjectID, turnMode: protocol.TurnPresenceHebi8Patrol},
-		{name: "scratch-human", projectID: protocol.ScratchProjectID, turnMode: protocol.TurnPresenceHumanPresent},
-		{name: "scratch-unattended", projectID: protocol.ScratchProjectID, turnMode: protocol.TurnPresenceUnattended},
-		{name: "project-worktree-human", projectID: "demo-app", turnMode: protocol.TurnPresenceHumanPresent},
-		{name: "project-worktree-unattended", projectID: "demo-app", turnMode: protocol.TurnPresenceUnattended},
-		{name: "project-folder-subscribed", projectID: "demo-app", isPlainFolder: true, turnMode: protocol.TurnPresenceSubscribedWakeup},
+		{"hebi8_pa", protocol.PAProjectID, false, ""},
+		{"scratch", protocol.ScratchProjectID, false, ""},
+		{"worktree_project", "demo-app", false, "Follow project rules."},
+		{"plain_folder_project", "demo-app", true, "Follow local folder rules."},
 	}
 	for _, tc := range topCases {
-		t.Run("top/"+tc.name, func(t *testing.T) {
-			got := buildOrbitSystemPromptAppendForMode(
-				"tsk_top", tc.projectID, "att_1", tc.isPlainFolder, "Stay minimal", "", "", tc.turnMode,
-			)
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildOrbitSystemPromptAppend("tsk_ui", tc.projectID, tc.isPlainFolder, tc.customPrompt, "", "")
+			if cnt := strings.Count(got, "Say vs Detail & 4-Tier Visual UI:"); cnt != 1 {
+				t.Fatalf("expected topLevelConversationalUIHint injected once, got %d:\n%s", cnt, got)
+			}
 			for _, tok := range requiredTokens {
 				if !strings.Contains(got, tok) {
-					t.Fatalf("top-level prompt missing %q:\n%s", tok, got)
+					t.Fatalf("top-level prompt missing token %q:\n%s", tok, got)
 				}
 			}
-			hintIdx := strings.Index(got, topLevelConversationalUIHint)
-			projIdx := strings.Index(got, "Project Instructions:")
-			attIdx := strings.LastIndex(got, "\n\nattempt=att_1")
-			if hintIdx < 0 || projIdx < 0 || attIdx < 0 || !(hintIdx < projIdx && projIdx < attIdx) {
-				t.Fatalf("unexpected ordering (hint=%d, proj=%d, attempt=%d):\n%s", hintIdx, projIdx, attIdx, got)
-			}
-			if count := strings.Count(got, topLevelConversationalUIHint); count != 1 {
-				t.Fatalf("expected topLevelConversationalUIHint exactly once, got %d:\n%s", count, got)
+			if tc.customPrompt != "" {
+				hintIdx := strings.Index(got, "Say vs Detail & 4-Tier Visual UI:")
+				projIdx := strings.Index(got, "Project Instructions:\n"+tc.customPrompt)
+				if hintIdx < 0 || projIdx < 0 || hintIdx >= projIdx {
+					t.Fatalf("expected topLevelConversationalUIHint before Project Instructions:\n%s", got)
+				}
 			}
 		})
 	}
 
-	childCases := []struct {
-		name      string
-		projectID string
-		role      string
-		turnMode  string
-	}{
-		{name: "worker-unattended", projectID: "demo-app", role: "worker", turnMode: protocol.TurnPresenceUnattended},
-		{name: "worker-human-takeover", projectID: "demo-app", role: "worker", turnMode: protocol.TurnPresenceHumanPresent},
-		{name: "reviewer", projectID: "demo-app", role: "reviewer", turnMode: protocol.TurnPresenceUnattended},
-		{name: "arbiter", projectID: "demo-app", role: "arbiter", turnMode: protocol.TurnPresenceUnattended},
-		{name: "researcher", projectID: "demo-app", role: "researcher", turnMode: protocol.TurnPresenceUnattended},
-		{name: "pa-child-worker", projectID: protocol.PAProjectID, role: "worker", turnMode: protocol.TurnPresenceUnattended},
+	for _, mode := range []string{
+		protocol.TurnPresenceHumanPresent,
+		protocol.TurnPresenceHebi8Human,
+		protocol.TurnPresenceSubscribedWakeup,
+	} {
+		dir := buildTurnPresenceDirectiveForMode(mode)
+		if !strings.Contains(dir, "detail") || !strings.Contains(dir, "end=true") {
+			t.Fatalf("mode %q <turn_presence> missing detail/end=true contract: %s", mode, dir)
+		}
+		if units := EstimateContextUnits(dir + "\n\n"); units >= WorkingViewMaxTotalUnits/10 {
+			t.Fatalf("mode %q <turn_presence> unexpectedly large (%d units): %s", mode, units, dir)
+		}
 	}
-	forbiddenTokens := []string{"orbit-ui", "orbit-html", "{{ui:", "window.orbit"}
-	for _, tc := range childCases {
-		t.Run("child/"+tc.name, func(t *testing.T) {
-			got := buildOrbitSystemPromptAppendForMode(
-				"tsk_child", tc.projectID, "att_1", false, "Stay minimal", "tsk_parent", tc.role, tc.turnMode,
-			)
-			for _, tok := range forbiddenTokens {
-				if strings.Contains(got, tok) {
-					t.Fatalf("delegated child prompt (%s) must not contain %q:\n%s", tc.role, tok, got)
-				}
+	voiceDir := buildTurnPresenceDirectiveForVoiceMode(protocol.TurnPresenceHumanPresent, true, "ja-JP")
+	if !strings.Contains(voiceDir, "detail") || !strings.Contains(voiceDir, "spoken") {
+		t.Fatalf("voice <turn_presence> missing detail/spoken contract: %s", voiceDir)
+	}
+	if maxReserve := maxTurnPresenceReserveUnits(); maxReserve >= WorkingViewMaxTotalUnits/5 {
+		t.Fatalf("maxTurnPresenceReserveUnits()=%d too large relative to WorkingViewMaxTotalUnits=%d", maxReserve, WorkingViewMaxTotalUnits)
+	}
+
+	for _, role := range []string{"worker", "reviewer", "arbiter", "researcher"} {
+		childGot := buildOrbitSystemPromptAppend("tsk_child_ui", "demo-app", false, "Child custom.", "tsk_parent", role)
+		for _, forbidden := range []string{"Say vs Detail & 4-Tier Visual UI:", "{{ui:", "```orbit-ui", "```orbit-html"} {
+			if strings.Contains(childGot, forbidden) {
+				t.Fatalf("delegated child role %q must NOT include GenUI token %q:\n%s", role, forbidden, childGot)
 			}
-		})
+		}
 	}
 }

@@ -1990,6 +1990,72 @@ func TestBusSayEditOfInboundMessageAndHebi8HiddenChild(t *testing.T) {
 		t.Fatalf("expected Attempt #1 transcript reply updated in place, got %+v", trAfterCross.Turns)
 	}
 
+	// 7. bus_say.detail validation, detail-only delivery, edit_of detail update, and emoji+detail non-reaction guard.
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    demoTask.Task.TaskID,
+		"callerAttemptId": dfDemo.AttemptID,
+		"to":              hebiID,
+		"body":            "cross-agent",
+		"detail":          "| bad | target |",
+	})
+	if code != http.StatusBadRequest || !strings.Contains(string(raw), "detail requires to=user") {
+		t.Fatalf("expected 400 detail requires to=user for non-user target, got %d: %s", code, string(raw))
+	}
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    demoTask.Task.TaskID,
+		"callerAttemptId": dfDemo.AttemptID,
+		"to":              "user",
+		"body":            "   ",
+		"detail":          "   ",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty body+detail, got %d: %s", code, string(raw))
+	}
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    demoTask.Task.TaskID,
+		"callerAttemptId": dfDemo.AttemptID,
+		"to":              "user",
+		"detail":          "| Col |\n| --- |\n| Val |",
+		"idempotency_key": "demo-detail-only",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("detail-only bus-say failed = %d: %s", code, string(raw))
+	}
+	var detOnlyResp map[string]any
+	_ = json.Unmarshal(raw, &detOnlyResp)
+	detOnlyEventID, _ := detOnlyResp["event_id"].(string)
+	if detOnlyResp["delivered"] != "user" || detOnlyEventID == "" {
+		t.Fatalf("unexpected detail-only bus-say response: %+v", detOnlyResp)
+	}
+	// Edit the detail-only event to attach a body and revised detail with end=true.
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    demoTask.Task.TaskID,
+		"callerAttemptId": dfDemo.AttemptID,
+		"to":              "user",
+		"edit_of":         detOnlyEventID,
+		"body":            "Updated summary",
+		"detail":          "| Col |\n| --- |\n| Updated |",
+		"end":             true,
+		"idempotency_key": "demo-detail-edit",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("edit_of detail bus-say failed = %d: %s", code, string(raw))
+	}
+	rawDemo := fetchAttemptRawEvents(t, env, dfDemo.AttemptID)
+	sawDetOnly := false
+	sawDetEdit := false
+	for _, ev := range rawDemo {
+		if ev.EventID == detOnlyEventID && ev.Payload["text"] == "" && ev.Payload["detail"] == "| Col |\n| --- |\n| Val |\n\n" {
+			sawDetOnly = true
+		}
+		if ev.Payload["editOf"] == detOnlyEventID && ev.Payload["text"] == "Updated summary\n\n" && ev.Payload["detail"] == "| Col |\n| --- |\n| Updated |\n\n" {
+			sawDetEdit = true
+		}
+	}
+	if !sawDetOnly || !sawDetEdit {
+		t.Fatalf("expected detail-only and detail-edit events in rawDemo (detOnly=%v detEdit=%v): %+v", sawDetOnly, sawDetEdit, rawDemo)
+	}
+
 	env.finishAttempt(t, dfPA2, protocol.AttemptSucceeded)
 	env.finishAttempt(t, dfDemo, protocol.AttemptSucceeded)
 }

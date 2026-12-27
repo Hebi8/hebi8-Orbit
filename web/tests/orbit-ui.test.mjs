@@ -930,6 +930,106 @@ test('SurfaceWindowPage enforces incomplete-page guard (>500 events), hides fold
   expect(doc).toContain('<div>page 2 part</div>');
 });
 
+test('orbit-html inside bus_say.detail renders full-width (isBubble=false) and resolves ~detail popout in SurfaceWindowPage', async () => {
+  vi.useRealTimers();
+  const detailFence = '```orbit-html id="latency-viz" title="Latency Viz" slot="top"\n<div>detail-canvas-ok</div>\n```';
+
+  // 1. In BusReplyRow (body + detail), the orbit-html block inside detail renders as full-width non-bubble iframe
+  //    (never collapsing to .html-surface-launcher.is-bubble).
+  await act(async () => root.render(createElement(Segments, {
+    segs: [{
+      kind: 'busReply',
+      key: 'br-evt-det-surf',
+      eventId: 'evt-det-surf',
+      seq: 7,
+      text: 'See interactive latency chart below.',
+      detail: detailFence,
+      createdAt: 1_700_000_000_000,
+    }],
+    taskId: 'tsk-det-surf',
+    live: false,
+  })));
+  expect(host.querySelectorAll('.say-msg.bus-reply-seg')).toHaveLength(1);
+  expect(host.querySelectorAll('.turn-detail-card[data-detail-surface="true"]')).toHaveLength(1);
+  expect(host.querySelectorAll('.html-surface-launcher.is-bubble')).toHaveLength(0);
+  const inlineIframe = host.querySelector('.turn-detail-card iframe.html-surface-iframe');
+  expect(inlineIframe).not.toBeNull();
+  expect(inlineIframe?.getAttribute('srcdoc')).toContain('<div>detail-canvas-ok</div>');
+
+  // Verify registered surfaceKey uses the ~detail root scope.
+  const detailKey = makeSurfaceKey('tsk-det-surf', 'evt-det-surf~detail', 'latency-viz');
+  expect(htmlSurfaceStore.getRecord(detailKey)?.title).toBe('Latency Viz');
+
+  // 2. Pop-out SurfaceWindowPage resolves `evt-det-surf~detail:latency-viz` from timeline raw events even with cold store.
+  htmlSurfaceStore.resetForTests();
+  client.clear();
+  vi.restoreAllMocks();
+  const boot = { machines: [], projects: [], activeTasks: [], openInboxItems: [] };
+  const rawEvents = [{
+    seq: 7,
+    eventId: 'evt-det-surf',
+    streamId: 'att-det',
+    taskId: 'tsk-det-surf',
+    attemptId: 'att-det',
+    projectId: 'orbit',
+    kind: 'acp.message_batch',
+    actorId: 'r',
+    actorKind: 'runner',
+    visibility: 'raw_acp',
+    createdAt: 1_700_000_000_000,
+    payload: {
+      source: 'bus_say',
+      text: 'See interactive latency chart below.\n\n',
+      detail: `${detailFence}\n\n`,
+      phase: 'final_answer',
+    },
+  }];
+  const tl = {
+    task: makeTask({
+      taskId: 'tsk-det-surf',
+      projectId: 'orbit',
+      title: 'Detail Surface Task',
+      goal: 'Goal',
+      requiredCapability: 'code',
+      state: 'done',
+      updatedAt: 2000,
+    }),
+    attempts: [{
+      attemptId: 'att-det',
+      attemptNo: 1,
+      taskId: 'tsk-det-surf',
+      projectId: 'orbit',
+      adapter: 'agy',
+      state: 'succeeded',
+      triggerKind: 'initial',
+      startedAt: 1000,
+      finishedAt: 2000,
+    }],
+    deliveries: [],
+    annotations: [],
+    approvals: [],
+    pendingInputs: [],
+    events: [],
+    boardMembers: [],
+    sources: [],
+    recentAttemptRaw: { 'att-det': rawEvents },
+    attemptRawComplete: { 'att-det': true },
+    replyEventIds: { 'att-det': 'evt-det-surf' },
+  };
+  vi.spyOn(api, 'getTaskTimeline').mockResolvedValue(tl);
+  vi.spyOn(api, 'getAttemptRaw').mockResolvedValue({ events: rawEvents, nextAfterSeq: 7, hasMore: false });
+  client.setQueryData(['task-timeline', 'tsk-det-surf'], tl);
+
+  await act(async () => root.render(createElement(QueryClientProvider, { client },
+    createElement(WorkspaceReady.Provider, { value: true },
+      createElement(SurfaceWindowPage, { boot, taskId: 'tsk-det-surf', surfaceRef: 'evt-det-surf~detail:latency-viz' })),
+  )));
+  await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+  const popIframe = host.querySelector('iframe.html-surface-iframe');
+  expect(popIframe).not.toBeNull();
+  expect(popIframe?.getAttribute('srcdoc')).toContain('<div>detail-canvas-ok</div>');
+});
+
 function setRangeValue(input, nextValue) {
   const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
   desc?.set?.call(input, String(nextValue));

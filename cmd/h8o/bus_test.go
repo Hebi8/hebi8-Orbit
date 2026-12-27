@@ -100,6 +100,24 @@ func TestBusCLI_SocketAndHubRouting(t *testing.T) {
 		t.Fatal("expected --edit-of with non-user --to to fail")
 	}
 
+	// 1c. h8o bus say --detail supports detail-only and body+detail over Runner Socket, and rejects non-user targets.
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"bus", "say", "--to", "user", "--detail", "| K | V |\n| - | - |", "--end"}, &out, &errBuf); err != nil {
+		t.Fatalf("h8o bus say --detail (detail-only) failed: %v stderr=%s", err, errBuf.String())
+	}
+	mu.Lock()
+	if lastSockAction != "bus-say" || lastSockBody["detail"] != "| K | V |\n| - | - |" || lastSockBody["end"] != true {
+		t.Fatalf("unexpected socket --detail call: action=%q body=%+v", lastSockAction, lastSockBody)
+	}
+	if _, hasBody := lastSockBody["body"]; hasBody {
+		t.Fatalf("expected omitted body on detail-only CLI call, got %+v", lastSockBody)
+	}
+	mu.Unlock()
+	if err := run(context.Background(), []string{"bus", "say", "--to", "tsk_other", "--detail", "bad"}, &out, &errBuf); err == nil {
+		t.Fatal("expected --detail with non-user --to to fail")
+	}
+
 	// 2. Explicit --hub overrides socket mode and calls Hub REST /api/v1/bus/*.
 	out.Reset()
 	errBuf.Reset()
@@ -116,9 +134,12 @@ func TestBusCLI_SocketAndHubRouting(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 3. Outside Runner session -> routes via Hub REST.
+	// 3. Outside Runner session -> routes via Hub REST, and --detail rejects outside live session.
 	t.Setenv("ORBIT_RUNNER_SOCK", "")
 	t.Setenv("ORBIT_DELEGATE_TOKEN", "")
+	if err := run(context.Background(), []string{"bus", "say", "--to", "user", "--detail", "offline detail"}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "live session") {
+		t.Fatalf("expected --detail outside live session to fail, got %v", err)
+	}
 	out.Reset()
 	errBuf.Reset()
 	if err := run(context.Background(), []string{"bus", "ingest", "--hub", hubSrv.URL, "--topic", "webhook:ci", "--title", "green"}, &out, &errBuf); err != nil {

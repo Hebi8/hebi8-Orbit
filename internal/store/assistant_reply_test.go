@@ -3,9 +3,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
@@ -546,14 +548,16 @@ func TestBusSayVoiceInterruptPreservesPhaseReplyToAndZeroNotify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RecordBusSayToUserWithReplyAndNotify: %v", err)
 	}
-	// Edit once to verify chained 1-hop editOf normalization on interrupt.
-	editEv, _, _, _, err := st.RecordBusSayToUserEditAndNotify(
+	// Edit once (attaching a visual detail table) to verify chained 1-hop editOf normalization AND detail preservation on interrupt.
+	editEv, _, _, _, err := st.RecordBusSayToUserEditDetailAndNotify(
 		ctx, res1.Task.TaskID, res1.Attempt.AttemptID, "agent:hub",
-		origEv.EventID, "第一句已经播完，第二句修订后正在讲，第三句还没读到。", "msg_anchor_1", "k_edit_1", true,
+		origEv.EventID, "第一句已经播完，第二句修订后正在讲，第三句还没读到。",
+		"| Metric | Value |\n| --- | --- |\n| p95 | 11ms |",
+		"msg_anchor_1", "k_edit_1", true,
 		"最初の文です。修正した二番目の文です。三番目の文です。",
 	)
 	if err != nil {
-		t.Fatalf("RecordBusSayToUserEditAndNotify: %v", err)
+		t.Fatalf("RecordBusSayToUserEditDetailAndNotify: %v", err)
 	}
 
 	// Acknowledge current human notifications and snapshot human_notify_seq before interrupting.
@@ -569,7 +573,7 @@ func TestBusSayVoiceInterruptPreservesPhaseReplyToAndZeroNotify(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Interrupt targeting the edit revision -> normalizes to root origEv.EventID, preserves final_answer & replyTo.
+	// Interrupt targeting the edit revision -> normalizes to root origEv.EventID, preserves final_answer, replyTo & detail.
 	intEv, rootID, targetAttID, err := st.RecordBusSayToUserInterrupt(
 		ctx, res1.Task.TaskID, editEv.EventID,
 		"第一句已经播完，第二句…",
@@ -588,8 +592,8 @@ func TestBusSayVoiceInterruptPreservesPhaseReplyToAndZeroNotify(t *testing.T) {
 	if intEv.Payload["editOf"] != origEv.EventID || intEv.Payload["interrupted"] != true {
 		t.Fatalf("expected editOf=%s & interrupted=true, got %+v", origEv.EventID, intEv.Payload)
 	}
-	if intEv.Payload["phase"] != string(protocol.PhaseFinalAnswer) || intEv.Payload["replyTo"] != "msg_anchor_1" {
-		t.Fatalf("expected preserved final_answer & replyTo, got %+v", intEv.Payload)
+	if intEv.Payload["phase"] != string(protocol.PhaseFinalAnswer) || intEv.Payload["replyTo"] != "msg_anchor_1" || intEv.Payload["detail"] != "| Metric | Value |\n| --- | --- |\n| p95 | 11ms |\n\n" {
+		t.Fatalf("expected preserved final_answer, replyTo & detail, got %+v", intEv.Payload)
 	}
 	if intEv.Payload["spoken"] != "最初の文です。修正した…" {
 		t.Fatalf("expected preserved heardSpoken, got %+v", intEv.Payload)
@@ -711,5 +715,179 @@ func TestBusSayVoiceInterruptPreservesPhaseReplyToAndZeroNotify(t *testing.T) {
 	}
 	if len(batch2) != 1 || batch2[0].Body != "第二条短消息" {
 		t.Fatalf("expected remaining item in batch2, got %+v", batch2)
+	}
+}
+
+func TestBusSayDetailProjectionNotifyEditAndOfflineWatermark(t *testing.T) {
+	t.Parallel()
+
+	// 1. Pure projection: body+detail joins cleanly, detail-only projects, edit_of updates/clears detail.
+	var p replyProjection
+	p.append("d1", assistantChunk{Source: "bus_say", Text: "Short summary", Detail: "| A | B |\n| - | - |"})
+	if got := p.answer(); got.eventID != "d1" || got.text != "Short summary\n\n| A | B |\n| - | - |" || !got.isBusSay {
+		t.Fatalf("body+detail projection mismatch: %+v", got)
+	}
+	p.append("d2", assistantChunk{Source: "bus_say", Text: "", Detail: "Detail-only breakdown", Phase: protocol.PhaseFinalAnswer})
+	p.append("tail", assistantChunk{Text: "Done."})
+	if got := p.answer(); got.eventID != "d2" || got.text != "Detail-only breakdown" || !got.isBusSay {
+		t.Fatalf("detail-only final bus_say should beat trailing epilogue, got %+v", got)
+	}
+	p.append("d2_edit", assistantChunk{Source: "bus_say", EditOf: "d2", Text: "Edited body", Detail: "Edited detail", Phase: protocol.PhaseFinalAnswer})
+	if got := p.answer(); got.eventID != "d2" || got.text != "Edited body\n\nEdited detail" {
+		t.Fatalf("edit_of detail update mismatch: %+v", got)
+	}
+
+	// 2. Store persistence: detail-only advances human notify, sets hasBusSay, and supports edit_of updates.
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "orbit.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now().UnixMilli()
+	if _, err := st.WriteDB().ExecContext(ctx, `INSERT INTO machines (machine_id, transport_mode, status, capabilities_json, resources_json, updated_at) VALUES ('hub-node', 'local_ws', 'online', '["primary-dev"]', '{}', ?)`, now); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := st.CreateTask(ctx, CreateTaskParams{
+		ProjectID:     protocol.ScratchProjectID,
+		Goal:          "Inspect detail timeline",
+		MachineID:     "hub-node",
+		Adapter:       protocol.AdapterAgy,
+		CreatedBy:     protocol.TaskCreatedByHuman,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.SetTaskHumanSubscription(ctx, res.Task.TaskID, true, "owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := st.RecordBusSayToUserDetailAndNotify(ctx, res.Task.TaskID, res.Attempt.AttemptID, "agent:hub", "   ", "   ", "", "k_empty", false); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for empty body+detail, got %v", err)
+	}
+
+	detOnlyEv, notifyEv, err := st.RecordBusSayToUserDetailAndNotify(
+		ctx, res.Task.TaskID, res.Attempt.AttemptID, "agent:hub",
+		"", "| Service | Latency |\n| --- | --- |\n| api | 9ms |", "", "k_det_only", false,
+	)
+	if err != nil {
+		t.Fatalf("RecordBusSayToUserDetailAndNotify(detail-only): %v", err)
+	}
+	if detOnlyEv.Payload["text"] != "" || detOnlyEv.Payload["detail"] != "| Service | Latency |\n| --- | --- |\n| api | 9ms |\n\n" {
+		t.Fatalf("unexpected detail-only payload: %+v", detOnlyEv.Payload)
+	}
+	if notifyEv == nil {
+		t.Fatal("expected detail-only bus_say to advance human notification watermark")
+	}
+	taskSnap, err := st.GetTask(ctx, res.Task.TaskID)
+	if err != nil || !taskSnap.HumanUnread || !strings.Contains(taskSnap.HumanNotifySummary, "Service") {
+		t.Fatalf("expected human notify summary from detail fallback, got task=%+v err=%v", taskSnap, err)
+	}
+
+	var detailOnlyReply attemptReplyDetail
+	if err := st.WithReadTx(ctx, func(tx *sql.Tx) error {
+		var rErr error
+		detailOnlyReply, rErr = selectAttemptReplyDetailTx(ctx, tx, res.Attempt.AttemptID)
+		return rErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !detailOnlyReply.hasBusSay || detailOnlyReply.reply.eventID != detOnlyEv.EventID || !strings.Contains(detailOnlyReply.reply.text, "api | 9ms") {
+		t.Fatalf("expected hasBusSay=true & detail-only reply projection, got %+v", detailOnlyReply)
+	}
+
+	editEv, rootID, _, _, err := st.RecordBusSayToUserEditDetailAndNotify(
+		ctx, res.Task.TaskID, res.Attempt.AttemptID, "agent:hub",
+		detOnlyEv.EventID, "一句话总结", "## Revised Table\n| k | v |\n| - | - |\n| a | 2 |",
+		"", "k_edit_det", true,
+	)
+	if err != nil {
+		t.Fatalf("RecordBusSayToUserEditDetailAndNotify: %v", err)
+	}
+	if rootID != detOnlyEv.EventID || editEv.Payload["detail"] != "## Revised Table\n| k | v |\n| - | - |\n| a | 2 |\n\n" {
+		t.Fatalf("unexpected edit detail payload: root=%s payload=%+v", rootID, editEv.Payload)
+	}
+
+	// 3. Offline outbox replay of detail-only bus_say + subsequent cancelled approval rollback
+	//    MUST both advance and restore HumanUnread/HumanNotifySeq using payload.detail fallback.
+	resOff, err := st.CreateTask(ctx, CreateTaskParams{
+		ProjectID:     protocol.ScratchProjectID,
+		Goal:          "Offline detail-only replay and approval revoke",
+		MachineID:     "hub-node",
+		Adapter:       protocol.AdapterAgy,
+		CreatedBy:     protocol.TaskCreatedByHuman,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.SetTaskHumanSubscription(ctx, resOff.Task.TaskID, true, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.BindAttemptRunnerInstance(ctx, resOff.Attempt.AttemptID, "ri_off_det")
+	if _, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_off_det", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  resOff.Attempt.AttemptID,
+		LeaseToken: resOff.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{
+				OutboxSeq: 1,
+				EventID:   "evt_bussay_offline_det_only",
+				FrameType: protocol.OutboxFrameEvents,
+				TS:        now,
+				Payload: map[string]any{
+					"eventId":    "evt_bussay_offline_det_only",
+					"kind":       string(protocol.EventACPMessageBatch),
+					"visibility": string(protocol.VisibilityRawACP),
+					"actorKind":  string(protocol.ActorAgent),
+					"actorId":    "agent:hub-node",
+					"payload":    protocol.SayPayloadWithDetail("", "| Offline | Metric |\n| --- | --- |\n| ok | 100% |", "", false),
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("IngestOutboxBatch detail-only event: %v", err)
+	}
+	afterOff, err := st.GetTask(ctx, resOff.Task.TaskID)
+	if err != nil || !afterOff.HumanUnread || afterOff.HumanNotifyKind != "reply" || !strings.Contains(afterOff.HumanNotifySummary, "Offline") {
+		t.Fatalf("expected offline detail-only outbox replay to set HumanUnread reply, got %+v err=%v", afterOff, err)
+	}
+
+	// Request an approval (raises watermark to action_required), then cancel it -> watermark MUST roll back to the unread detail-only reply!
+	if _, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_off_det", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  resOff.Attempt.AttemptID,
+		LeaseToken: resOff.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 2,
+			EventID:   "evt_apr_req_det",
+			FrameType: protocol.OutboxFrameApprovalRequest,
+			TS:        now + 10,
+			Payload: map[string]any{
+				"approvalId": "apr_det_1", "actionName": "run_cmd", "payloadSha256": "sha_det_1",
+				"options": []map[string]any{{"id": "allow", "label": "Allow", "kind": "allow_once"}},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("IngestOutboxBatch approval request: %v", err)
+	}
+	if _, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_off_det", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  resOff.Attempt.AttemptID,
+		LeaseToken: resOff.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 3,
+			EventID:   "evt_apr_cancel_det",
+			FrameType: protocol.OutboxFrameApprovalAck,
+			TS:        now + 20,
+			Payload:   map[string]any{"approvalId": "apr_det_1", "outcome": string(protocol.ApprovalExpired), "rpcCancelled": true},
+		}},
+	}); err != nil {
+		t.Fatalf("IngestOutboxBatch approval cancel: %v", err)
+	}
+	afterRevoke, err := st.GetTask(ctx, resOff.Task.TaskID)
+	if err != nil || !afterRevoke.HumanUnread || afterRevoke.HumanNotifyKind != "reply" || !strings.Contains(afterRevoke.HumanNotifySummary, "Offline") {
+		t.Fatalf("expected cancelled approval rollback to restore unread detail-only reply, got %+v err=%v", afterRevoke, err)
 	}
 }

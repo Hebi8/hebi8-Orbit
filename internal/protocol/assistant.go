@@ -23,7 +23,23 @@ var AllAssistantPhases = []AssistantPhase{PhaseCommentary, PhaseFinalAnswer}
 // An end marker selects the answer without terminating the ACP attempt.
 // Optional spoken carries the natural TTS spoken script when it differs from body.
 func SayPayload(body, replyTo string, end bool, spoken ...string) map[string]any {
-	p := map[string]any{"source": "bus_say", "text": strings.TrimSpace(body) + "\n\n"}
+	return SayPayloadWithDetail(body, "", replyTo, end, spoken...)
+}
+
+// SayPayloadWithDetail builds a bus_say(to="user") payload carrying an optional
+// conversational bubble body and/or a full-width structured Detail block.
+// When body is empty (detail-only), "text" is set to "" so TTS skips speaking it.
+func SayPayloadWithDetail(body, detail, replyTo string, end bool, spoken ...string) map[string]any {
+	trimmedBody := strings.TrimSpace(body)
+	trimmedDetail := strings.TrimSpace(detail)
+	text := ""
+	if trimmedBody != "" {
+		text = trimmedBody + "\n\n"
+	}
+	p := map[string]any{"source": "bus_say", "text": text}
+	if trimmedDetail != "" {
+		p["detail"] = trimmedDetail + "\n\n"
+	}
 	if replyTo = strings.TrimSpace(replyTo); replyTo != "" {
 		p["replyTo"] = replyTo
 	}

@@ -10,8 +10,9 @@ import {
 
 /**
  * Extracts bus_say(to="user") message candidates from timeline/raw event streams,
- * folding editOf revisions in-place onto the root origEventId so VoiceCallController
- * never re-speaks edited or truncated Say bubbles.
+ * folding editOf revisions in-place onto the root origEventId before filtering empty text
+ * so VoiceCallController never re-speaks edited/truncated Say bubbles and clears stale
+ * TTS candidates when a spoken bubble is edited into a detail-only block.
  */
 export function extractBusReplyCandidates(
   events: readonly EventRecord[],
@@ -26,11 +27,13 @@ export function extractBusReplyCandidates(
     if (ev.kind !== 'acp.message_batch') continue;
     const p = ev.payload ?? {};
     if (p.source !== 'bus_say') continue;
-    const text = typeof p.text === 'string' ? p.text.trim() : '';
-    if (!text) continue;
     const evId = (ev.eventId ?? '').trim() || `br-${ev.seq}`;
     if (seenEventIds.has(evId)) continue;
     seenEventIds.add(evId);
+
+    const text = typeof p.text === 'string' ? p.text.trim() : '';
+    const detail = typeof p.detail === 'string' ? p.detail.trim() : '';
+    if (!text && !detail) continue;
 
     const spoken = typeof p.spoken === 'string' ? p.spoken.trim() || undefined : undefined;
     const phase = p.phase === 'final_answer' || p.phase === 'commentary' ? p.phase : undefined;
@@ -44,11 +47,11 @@ export function extractBusReplyCandidates(
       const existing = byRootId.get(rootId);
       if (existing) {
         existing.text = text;
-        if (spoken) existing.spoken = spoken;
+        existing.spoken = text ? spoken : undefined;
         if (phase) existing.phase = phase;
         existing.edited = true;
         existing.interrupted = interrupted;
-      } else {
+      } else if (text) {
         const entry: VoiceReplyCandidate = {
           eventId: rootId,
           seq: ev.seq,
@@ -65,6 +68,7 @@ export function extractBusReplyCandidates(
       continue;
     }
 
+    if (!text) continue;
     const existing = byRootId.get(evId);
     if (existing) {
       if (ev.seq < existing.seq) existing.seq = ev.seq;
@@ -82,7 +86,7 @@ export function extractBusReplyCandidates(
     byRootId.set(evId, entry);
     out.push(entry);
   }
-  return out;
+  return out.filter((c) => c.text.length > 0);
 }
 
 function callPhaseLabel(phase: VoiceCallPhase, muted: boolean, inputMode: 'vad' | 'ptt', pttPressed: boolean): string {

@@ -615,7 +615,11 @@ func applyActiveOutboxItemTx(
 			if inserted {
 				res.Events = append(res.Events, ev)
 				if sub.Kind == protocol.EventACPMessageBatch && stringField(sub.Payload, "source") == "bus_say" {
-					if sayText := strings.TrimSpace(stringField(sub.Payload, "text")); sayText != "" {
+					sayText := strings.TrimSpace(stringField(sub.Payload, "text"))
+					if sayText == "" {
+						sayText = strings.TrimSpace(stringField(sub.Payload, "detail"))
+					}
+					if sayText != "" {
 						if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev.Seq, "reply", sayText); nErr != nil {
 							return nErr
 						} else if nEv != nil {

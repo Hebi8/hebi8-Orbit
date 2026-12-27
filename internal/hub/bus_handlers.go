@@ -636,7 +636,8 @@ type runnerDelegateBusSayRequest struct {
 	CallerTaskID    string          `json:"callerTaskId"`
 	CallerAttemptID string          `json:"callerAttemptId"`
 	To              string          `json:"to"`
-	Body            string          `json:"body"`
+	Body            string          `json:"body,omitempty"`
+	Detail          string          `json:"detail,omitempty"`
 	EditOf          string          `json:"edit_of,omitempty"`
 	Spoken          string          `json:"spoken,omitempty"`
 	ReplyTo         string          `json:"reply_to,omitempty"`
@@ -663,12 +664,12 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 	}
 	req.To = strings.TrimSpace(req.To)
 	req.Body = strings.TrimSpace(req.Body)
+	req.Detail = strings.TrimSpace(req.Detail)
 	req.EditOf = strings.TrimSpace(req.EditOf)
-	if req.To == "" || req.Body == "" {
-		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "to and body are required")
+	if req.To == "" {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "to is required")
 		return
 	}
-
 	if req.End && req.To != "user" {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "end requires to=user")
 		return
@@ -677,13 +678,26 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "edit_of requires to=user")
 		return
 	}
+	if req.Detail != "" && req.To != "user" {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "detail requires to=user")
+		return
+	}
+	if req.To == "user" {
+		if req.Body == "" && req.Detail == "" {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "body or detail is required")
+			return
+		}
+	} else if req.Body == "" {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "to and body are required")
+		return
+	}
 	// Case 1: Live mid-turn message to user -> either edit an earlier to="user" bus_say bubble in place,
 	// correlate a reverse single-emoji reaction reply, or append EventACPMessageBatch (busReply).
 	if req.To == "user" {
 		replyTo := strings.TrimSpace(req.ReplyTo)
 		trimmedSpoken := strings.TrimSpace(req.Spoken)
 		if req.EditOf != "" {
-			if replyTo != "" && !req.End {
+			if replyTo != "" && !req.End && trimmedSpoken == "" && req.Detail == "" {
 				if _, isSingleEmoji := protocol.ParseSingleReactionEmoji(req.Body); isSingleEmoji {
 					origTargetID, matched, upErr := s.resolveReactionTargetForAgentReply(r.Context(), req.CallerTaskID, replyTo)
 					if upErr != nil {
@@ -696,13 +710,14 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 					}
 				}
 			}
-			ev, origEventID, targetAttemptID, notifyEv, err := s.store.RecordBusSayToUserEditAndNotify(
+			ev, origEventID, targetAttemptID, notifyEv, err := s.store.RecordBusSayToUserEditDetailAndNotify(
 				r.Context(),
 				req.CallerTaskID,
 				req.CallerAttemptID,
 				"agent:"+runnerMachineID,
 				req.EditOf,
 				req.Body,
+				req.Detail,
 				replyTo,
 				req.IdempotencyKey,
 				req.End,
@@ -740,7 +755,7 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 			})
 			return
 		}
-		if replyTo != "" && !req.End && trimmedSpoken == "" {
+		if replyTo != "" && !req.End && trimmedSpoken == "" && req.Detail == "" {
 			if emoji, isSingleEmoji := protocol.ParseSingleReactionEmoji(req.Body); isSingleEmoji {
 				origTargetID, matched, upErr := s.resolveReactionTargetForAgentReply(r.Context(), req.CallerTaskID, replyTo)
 				if upErr != nil {
@@ -788,7 +803,7 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 			}
 		}
 
-		ev, notifyEv, err := s.store.RecordBusSayToUserWithReplyAndNotify(r.Context(), req.CallerTaskID, req.CallerAttemptID, "agent:"+runnerMachineID, req.Body, replyTo, req.IdempotencyKey, req.End, trimmedSpoken)
+		ev, notifyEv, err := s.store.RecordBusSayToUserDetailAndNotify(r.Context(), req.CallerTaskID, req.CallerAttemptID, "agent:"+runnerMachineID, req.Body, req.Detail, replyTo, req.IdempotencyKey, req.End, trimmedSpoken)
 		if errors.Is(err, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
 			return

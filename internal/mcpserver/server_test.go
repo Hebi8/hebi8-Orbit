@@ -733,4 +733,57 @@ func TestBusSaySpokenFieldForwarding(t *testing.T) {
 	if _, exists := cb.calls[1].Payload["spoken"]; exists {
 		t.Fatalf("spoken must be omitted for non-user target, got %+v", cb.calls[1].Payload)
 	}
+
+	// Verify bus_say schema exposes detail and requires only "to", and test detail-only, body+detail, and validation rejections.
+	if _, ok := props["detail"]; !ok {
+		t.Fatalf("bus_say inputSchema missing optional detail property: %+v", props)
+	}
+	reqList, _ := busSayDef.InputSchema["required"].([]string)
+	if len(reqList) != 1 || reqList[0] != "to" {
+		t.Fatalf("expected bus_say required=[\"to\"], got %+v", busSayDef.InputSchema["required"])
+	}
+
+	cb2 := &captureBackend{}
+	srv2 := New(cb2, &bytes.Buffer{})
+	detReqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","detail":"| A | B |\n| - | - |","end":true}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","body":"Done","detail":"Full breakdown"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"@parent","body":"hi","detail":"forbidden"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"@parent"}}}`,
+	}, "\n") + "\n"
+	var out2 bytes.Buffer
+	if err := srv2.ServeStdio(context.Background(), strings.NewReader(detReqs), &out2); err != nil {
+		t.Fatalf("ServeStdio detail cases: %v", err)
+	}
+	lines2 := strings.Split(strings.TrimSpace(out2.String()), "\n")
+	if len(lines2) != 5 {
+		t.Fatalf("expected 5 detail responses, got %d: %s", len(lines2), out2.String())
+	}
+	if len(cb2.calls) != 2 {
+		t.Fatalf("expected 2 valid backend calls, got %d: %+v", len(cb2.calls), cb2.calls)
+	}
+	if _, hasBody := cb2.calls[0].Payload["body"]; hasBody || cb2.calls[0].Payload["detail"] != "| A | B |\n| - | - |" || cb2.calls[0].Payload["end"] != true {
+		t.Fatalf("unexpected detail-only call payload: %+v", cb2.calls[0].Payload)
+	}
+	if cb2.calls[1].Payload["body"] != "Done" || cb2.calls[1].Payload["detail"] != "Full breakdown" {
+		t.Fatalf("unexpected body+detail call payload: %+v", cb2.calls[1].Payload)
+	}
+	for idx, wantSubstr := range map[int]string{
+		2: "detail requires to=user",
+		3: "body or detail is required",
+		4: "to and body are required",
+	} {
+		var errResp struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(lines2[idx]), &errResp); err != nil || !errResp.Result.IsError || len(errResp.Result.Content) == 0 || !strings.Contains(errResp.Result.Content[0].Text, wantSubstr) {
+			t.Fatalf("case[%d] expected isError containing %q, got %s", idx, wantSubstr, lines2[idx])
+		}
+	}
 }

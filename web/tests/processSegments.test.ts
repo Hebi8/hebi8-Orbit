@@ -304,3 +304,70 @@ test('bus_say editOf updates an existing bubble in place, deduplicates replays, 
   assert.equal(orphanSegs[0].createdAt, 10000);
   assert.equal(orphanSegs[0].editedAt, 11000);
 });
+
+test('bus_say detail: multi-detail mid-turn never folds on end=true, detail-only projects, editOf updates/clears, interrupt preserves', () => {
+  const segs = buildSegments([
+    ev(1, 'acp.message_batch', {
+      source: 'bus_say',
+      text: 'Comparing two options.',
+      detail: '| Option | Latency |\n| --- | --- |\n| A | 10ms |',
+    }),
+    ev(2, 'acp.tool_call', { toolCallId: 'tc_2', name: 'read', title: 'bench.json', status: 'completed' }),
+    ev(3, 'acp.message_batch', {
+      source: 'bus_say',
+      text: '',
+      detail: '```mermaid\ngraph LR\nA-->B\n```',
+    }),
+    ev(4, 'acp.message_batch', {
+      source: 'bus_say',
+      text: 'All checks finished.',
+      detail: '## Summary\n- Ready to ship',
+      phase: 'final_answer',
+    }),
+    ev(5, 'acp.message_batch', { text: 'Done.' }),
+  ]);
+
+  assert.deepEqual(segs.map((s) => s.kind), ['busReply', 'work', 'busReply', 'busReply', 'msg']);
+  const reply = selectTurnReply(segs, false);
+  assert.equal(reply, segs[3]);
+
+  // Neither normal session nor Hebi8 folds earlier mid-turn detail busReply blocks when end=true is used;
+  // only trailing `Done.` folds into work.
+  for (const isPA of [false, true]) {
+    const visible = projectTurnMessages(segs, reply, false, { isPA });
+    assert.deepEqual(visible.map((s) => s.kind), ['busReply', 'work', 'busReply', 'busReply', 'work']);
+    const first = visible[0];
+    const detOnly = visible[2];
+    const last = visible[3];
+    if (first.kind !== 'busReply' || detOnly.kind !== 'busReply' || last.kind !== 'busReply') {
+      throw Error('expected busReply segments');
+    }
+    assert.equal(first.text, 'Comparing two options.');
+    assert.equal(first.detail, '| Option | Latency |\n| --- | --- |\n| A | 10ms |');
+    assert.equal(detOnly.text, '');
+    assert.equal(detOnly.detail, '```mermaid\ngraph LR\nA-->B\n```');
+    assert.equal(last.text, 'All checks finished.');
+    assert.equal(last.detail, '## Summary\n- Ready to ship');
+  }
+
+  // editOf adds, replaces, and clears detail; voice interrupt without detail preserves existing detail.
+  const editSegs = buildSegments([
+    ev(10, 'acp.message_batch', { source: 'bus_say', text: 'First beat', detail: 'Original table' }),
+    ev(11, 'acp.message_batch', { source: 'bus_say', editOf: 'e10', text: 'First beat…', interrupted: true }),
+  ]);
+  assert.equal(editSegs.length, 1);
+  if (editSegs[0].kind !== 'busReply') throw Error('expected busReply');
+  assert.equal(editSegs[0].text, 'First beat…');
+  assert.equal(editSegs[0].detail, 'Original table');
+  assert.equal(editSegs[0].interrupted, true);
+
+  const editCleared = buildSegments([
+    ev(20, 'acp.message_batch', { source: 'bus_say', text: 'Draft', detail: 'Draft table' }),
+    ev(21, 'acp.message_batch', { source: 'bus_say', editOf: 'e20', text: 'Revised', detail: 'New table' }),
+    ev(22, 'acp.message_batch', { source: 'bus_say', editOf: 'e20', text: 'Plain revised' }),
+  ]);
+  assert.equal(editCleared.length, 1);
+  if (editCleared[0].kind !== 'busReply') throw Error('expected busReply');
+  assert.equal(editCleared[0].text, 'Plain revised');
+  assert.equal(editCleared[0].detail, undefined);
+});

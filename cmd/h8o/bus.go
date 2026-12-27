@@ -66,7 +66,7 @@ func printBusUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage:
   h8o bus status [--hub <url>] [--json]
   h8o bus presence [online|sleeping|away|focus] [--note "..."] [--hub <url>] [--json]
-  h8o bus say [--end] [--edit-of <eventId>] --to <user|@parent|taskId|@all|@alls|@proj:<id>|@tag:<tag>> --body "..." [--reply-to <msgId>] [--priority normal|urgent] [--wake] [--claim-check <json-or-ref>] [--idempotency-key <k>] [--json]
+  h8o bus say [--end] [--edit-of <eventId>] --to <user|@parent|taskId|@all|@alls|@proj:<id>|@tag:<tag>> [--body "..."] [--detail "..."] [--reply-to <msgId>] [--priority normal|urgent] [--wake] [--claim-check <json-or-ref>] [--idempotency-key <k>] [--json]
   h8o bus read [--mailbox <id>] [--msg-id <msgId>] [--limit 20] [--include-read] [--json]
   h8o bus news [--mailbox <id>] [--topic <id>] [--limit 30] [--peek] [--json]
   h8o bus subscribe <list|subscribe|unsubscribe|add_rss|post_topic> [flags]
@@ -162,6 +162,7 @@ func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	to := fs.String("to", "", "target: user, @parent, taskId, or fanout selector (@all|@alls|@proj:<id>|@tag:<tag>)")
 	from := fs.String("from", "", "optional sender mailbox (Hub REST mode only)")
 	body := fs.String("body", "", "message body (or pass as positional args)")
+	detail := fs.String("detail", "", "optional full-width Detail block (to=user in live session only)")
 	end := fs.Bool("end", false, "mark the final reply to the user inside a session")
 	editOf := fs.String("edit-of", "", "optional event_id (evt_...) of an earlier to=user bus_say bubble in this session to edit in place")
 	replyTo := fs.String("reply-to", "", "optional msg_id being replied to")
@@ -176,8 +177,19 @@ func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if msgBody == "" && fs.NArg() > 0 {
 		msgBody = strings.TrimSpace(strings.Join(fs.Args(), " "))
 	}
+	msgDetail := strings.TrimSpace(*detail)
 	target := strings.TrimSpace(*to)
-	if target == "" || msgBody == "" {
+	if target == "" {
+		return errors.New("--to is required")
+	}
+	if msgDetail != "" && target != "user" {
+		return errors.New("--detail requires --to user")
+	}
+	if target == "user" {
+		if msgBody == "" && msgDetail == "" {
+			return errors.New("--body or --detail is required for --to user")
+		}
+	} else if msgBody == "" {
 		return errors.New("--to and --body are required")
 	}
 
@@ -196,8 +208,13 @@ func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	var err error
 	if sock, tok, ok := cf.canUseSocket(); ok && strings.TrimSpace(*from) == "" {
 		payload := map[string]any{
-			"to":   target,
-			"body": msgBody,
+			"to": target,
+		}
+		if msgBody != "" {
+			payload["body"] = msgBody
+		}
+		if msgDetail != "" {
+			payload["detail"] = msgDetail
 		}
 		if *end {
 			if target != "user" {
@@ -231,6 +248,8 @@ func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return errors.New("--end requires a live session")
 	} else if strings.TrimSpace(*editOf) != "" {
 		return errors.New("--edit-of requires a live session")
+	} else if msgDetail != "" {
+		return errors.New("--detail requires a live session")
 	} else {
 		payload := map[string]any{
 			"to":   target,

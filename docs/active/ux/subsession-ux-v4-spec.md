@@ -121,18 +121,19 @@
 
 运行中输入普通追问时，Enter 先送信箱，当前轮未接收则保留给下一轮。排队期间允许编辑、撤回或显式打断。收到后按交付顺序在原回合显示用户气泡，保留原始文字与发送时间。配置变更、引用和批注继续按独立回合发送。⌘↵ 保留立即打断。
 
-### 5. 单轮在场自适应 Say / Response 双态、唤醒轨与单块过程折叠
-- **按单轮（Per-Attempt）是否有真人在场切换双态**：
-  - **普通会话 · 真人在场轮次**（人类直接发起/追问/批注，或运行中途通过插话进场）：Agent 在关键节点用简短自然的 `bus_say(to="user", body=...)` 同步进展；**长文 `Response` 按需交付**——若 `Say` 已把结论交代清楚，直接以 `bus_say(..., end=true)` 收口，底下不渲染重复的 `Response` 卡（模型收尾短句自动折入过程块）；仅当存在 `Say` 承载不了、单独成文有助于阅读审阅的结构化长文（对比表、根因分析、完整清单）时，才在 `Say`（不传 `end=true`）之后输出互补的正式 `Response` 卡片。
-  - **普通会话 · 订阅态后台唤醒（`subscribed_wakeup`）**：当用户已订阅该会话（`humanSubscribed = true`）且由定时/订阅/回执/总线触发后台唤醒时（排除子会话首轮、Review Gate 系统驱动轮次与显式委派任务轮次），Agent 在例行巡检无新动态时保持零发言静默，且 `AttemptSucceeded` 不推进 `"completed"` 人类通知水线与 Hebi8 未读收件箱；有可汇报进展、异常或需拍板事项时通过 `bus_say(to="user", ..., end=true)` 按需精准通知；前端自动将不被分割线打断的连续静默检查折合为单行 `后台检查 · N 次无新动态`。每轮的 `turnPresenceMode` 在派发时持久化锁死于 `attempts` 表，事后开关订阅铃铛绝不改变历史轮次渲染。
-  - **全站系统通知收敛与去页内浮层**：彻底移除后台/其他会话新消息的页内顶部 Toast 浮层（页内 `<Toast />` 仅服务于复制、保存、请求报错等主动操作反馈），统一走系统原生通知（桌面端 `h8o-client` 优先走 `OrbitDesktop.ShowNotification` 原生 OS 通知并支持点击聚焦直达目标会话，普通浏览器走 Web `Notification`）。订阅通知水线严格收敛为仅用户点进会话页可直接看到或需处理的三类事件：非空可见 `Say`（`reply`）、独立于 `bus_say` 的非空正式 `Response` 卡片（`completed`，以 `bus_say` 收口或无面向用户正文的轮次不重复/空弹）、以及真实阻塞中的审批/提问卡（`action_required`）；后台失败/租约过期保留 `StatusMark` 与 `task_blocked` 收件箱但不弹系统通知。
-  - **普通会话 · 无人值守轮次（`unattended`）**（子会话首轮、Review Gate 驱动、显式委派及未订阅会话后台唤醒且无中途人类插话）：不发碎碎念 `Say`，保持 `[单行唤醒/入站轨] -> [单块折叠过程] -> [标准 Response 文档卡]`；若运行中途收到人类消息插话进场，立即动态升级为 `Say` 对话同步模式。
+### 5. 单轮在场自适应 `Say` + `Detail` 统一双原语、唤醒轨与单块过程折叠
+- **统一两层视觉原语（退休独立第三概念 `Response`）**：
+  - 全站会话与 `Hebi8 (_pa)` 统一收口为两层视觉原语：**`Say`（`.say-msg-body`）**承载 1–3 句自然口语对话气泡（语音模式下由 TTS 播报），**`Detail`（`TurnDetailBlock` / `.turn-response-card.turn-detail-card`）**承载全宽默认 100% 展开的结构化长内容（表格、代码块、分段拆解、`mermaid`、`orbit-ui`、`orbit-html`，无折叠状态机）。
+  - **普通会话与 Hebi8 · 真人在场轮次 / 可行动订阅唤醒**：Agent 通过 `bus_say(to="user", body=..., detail=...)` 同步沟通（简短结论/进展放 `body`，长表格/代码/图表/控件放可同轮多次发送的 `detail`，支持纯 `detail` 不产生空气泡且不触发 TTS；`end=true` 收口并折叠 `Done.`，且绝不折叠同轮先前的 `detail` 块）。
+  - **普通会话 · 订阅态后台唤醒（`subscribed_wakeup`）**：当用户已订阅该会话（`humanSubscribed = true`）且由定时/订阅/回执/总线触发后台唤醒时（排除子会话首轮、Review Gate 系统驱动轮次与显式委派任务轮次），Agent 在例行巡检无新动态时保持零发言静默，且 `AttemptSucceeded` 不推进 `"completed"` 人类通知水线与 Hebi8 未读收件箱；有可汇报进展、异常或需拍板事项时通过 `bus_say(to="user", body=..., detail=..., end=true)` 按需精准通知；前端自动将不被分割线打断的连续静默检查折合为单行 `后台检查 · N 次无新动态`。每轮的 `turnPresenceMode` 在派发时持久化锁死于 `attempts` 表，事后开关订阅铃铛绝不改变历史轮次渲染。
+  - **全站系统通知收敛与去页内浮层**：彻底移除后台/其他会话新消息的页内顶部 Toast 浮层（页内 `<Toast />` 仅服务于复制、保存、请求报错等主动操作反馈），统一走系统原生通知（桌面端 `h8o-client` 优先走 `OrbitDesktop.ShowNotification` 原生 OS 通知并支持点击聚焦直达目标会话，普通浏览器走 Web `Notification`）。订阅通知水线严格收敛为仅用户点进会话页可直接看到或需处理的三类事件：非空可见 `Say` / `Detail`（`reply`）、独立于 `bus_say` 的非空标准回复（`completed`，以 `bus_say` 收口或无面向用户正文的轮次不重复/空弹）、以及真实阻塞中的审批/提问卡（`action_required`）；后台失败/租约过期保留 `StatusMark` 与 `task_blocked` 收件箱但不弹系统通知。
+  - **普通会话 · 无人值守轮次（`unattended`）**（子会话首轮、Review Gate 驱动、显式委派及未订阅会话后台唤醒且无中途人类插话）：不发碎碎念 `Say`，保持 `[单行唤醒/入站轨] -> [单块折叠过程] -> [共享 TurnDetailBlock 全宽展示]`；若运行中途收到人类消息插话进场，立即动态升级为 `bus_say(to="user", body=..., detail=...)` 对话同步模式。
 - **时间线子会话历史锚定与右侧时间轴统一**：
   - 子会话折叠块严格按 `resolveChildAnchorAttemptId` 锚定：`delegatedByAttemptId` 命中则绑定对应轮次，否则按 `startedAt <= child.createdAt` 就近锚定到历史诞生轮次（回退首轮），绝不挂到 `isLast` 随后续轮次沉底；Review Gate 首次派生 `reviewer` 时自动继承 `worker` 的 `delegatedByAttemptId`（或回退父任务最新轮次）。
   - 非 PA 的 `.turn-response-card` 底部右侧补齐低对比等宽时间戳（`.turn-response-time.mono`）；`WakeupRail`、`InboundCommRail` 收起态与 `ProcessGroup`（左轨内边距 `10px`，右侧 `[.proc-timer.mono] [.proc-chev]` 与 `.comm-trail` 对齐）统一将时间/耗时对齐至右侧同一纵向视觉轴线。
 - **视觉主次反转与暂时撤下内嵌表情栏**：
   - **`Say` 左对齐柔和对话气泡**：彻底去掉 `"实时"` 与 `"答复"` 标签及厚重强调底色框（仅迟到补录保留 `"迟到记录"`），`.say-msg-body` 采用左对齐 `fit-content` 柔和气泡（`14px 14px 14px 4px` 与右侧用户 `.ub` 对称呼应、`color-mix(in srgb, var(--raised) 78%, var(--panel))`、`1px solid var(--line2)`、零发光阴影；桌面主列 `max-width: 68%`、常规 `82%`、移动端 `92%`，内部代码块/表格横向滚动不撑破气泡）+ 左对齐弱化 `HH:MM` 时间戳，仅存在 `replyTo` 时显示轻量 `查看引用` 胶囊，支持同轮与下方全宽 `.turn-response-card` 自然并存。
-  - **`Response` 沉稳交付卡片**：非 PA 会话中的正式 `Response`（含流式草稿态）维持全宽低刺激卡片形态（`1px solid var(--line)` 细边、`color-mix(in srgb, var(--raised) 52%, transparent)` 微底色、`10px` 圆角、`14px 16px` 内边距、零发光阴影，流式草稿转正式答复零跳变）。
+  - **`Detail` 共享全宽表面（`TurnDetailBlock`）**：`bus_say.detail`（普通会话与 `Hebi8` 均默认全宽展开）与非 PA 无人值守/回退标准回复共用同一全宽低刺激 `TurnDetailBlock`（`.turn-response-card.turn-detail-card`，`1px solid var(--line)` 细边、`color-mix(in srgb, var(--raised) 52%, transparent)` 微底色、`10px` 圆角、`14px 16px` 内边距、零发光阴影、零折叠开关）。
   - **内嵌 `ReactionBar` 暂撤**：消息流内暂时撤下悬停表情栏，后端 `/reactions` 接口与聚合工具保留待主形态稳定后再议。
 - **唤醒彻底退出真人 `.u` 气泡（全站统一）**：`.u` / `.u-injected` 严格只渲染真人原话；一切总线/系统唤醒（`timer`、`direct_message`、`feed_alert`、`wake_gate` 等）统一渲染为低刺激单行可展开 **`WakeupRail`**（`1.5px` 细左轨 `<details>`，按类型显示 `定时唤醒` / `消息唤醒` / `订阅唤醒` / `门闩唤醒` / `事件唤醒` + 清洗掉样板头后的单行摘要与时间）；子会话及非人类创建的委派首轮渲染为委派入站轨。
 - **单块过程折叠与回复选择一致性**：
@@ -182,8 +183,8 @@
 
 ## 六、Hebi8 / PA 最终规范
 
-### 1. 纯 `Say` 对话流、静默巡检自动折叠与跨目录跳转卡片
-- **Pure C2C `Say` Bubble Stream & On-Demand Run Inspector**: `Hebi8` (`_pa`) renders strictly as a conversational `Say` bubble stream (with in-place `bus_say` `editOf` updates and ` · 已编辑` timestamps, zero `.turn-response-card`, and zero inline `ProcessGroup` or `.running` rows in the main stream; a subtle left typing pill shows while live, and tool/thought steps plus hidden background branch receipts open on demand in the right-dock `查看运行` `Hebi8RunInspector`; busy `Composer` keeps direct `Enter` send via `inject`/`queue` with empty-input quiet Stop).
+### 1. `Say` + `Detail` 对话流、静默巡检自动折叠与跨目录跳转卡片
+- **C2C `Say` + Full-Width `Detail` Stream & On-Demand Run Inspector**: `Hebi8` (`_pa`) renders conversational `Say` bubbles paired with full-width expanded `Detail` (`TurnDetailBlock`, zero collapse toggles) via `bus_say(to="user", body=..., detail=...)` (with in-place `editOf` updates and ` · 已编辑` timestamps, zero inline `ProcessGroup` or `.running` rows in the main stream; fallback human prose without `bus_say` keeps lightweight `.say-msg`; a subtle left typing pill shows while live, and tool/thought steps plus hidden background branch receipts open on demand in the right-dock `查看运行` `Hebi8RunInspector`; busy `Composer` keeps direct `Enter` send via `inject`/`queue` with empty-input quiet Stop).
 - **连续静默后台巡检自动折叠**：非人类唤醒且全程 `0` 条 `bus_say(to="user")`、无人类插话、无待处理审批/表单/交付物的已完成后台巡检或 `child_result` 轮次，其内部收尾文本自动归入过程块，且不被 `FoldDividerBar` 打断的连续 1 次或多次静默轮次自动聚合为单行低刺激折叠块（`后台巡检 · N 次无新动态` + 时间范围，点击展开查看内部各轮唤醒轨与过程）。
 - **Hidden Background Branches (`orbit_spawn_child`) vs Explicit Cross-Directory Jump Cards**: `Hebi8` (`_pa`) can dispatch depth-1 hidden background child sessions (`orbit_spawn_child`) that stay invisible across `Sidebar`, `HomePage`, `ProjectPage`, `ArchivedPage`, project `active_count`/`blocked_count`, `OpenInboxItems`, and jump cards; cross-directory jump cards render strictly for top-level non-PA sessions explicitly linked (`#/t/<taskId>`) in visible `bus_say` bubbles. Automatic Hebi8 turn/token fold and top-bar fold-suggestion nag are disabled (manual `POST /api/hebi8/fold` remains in the tree drawer).
 

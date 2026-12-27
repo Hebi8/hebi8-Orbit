@@ -56,11 +56,26 @@ func (s *Store) RecordBusSayToUserWithReplyAndNotify(
 	ctx context.Context,
 	taskID, attemptID, actorID, body, replyTo, idempotencyKey string, end bool, spoken ...string,
 ) (protocol.EventRecord, *protocol.EventRecord, error) {
+	return s.RecordBusSayToUserDetailAndNotify(ctx, taskID, attemptID, actorID, body, "", replyTo, idempotencyKey, end, spoken...)
+}
+
+// RecordBusSayToUserDetailAndNotify appends a live mid-turn bus_say(to="user") message batch
+// carrying a conversational bubble body and/or a full-width structured detail block,
+// advancing human_notify_seq (kind="reply") for enrolled tasks.
+func (s *Store) RecordBusSayToUserDetailAndNotify(
+	ctx context.Context,
+	taskID, attemptID, actorID, body, detail, replyTo, idempotencyKey string, end bool, spoken ...string,
+) (protocol.EventRecord, *protocol.EventRecord, error) {
 	var ev protocol.EventRecord
 	var notifyEv *protocol.EventRecord
 	trimmedBody := strings.TrimSpace(body)
-	if trimmedBody == "" {
-		return ev, nil, fmt.Errorf("%w: body is required", ErrInvalidInput)
+	trimmedDetail := strings.TrimSpace(detail)
+	if trimmedBody == "" && trimmedDetail == "" {
+		return ev, nil, fmt.Errorf("%w: body or detail is required", ErrInvalidInput)
+	}
+	notifyPreview := trimmedBody
+	if notifyPreview == "" {
+		notifyPreview = trimmedDetail
 	}
 	taskID = strings.TrimSpace(taskID)
 	attemptID = strings.TrimSpace(attemptID)
@@ -123,7 +138,7 @@ func (s *Store) RecordBusSayToUserWithReplyAndNotify(
 			}
 		}
 
-		payload := protocol.SayPayload(trimmedBody, replyTo, end, spoken...)
+		payload := protocol.SayPayloadWithDetail(trimmedBody, trimmedDetail, replyTo, end, spoken...)
 		rec, err := insertEventTx(ctx, tx, eventInsert{
 			EventID:    eventID,
 			StreamID:   "task:" + taskID,
@@ -143,7 +158,7 @@ func (s *Store) RecordBusSayToUserWithReplyAndNotify(
 		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET updated_at = ? WHERE task_id = ?`, now, taskID); err != nil {
 			return err
 		}
-		if nEv, nErr := advanceHumanNotifyTx(ctx, tx, taskID, rec.Seq, "reply", trimmedBody); nErr != nil {
+		if nEv, nErr := advanceHumanNotifyTx(ctx, tx, taskID, rec.Seq, "reply", notifyPreview); nErr != nil {
 			return nErr
 		} else if nEv != nil {
 			notifyEv = nEv
@@ -222,14 +237,29 @@ func (s *Store) RecordBusSayToUserEditAndNotify(
 	ctx context.Context,
 	taskID, callerAttemptID, actorID, editOf, body, replyTo, idempotencyKey string, end bool, spoken ...string,
 ) (protocol.EventRecord, string, string, *protocol.EventRecord, error) {
+	return s.RecordBusSayToUserEditDetailAndNotify(ctx, taskID, callerAttemptID, actorID, editOf, body, "", replyTo, idempotencyKey, end, spoken...)
+}
+
+// RecordBusSayToUserEditDetailAndNotify appends an append-only EventACPMessageBatch edit revision
+// carrying updated body and/or detail onto the target bus_say event's attempt_id, normalizing
+// chained edit_of targets to the root origEventId.
+func (s *Store) RecordBusSayToUserEditDetailAndNotify(
+	ctx context.Context,
+	taskID, callerAttemptID, actorID, editOf, body, detail, replyTo, idempotencyKey string, end bool, spoken ...string,
+) (protocol.EventRecord, string, string, *protocol.EventRecord, error) {
 	var ev protocol.EventRecord
 	var origEventID string
 	var targetAttemptID string
 	var notifyEv *protocol.EventRecord
 
 	trimmedBody := strings.TrimSpace(body)
-	if trimmedBody == "" {
-		return ev, "", "", nil, fmt.Errorf("%w: body is required", ErrInvalidInput)
+	trimmedDetail := strings.TrimSpace(detail)
+	if trimmedBody == "" && trimmedDetail == "" {
+		return ev, "", "", nil, fmt.Errorf("%w: body or detail is required", ErrInvalidInput)
+	}
+	notifyPreview := trimmedBody
+	if notifyPreview == "" {
+		notifyPreview = trimmedDetail
 	}
 	taskID = strings.TrimSpace(taskID)
 	callerAttemptID = strings.TrimSpace(callerAttemptID)
@@ -312,7 +342,7 @@ func (s *Store) RecordBusSayToUserEditAndNotify(
 			targetAttemptID = callerAttemptID
 		}
 
-		payload := protocol.SayPayload(trimmedBody, replyTo, end, spoken...)
+		payload := protocol.SayPayloadWithDetail(trimmedBody, trimmedDetail, replyTo, end, spoken...)
 		payload["editOf"] = origEventID
 		if callerAttemptID != "" && callerAttemptID != targetAttemptID {
 			payload["editedByAttemptId"] = callerAttemptID
@@ -337,7 +367,7 @@ func (s *Store) RecordBusSayToUserEditAndNotify(
 		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET updated_at = ? WHERE task_id = ?`, now, taskID); err != nil {
 			return err
 		}
-		if nEv, nErr := advanceHumanNotifyTx(ctx, tx, taskID, rec.Seq, "reply", trimmedBody); nErr != nil {
+		if nEv, nErr := advanceHumanNotifyTx(ctx, tx, taskID, rec.Seq, "reply", notifyPreview); nErr != nil {
 			return nErr
 		} else if nEv != nil {
 			notifyEv = nEv
@@ -421,6 +451,7 @@ func (s *Store) RecordBusSayToUserInterrupt(
 		var latestPayloadJSON string
 		preserveEnd := false
 		preservedReplyTo := ""
+		preservedDetail := ""
 		if lErr := tx.QueryRowContext(ctx, `
 			SELECT payload_json
 			FROM events
@@ -432,10 +463,12 @@ func (s *Store) RecordBusSayToUserInterrupt(
 			var latest struct {
 				Phase   string `json:"phase"`
 				ReplyTo string `json:"replyTo"`
+				Detail  string `json:"detail"`
 			}
 			if json.Unmarshal([]byte(latestPayloadJSON), &latest) == nil {
 				preserveEnd = strings.TrimSpace(latest.Phase) == string(protocol.PhaseFinalAnswer)
 				preservedReplyTo = strings.TrimSpace(latest.ReplyTo)
+				preservedDetail = strings.TrimSpace(latest.Detail)
 			}
 		} else if !errors.Is(lErr, sql.ErrNoRows) {
 			return lErr
@@ -443,9 +476,9 @@ func (s *Store) RecordBusSayToUserInterrupt(
 
 		var payload map[string]any
 		if trimmedSpoken != "" {
-			payload = protocol.SayPayload(trimmedBody, preservedReplyTo, preserveEnd, trimmedSpoken)
+			payload = protocol.SayPayloadWithDetail(trimmedBody, preservedDetail, preservedReplyTo, preserveEnd, trimmedSpoken)
 		} else {
-			payload = protocol.SayPayload(trimmedBody, preservedReplyTo, preserveEnd)
+			payload = protocol.SayPayloadWithDetail(trimmedBody, preservedDetail, preservedReplyTo, preserveEnd)
 		}
 		payload["editOf"] = origEventID
 		payload["interrupted"] = true

@@ -178,13 +178,24 @@ func TestRunner_BusSpoolOfflineReplay4xxDropAndHubUnreachable503(t *testing.T) {
 	if stEdit != http.StatusServiceUnavailable || respEdit["queued_local_outbox"] == true {
 		t.Fatalf("expected 503 (never queued_local_outbox) for offline bus-say edit_of, got %d %+v", stEdit, respEdit)
 	}
-	// edit_of with non-user target must be rejected immediately with 400.
+	// edit_of and detail with non-user targets must be rejected immediately with 400.
 	stEditBad, _ := postSock("bus-say", `{"to":"@parent","edit_of":"evt_orig_1","body":"Invalid edit"}`)
 	if stEditBad != http.StatusBadRequest {
 		t.Fatalf("expected 400 for edit_of with non-user target, got %d", stEditBad)
 	}
+	stDetBad, _ := postSock("bus-say", `{"to":"@parent","body":"Invalid detail","detail":"| a | b |"}`)
+	if stDetBad != http.StatusBadRequest {
+		t.Fatalf("expected 400 for detail with non-user target, got %d", stDetBad)
+	}
 
-	// Verify outbox persisted the acp.message_batch with source="bus_say".
+	// 1c. detail-only bus-say(to="user") falls back to local outbox with empty text and preserved detail.
+	stDet, respDet := postSock("bus-say", `{"to":"user","detail":"| K | V |\n| - | - |\n| x | 1 |","idempotency_key":"k-detail-only","end":true}`)
+	if stDet != http.StatusOK || respDet["queued_local_outbox"] != true {
+		t.Fatalf("expected 200 queued_local_outbox for detail-only bus-say(user), got %d %+v", stDet, respDet)
+	}
+	evIDDet, _ := respDet["event_id"].(string)
+
+	// Verify outbox persisted the acp.message_batch events with source="bus_say".
 	ob, err := runner.OpenLocalOutbox(ctx, outboxPath)
 	if err != nil {
 		t.Fatalf("reopen outbox: %v", err)
@@ -195,6 +206,7 @@ func TestRunner_BusSpoolOfflineReplay4xxDropAndHubUnreachable503(t *testing.T) {
 		t.Fatalf("ReadUnacked: %v", err)
 	}
 	foundBusSayEvent := false
+	foundDetailOnlyEvent := false
 	for _, it := range unacked {
 		if it.EventID == evID1 && it.FrameType == protocol.OutboxFrameEvents {
 			inner, _ := it.Payload["payload"].(map[string]any)
@@ -202,9 +214,15 @@ func TestRunner_BusSpoolOfflineReplay4xxDropAndHubUnreachable503(t *testing.T) {
 				foundBusSayEvent = true
 			}
 		}
+		if it.EventID == evIDDet && it.FrameType == protocol.OutboxFrameEvents {
+			inner, _ := it.Payload["payload"].(map[string]any)
+			if it.Payload["kind"] == string(protocol.EventACPMessageBatch) && inner["source"] == "bus_say" && inner["text"] == "" && inner["detail"] == "| K | V |\n| - | - |\n| x | 1 |\n\n" && inner["phase"] == "final_answer" {
+				foundDetailOnlyEvent = true
+			}
+		}
 	}
-	if !foundBusSayEvent {
-		t.Fatalf("expected evt_bussay_* acp.message_batch in local outbox, got items: %+v", unacked)
+	if !foundBusSayEvent || !foundDetailOnlyEvent {
+		t.Fatalf("expected evt_bussay_* body & detail-only events in local outbox (body=%v detail=%v), got items: %+v", foundBusSayEvent, foundDetailOnlyEvent, unacked)
 	}
 
 	// 2. Category B: spoolable outbound writes persist into bus_spool with deterministic idempotency_key.

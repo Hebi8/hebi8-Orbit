@@ -637,7 +637,11 @@ func findPriorUnreadHumanNotifyTx(
 			continue
 		}
 		if c.kind == string(protocol.EventACPMessageBatch) {
-			if txt := strings.TrimSpace(stringField(p, "text")); txt != "" {
+			txt := strings.TrimSpace(stringField(p, "text"))
+			if txt == "" {
+				txt = strings.TrimSpace(stringField(p, "detail"))
+			}
+			if txt != "" {
 				return c.seq, "reply", compactOneLineSummary(txt, 220), true, nil
 			}
 			continue

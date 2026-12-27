@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -853,7 +854,7 @@ func TestVoiceModePersistenceBusSaySpokenAndTurnPresenceBudget(t *testing.T) {
 	ctx := t.Context()
 	s := newVoiceTestHub(t)
 
-	// 1. SayPayload trims spoken and enforces 4000-rune cap cleanly.
+	// 1. SayPayload / SayPayloadWithDetail trim spoken, preserve detail, and enforce 4000-rune cap cleanly.
 	pOk := protocol.SayPayload("中文正文", "", true, "  日本語テスト  ")
 	if pOk["spoken"] != "日本語テスト" {
 		t.Fatalf("expected trimmed spoken in SayPayload, got %+v", pOk)
@@ -861,6 +862,14 @@ func TestVoiceModePersistenceBusSaySpokenAndTurnPresenceBudget(t *testing.T) {
 	pTooLong := protocol.SayPayload("中文正文", "", false, strings.Repeat("あ", protocol.MaxVoiceSpokenRunes+1))
 	if _, exists := pTooLong["spoken"]; exists {
 		t.Fatalf("expected >4000 rune spoken omitted from SayPayload, got %+v", pTooLong)
+	}
+	pBoth := protocol.SayPayloadWithDetail("  简要结论  ", "  | A | B |\n| - | - |  ", "inp_1", true, "  要約です  ")
+	if pBoth["text"] != "简要结论\n\n" || pBoth["detail"] != "| A | B |\n| - | - |\n\n" || pBoth["spoken"] != "要約です" || pBoth["replyTo"] != "inp_1" || pBoth["phase"] != string(protocol.PhaseFinalAnswer) {
+		t.Fatalf("unexpected SayPayloadWithDetail(body+detail): %+v", pBoth)
+	}
+	pDetailOnly := protocol.SayPayloadWithDetail("   ", "  ```mermaid\ngraph LR\nA-->B\n```  ", "", false)
+	if pDetailOnly["text"] != "" || pDetailOnly["detail"] != "```mermaid\ngraph LR\nA-->B\n```\n\n" {
+		t.Fatalf("expected detail-only payload to leave text empty for TTS skip, got %+v", pDetailOnly)
 	}
 
 	// 2. Seed machine + voice settings with ja-JP spoken language.
@@ -978,6 +987,29 @@ func TestVoiceModePersistenceBusSaySpokenAndTurnPresenceBudget(t *testing.T) {
 	}
 	if !foundSpoken {
 		t.Fatalf("expected bus_say event with spoken persisted, got %+v", rawEvs)
+	}
+
+	// 6. Single-emoji body + reply_to + non-empty detail MUST NOT take reverse-reaction shortcut either.
+	detailBody := `{"callerTaskId":"` + created.Task.TaskID + `","callerAttemptId":"` + created.Attempt.AttemptID + `","to":"user","body":"👀","detail":"| Metric | Value |\n| --- | --- |\n| p95 | 12ms |","reply_to":"msg_react_2"}`
+	detailReq := httptest.NewRequest(http.MethodPost, "/api/runner/delegate/bus-say", strings.NewReader(detailBody))
+	detailReq.Header.Set("X-Orbit-Machine-Id", "hub-node")
+	detailW := httptest.NewRecorder()
+	s.handleRunnerDelegateBusSay(detailW, detailReq)
+	if detailW.Code != http.StatusOK || !strings.Contains(detailW.Body.String(), `"delivered":"user"`) {
+		t.Fatalf("expected delivered=user (not user_reaction) when detail is non-empty, got %d %s", detailW.Code, detailW.Body.String())
+	}
+	rawEvs2, err := s.store.ListAttemptRawEvents(ctx, created.Attempt.AttemptID, 0, 50)
+	if err != nil {
+		t.Fatalf("ListAttemptRawEvents(2): %v", err)
+	}
+	foundDetail := false
+	for _, ev := range rawEvs2 {
+		if ev.Kind == protocol.EventACPMessageBatch && ev.Payload["source"] == "bus_say" && ev.Payload["text"] == "👀\n\n" && strings.Contains(fmt.Sprint(ev.Payload["detail"]), "| p95 | 12ms |") {
+			foundDetail = true
+		}
+	}
+	if !foundDetail {
+		t.Fatalf("expected bus_say event with emoji body + detail persisted, got %+v", rawEvs2)
 	}
 }
 
@@ -1176,8 +1208,9 @@ func TestVoiceInterruptEndpointBundledFollowupAndEffortClamp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(df2.Prompt, "[Voice barge-in:") || !strings.Contains(df2.Prompt, "我已经看完…") || !strings.HasSuffix(df2.Prompt, "改用方案 B 试试") {
-		t.Fatalf("expected barge-in note in idle dispatch prompt, got:\n%s", df2.Prompt)
+	df2Body, df2TP, hasDF2TP := splitTrailingTurnPresence(df2.Prompt)
+	if !hasDF2TP || !strings.Contains(df2TP, "detail") || !strings.Contains(df2.Prompt, "[Voice barge-in:") || !strings.Contains(df2.Prompt, "我已经看完…") || !strings.HasSuffix(df2Body, "改用方案 B 试试") {
+		t.Fatalf("expected barge-in note before user body + trailing voice <turn_presence>, got:\n%s", df2.Prompt)
 	}
 
 	// Best-effort: followup with unknown voiceInterrupt.eventId MUST still succeed cleanly.

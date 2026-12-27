@@ -546,11 +546,12 @@ func isHumanPresentAttempt(att store.AttemptRecord, parentTaskID string) bool {
 	return view.InitiatorActorKind == protocol.ActorHuman
 }
 
-const topLevelConversationalUIHint = "\n\nConversational UI (orbit-ui & orbit-html):\n" +
-	"- Skip in Voice Mode; in bus_say/Response for choices/tuning/views.\n" +
-	"- {{ui:seg id=m options=\"A|B*\" label=M}}, {{ui:toggle id=f label=F value=true}}, {{ui:num id=n min=1 max=9 step=1 value=4 unit=x}}, {{ui:action id=go label=Go mode=sync}} (async=stage,sync=followup,inbox=no-wake).\n" +
-	"- NDJSON<=24: ```orbit-ui id=g mode=async (type:seg|switch|checks|slider|input|metric items:[{label,expr}] $id|action).\n" +
-	"- ```orbit-html id=s title=T slot=right (top/right/popout; --bg,--paper,--fg,--muted,--line,--acc; window.orbit.{getState,setState,onState,select({label,text})}; connect-src 'none', no external URLs)."
+const topLevelConversationalUIHint = "\n\nSay vs Detail & 4-Tier Visual UI:\n" +
+	"- bus_say(to=\"user\"): keep body short (1-3 sentences; spoken by TTS in Voice Mode); put tables, code, breakdowns, diagrams, or UI in repeatable full-width detail (skip orbit-ui/orbit-html in Voice Mode).\n" +
+	"- 1) Inline choice (body/detail): {{ui:seg id=m options=\"A|B*\" label=M}}, {{ui:toggle id=f label=F value=true}}, {{ui:num id=n min=1 max=9 step=1 value=4 unit=x}}, {{ui:action id=go label=Go mode=sync}} (async=stage,sync=followup,inbox=no-wake).\n" +
+	"- 2) Multi-field tuning (detail): ```orbit-ui id=\"g\" mode=\"async\" NDJSON<=24 (seg[req options],switch,checks[req options],slider[min,max,step],input,metric[items:[{label,expr}] $id arith/?:+min/max/round/floor/ceil/abs; no && || !],action).\n" +
+	"- 3) Static diagram (detail): ```mermaid (flow/sequence/state/ER).\n" +
+	"- 4) Interactive HTML (detail): ```orbit-html id=\"s\" title=\"T\" slot=\"right\" (slot=\"right|top\" only; --bg,--paper,--fg,--muted,--line,--acc; window.orbit.{getState,setState,onState,select({label,text})}; connect-src 'none', no external URLs)."
 
 func buildOrbitSystemPromptAppend(taskID, projectID string, isPlainFolder bool, projectSystemPrompt, parentTaskID, delegatedRole string) string {
 	isPA := projectID == protocol.PAProjectID && strings.TrimSpace(parentTaskID) == ""
@@ -588,9 +589,9 @@ func buildOrbitSystemPromptAppend(taskID, projectID string, isPlainFolder bool, 
 	mcpProfile := resolveOrbitMCPProfile(projectID, parentTaskID, delegatedRole)
 	switch {
 	case isPA:
-		base += "\n\nHebi8 Conversational Hub Contract (SNS Bubbles & Three-Way Routing):\n" +
-			"- Communicate with the user exclusively via concise, natural C2C chat bubbles using `bus_say(to=\"user\", body=...)` (prefer crisp conversational replies over giant Markdown walls; zero user-facing prose outside `bus_say`). Mark the concluding bubble with `end=true` and close the model turn with a single brief non-empty status token (e.g. `Done.`, which Orbit folds silently without notifying the user; if `bus_say` is unavailable, answer in your final response).\n" +
-			"- Bubble editing & replies: pass `edit_of` with an earlier `bus_say` `event_id` to update that bubble in place after `bus_read` follow-ups or quick checks instead of leaving stale bubbles; pass `reply_to` referencing `<inbound_message id=\"...\" />` or a mailbox `msg_id` (including single-emoji 👍/👀/❌ reactions).\n" +
+		base += "\n\nHebi8 Conversational Hub Contract (SNS Bubbles, Detail & Three-Way Routing):\n" +
+			"- Communicate with the user via `bus_say(to=\"user\", body=..., detail=...)` (zero user-facing prose outside `bus_say`): keep `body` as a crisp 1-3 sentence conversational bubble and put structured tables, code, multi-section breakdowns, `mermaid` diagrams, or UI blocks in full-width `detail` (repeatable mid-turn, with or without `body`). Mark the concluding `bus_say` with `end=true` and close the model turn with a single brief non-empty status token (e.g. `Done.`, which Orbit folds silently without notifying the user; if `bus_say` is unavailable, answer in your final response).\n" +
+			"- Bubble editing & replies: pass `edit_of` with an earlier `bus_say` `event_id` to update that message in place after `bus_read` follow-ups or quick checks instead of leaving stale bubbles; pass `reply_to` referencing `<inbound_message id=\"...\" />` or a mailbox `msg_id` (including single-emoji 👍/👀/❌ reactions).\n" +
 			"- Action-before-promise: execute write/spawn tools and confirm they succeed BEFORE promising or reporting completion in `bus_say`.\n" +
 			"- Three-way routing:\n" +
 			"  1. Everyday chat, quick answers, and lightweight lookups: reply directly in `bus_say(to=\"user\", ..., end=true)` bubbles.\n" +
@@ -693,22 +694,22 @@ func (s *Server) buildAttemptDispatchFrame(
 func buildTurnPresenceDirectiveForMode(mode string) string {
 	switch mode {
 	case protocol.TurnPresenceHebi8Human:
-		return `<turn_presence mode="hebi8_human">Chat concisely via bus_say(to="user", body=...) (supports edit_of & reply_to; run write/spawn tools before promising). Finish with end=true and close with Done. (folded silently) instead of prose or empty output.</turn_presence>`
+		return `<turn_presence mode="hebi8_human">Chat via bus_say(to="user", body=..., detail=...) (1-3 sentence body; tables/code/diagrams/UI in repeatable detail; supports edit_of & reply_to; run write/spawn tools before promising). Finish with end=true and close with Done. (folded silently).</turn_presence>`
 	case protocol.TurnPresenceHebi8Patrol:
-		return `<turn_presence mode="hebi8_patrol">Background wakeup (no human; includes child_result/timer/feed). Stay silent (zero bus_say, no prose) and end with Done. if nothing actionable; else summarize concisely via bus_say(to="user", ..., end=true).</turn_presence>`
+		return `<turn_presence mode="hebi8_patrol">Background wakeup (no human; includes child_result/timer/feed). Stay silent (zero bus_say, no prose) and end with Done. if nothing actionable; else report via bus_say(to="user", body=..., detail=..., end=true).</turn_presence>`
 	case protocol.TurnPresenceHumanPresent:
-		return `<turn_presence mode="human_present">Human is active. Sync via bus_say(to="user", body=...). Close with bus_say(..., end=true) and a brief token like Done. (folded silently) instead of redundant prose or empty output; add a formal Response after a non-end Say only when long-form structure helps.</turn_presence>`
+		return `<turn_presence mode="human_present">Human is active. Communicate via bus_say(to="user", body=..., detail=...) (short 1-3 sentence body; structured tables/code/diagrams/UI in repeatable detail). Finish with end=true and close with Done. (folded silently).</turn_presence>`
 	case protocol.TurnPresenceSubscribedWakeup:
-		return `<turn_presence mode="subscribed_wakeup">Subscribed wakeup (no human). On routine checks with nothing actionable, stay silent (zero bus_say, no prose) and end with Done. Report actionable updates via bus_say(to="user", ..., end=true).</turn_presence>`
+		return `<turn_presence mode="subscribed_wakeup">Subscribed wakeup (no human). Stay silent (zero bus_say, no prose) and end with Done. if nothing actionable; else report via bus_say(to="user", body=..., detail=..., end=true) + Done.</turn_presence>`
 	case protocol.TurnPresenceUnattended:
-		return `<turn_presence mode="unattended">No human initiated this turn. Avoid chatty bus_say(to="user") progress chatter and deliver one complete standard Response at turn end; if a human joins mid-turn via bus_read or injected input, immediately switch to interactive bus_say(to="user") updates.</turn_presence>`
+		return `<turn_presence mode="unattended">No human initiated this turn. Avoid chatty bus_say(to="user") progress chatter and deliver one complete final output at turn end (rendered as full-width Detail); if a human joins mid-turn via bus_read or injected input, immediately switch to interactive bus_say(to="user", body=..., detail=...) updates.</turn_presence>`
 	default:
 		return ""
 	}
 }
 
 func buildVoiceModeDirectiveClause(spokenLang string) string {
-	base := " Voice Mode is active (full-duplex micro-beats): (1) if you need to think, read files, or call tools, first emit one ultra-short (<=15 chars) spoken reflex bus_say(to=\"user\", ...) before tool calls; (2) keep every bus_say to 1-2 short natural spoken sentences (target <=45 spoken CJK/Japanese chars or <=25 English words per bubble; split multi-part answers into 2 short bus_say beats rather than one long monologue, free of code blocks, Markdown tables, or long file paths) and close with bus_say(..., end=true) + Done. (add a non-duplicate Response card only when structured tables or long analysis truly help)."
+	base := " Voice Mode is active (full-duplex micro-beats): (1) before calling tools or reading files, emit one ultra-short (<=15 chars) spoken reflex bus_say(to=\"user\", body=...); (2) TTS speaks ONLY spoken/body—keep every body to 1-2 short natural spoken sentences (target <=45 spoken CJK/Japanese chars or <=25 English words per bubble; split multi-part answers into 2 short beats, zero code blocks, Markdown tables, or long paths), put visual tables, code, or structured breakdowns in detail, and finish with bus_say(..., end=true) + Done."
 	if lang := strings.TrimSpace(spokenLang); lang != "" {
 		base += fmt.Sprintf(" (3) TTS spoken language is %s: when it differs from the written language, write concise screen text in body and natural spoken %s in spoken; omit spoken when written and spoken languages match.", lang, lang)
 	}
@@ -719,7 +720,7 @@ func buildTurnInteractiveSurfaceCue(mode string, voiceMode bool) string {
 	if voiceMode || (mode != protocol.TurnPresenceHumanPresent && mode != protocol.TurnPresenceHebi8Human) {
 		return ""
 	}
-	return " Inline {{ui:...}} / orbit-ui controls and orbit-html canvases are supported when interactive choices or visual views help."
+	return " Prefer {{ui:...}} or orbit-ui (in detail) over plain numbered text when offering choices/tuning, mermaid for static diagrams, and orbit-html (slot=\"right\") for interactive views."
 }
 
 func buildTurnPresenceDirectiveForVoiceMode(mode string, voiceMode bool, spokenLang string) string {

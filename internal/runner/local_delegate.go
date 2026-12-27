@@ -110,7 +110,8 @@ type hubDelegateCancelPayload struct {
 type localDelegateBusSayInput struct {
 	End            bool            `json:"end,omitempty"`
 	To             string          `json:"to"`
-	Body           string          `json:"body"`
+	Body           string          `json:"body,omitempty"`
+	Detail         string          `json:"detail,omitempty"`
 	EditOf         string          `json:"edit_of,omitempty"`
 	Spoken         string          `json:"spoken,omitempty"`
 	ReplyTo        string          `json:"reply_to,omitempty"`
@@ -126,7 +127,8 @@ type hubDelegateBusSayPayload struct {
 	CallerTaskID    string          `json:"callerTaskId"`
 	CallerAttemptID string          `json:"callerAttemptId"`
 	To              string          `json:"to"`
-	Body            string          `json:"body"`
+	Body            string          `json:"body,omitempty"`
+	Detail          string          `json:"detail,omitempty"`
 	EditOf          string          `json:"edit_of,omitempty"`
 	Spoken          string          `json:"spoken,omitempty"`
 	ReplyTo         string          `json:"reply_to,omitempty"`
@@ -526,20 +528,25 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			return http.StatusForbidden, nil, fmt.Errorf("delegate action %q to %q is forbidden in %s mode", action, normalizedTo, effectiveMode)
 		}
 		trimmedEditOf := strings.TrimSpace(in.EditOf)
+		trimmedDetail := strings.TrimSpace(in.Detail)
 		if in.End && normalizedTo != "user" {
 			return http.StatusBadRequest, nil, errors.New("end requires to=user")
 		}
 		if trimmedEditOf != "" && normalizedTo != "user" {
 			return http.StatusBadRequest, nil, errors.New("edit_of requires to=user")
 		}
+		if trimmedDetail != "" && normalizedTo != "user" {
+			return http.StatusBadRequest, nil, errors.New("detail requires to=user")
+		}
 		trimmedBody := strings.TrimSpace(in.Body)
 		idemKey := strings.TrimSpace(in.IdempotencyKey)
 		if normalizedTo == "user" {
-			if idemKey == "" && trimmedBody != "" {
+			hasUserContent := trimmedBody != "" || trimmedDetail != ""
+			if idemKey == "" && hasUserContent {
 				idemKey = "bussay:" + ulid.Make().String()
 			}
 			if trimmedEditOf == "" {
-				isBusSayToUser = trimmedBody != ""
+				isBusSayToUser = hasUserContent
 				busSayUserBody = trimmedBody
 				busSayUserIdem = idemKey
 			} else {
@@ -567,6 +574,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			CallerAttemptID: snap.AttemptID,
 			To:              normalizedTo,
 			Body:            in.Body,
+			Detail:          trimmedDetail,
 			EditOf:          trimmedEditOf,
 			Spoken:          spokenText,
 			ReplyTo:         in.ReplyTo,
@@ -778,7 +786,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 					"visibility": string(protocol.VisibilityRawACP),
 					"actorKind":  string(protocol.ActorAgent),
 					"actorId":    "agent:" + r.cfg.MachineID,
-					"payload":    protocol.SayPayload(busSayUserBody, say.ReplyTo, say.End, say.Spoken),
+					"payload":    protocol.SayPayloadWithDetail(busSayUserBody, say.Detail, say.ReplyTo, say.End, say.Spoken),
 				},
 			); oErr == nil {
 				r.wakeOutboxPump()

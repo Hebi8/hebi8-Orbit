@@ -2,11 +2,12 @@
 
 This document is the authoritative architecture, authoring, runtime prompt, and regression specification for Orbit's conversational Generative UI (GenUI) stack in `hebi8-Orbit` (single-user personal Local-first ADE workbench).
 
-Orbit organizes conversational UI into **three progressive tiers** sharing Lunar Umbra low-stimulus visual discipline and a strict safety boundary:
+Orbit organizes conversational visual output under a unified **`Say` (`bus_say.body`) + `Detail` (`bus_say.detail` / shared `TurnDetailBlock`)** timeline with **four progressive visual/UI tiers** sharing Lunar Umbra low-stimulus visual discipline and a strict safety boundary:
 
-1. **Sentence-Inline Micro-Controls (`{{ui:...}}`)** — Native phrasing controls woven directly into a prose sentence (zero boxes, zero borders, zero iframe overhead).
-2. **Frameless Progressive Control Flows (```` ```orbit-ui ````)** — Line-by-line streaming NDJSON/JSON parameter & decision controls rendered directly on the parent bubble or response surface (zero outer cards or headers), with live pure-arithmetic `$id` metrics.
-3. **Sandboxed 3-Slot Interactive HTML Canvas (```` ```orbit-html ````)** — Custom visualizations, charts, diagrams, or mini-apps mounted in a hardened `srcdoc` iframe across three user-switchable slots (**Top/Inline**, **Right Split Stage**, and **Pop-out Window**).
+1. **Sentence-Inline Micro-Controls (`{{ui:...}}`)** — Native phrasing controls woven directly into a `body` or `detail` prose sentence (zero boxes, zero borders, zero iframe overhead).
+2. **Frameless Progressive Control Flows (```` ```orbit-ui ````)** — Line-by-line streaming NDJSON/JSON parameter & decision controls placed in full-width `detail` (or unattended `TurnDetailBlock`) with live pure-arithmetic `$id` metrics.
+3. **Static Diagrams (```` ```mermaid ````)** — Lazy `beautiful-mermaid` flowcharts, sequence, state, and ER diagrams placed in `detail` (rendered across all `<Md>` contexts).
+4. **Sandboxed Interactive HTML Canvas (```` ```orbit-html ````)** — Custom visualizations, charts, or mini-apps placed in `detail` (`slot="right|top"` ONLY) and mounted in a hardened `srcdoc` iframe across three user-switchable slots (**Top/Inline**, **Right Split Stage**, and **Pop-out Window**).
 
 ---
 
@@ -35,11 +36,12 @@ They **never** activate in:
 
 ### 1.3 Top-Level Runtime Prompt Injection (`internal/hub/scheduler.go`)
 
-`buildOrbitSystemPromptAppendForMode` appends a compact `Conversational UI (orbit-ui & orbit-html):` block (`topLevelConversationalUIHint`, strictly `<= 650` bytes) under these exact invariants:
+`buildOrbitSystemPromptAppendForMode` appends a compact `Say vs Detail & 4-Tier Visual UI:` block (`topLevelConversationalUIHint`, strictly `<= 1,100` bytes) under these exact invariants:
 
-- **Included ONLY for top-level sessions** (`strings.TrimSpace(parentTaskID) == ""`): covers Hebi8 (`_pa`), Scratch (`_scratch`), and top-level project sessions (both worktree and plain-folder), across both human-present and unattended/rollover turns so warm rollover (`:renew`) preserves the syntax contract.
+- **Included ONLY for top-level sessions** (`strings.TrimSpace(parentTaskID) == ""`): covers Hebi8 (`_pa`), Scratch (`_scratch`), and top-level project sessions (both worktree and plain-folder), across both human-present and unattended turns.
 - **Strictly excluded from all delegated child sessions** (`strings.TrimSpace(parentTaskID) != ""`), regardless of delegated role (`worker`, `reviewer`, `arbiter`, `researcher`) or human takeover.
-- **Ordering & reserve budget**: Inserted before `Project Instructions:` and before the trailing `\n\nattempt=<attemptID>`. `buildTurnPresenceDirectiveForMode` and `maxTurnPresenceReserveUnits()` remain completely untouched.
+- **4 exposure invariants**: separates concise `bus_say.body` from repeatable full-width `bus_say.detail`, specifies `orbit-ui` required fields (`seg`/`checks` `options`) and pure-arithmetic `$id` expression limits (no `&& || !`), exposes Tier 3 ```` ```mermaid ```` diagrams, and constrains `orbit-html` fence syntax strictly to `slot="right|top"` (never exposing an invalid pop-out fence slot).
+- **Ordering & reserve budget**: Inserted before `Project Instructions:` and before the trailing `\n\nattempt=<attemptID>`. Interactive `<turn_presence>` directives (`human_present`, `hebi8_human`, `subscribed_wakeup`, Voice Mode) route structured long-form output through `bus_say.detail` + `end=true` + `Done.` while staying well within `WorkingViewMaxTotalUnits <= 5,000`.
 
 ---
 
@@ -180,7 +182,7 @@ Never reparent `iframe` DOM nodes (`moveBefore` / `appendChild`); slot transitio
   5. Desktop viewport width `>= 860px` (`SURFACE_MIN_AUTO_OPEN_WIDTH`);
   6. Surface has neither auto-opened before nor been manually dismissed (`×` / `Escape`).
 - **Pop-out Window (`#/surface/<taskId>/<encodedSurfaceRef>`)**:
-  - `SurfaceWindowPage` hydrates via `BroadcastChannel` / `sessionStorage` or falls back to `useTimeline(taskId)` (with `> 500`-event incomplete-page guard, folded-commentary exclusion, and live `watch_attempts` subscription; works in `?preview=1`).
+  - `SurfaceWindowPage` hydrates via `BroadcastChannel` / `sessionStorage` or falls back to `useTimeline(taskId)` (with `> 500`-event incomplete-page guard, folded-commentary exclusion, `~detail` root-scope resolution for `bus_say.detail` surfaces, and live `watch_attempts` subscription; works in `?preview=1`).
   - Uses a `38px+` macOS-safe `window-drag` header (`76px` traffic-light clearance under `[data-desktop]`) with `预览/源码` toggle and `[收回右侧分栏]`.
   - In `h8o-client` (`desktop/webview_helpers.go`), `resolveDesktopSurfaceWindowOptions` permits user-initiated same-origin `#/surface/<taskId>/<ref>` popups as native hidden-inset `mygo` windows while keeping non-surface or cross-origin URLs on the external open path.
 - **Composer selection handoff**: `SessionConversation` passes `<HtmlSurfaceSelectionBar taskId={taskId} appendDraft={appendDraft} />` into `Composer`'s `topSlot` (shared by `SessionPage` and `PAPage`). Incoming `orbit.select(...)` displays `[带入对话]` without stealing focus and appends `text` into the draft on click.
@@ -228,7 +230,7 @@ The table below maps core behavioral contracts to existing deterministic automat
 | **`orbit-html` streaming, CSP & live theme** | Unclosed fence holds placeholder while ordinary `html` stays `<pre>`; `srcdoc` prepends `SURFACE_CSP_CONTENT`, `sandbox="allow-scripts"`, and updates theme via `postMessage` without reload | `web/tests/orbit-ui.test.mjs` — streaming closure guard & `srcdoc` CSP/theme tests |
 | **`orbit-html` identity, LRU & cross-window** | Unnamed blocks isolate state; named `id` carries state & advances right stage; `BroadcastChannel` syncs state, selections & slot transfers; LRU stays `<= 64` across 70+ tasks with active pinning | `web/tests/orbit-ui.test.mjs` — revision continuity, `BroadcastChannel` sync, and LRU eviction tests |
 | **6-gate auto-open & pop-out hydration** | Blocks replay, occupied right dock, busy composer, mid-stream navigation away, `bus_say` `editOf`, and dismissed surfaces; opens eligible live arrivals once at desktop width (`1280px`); `SurfaceWindowPage` enforces `> 500`-event guard, hides folded commentary, and watches live attempts | `web/tests/orbit-ui.test.mjs` — 6-gate auto-open, selection handoff, route/info parser, and `SurfaceWindowPage` tests |
-| **Top-level runtime GenUI prompt hint** | `<= 650`-byte budget; injected exactly once with `{{ui:`, ```` ```orbit-ui ````, ```` ```orbit-html ````, `window.orbit` on `_pa`, `_scratch`, and top-level project prompts (human & unattended/rollover) before `Project Instructions:` and `attempt=`; strictly zero tokens on delegated children (`worker`, `reviewer`, `arbiter`, `researcher`, `_pa` child) | `internal/hub/scheduler_test.go` — `TestConversationalUISystemPromptContract` |
+| **Top-level runtime GenUI prompt hint** | `<= 1,100`-byte budget; injected exactly once with `detail`, `{{ui:`, ```` ```orbit-ui ````, ```` ```mermaid ````, ```` ```orbit-html ````, `slot="right|top"` (without invalid pop-out slot), and `window.orbit` on `_pa`, `_scratch`, and top-level project prompts (human & unattended) before `Project Instructions:` and `attempt=`; strictly zero GenUI tokens on delegated children (`worker`, `reviewer`, `arbiter`, `researcher`, `_pa` child) | `internal/hub/scheduler_test.go` — `TestConversationalUISystemPromptContract` |
 
 **Code-enforced invariants pending dedicated unit coverage** (enforced at runtime, not yet asserted directly in `web/tests/orbit-ui.test.mjs`):
 - `evaluateOrbitUiExpr` hard safety ceilings in `web/src/lib/orbitUi/exprEval.ts`: expression length `> 512` chars, token count `> 128`, recursion depth `> 32`, and `> 16` function arguments.
