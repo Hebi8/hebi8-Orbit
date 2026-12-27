@@ -601,3 +601,76 @@ machines:
 		t.Fatalf("expected pa MCPProfile, got %q err=%v", dfPA.MCPProfile, err)
 	}
 }
+
+func TestConversationalUISystemPromptContract(t *testing.T) {
+	t.Parallel()
+
+	const maxHintBytes = 650
+	if got := len(topLevelConversationalUIHint); got == 0 || got > maxHintBytes {
+		t.Fatalf("topLevelConversationalUIHint byte budget out of bounds: got %d, want (0, %d]", got, maxHintBytes)
+	}
+
+	requiredTokens := []string{"{{ui:", "```orbit-ui", "```orbit-html", "window.orbit"}
+	topCases := []struct {
+		name          string
+		projectID     string
+		isPlainFolder bool
+		turnMode      string
+	}{
+		{name: "pa-human", projectID: protocol.PAProjectID, turnMode: protocol.TurnPresenceHebi8Human},
+		{name: "pa-patrol", projectID: protocol.PAProjectID, turnMode: protocol.TurnPresenceHebi8Patrol},
+		{name: "scratch-human", projectID: protocol.ScratchProjectID, turnMode: protocol.TurnPresenceHumanPresent},
+		{name: "scratch-unattended", projectID: protocol.ScratchProjectID, turnMode: protocol.TurnPresenceUnattended},
+		{name: "project-worktree-human", projectID: "demo-app", turnMode: protocol.TurnPresenceHumanPresent},
+		{name: "project-worktree-unattended", projectID: "demo-app", turnMode: protocol.TurnPresenceUnattended},
+		{name: "project-folder-subscribed", projectID: "demo-app", isPlainFolder: true, turnMode: protocol.TurnPresenceSubscribedWakeup},
+	}
+	for _, tc := range topCases {
+		t.Run("top/"+tc.name, func(t *testing.T) {
+			got := buildOrbitSystemPromptAppendForMode(
+				"tsk_top", tc.projectID, "att_1", tc.isPlainFolder, "Stay minimal", "", "", tc.turnMode,
+			)
+			for _, tok := range requiredTokens {
+				if !strings.Contains(got, tok) {
+					t.Fatalf("top-level prompt missing %q:\n%s", tok, got)
+				}
+			}
+			hintIdx := strings.Index(got, topLevelConversationalUIHint)
+			projIdx := strings.Index(got, "Project Instructions:")
+			attIdx := strings.LastIndex(got, "\n\nattempt=att_1")
+			if hintIdx < 0 || projIdx < 0 || attIdx < 0 || !(hintIdx < projIdx && projIdx < attIdx) {
+				t.Fatalf("unexpected ordering (hint=%d, proj=%d, attempt=%d):\n%s", hintIdx, projIdx, attIdx, got)
+			}
+			if count := strings.Count(got, topLevelConversationalUIHint); count != 1 {
+				t.Fatalf("expected topLevelConversationalUIHint exactly once, got %d:\n%s", count, got)
+			}
+		})
+	}
+
+	childCases := []struct {
+		name      string
+		projectID string
+		role      string
+		turnMode  string
+	}{
+		{name: "worker-unattended", projectID: "demo-app", role: "worker", turnMode: protocol.TurnPresenceUnattended},
+		{name: "worker-human-takeover", projectID: "demo-app", role: "worker", turnMode: protocol.TurnPresenceHumanPresent},
+		{name: "reviewer", projectID: "demo-app", role: "reviewer", turnMode: protocol.TurnPresenceUnattended},
+		{name: "arbiter", projectID: "demo-app", role: "arbiter", turnMode: protocol.TurnPresenceUnattended},
+		{name: "researcher", projectID: "demo-app", role: "researcher", turnMode: protocol.TurnPresenceUnattended},
+		{name: "pa-child-worker", projectID: protocol.PAProjectID, role: "worker", turnMode: protocol.TurnPresenceUnattended},
+	}
+	forbiddenTokens := []string{"orbit-ui", "orbit-html", "{{ui:", "window.orbit"}
+	for _, tc := range childCases {
+		t.Run("child/"+tc.name, func(t *testing.T) {
+			got := buildOrbitSystemPromptAppendForMode(
+				"tsk_child", tc.projectID, "att_1", false, "Stay minimal", "tsk_parent", tc.role, tc.turnMode,
+			)
+			for _, tok := range forbiddenTokens {
+				if strings.Contains(got, tok) {
+					t.Fatalf("delegated child prompt (%s) must not contain %q:\n%s", tc.role, tok, got)
+				}
+			}
+		})
+	}
+}

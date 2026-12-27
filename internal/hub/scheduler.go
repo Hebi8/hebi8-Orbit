@@ -559,6 +559,12 @@ func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFo
 	return buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID, isPlainFolder, projectSystemPrompt, parentTaskID, delegatedRole, turnMode)
 }
 
+const topLevelConversationalUIHint = "\n\nConversational UI (orbit-ui & orbit-html):\n" +
+	"- Skip in Voice Mode; in bus_say/Response for choices/tuning/views.\n" +
+	"- {{ui:seg id=m options=\"A|B*\" label=M}}, {{ui:toggle id=f label=F value=true}}, {{ui:num id=n min=1 max=9 step=1 value=4 unit=x}}, {{ui:action id=go label=Go mode=sync}} (async=stage,sync=followup,inbox=no-wake).\n" +
+	"- NDJSON<=24: ```orbit-ui id=g mode=async (type:seg|switch|checks|slider|input|metric items:[{label,expr}] $id|action).\n" +
+	"- ```orbit-html id=s title=T slot=right (top/right/popout; --bg,--paper,--fg,--muted,--line,--acc; window.orbit.{getState,setState,onState,select({label,text})}; connect-src 'none', no external URLs)."
+
 func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, isPlainFolder bool, projectSystemPrompt, parentTaskID, delegatedRole, turnMode string) string {
 	isPA := projectID == protocol.PAProjectID && strings.TrimSpace(parentTaskID) == ""
 	var base string
@@ -658,6 +664,9 @@ func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, is
 	base += "\nCall `bus_read` only when notified of unread messages or at mid-run checkpoints during long multi-step work (adapt without cancelling and drain remaining unread pages as needed); do not blindly poll `bus_read` on short turns or right before finishing."
 	if strings.TrimSpace(parentTaskID) == "" && projectID != protocol.PAProjectID {
 		base += "\nWhen the user establishes a hard constraint, propose/record it via `h8o context decide <taskId> --rule <id> --change <preserve|restrict|set_focus|replace> --summary \"...\" --why \"...\"`; inspect goals with `h8o context goals <taskId>` (mutating goals via `h8o context goal <taskId> --action <start|pivot|park|resume|finish> ...` is human-only—suggest the command to the user when goals pivot)."
+	}
+	if strings.TrimSpace(parentTaskID) == "" {
+		base += topLevelConversationalUIHint
 	}
 
 	if custom := strings.TrimSpace(projectSystemPrompt); custom != "" {

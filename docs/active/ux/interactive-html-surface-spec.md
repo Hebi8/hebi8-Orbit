@@ -1,125 +1,235 @@
-# Interactive Surface & Frameless Streaming UI (`orbit-ui` & `orbit-html`) Specification
+# Conversational GenUI Specification (`orbit-ui` & `orbit-html`)
 
-This specification defines Orbit's two complementary conversational UI layers for `hebi8-Orbit`, a single-user personal Local-first ADE workbench:
+This document is the authoritative architecture, authoring, runtime prompt, and regression specification for Orbit's conversational Generative UI (GenUI) stack in `hebi8-Orbit` (single-user personal Local-first ADE workbench).
 
-- **Frameless Streaming Intelligent UI (`orbit-ui`)**: Native, zero-card-border inline micro-controls (`{{ui:...}}`) and progressive NDJSON/JSON between-paragraph control flows (```` ```orbit-ui ````) woven directly into assistant prose, paired with a continuous **`async` / `sync` / `inbox`** interaction bridge that blurs multi-turn reasoning and live human steering without breaking `Say` bubble rhythm.
-- **Unified Interactive HTML Surface (`orbit-html`)**: One sandboxed HTML canvas subsystem for rich custom visualizations that mounts interchangeably across three user-switchable slots (**Top/Inline**, **Right Split Stage**, and **Pop-out Window**), with de-boxed inline filament anchors and `Say`-bubble launchers.
+Orbit organizes conversational UI into **three progressive tiers** sharing Lunar Umbra low-stimulus visual discipline and a strict safety boundary:
 
----
-
-## Part I — Frameless Streaming Intelligent UI (`orbit-ui`)
-
-### 1. Dual Frameless Syntax & Streaming Guards
-
-`orbit-ui` activates **strictly** when `<Md>` renders projected assistant prose with `surfaceContext` (`Segments.tsx` `MsgSegmentRow` and `BusReplyRow`). User `.u` bubbles, `FilePreviewModal`, `WakeupRail`, `InboundCommRail`, inline code spans (`` `...` ``), and ordinary code fences never activate `orbit-ui`.
-
-- **Sentence-inline micro-controls (`{{ui:<kind> ...}}`)**:
-  - Parsed via a custom remark AST transform (`remarkOrbitUiInline` in `web/src/lib/orbitUi.ts`) that walks `text` nodes only (skipping `code`, `inlineCode`, and `html` nodes) into phrasing `<span data-orbit-ui-inline="...">` elements rendered by `<OrbitUiInline>`.
-  - Supported kinds (`key="value"` or `key=value`; deterministic fallback `inl-<ordinal>`; default `mode="async"`, except `action` which defaults to `mode="sync"`):
-    - `seg`: `{{ui:seg id="conc" options="2|4*|6" label="并发"}}` (`*` suffix or explicit `value` marks initial choice).
-    - `toggle` (alias `switch`): `{{ui:toggle id="prefetch" label="漫游预取" value=true}}` (also accepts `default`).
-    - `num`: `{{ui:num id="mem" min=64 max=512 step=32 value=256 unit="MB" label="缓存"}}`.
-    - `action`: `{{ui:action id="run_bench" label="直接跑压测" mode="sync"}}`.
-  - **Streaming incomplete-tail guard**: While `surfaceContext.streaming === true`, `stripStreamingIncompleteOrbitUiTail` strips any unclosed trailing `{{ui:...` outside fenced code blocks and inline backticks so partial inline markup never flashes raw syntax before `}}` arrives.
-- **Between-paragraph streaming flow (```` ```orbit-ui [id="<groupId>"] [mode="async|sync|inbox"] ````)**:
-  - Accepts NDJSON (1 JSON object per line) for instant line-by-line streaming mount, as well as closed or streaming multi-line JSON objects and JSON arrays `[...]`, capped at **24** controls per block.
-  - While `streaming === true`, every completed JSON object received so far mounts immediately while any trailing partial line/object at EOF is ignored silently until complete.
-  - Supported item types (`id` defaults to deterministic `row-<idx>`, per-item `mode` overrides block default): `seg`/`choice` (`variant: "pills" | "rows"`), `switch`/`toggle`, `checks`, `slider`, `input`, `metric`, and `action`.
-  - **Pure arithmetic metric evaluator (`evaluateOrbitUiExpr`)**: Evaluates `metric.items[].expr` with a bounded pure recursive-descent parser (max 512 chars, 128 tokens, 32 depth; **zero dynamic code execution**), supporting numeric literals, `$controlId` lookups across the same message/group (including auto-generated hyphenated IDs like `$row-0`), `+ - * / %`, `( )`, `< <= > >= == !=`, ternary `? :`, and `min/max/round/floor/ceil/abs`.
-- **Frameless Lunar Umbra visuals**: `.orbit-ui-flow` and `.orbit-ui-inline` carry zero outer `.card` borders, zero elevated boxes, and zero widget headers/toolbars. Flow rows sit directly on the parent `.say-msg-body` or `.turn-response-card` surface separated only by vertical rhythm and subtle `1px` fading hairlines (`color-mix(in srgb, var(--line) 55%, transparent)`).
-
-### 2. Bounded State Continuity & `async` / `sync` / `inbox` Delivery Engine
-
-- **Bounded LRU store (`orbitUiStore`)**: Max **128** message/group entries and **16 KB** UTF-8 cap, persisted to `sessionStorage` under `workspaceKey('orbit.ui.v1')` when `!isPreview`, and 100% in-memory in `?preview=1`.
-- **Streaming & named-group continuity**: Unnamed controls key under `${workspaceKey('ui')}:${taskId}:${rootMessageId}:${controlId}`. Once a user touches a control during streaming, user state wins over incoming streaming defaults. Blocks with `id="<groupId>"` inherit prior compatible control values on newer turns in the same `taskId` while respecting monotonic message `order` so historical backfills never overwrite newer values.
-- **`mode="async"` (default — silent Composer staging)**:
-  - Modifying an `async` control stages `(taskId, rootMessageId, controlId)` without stealing focus or mutating `textarea.value`.
-  - When staged count is `0`, `Composer` renders **zero** extra DOM nodes (`Δtop=0px / Δheight=0px`) and keeps empty-input Send `disabled`.
-  - When `!editing && stagedCount > 0`, Send becomes ready even with empty text, a quiet `.orbit-ui-stage-chip` (`已附带 N 项界面调整` + `×` clear button) renders inside `attachRow`, and `submit()` appends `[界面交互调整]\n- ...` to both `followup` and `dispatchAnnotations` mutations (clearing optimistically and restoring on mutation error).
-- **`mode="sync"` (continuous steering — mid-turn `inject` when busy, lightweight wakeup when idle)**:
-  - **Anti-interruption coalescing**: Continuous controls (`slider` after pointer release/change, `input` pause) debounce `1200ms`; discrete controls (`seg`, `toggle`, `switch`, `checks`, `num`) coalesce over `900ms`; `action` clicks flush immediately when idle or micro-coalesce (`250ms`) with pending sibling timers, bundling dirty/group values into **1 compact message** per `(taskId, rootMessageId)`. A tiny inline `↵` button allows instant manual flush while a timer is armed.
-  - **Delivery**: Bound per active mounted `taskId` in `SessionConversation.tsx`. Respects curfew/resting/offline guards (`isPreview` completes purely in-memory with zero network requests). When busy, calls `api.followup(taskId, { message, mode: canInjectInTurn ? 'inject' : 'queue', ... })` with a single fallback retry to `mode: 'queue'` on transient inject race; when idle, wakes via `api.followup(taskId, { message, mode: 'queue' })` and invalidates `['task-timeline', taskId]`. Displays quiet inline micro-status (`同步中…` -> `已同步`, auto-fading, no success toast spam).
-- **`mode="inbox"` (silent mailbox deposit without waking idle session)**:
-  - Uses the same debounce/coalescing rules and posts via `api.busSay({ to: 'task:' + taskId, body: message, priority: 'normal', wake: false, meta: { no_wake: true } })` (`POST /api/v1/bus/say`), showing inline `已入信箱` micro-status (in-memory in `?preview=1`).
+1. **Sentence-Inline Micro-Controls (`{{ui:...}}`)** — Native phrasing controls woven directly into a prose sentence (zero boxes, zero borders, zero iframe overhead).
+2. **Frameless Progressive Control Flows (```` ```orbit-ui ````)** — Line-by-line streaming NDJSON/JSON parameter & decision controls rendered directly on the parent bubble or response surface (zero outer cards or headers), with live pure-arithmetic `$id` metrics.
+3. **Sandboxed 3-Slot Interactive HTML Canvas (```` ```orbit-html ````)** — Custom visualizations, charts, diagrams, or mini-apps mounted in a hardened `srcdoc` iframe across three user-switchable slots (**Top/Inline**, **Right Split Stage**, and **Pop-out Window**).
 
 ---
 
-## Part II — Unified Interactive HTML Surface (`orbit-html`)
+## 1. Architecture Overview & 3-Tier Selection Matrix
 
-### 1. Fence Syntax & Streaming Closure Guard
+### 1.1 Tier Comparison & Selection Rules
 
-- **Opt-in activation**: Fenced blocks with language `orbit-html` are rendered interactively **only** when `<Md>` is rendered inside projected assistant prose (`Segments.tsx` `MsgSegmentRow` and `BusReplyRow`) with an explicit `surfaceContext`. Ordinary ```` ```html ```` fences, user `.u` bubbles, `FilePreviewModal`, `WakeupRail`, `InboundCommRail`, and board notes always render as ordinary code blocks.
-- **Info-string attributes** (optional, after `orbit-html`):
-  - `id="<slug>"`: logical surface identifier matching `[A-Za-z0-9._-]+`. Defaults to `blk-<ordinal>` within that root message.
-  - `title="<text>"`: human-readable label. Defaults to explicit `id`, or `"HTML 画布"`.
-  - `slot="top" | "right"` (or bare shorthand keyword `top` / `right`): preferred mount slot. Defaults to `"top"`.
-  - `height=<px>`: explicit height in pixels for inline `top` display, clamped to `[120, 640]`. When omitted, intrinsic `ResizeObserver` height is clamped to `[120, 480]`.
-- **Streaming safety**: Because CommonMark auto-closes trailing unclosed fences at EOF while streaming, `<Md>` scans the raw Markdown source (`scanOrbitHtmlFences` / `isFenceClosedInSource`) to verify a matching closing fence line (`^ {0,3}(\`{3,}|~{3,})\s*$`) when `streaming === true`. While unclosed, a calm Lunar Umbra placeholder card renders without mounting any `<iframe>`.
+| Dimension | Tier 1: Inline `{{ui:...}}` | Tier 2: Flow ```` ```orbit-ui ```` | Tier 3: Canvas ```` ```orbit-html ```` |
+|---|---|---|---|
+| **Best for** | 1–2 quick choices, boolean toggles, numeric steppers, or one-click actions inside a sentence | Structured multi-parameter tuning, option matrices, checklists, sliders, live derived KPIs, and group actions | Custom charts, timelines, interactive diagrams, calculators, spatial previews, or rich stateful mini-tools |
+| **Visual footprint** | Inline phrasing pill/stepper (`<span data-orbit-ui-inline>`) matching surrounding text height | Frameless vertical rows separated only by `1px` fading hairlines (`0` outer card/header) | Sandboxed `<iframe>` (`top` inline / `right` split stage / `#/surface/...` pop-out); de-boxed filament launcher in `Say` bubbles |
+| **Streaming behavior** | Unclosed trailing `{{ui:...` stripped until `}}` arrives; unclosed code spans protected | Completed NDJSON/JSON objects mount immediately row-by-row; incomplete EOF tail ignored silently | Held as calm Lunar Umbra placeholder until raw-source closing fence arrives (`isFenceClosedInSource`) |
+| **State & continuity** | Bounded LRU (`<= 128` scopes, `<= 16 KB` UTF-8) in `sessionStorage` (in-memory in `?preview=1`) | Same `orbitUiStore` + named `id="<groupId>"` cross-turn inheritance with monotonic order & constraint clamping | Bounded LRU (`<= 64` entries, `<= 16 KB` state) in `htmlSurfaceStore` + `BroadcastChannel` sync + named `id` revision advance |
+| **Interaction return** | `async` (default; `action` defaults `sync`), `sync`, or `inbox` | Block-level `mode` (`async` default) with per-item override (`action` defaults `sync` unless block sets explicit `mode`) | `window.orbit.select({ label, text, state? })` -> non-focus-stealing `HtmlSurfaceSelectionBar` above `Composer` |
+| **Bubble rhythm rule** | Flows natively inside narrow `.say-msg-body` bubbles and full-width `.turn-response-card` | Flows natively on parent `.say-msg-body` or `.turn-response-card` without nested card boxing | Inside `.say-msg-body` bubbles, collapses to a frameless Lunar Umbra filament launcher (`.html-surface-launcher.is-bubble`), never stacking boxes inside bubbles |
+| **Voice Mode rule** | **Skip in Voice Mode** (keep `bus_say` pure natural spoken prose) | **Skip in Voice Mode** | **Skip in Voice Mode** |
+
+### 1.2 Strict Activation Boundary
+
+Both `orbit-ui` and `orbit-html` activate **exclusively** when `<Md>` renders projected assistant prose with an explicit `surfaceContext` (`web/src/session/Segments.tsx` `MsgSegmentRow` and `BusReplyRow`).
+
+They **never** activate in:
+- User `.u` speech bubbles or queued human inputs;
+- `FilePreviewModal`, `WakeupRail`, `InboundCommRail`, or board notes;
+- Markdown inline code spans (`` `{{ui:...}}` ``) or non-matching fences (```` ```html ````, ```` ```json ````, or `orbit-ui` / `orbit-html` fences nested inside outer markdown fences).
+
+### 1.3 Top-Level Runtime Prompt Injection (`internal/hub/scheduler.go`)
+
+`buildOrbitSystemPromptAppendForMode` appends a compact `Conversational UI (orbit-ui & orbit-html):` block (`topLevelConversationalUIHint`, strictly `<= 650` bytes) under these exact invariants:
+
+- **Included ONLY for top-level sessions** (`strings.TrimSpace(parentTaskID) == ""`): covers Hebi8 (`_pa`), Scratch (`_scratch`), and top-level project sessions (both worktree and plain-folder), across both human-present and unattended/rollover turns so warm rollover (`:renew`) preserves the syntax contract.
+- **Strictly excluded from all delegated child sessions** (`strings.TrimSpace(parentTaskID) != ""`), regardless of delegated role (`worker`, `reviewer`, `arbiter`, `researcher`) or human takeover.
+- **Ordering & reserve budget**: Inserted before `Project Instructions:` and before the trailing `\n\nattempt=<attemptID>`. `buildTurnPresenceDirectiveForMode` and `maxTurnPresenceReserveUnits()` remain completely untouched.
 
 ---
 
-## 2. Stable Identity, Revision Continuity & Bounded Host Store
+## 2. Continuous Interaction Bridge (`async` / `sync` / `inbox`)
 
-- **Canonical identity**:
-  - `surfaceKey`: `${workspaceKey('surface')}:${taskId}:${rootMessageId}:${blockId}`
-  - Route fragment: `#/surface/<taskId>/<encodedSurfaceRef>` where `<encodedSurfaceRef>` encodes `${rootMessageId}:${blockId}`.
-- **Zero cross-message state leak vs named revision continuity**:
-  - **Unnamed blocks** (`blk-0`, `blk-1`) store state strictly under `(taskId, rootMessageId, blockId)` so independent messages never collide.
-  - **Explicitly named blocks** (`id="pricing-sim"`) additionally index latest compatible state under `(taskId, explicitId)`. When a newer turn in the same `taskId` emits the same `id`, it inherits the prior state; if the Right Split Stage or a Pop-out Window is open on that `id` for that `taskId`, the stage/window advances smoothly to the new code revision while preserving state.
-  - `bus_say` `editOf` retains the same `rootMessageId` (`segment.eventId`), updating code in place without re-triggering auto-open.
-- **Bounded persistence & cross-window sync**:
-  - Bounded LRU store: max **64** entries, max **16 KB** UTF-8 serialized JSON state per surface.
-  - Persists to `sessionStorage` under `workspaceKey('orbit.htmlSurface.v1')` when `!isPreview`; in `?preview=1`, stays 100% in-memory with zero storage or network side effects.
-  - Synchronizes state updates, selection candidates, code revisions, and slot transfers across same-origin windows via `BroadcastChannel('orbit.html-surface.v1')` (guarded when unavailable).
+`orbit-ui` bridges multi-turn reasoning and live human steering via three delivery channels managed by `orbitUiStore` (`web/src/lib/orbitUi/store.ts`) and bound per mounted session in `web/src/session/SessionConversation.tsx`:
+
+| Mode | Trigger UX | Coalescing / Debounce | Transport & Side Effects |
+|---|---|---|---|
+| **`async`** *(default for value controls)* | Silent staging chip `.orbit-ui-stage-chip` (`已附带 N 项界面调整` + `×`) inside `Composer` `attachRow`; `0` extra DOM nodes (`Δtop=0px / Δheight=0px`) when staged count is `0` | Immediate local staging per `(rootMessageId, controlId)`; never steals focus or mutates `textarea.value` | Enables Send even with empty textarea when `!editing`. Submitting appends `[界面交互调整]\n- <label>: <displayValue>` to `followup` / `dispatchAnnotations`, clearing optimistically and rolling back via `restoreStaged` on error. Async `action` also stages untouched sibling group defaults first. |
+| **`sync`** *(default for `action`)* | Live micro-status (`待同步` -> `同步中…` -> `已同步`, fading after `2400ms`, error after `3500ms`) + inline `↵` manual-flush trigger while armed | Continuous (`slider` release, `input` pause): **`1200ms`**; discrete (`seg`, `toggle`, `switch`, `checks`, `num`): **`900ms`**; `action`: **immediate** when idle, **`250ms`** micro-coalesce when sibling timer is armed; input blur accelerates armed timer to `250ms` | Bound per `taskId`: when busy & `canInjectInTurn()`, calls `api.followup(taskId, { message, mode: 'inject' })` with a **single** retry to `mode: 'queue'` strictly on explicit Hub `400`/`409` inject-race rejection (never on `CURFEW_ACTIVE`, `OFFLINE`, `ERR_TASK_ARCHIVED`, `ERR_VERIFICATION_REQUIRED`, `ERR_TASK_CANCELLED`, or ambiguous network errors). When busy & `!canInjectInTurn()`, queues with `deferToNextTurn: true`. When idle, wakes via `mode: 'queue'` and triggers `onDelivered` (`['task-timeline', taskId]` invalidation). |
+| **`inbox`** | Live micro-status (`待入信箱` -> `写入信箱…` -> `已入信箱`) | Same debounce/coalescing windows as `sync` | Silent mailbox deposit via `api.busSay({ to: 'task:' + taskId, body: message, priority: 'normal', wake: false, meta: { no_wake: true } })` without waking an idle session. |
+
+### Guardrails & State Budgets
+
+- **IME composition guard**: Sync/inbox text inputs pause armed timers on `compositionstart` (`pauseDelivery`) and resume with `1200ms` delay on `compositionend` (`resumeDelivery`). Active slider drags pass `deferDelivery: true` so live derived metrics update smoothly while network delivery fires only on release/commit.
+- **Mixed-mode action merging & atomic staged cleanup**: Firing a `sync`/`inbox` `action` inside a flow block merges the block's `contextSnapshot` with pending dirty entries by `controlId` into one compact message (`[界面交互操作] <label>...\n- ...`), and clears only those staged `async` refs whose `stageSeq` matches the exact values included in that outgoing payload.
+- **Curfew, read-only & `?preview=1` isolation**: Every delivery calls `assertWorkWrite(true)` (blocking during cross-midnight rest / offline) and respects `channelBinding.isReadOnly()`. In `?preview=1`, `orbitUiStore` runs 100% in-memory with zero `sessionStorage` writes and zero network calls.
+- **Bounded `sessionStorage` LRU**: Persisted under `workspaceKey('orbit.ui.v1')` with hard caps of **128** total scope entries (`ORBIT_UI_MAX_ENTRIES`), **16 KB** UTF-8 total serialized payload (`ORBIT_UI_MAX_BYTES`), and **4,096** bytes per control value (`ORBIT_UI_MAX_VALUE_BYTES`), protecting the currently mutated message/group keys during eviction.
 
 ---
 
-## 3. Hardened `srcdoc` Sandbox Shell & Guest API
+## 3. `orbit-ui` Syntax, Schema & Pure Arithmetic Grammar
 
-- **Iframe isolation**: `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={shellHtml} />` — strictly omitting `allow-same-origin`, `allow-popups`, `allow-top-navigation`, and `allow-forms`.
-- **Leading CSP**: Prepended at the very start of `<head>` before any model markup:
+### 3.1 Sentence-Inline Micro-Controls (`{{ui:<kind> ...}}`)
+
+Parsed by `remarkOrbitUiInline` (`web/src/lib/orbitUi/inlineParser.ts`) walking Markdown `text` nodes only (skipping `code`, `inlineCode`, and `html`). Attributes accept `key="value"`, `key='value'`, or unquoted `key=value`. Invalid IDs or missing `id` fall back deterministically to `inl-<ordinal>` (`VALID_ID_RE = /^[A-Za-z0-9._-]+$/`). Unrecognized kinds or invalid tags remain literal text.
+
+| Kind | Example | Attributes & Defaults | Default `mode` |
+|---|---|---|---|
+| **`seg`** | `{{ui:seg id="conc" options="2\|4*\|6" label="并发"}}` | `options` (required, `\|`-delimited; trailing `*` marks default), `value`/`default` (overrides `*`), `id`, `label`, `mode` | `async` |
+| **`toggle`** *(alias `switch`)* | `{{ui:toggle id="prefetch" label="预取" value=true}}` | `value`/`default` (`true`/`1`/`yes`/`on` vs `false`), `id`, `label` (falls back to `id`), `mode` | `async` |
+| **`num`** | `{{ui:num id="mem" min=64 max=512 step=32 value=256 unit="MB" label="缓存"}}` | `min`, `max`, `step` (`> 0`, default `1`), `value`/`default` (snapped via `clampStepNumber`), `unit`, `id`, `label`, `mode` | `async` |
+| **`action`** | `{{ui:action id="run" label="立即压测" payload="bench" mode="sync"}}` | `label` (falls back to `id`), `payload` (optional structured note), `id`, `mode` | `sync` |
+
+**Streaming protection (`stripStreamingIncompleteOrbitUiTail`)**:
+- Strips trailing unclosed `{{ui:...` (and partial EOF prefixes `{{u` / `{{ui`) outside code fences and inline backtick spans while `streaming === true`.
+- Protects unclosed inline backtick spans containing `{{` in the trailing paragraph by balancing closing backticks during streaming so half-streamed syntax documentation never momentarily mounts as live controls.
+
+### 3.2 Between-Paragraph Progressive Flow (```` ```orbit-ui ````)
+
+Fence info syntax: ```` ```orbit-ui [id="<groupId>"] [mode="async|sync|inbox"] ```` (bare `async`/`sync`/`inbox` shorthand also accepted; default block `mode` is `async`, default `blockId` is `ui-<ordinal>`).
+
+Body parser (`parseOrbitUiFlowBody` in `web/src/lib/orbitUi/flowParser.ts`) accepts:
+- **NDJSON** (1 JSON object per line — preferred for instant row-by-row streaming mount);
+- **JSON array** `[...]` (complete or streaming);
+- **Single or multi-line JSON objects**.
+
+Hard caps: max **24** controls per block (`ORBIT_UI_MAX_CONTROLS_PER_BLOCK`); deterministic fallback IDs `row-<idx>` (first block) or `b<blockOrdinal>-row-<idx>` (subsequent blocks). Duplicate control IDs across sibling blocks use first-wins default registration to prevent render loops.
+
+| `type` (alias) | Required Fields | Optional Fields & Defaults | Value Type |
+|---|---|---|---|
+| **`seg`** (`choice`) | `options` (`string[]` \| `number[]` \| `{ value, label?, sub? }[]`) | `id`, `label`, `value` (defaults to `options[0]`), `variant` (`"pills"` \| `"rows"`, auto-`"rows"` if any option has `sub`), `mode` | `string` |
+| **`switch`** (`toggle`) | *(none)* | `id`, `label`, `sub`, `value`/`default` (`false`), `mode` | `boolean` |
+| **`checks`** | `options` | `id`, `label`, `value` (`string[]`, deduplicated & filtered to valid options), `mode` | `string[]` |
+| **`slider`** | *(none)* | `id`, `label`, `min` (`0`), `max` (`100`, forced `> min`), `step` (`1`), `value`/`default` (clamped/snapped), `unit`, `mode` | `number` |
+| **`input`** | *(none)* | `id`, `label`, `placeholder`, `value` (`""`), `mode` | `string` |
+| **`metric`** | `items` (`{ label, expr, unit? }[]`, capped at **12** entries) | `id`, `mode` | *(derived read-only)* |
+| **`action`** | *(none)* | `id`, `label`, `payload`, `mode` (inherits explicit item `mode` -> explicit block `mode` -> `'sync'`) | *(trigger)* |
+
+**Named-group continuity & monotonic order**:
+- Unnamed controls key under `${workspaceKey('ui')}:${taskId}:${rootMessageId}:${controlId}`.
+- Blocks with `id="<groupId>"` additionally track `${workspaceKey('ui')}:group:${taskId}:${groupId}` with monotonic `order` (`seq`, then `createdAt`, then `ordinal`) so historical backfills never overwrite newer values.
+- When a newer revision inherits a group value, `resolveConstrainedValue` validates types, clamps/snaps numbers to the new revision's `[min, max, step]`, and filters `seg`/`checks` values against the new revision's `options`.
+
+### 3.3 Pure Arithmetic Metric Grammar (`evaluateOrbitUiExpr`)
+
+Implemented in `web/src/lib/orbitUi/exprEval.ts` as a pure recursive-descent parser with **zero dynamic code execution** (`eval` / `Function` forbidden).
+
+- **Safety ceilings**: max **512** chars (`ORBIT_UI_MAX_EXPR_LENGTH`), **128** tokens (`ORBIT_UI_MAX_EXPR_TOKENS`), **32** recursion depth (`ORBIT_UI_MAX_EXPR_DEPTH`), and **16** function arguments. Division/modulo by zero, unknown identifiers, or non-finite results return `null` (rendered gracefully as `—`).
+- **Variable resolution (`$controlId`)**: Looks up local resolved block values -> message values -> group values -> registered message defaults. Coerces via `coerceOrbitUiNumericValue` (`number` -> number, `boolean` -> `1`/`0`, numeric `string` -> number, empty `string` -> `0`, `string[]` -> `.length`). Supports hyphenated IDs (e.g. `$row-0`) via longest-existing-lookup probing while preserving tight subtraction (`$mem-64`).
+- **Precedence (lowest -> highest)**:
+  1. Ternary: `cond ? thenExpr : elseExpr` (truthy when finite and `!== 0`)
+  2. Equality: `==`, `!=` (returns `1` or `0`)
+  3. Comparison: `<`, `<=`, `>`, `>=` (returns `1` or `0`)
+  4. Additive: `+`, `-`
+  5. Multiplicative: `*`, `/`, `%`
+  6. Unary: `+x`, `-x`
+  7. Primary: numeric literals, `$var`, `(expr)`, whitelisted functions: `min(...)`, `max(...)`, `round(x[, digits<=6])`, `floor(x)`, `ceil(x)`, `abs(x)`.
+
+---
+
+## 4. `orbit-html` Sandbox, 3-Slot Lifecycle & Guest API
+
+### 4.1 Fence Syntax & Streaming Closure Guard
+
+Fence info syntax (`web/src/lib/htmlSurface/fenceParser.ts`):
+```` ```orbit-html [id="<slug>"] [title="<text>"] [slot="top|right"] [height=<px>] ````
+- `id`: matches `/^[A-Za-z0-9._-]+$/`; defaults to `blk-<ordinal>` within the root message.
+- `title`: defaults to explicit `id`, or `"HTML 画布"`.
+- `slot`: `"top"` (default) or `"right"` (bare `top`/`right` shorthand supported).
+- `height`: explicit inline `top` height in px, clamped to **`[120, 640]`**. When omitted, intrinsic `ResizeObserver` height is clamped to **`[120, 480]`** (`SURFACE_AUTO_HEIGHT_MAX`).
+- **Streaming guard**: Because CommonMark auto-closes trailing fences at EOF while streaming, `<Md>` runs `scanOrbitHtmlFences` / `isFenceClosedInSource` on raw Markdown while `streaming === true`. Unclosed blocks hold a calm Lunar Umbra placeholder without mounting an `<iframe>`.
+
+### 4.2 Hardened `srcdoc` Sandbox, CSP & Live Theme Tokens
+
+Built by `buildSurfaceSrcDoc` (`web/src/lib/htmlSurface/srcdoc.ts`):
+- **Iframe attributes**: `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={shellHtml} />` — strictly omits `allow-same-origin`, `allow-popups`, `allow-top-navigation`, and `allow-forms`.
+- **Leading CSP** (prepended at the top of `<head>` before any model markup; any `<base>` tags are stripped defensively):
   ```
   default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'
   ```
-- **Navigation & form guards**: Captures `<a href>` clicks (allowing smooth in-page `#id` scroll while preventing navigation inside `WKWebView`) and prevents form submissions.
-- **Live Lunar Umbra theming**: Injects `<html data-mode="dark|light">`, `color-scheme`, and `--bg`, `--bg-elev`, `--paper`, `--fg`, `--muted`, `--faint`, `--line`, `--acc`, `--ok`, `--warn`, `--bad`, `--sans`, `--mono`. Host theme switches push `{ type: 'orbit-surface:theme', mode, vars }` via `postMessage` without reloading the iframe.
-- **Layout modes**:
-  - `top`: natural flow height measured via `ResizeObserver` (`orbit-surface:height`), never forcing `html, body { height: 100%; overflow: auto !important }`.
-  - `stage` (`right` & `window`): fills `100%` of the stage viewport (`min-height: 100%; margin: 0`).
-- **Guest helper (`window.orbit` / `window.orbitSurface`)**:
-  - `orbit.getState()` -> initial restored JSON value (`null` if none)
-  - `orbit.setState(nextState)` -> posts `orbit-surface:state`
-  - `orbit.onState(fn)` -> subscribes to external/cross-window state updates
-  - `orbit.select({ label, text, state? })` (alias `orbit.setSelection`) -> posts `orbit-surface:selection` (and optionally saves `state`)
-- **Error capture & host validation**: Captures `window.onerror` and `unhandledrejection` (max 5 messages, 240 chars each) into a quiet collapsible warning strip below the frame. The host `message` listener verifies `event.source === iframeRef.current?.contentWindow`, strict payload schemas, and the 16 KB bound.
+- **Navigation, form & error guards**: Captures `<a href>` clicks (smooth-scrolling `#id` anchors while blocking external/frame navigation inside `WKWebView`), prevents form `submit`, and forwards `window.onerror` / `unhandledrejection` (max **5** errors, **240** chars each) to a quiet collapsible strip.
+- **Live Lunar Umbra CSS tokens**: Injects `<html data-mode="dark|light">`, `color-scheme`, and `--bg`, `--bg-elev`, `--paper`, `--fg`, `--muted`, `--faint`, `--line`, `--acc`, `--ok`, `--warn`, `--bad`, `--sans`, `--mono`. Host theme switches push `{ type: 'orbit-surface:theme', mode, vars }` via `postMessage` with zero iframe reload.
+- **Layout modes**: `top` measures intrinsic height via `ResizeObserver` (`orbit-surface:height`); `stage` (`right` & `window`) fills `min-height: 100%` of the stage viewport.
+- **Host validation**: The host `window` `message` listener in `HtmlSurface.tsx` verifies `event.source === iframeRef.current?.contentWindow` before passing `event.data` to `parseSurfaceGuestMessage`, which enforces strict payload schemas, the **16 KB** UTF-8 ceiling (`SURFACE_MAX_STATE_BYTES`) on the **complete serialized `postMessage` envelope** (including `{ type, state, ... }` wrapper overhead, so raw state near 16 KB plus envelope bytes is rejected), the **160**-char label cap, and the **4,000**-char selection text cap.
 
----
+### 4.3 `window.orbit` Guest API (`window.orbitSurface` alias)
 
-## 4. Three Switchable Slots, Bubble Discipline & 6-Gate Auto-Open
+| Method | Signature | Behavior |
+|---|---|---|
+| **`getState()`** | `() => unknown` | Returns restored JSON state (`null` if none), hydrated synchronously in the shell |
+| **`setState(next)`** | `(next: unknown) => void` | Updates local guest state and posts `orbit-surface:state` to host (accepted, persisted, and broadcast only if the complete serialized `postMessage` envelope and state stay `<= 16 KB` UTF-8 JSON) |
+| **`onState(fn)`** | `(fn: (state: unknown) => void) => () => void` | Subscribes to external/cross-window state updates; returns unsubscribe function |
+| **`select(payload)`** *(alias `setSelection`)* | `(payload: string \| { label?: string; text?: string; state?: unknown }) => void` | Posts `orbit-surface:selection` (optionally persisting `state`), surfacing `HtmlSurfaceSelectionBar` above `Composer` |
 
-Never reparent `iframe` DOM nodes (`moveBefore` / `appendChild`); slot transitions remount cleanly via React state and restore persisted JSON state from `htmlSurfaceStore`.
+### 4.4 Bounded Store, Identity & `BroadcastChannel` Sync
 
-- **Single live iframe per surface**: When a surface is active in `right` or popped out in `window`, its inline timeline slot collapses to a frameless Lunar Umbra inline filament anchor (`.html-surface-anchor`, transparent background, `1.5px` muted accent left rule, quiet ghost action links: `正在右侧交互` / `已在独立窗口打开` with `聚焦右侧` / `收回此处` or `切回右侧`).
-- **`Say` bubble preservation & filament de-boxing**: Inside narrow `.say-msg-body` bubbles (including `Hebi8` `_pa`), surfaces render as frameless Lunar Umbra inline filament launchers (`.html-surface-launcher.is-bubble`, zero outer card border or nested box fill, subtle left accent rule + quiet ghost action links `在右侧交互` / `内嵌展开` / `弹出窗口`) instead of stacking boxes inside speech bubbles.
-- **Historical hibernation**: In full-width `.turn-response-card`, older historical `top` blocks outside the viewport hibernate to lightweight launcher cards with preserved state/height and one-click `[激活画布]` / `[右侧交互]`.
-- **Right Split Stage**:
-  - `SessionPage`: shares the right split slot width/sash/`--orbit-drawer-w` parallax with `ChildSessionDrawer` while keeping dual-Composer height synchronization gated strictly on `childDrawerOpen`. Opening `ChildSessionDrawer` temporarily yields the right slot.
-  - `PAPage` (`Hebi8MainView`): extends `RightDock` with `{ kind: 'surface'; surfaceKey: string }` (mutually exclusive with `'tree'` and `'inspector'`, closable via `Escape` or `×`).
-- **6-Gate Non-Intrusive Auto-Open** (`slot="right"`): Evaluates at most once when a closed `slot="right"` surface becomes ready; never queues delayed popups if any gate fails:
-  1. Block specifies `slot="right"`;
-  2. Event ID was stamped as live-arrived in `useRealtimeSync`'s non-replaying `msg.type === 'event'` path (never replay, initial fetch, session switch, or rollover);
-  3. Session is visible in foreground, user is at bottom (`!showScrollToBottom`), and Composer is not actively typing / IME-composing / editing a queued input (`editing === null`);
-  4. Right slot is not occupied by `ChildSessionDrawer`, `Hebi8RunInspector`, `Hebi8LineDrawer`, `ReviewOverlay`, or another open surface;
-  5. Desktop viewport width `>= 860`;
-  6. Surface has not already auto-opened and has not been manually dismissed (`×` / `Escape`).
-  - *Revision continuity exception*: If the right stage is already open on a named `id="foo"` for `taskId`, a newer revision of `id="foo"` advances the open stage smoothly.
+Managed by `htmlSurfaceStore` (`web/src/lib/htmlSurface/store.ts`):
+- **Canonical key & route**: `surfaceKey = ${workspaceKey('surface')}:${taskId}:${rootMessageId}:${blockId}`; pop-out hash route `#/surface/<taskId>/<encodeURIComponent(rootMessageId + ':' + blockId)>`.
+- **Unnamed isolation vs named revision continuity**: Unnamed blocks (`blk-0`, `blk-1`) isolate state strictly per message. Explicitly named blocks (`id="pricing-sim"`) index latest state under `(taskId, explicitId)` guarded by monotonic `compareSurfaceOrder` so newer turns inherit state and smoothly advance an open Right Split Stage or Pop-out Window, while historical backfills never overwrite newer state. `bus_say` `editOf` retains the same `rootMessageId` and updates code in place without re-triggering auto-open.
+- **Bounded LRU & pinning**: Max **64** entries (`SURFACE_MAX_ENTRIES`), **16 KB** state cap, **8** tracked right-stage tasks, **16** open window keys. Active foreground right-stage and open pop-out surfaces are pinned against LRU eviction (while still respecting hard ceilings). Persists to `sessionStorage` (`workspaceKey('orbit.htmlSurface.v1')`) when `!isPreview`; 100% in-memory in `?preview=1`.
+- **Cross-window sync**: `BroadcastChannel('orbit.html-surface.v1')` filters by `senderId` and `workspaceScope` (isolating preview, direct-Hub, and desktop-gateway workspaces on the same origin) to sync `state-update`, `selection-update`, `code-update`, `revision-advance`, `window-opened`/`window-closed`, `slot-transfer`, and `request-snapshot`/`snapshot-reply`.
+
+### 4.5 Three Switchable Slots, Bubble Discipline & 6-Gate Auto-Open
+
+Never reparent `iframe` DOM nodes (`moveBefore` / `appendChild`); slot transitions remount cleanly via React state and restore JSON state from `htmlSurfaceStore`.
+
+- **Single live iframe per surface**: When open in `right` or `window`, the inline timeline slot collapses to a frameless Lunar Umbra inline filament anchor (`.html-surface-anchor`, transparent background, `1.5px` muted accent left rule, quiet ghost links `聚焦右侧` / `收回此处` / `切回右侧`).
+- **`Say` bubble de-boxing**: Inside narrow `.say-msg-body` bubbles (including `Hebi8` `_pa`), surfaces render as frameless filament launchers (`.html-surface-launcher.is-bubble`, zero card border or nested box fill, quiet ghost links `在右侧交互` / `内嵌展开` / `弹出窗口`).
+- **Historical hibernation**: In full-width `.turn-response-card`, older off-viewport `top` blocks hibernate to lightweight launchers preserving last height/state with one-click `[激活画布]` / `[右侧交互]`.
+- **Right Split Stage**: `SessionPage` shares the right split slot width/sash/`--orbit-drawer-w` parallax with `ChildSessionDrawer` (yielding temporarily when child drawer opens; dual-Composer height sync stays gated strictly on `childDrawerOpen`). `PAPage` (`Hebi8MainView`) adds `{ kind: 'surface'; surfaceKey }` to its mutually exclusive `RightDock` (`'tree' | 'inspector' | 'surface'`, closable via `Escape` or `×`).
+- **6-Gate Non-Intrusive Auto-Open** (`tryAutoOpenRightStage` — evaluated at most once per `surfaceKey`; never queues delayed popups on failure; never fires on `editOf`):
+  1. Block explicitly requests `slot="right"`;
+  2. Event ID was stamped as live-arrived by `stampLiveHtmlSurfaceEvent` in `useRealtimeSync`'s non-replaying `msg.type === 'event'` path for an active foreground mount (never replay, initial fetch, session switch, or rollover);
+  3. Session is foreground visible, scrolled to bottom (`!showScrollToBottom`), and Composer is idle (not typing, IME-composing, or editing queued input);
+  4. Right slot is unoccupied (`ReviewOverlay`, `ChildSessionDrawer`, `Hebi8` docks, or another open surface);
+  5. Desktop viewport width `>= 860px` (`SURFACE_MIN_AUTO_OPEN_WIDTH`);
+  6. Surface has neither auto-opened before nor been manually dismissed (`×` / `Escape`).
 - **Pop-out Window (`#/surface/<taskId>/<encodedSurfaceRef>`)**:
-  - `SurfaceWindowPage` hydrates via `BroadcastChannel` / `sessionStorage` or falls back to `useTimeline(taskId)` (supporting direct reload and `?preview=1`).
-  - Uses a `38px+` macOS-safe `window-drag` header (`76px` left traffic-light clearance under `[data-desktop]`) with `预览/源码` toggle and `[收回右侧分栏]`.
-  - In `h8o-client` (`desktop/webview_helpers.go`), `resolveDesktopSurfaceWindowOptions` allows user-initiated same-origin `#/surface/<taskId>/<ref>` popups to open a native hidden-inset `mygo` window while keeping all non-surface or cross-origin URLs on the existing external open path.
+  - `SurfaceWindowPage` hydrates via `BroadcastChannel` / `sessionStorage` or falls back to `useTimeline(taskId)` (with `> 500`-event incomplete-page guard, folded-commentary exclusion, and live `watch_attempts` subscription; works in `?preview=1`).
+  - Uses a `38px+` macOS-safe `window-drag` header (`76px` traffic-light clearance under `[data-desktop]`) with `预览/源码` toggle and `[收回右侧分栏]`.
+  - In `h8o-client` (`desktop/webview_helpers.go`), `resolveDesktopSurfaceWindowOptions` permits user-initiated same-origin `#/surface/<taskId>/<ref>` popups as native hidden-inset `mygo` windows while keeping non-surface or cross-origin URLs on the external open path.
+- **Composer selection handoff**: `SessionConversation` passes `<HtmlSurfaceSelectionBar taskId={taskId} appendDraft={appendDraft} />` into `Composer`'s `topSlot` (shared by `SessionPage` and `PAPage`). Incoming `orbit.select(...)` displays `[带入对话]` without stealing focus and appends `text` into the draft on click.
 
 ---
 
-## 5. Composer Selection Handoff
+## 5. Codebase Module Map
 
-`SessionConversation` composes `<HtmlSurfaceSelectionBar taskId={taskId} appendDraft={appendDraft} />` into `Composer`'s `topSlot` (sharing automatically with both `SessionPage` and `PAPage` `Hebi8Inbox`). When `orbit.select({ label, text })` fires from any slot (`top`, `right`, or `window`), the subtle bar appears above `Composer` **without stealing focus**; clicking `[带入对话]` appends `text` to the draft via `appendDraft` and clears the bar.
+| Layer | Module Path | Responsibility |
+|---|---|---|
+| **`orbit-ui` Public Barrel** | `web/src/lib/orbitUi.ts` | Thin public re-export surface preserving stable import path for all UI components and tests |
+| **`orbit-ui` Submodules** | `web/src/lib/orbitUi/types.ts` | Constants, schemas, UTF-8 byte truncation/clamping, monotonic order & scope key helpers, attribute tokenizer |
+| | `web/src/lib/orbitUi/inlineParser.ts` | `parseOrbitUiInlineTag`, `stripStreamingIncompleteOrbitUiTail` (incl. unclosed backtick protection), `remarkOrbitUiInline` AST plugin |
+| | `web/src/lib/orbitUi/flowParser.ts` | `parseOrbitUiFenceInfo`, `scanOrbitUiFences`, progressive NDJSON/JSON `parseOrbitUiFlowBody` & item normalizers |
+| | `web/src/lib/orbitUi/exprEval.ts` | `coerceOrbitUiNumericValue`, bounded pure recursive-descent `evaluateOrbitUiExpr` |
+| | `web/src/lib/orbitUi/store.ts` | Formatting helpers, `resolveConstrainedValue`, bounded LRU `orbitUiStore`, `async`/`sync`/`inbox` delivery engine, React hooks |
+| **`orbit-html` Public Barrel** | `web/src/lib/htmlSurface.ts` | Thin public re-export surface preserving stable import path for all UI components and tests |
+| **`orbit-html` Submodules** | `web/src/lib/htmlSurface/types.ts` | Constants, `SURFACE_CSP_CONTENT`, schemas, order/height/UTF-8/ref/key helpers, channel packet types, `lruSet` |
+| | `web/src/lib/htmlSurface/fenceParser.ts` | `parseOrbitHtmlInfo`, CommonMark `scanOrbitHtmlFences`, `isFenceClosedInSource` |
+| | `web/src/lib/htmlSurface/srcdoc.ts` | `readHostSurfaceThemeVars`, hardened `buildSurfaceSrcDoc`, `parseSurfaceGuestMessage`, `buildSurfacePopoutUrl` |
+| | `web/src/lib/htmlSurface/store.ts` | Bounded LRU `htmlSurfaceStore`, `BroadcastChannel` sync, 6-gate auto-open, `stampLiveHtmlSurfaceEvent`, React hooks |
+| **UI Components & Integration** | `web/src/components/OrbitUi.tsx` | `<OrbitUiInline>` and `<OrbitUiFlow>` frameless Lunar Umbra renderers, IME/slider-drag coordination, inline delivery status |
+| | `web/src/components/HtmlSurface.tsx` | `<HtmlSurfaceInline>`, `<HtmlSurfaceRightStage>`, `<HtmlSurfaceSelectionBar>`, iframe theme/state/error bridge, filament anchors |
+| | `web/src/components/Md.tsx` | Assistant-only `surfaceContext` gating, streaming tail/fence guards, `remarkOrbitUiInline`, `<OrbitUiFlow>` & `<HtmlSurfaceInline>` dispatch |
+| | `web/src/session/{Segments,Composer,SessionConversation,SessionPage}.tsx` | `surfaceContext` projection, `Composer` staging chip & `topSlot`, `orbitUiStore.bindTaskChannel`, foreground gate & right split stage |
+| | `web/src/pages/{PAPage,SurfaceWindowPage}.tsx` | Hebi8 `RightDock` `'surface'` mode & standalone `#/surface/<taskId>/<ref>` pop-out window hydration |
+| | `web/src/hooks/useRealtimeSync.ts` | Non-replaying live event stamping (`stampLiveHtmlSurfaceEvent`) |
+| **Desktop & Hub Runtime** | `desktop/webview_helpers.go` | `resolveDesktopSurfaceWindowOptions` same-origin `#/surface/...` native `mygo` window allowlist |
+| | `internal/hub/scheduler.go` | `topLevelConversationalUIHint` injection in `buildOrbitSystemPromptAppendForMode` (top-level sessions only, `<= 650` bytes) |
+
+---
+
+## 6. Regression Invariant Matrix
+
+The table below maps core behavioral contracts to existing deterministic automated tests (zero `readFileSync` source-text scans; zero full prose assertions), explicitly separating **currently tested invariants** from **code-enforced bounds not yet directly asserted**:
+
+| Invariant Domain | Covered by Existing Automated Tests | Test Suite & Case |
+|---|---|---|
+| **`orbit-ui` streaming & AST isolation** | Unclosed `{{ui:...` tail hidden while streaming; unclosed inline backtick spans protected; NDJSON rows mount progressively; user edits survive subsequent chunks; duplicate control IDs never render-loop | `web/tests/orbit-ui.test.mjs` — streaming incomplete-tail guard & unclosed backtick / duplicate ID tests |
+| **`orbit-ui` frameless safety & isolation** | Zero outer card wrappers/headers; user `.u` bubbles and inline/fenced code spans never activate `orbit-ui` | `web/tests/orbit-ui.test.mjs` — frameless visual & safety invariants test |
+| **Pure arithmetic metric evaluator** | `$controlId` (incl. hyphenated `$row-0` vs `$mem-64`), arithmetic/comparison/ternary, whitelisted functions (`min`/`max`/`round`/`floor`/`ceil`/`abs`), division by zero, forbidden identifiers/calls (`window.alert`, `constructor`), and rejected logical operators (`&&`, `\|\|`, `!`) | `web/tests/orbit-ui.test.mjs` — frameless visual & safety invariants test; arithmetic expression parser contract test |
+| **`async` staging & Composer contract** | Zero extra DOM nodes when unstaged; staging chip renders without stealing focus; empty-textarea Send enabled; submits `[界面交互调整]`; rolls back on error | `web/tests/orbit-ui.test.mjs` — async staging & Composer test |
+| **`sync` / `inbox` coalescing & IME** | 5 rapid slider changes coalesce into 1 `followup` (`inject` busy / `queue` idle); `inbox` posts `wake: false, meta.no_wake: true`; IME composition pauses armed timer; blur coalesces with immediate action click; mixed-mode actions merge async+sync controls and clear only committed `stageSeq` | `web/tests/orbit-ui.test.mjs` — sync/inbox coalescing, mixed-mode actions, and IME composition tests |
+| **Named group continuity & 16 KB LRU** | Named `id` inherits values across turns, clamps to new revision `[min, max, step]` / options, preserves monotonic order, enforces `<= 128` entries and `<= 16 KB` storage budget | `web/tests/orbit-ui.test.mjs` — named group inheritance & storage budget tests |
+| **`orbit-html` streaming, CSP & live theme** | Unclosed fence holds placeholder while ordinary `html` stays `<pre>`; `srcdoc` prepends `SURFACE_CSP_CONTENT`, `sandbox="allow-scripts"`, and updates theme via `postMessage` without reload | `web/tests/orbit-ui.test.mjs` — streaming closure guard & `srcdoc` CSP/theme tests |
+| **`orbit-html` identity, LRU & cross-window** | Unnamed blocks isolate state; named `id` carries state & advances right stage; `BroadcastChannel` syncs state, selections & slot transfers; LRU stays `<= 64` across 70+ tasks with active pinning | `web/tests/orbit-ui.test.mjs` — revision continuity, `BroadcastChannel` sync, and LRU eviction tests |
+| **6-gate auto-open & pop-out hydration** | Blocks replay, occupied right dock, busy composer, mid-stream navigation away, `bus_say` `editOf`, and dismissed surfaces; opens eligible live arrivals once at desktop width (`1280px`); `SurfaceWindowPage` enforces `> 500`-event guard, hides folded commentary, and watches live attempts | `web/tests/orbit-ui.test.mjs` — 6-gate auto-open, selection handoff, route/info parser, and `SurfaceWindowPage` tests |
+| **Top-level runtime GenUI prompt hint** | `<= 650`-byte budget; injected exactly once with `{{ui:`, ```` ```orbit-ui ````, ```` ```orbit-html ````, `window.orbit` on `_pa`, `_scratch`, and top-level project prompts (human & unattended/rollover) before `Project Instructions:` and `attempt=`; strictly zero tokens on delegated children (`worker`, `reviewer`, `arbiter`, `researcher`, `_pa` child) | `internal/hub/scheduler_test.go` — `TestConversationalUISystemPromptContract` |
+
+**Code-enforced invariants pending dedicated unit coverage** (enforced at runtime, not yet asserted directly in `web/tests/orbit-ui.test.mjs`):
+- `evaluateOrbitUiExpr` hard safety ceilings in `web/src/lib/orbitUi/exprEval.ts`: expression length `> 512` chars, token count `> 128`, recursion depth `> 32`, and `> 16` function arguments.
+- `tryAutoOpenRightStage` Gate 5 narrow-viewport rejection (`window.innerWidth < 860`) in `web/src/lib/htmlSurface/store.ts`.
