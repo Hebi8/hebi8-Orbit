@@ -31,6 +31,7 @@ import {
   evaluateOrbitUiExpr,
   orbitUiStore,
   parseOrbitUiFlowBody,
+  remarkOrbitUiInline,
   stripStreamingIncompleteOrbitUiTail,
 } from '../src/lib/orbitUi';
 import { defaultCurfew } from '../src/lib/orbit';
@@ -1685,4 +1686,318 @@ test('orbit-ui named group inheritance clamps to new revision bounds uniformly a
     expect(kept.startsWith(`F${i}:`)).toBe(true);
     expect(kept.length).toBe(3503);
   }
+});
+
+test('orbit-ui inline tags survive Markdown delimiter characters without splitting across phrasing nodes', async () => {
+  const cases = [
+    {
+      name: 'reported busd_mcp + github:* + confirm_plan sequence',
+      md: '{{ui:seg id=busd_mcp label="独立 busd/ 子模块 MCP" options="保持 busd/ 零改动（仅收口 Orbit h8o mcp-serve）*|同步把 h8o-busd mcp-serve 也合并为 4 工具"}} {{ui:toggle id=auto_gh label="已登记项目订 github:* 时自动建/启 ETag 源" value=true}} {{ui:action id=confirm_plan label="确认开干" mode=sync}}',
+      expectedIds: ['busd_mcp', 'auto_gh', 'confirm_plan'],
+      expectNoEm: true,
+      expectNoRawUi: true,
+    },
+    {
+      name: 'two seg tags with CJK punctuation + *, strikethrough ~, underscores _, and URLs',
+      md: '{{ui:seg id=s_one label="方案_alpha ~old~" options="保留（默认）*|切换 https://example.com/a"}} {{ui:seg id=s_two label="模式_beta ~new~" options="静音（推荐）*|提醒 https://example.com/b"}} {{ui:action id=go_url label="打开" payload="https://example.com/c?x_y=1&z=~1~" mode=sync}}',
+      expectedIds: ['s_one', 's_two', 'go_url'],
+      expectNoEm: true,
+      expectNoDel: true,
+      expectNoAnchor: true,
+      expectNoRawUi: true,
+    },
+    {
+      name: 'inline backtick code span alongside live toggle with github:*',
+      md: '示例：`{{ui:seg id=lit options="A*|B"}}` 与实时开关 {{ui:toggle id=t label="github:*" value=true}}',
+      expectedIds: ['t'],
+      expectedCode: '{{ui:seg id=lit options="A*|B"}}',
+      expectNoEm: true,
+      expectNoRawUi: false,
+    },
+    {
+      name: 'multi-backtick code span stays literal alongside live starred seg',
+      md: '``{{ui:seg id=lit2 options="X*|Y"}}`` 和 {{ui:seg id=live2 options="开（默认）*|关"}}',
+      expectedIds: ['live2'],
+      expectedCode: '{{ui:seg id=lit2 options="X*|Y"}}',
+      expectNoEm: true,
+      expectNoRawUi: false,
+    },
+    {
+      name: 'invalid tag stays literal text while adjacent valid tag mounts cleanly',
+      md: '{{ui:unknown id=bad label="a*"}} {{ui:toggle id=good label="github:*" value=true}}',
+      expectedIds: ['good'],
+      expectLiteralText: '{{ui:unknown id=bad label="a*"}}',
+      expectNoEm: true,
+      expectNoRawUi: false,
+    },
+    {
+      name: 'auto-generated inline ordinals stay sequential across pre-tokenized controls',
+      md: '{{ui:toggle label="first_*" value=true}} {{ui:seg options="甲（推荐）*|乙"}}',
+      expectedIds: ['inl-0', 'inl-1'],
+      expectNoEm: true,
+      expectNoRawUi: true,
+    },
+    {
+      name: 'unclosed tag followed by next paragraph valid tag with delimiters',
+      md: '{{ui:seg id=broken options="a*"\n\n{{ui:toggle id=after label="github:*" value=true}}',
+      expectedIds: ['after'],
+      expectLiteralText: '{{ui:seg id=broken options="a*"',
+      expectNoRawUi: false,
+    },
+    {
+      name: 'collision-free placeholder ignores literal ORBITUIINL0T text in prose',
+      md: 'token ORBITUIINL0T0Z stays literal next to {{ui:toggle id=safe label="github:*" value=true}}',
+      expectedIds: ['safe'],
+      expectLiteralText: 'ORBITUIINL0T0Z',
+      expectNoRawUi: true,
+    },
+  ];
+
+  for (const tc of cases) {
+    await act(async () => root.render(createElement(Md, {
+      text: tc.md,
+      surfaceContext: {
+        taskId: 'tsk-inline-delim',
+        rootMessageId: `msg-${tc.name}`,
+        isBubble: false,
+        streaming: false,
+      },
+    })));
+    const mountedIds = [...host.querySelectorAll('.orbit-ui-inline')]
+      .map((el) => el.getAttribute('data-orbit-ui-id'));
+    expect(mountedIds, tc.name).toEqual(tc.expectedIds);
+    if (tc.expectNoEm) expect(host.querySelectorAll('em'), tc.name).toHaveLength(0);
+    if (tc.expectNoDel) expect(host.querySelectorAll('del'), tc.name).toHaveLength(0);
+    if (tc.expectNoAnchor) expect(host.querySelectorAll('a'), tc.name).toHaveLength(0);
+    if (tc.expectNoRawUi) expect(host.textContent, tc.name).not.toContain('{{ui:');
+    if (tc.expectedCode) {
+      expect(host.querySelector('code')?.textContent, tc.name).toBe(tc.expectedCode);
+    }
+    if (tc.expectLiteralText) {
+      expect(host.textContent, tc.name).toContain(tc.expectLiteralText);
+    }
+  }
+
+  // Fenced code block containing {{ui:...}} with delimiter characters stays literal code.
+  const fencedMd = [
+    '```markdown',
+    '{{ui:seg id=fenced options="保持）*|同步"}} {{ui:toggle id=f2 label="github:*"}}',
+    '```',
+    '',
+    '{{ui:toggle id=outside label="github:*" value=true}}',
+  ].join('\n');
+  await act(async () => root.render(createElement(Md, {
+    text: fencedMd,
+    surfaceContext: {
+      taskId: 'tsk-inline-delim',
+      rootMessageId: 'msg-fenced',
+      isBubble: false,
+      streaming: false,
+    },
+  })));
+  expect(host.querySelector('pre code')?.textContent).toContain('{{ui:seg id=fenced');
+  expect([...host.querySelectorAll('.orbit-ui-inline')].map((el) => el.getAttribute('data-orbit-ui-id'))).toEqual(['outside']);
+
+  // Quoted fences, indented code blocks, list-nested code blocks, and unclosed tags crossing code boundaries
+  // must never leak placeholders, falsely mount action buttons, or shift subsequent auto-generated ordinals.
+  const boundaryCases = [
+    {
+      name: 'blockquote fenced code block keeps literal tag and leaves next ordinal at inl-0',
+      md: [
+        '> ```markdown',
+        '> {{ui:seg id=quoted_code options="A*|B"}}',
+        '> ```',
+        '',
+        '{{ui:toggle label="after-quote" value=true}}',
+      ].join('\n'),
+      expectedIds: ['inl-0'],
+      expectedCodeContains: '{{ui:seg id=quoted_code options="A*|B"}}',
+      forbidPlaceholder: true,
+    },
+    {
+      name: 'nested blockquote fenced code block keeps literal tag and leaves next ordinal at inl-0',
+      md: [
+        '> > ````markdown',
+        '> > ```',
+        '> > {{ui:action id=nested_danger label="nope" mode=sync}}',
+        '> > ```',
+        '> > ````',
+        '',
+        '{{ui:seg options="甲（默认）*|乙"}}',
+      ].join('\n'),
+      expectedIds: ['inl-0'],
+      expectedCodeContains: '{{ui:action id=nested_danger label="nope" mode=sync}}',
+      forbidPlaceholder: true,
+    },
+    {
+      name: 'indented code block keeps literal tag and leaves next ordinal at inl-0',
+      md: [
+        'Intro line.',
+        '',
+        '    {{ui:seg id=indented_code options="A*|B"}}',
+        '    {{ui:action id=indented_act label="nope" mode=sync}}',
+        '',
+        '{{ui:toggle label="after-indent" value=true}}',
+      ].join('\n'),
+      expectedIds: ['inl-0'],
+      expectedCodeContains: '{{ui:seg id=indented_code options="A*|B"}}',
+      forbidPlaceholder: true,
+    },
+    {
+      name: 'unclosed tag followed by inline code span never mounts action button inside span',
+      md: '{{ui:action id=broken `{{ui:action id=danger label="boom" mode=sync}}`',
+      expectedIds: [],
+      expectedCodeContains: '{{ui:action id=danger label="boom" mode=sync}}',
+      forbidPlaceholder: true,
+    },
+    {
+      name: 'unclosed quoted tag followed by inline code span never mounts action button',
+      md: '{{ui:action id=broken label="oops `{{ui:action id=danger label="boom" mode=sync}}`',
+      expectedIds: [],
+      expectedCodeContains: '{{ui:action id=danger label="boom" mode=sync}}',
+      forbidPlaceholder: true,
+    },
+    {
+      name: 'unclosed tag followed directly by fenced code block never crosses into fence',
+      md: [
+        '{{ui:action id=broken',
+        '```md',
+        '{{ui:action id=danger label="boom" mode=sync}}',
+        '```',
+      ].join('\n'),
+      expectedIds: [],
+      expectedCodeContains: '{{ui:action id=danger label="boom" mode=sync}}',
+      forbidPlaceholder: true,
+    },
+    {
+      name: 'unclosed quoted tag followed directly by blockquote fence never crosses into fence',
+      md: [
+        '{{ui:action id=broken label="oops',
+        '> ```md',
+        '> {{ui:action id=danger label="boom" mode=sync}}',
+        '> ```',
+      ].join('\n'),
+      expectedIds: [],
+      expectedCodeContains: '{{ui:action id=danger label="boom" mode=sync}}',
+      forbidPlaceholder: true,
+    },
+    {
+      name: 'unclosed tag on streaming mode crossing code span strips cleanly without mounting',
+      md: '{{ui:action id=broken `{{ui:action id=danger label="boom" mode=sync}}',
+      streaming: true,
+      expectedIds: [],
+      forbidPlaceholder: true,
+    },
+    {
+      name: 'indented paragraph continuation inside list item still mounts live control',
+      md: [
+        '- first item',
+        '',
+        '  {{ui:toggle label="in-list" value=true}}',
+      ].join('\n'),
+      expectedIds: ['inl-0'],
+      forbidPlaceholder: true,
+    },
+    {
+      name: 'list-first-line tilde fence keeps literal code and mounts following starred controls as inl-0/inl-1',
+      md: [
+        '- ~~~',
+        '  {{ui:action id=list_tilde_nope label="nope" mode=sync}}',
+        '  ~~~',
+        '',
+        '{{ui:seg options="保持）*|同步"}} {{ui:toggle label="github:*" value=true}}',
+      ].join('\n'),
+      expectedIds: ['inl-0', 'inl-1'],
+      expectedCodeContains: '{{ui:action id=list_tilde_nope label="nope" mode=sync}}',
+      forbidPlaceholder: true,
+    },
+    {
+      name: 'ordered-list-first-line backtick fence keeps literal code and mounts following starred controls as inl-0/inl-1',
+      md: [
+        '1. ```js',
+        '   {{ui:seg id=ol_fence_nope options="A*|B"}}',
+        '   ```',
+        '',
+        '{{ui:seg options="甲（推荐）*|乙"}} {{ui:toggle label="github:*" value=true}}',
+      ].join('\n'),
+      expectedIds: ['inl-0', 'inl-1'],
+      expectedCodeContains: '{{ui:seg id=ol_fence_nope options="A*|B"}}',
+      forbidPlaceholder: true,
+    },
+    {
+      name: 'multiline quoted attribute mounts cleanly when settled',
+      md: '前文 {{ui:toggle id=ml_ok label="line1\nline2" value=true}} 后文',
+      streaming: false,
+      expectedIds: ['ml_ok'],
+      forbidPlaceholder: true,
+    },
+    {
+      name: 'multiline quoted attribute mounts cleanly when streaming and closed',
+      md: '前文 {{ui:toggle id=ml_stream label="line1\nline2" value=true}} 后文',
+      streaming: true,
+      expectedIds: ['ml_stream'],
+      forbidPlaceholder: true,
+    },
+    {
+      name: 'unclosed multiline quoted attribute strips only the tail while streaming',
+      md: '前文 {{ui:toggle id=ml_keep label="ok" value=true}} {{ui:toggle id=ml_half label="line1\nline2',
+      streaming: true,
+      expectedIds: ['ml_keep'],
+      expectNoRawUi: true,
+      forbidPlaceholder: true,
+    },
+    {
+      name: 'normal bold and link siblings stay intact alongside split-delimiter inline controls',
+      md: '**重要** [文档](https://example.com) {{ui:seg id=mix_s options="保持）*|同步"}} {{ui:toggle id=mix_t label="github:*" value=true}} **尾部**',
+      expectedIds: ['mix_s', 'mix_t'],
+      expectedStrongTexts: ['重要', '尾部'],
+      expectedLinkHref: 'https://example.com',
+      expectNoRawUi: true,
+      forbidPlaceholder: true,
+    },
+  ];
+
+  for (const tc of boundaryCases) {
+    await act(async () => root.render(createElement(Md, {
+      text: tc.md,
+      surfaceContext: {
+        taskId: 'tsk-inline-boundaries',
+        rootMessageId: `msg-${tc.name}`,
+        isBubble: false,
+        streaming: Boolean(tc.streaming),
+      },
+    })));
+    const mountedIds = [...host.querySelectorAll('.orbit-ui-inline')]
+      .map((el) => el.getAttribute('data-orbit-ui-id'));
+    expect(mountedIds, tc.name).toEqual(tc.expectedIds);
+    if (tc.expectedCodeContains) {
+      expect(host.querySelector('code')?.textContent, tc.name).toContain(tc.expectedCodeContains);
+    }
+    if (tc.expectedStrongTexts) {
+      expect([...host.querySelectorAll('strong')].map((el) => el.textContent), tc.name).toEqual(tc.expectedStrongTexts);
+    }
+    if (tc.expectedLinkHref) {
+      expect(host.querySelector('a')?.getAttribute('href'), tc.name).toBe(tc.expectedLinkHref);
+    }
+    if (tc.expectNoRawUi) {
+      expect(host.textContent, tc.name).not.toContain('{{ui:');
+    }
+    if (tc.forbidPlaceholder) {
+      expect(host.textContent, tc.name).not.toMatch(/ORBITUIINL\d+T\d+Z/);
+    }
+  }
+
+  // Direct remarkOrbitUiInline() call without pre-tokenization continues to work.
+  const directTree = {
+    type: 'root',
+    children: [{
+      type: 'paragraph',
+      children: [{ type: 'text', value: 'Go {{ui:toggle label="direct" value=true}} {{ui:seg options="A*|B"}}' }],
+    }],
+  };
+  remarkOrbitUiInline()(directTree);
+  const directSpecs = directTree.children[0].children
+    .filter((n) => n.type === 'orbitUiInline')
+    .map((n) => JSON.parse(n.data.hProperties['data-orbit-ui-inline']));
+  expect(directSpecs.map((s) => s.id)).toEqual(['inl-0', 'inl-1']);
 });

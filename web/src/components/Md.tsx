@@ -680,9 +680,10 @@ export const Md = memo(function Md({
 }) {
   const src = text ?? '';
   const hasSurfaceCtx = Boolean(surfaceContext?.taskId && surfaceContext.rootMessageId);
+  const streaming = Boolean(surfaceContext?.streaming);
   const processedSrc = useMemo(
-    () => (hasSurfaceCtx && surfaceContext?.streaming && src.includes('{{') ? stripStreamingIncompleteOrbitUiTail(src) : src),
-    [hasSurfaceCtx, surfaceContext?.streaming, src],
+    () => (hasSurfaceCtx && streaming && src.includes('{{') ? stripStreamingIncompleteOrbitUiTail(src) : src),
+    [hasSurfaceCtx, streaming, src],
   );
   const fences = useMemo(
     () => (hasSurfaceCtx && processedSrc.includes('orbit-html') ? scanOrbitHtmlFences(processedSrc) : EMPTY_FENCES),
@@ -692,7 +693,6 @@ export const Md = memo(function Md({
     () => (hasSurfaceCtx && processedSrc.includes('orbit-ui') ? scanOrbitUiFences(processedSrc) : EMPTY_UI_FENCES),
     [hasSurfaceCtx, processedSrc],
   );
-  const streaming = Boolean(surfaceContext?.streaming);
   const renderCtx = useMemo<MdRenderContextValue>(
     () => ({ src: processedSrc, streaming, fences, uiFences, surfaceContext: hasSurfaceCtx ? surfaceContext : undefined }),
     [processedSrc, streaming, fences, uiFences, hasSurfaceCtx, surfaceContext],

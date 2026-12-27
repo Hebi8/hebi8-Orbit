@@ -108,9 +108,29 @@ export function parseOrbitUiInlineTag(rawTag: string, ordinal: number): OrbitUiI
   return null;
 }
 
+const BLANK_LINE_RE = /\r?\n[ \t]*\r?\n/;
+
+function isEscapedAt(src: string, idx: number): boolean {
+  let backslashes = 0;
+  let k = idx - 1;
+  while (k >= 0 && src[k] === '\\') {
+    backslashes += 1;
+    k -= 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+function isFollowedByBlankLine(src: string, nlIdx: number): boolean {
+  let k = nlIdx + 1;
+  const n = src.length;
+  while (k < n && (src[k] === ' ' || src[k] === '\t' || src[k] === '\r')) k++;
+  return k < n && src[k] === '\n';
+}
+
 /**
  * Finds the matching `}}` closing index for a `{{ui:` tag starting at `startIdx`,
- * respecting single/double quoted attribute strings. Returns `-1` if unclosed.
+ * respecting single/double quoted attribute strings (allowing single newlines inside quotes).
+ * Returns `-1` if unclosed, crossing a blank line, or hitting an unescaped backtick outside quotes.
  */
 function findInlineUiTagClose(src: string, startIdx: number): number {
   let i = startIdx + 5; // after "{{ui:"
@@ -123,6 +143,9 @@ function findInlineUiTagClose(src: string, startIdx: number): number {
         i += 2;
         continue;
       }
+      if (ch === '\n' && isFollowedByBlankLine(src, i)) {
+        return -1;
+      }
       if (ch === quote) quote = null;
       i++;
       continue;
@@ -132,7 +155,10 @@ function findInlineUiTagClose(src: string, startIdx: number): number {
       i++;
       continue;
     }
-    if (ch === '\n' && i + 1 < n && src[i + 1] === '\n') {
+    if (ch === '`' && !isEscapedAt(src, i)) {
+      return -1;
+    }
+    if (ch === '\n' && isFollowedByBlankLine(src, i)) {
       return -1;
     }
     if (ch === '}' && i + 1 < n && src[i + 1] === '}') {
@@ -162,8 +188,10 @@ export function stripStreamingIncompleteOrbitUiTail(markdown: string): string {
       let lineEnd = markdown.indexOf('\n', i);
       if (lineEnd === -1) lineEnd = n;
       const line = markdown.slice(i, lineEnd).replace(/\r$/, '');
+      const stripped = line.replace(/^(?: {0,3}> ?)+/, '');
+      const afterMarker = stripped.replace(/^(?: {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)+/, '');
       if (!inFence) {
-        const openMatch = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/.exec(line);
+        const openMatch = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/.exec(afterMarker);
         if (openMatch && !(openMatch[1][0] === '`' && (openMatch[2] ?? '').includes('`'))) {
           inFence = true;
           fenceChar = openMatch[1][0];
@@ -173,7 +201,7 @@ export function stripStreamingIncompleteOrbitUiTail(markdown: string): string {
           continue;
         }
       } else {
-        const closeMatch = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
+        const closeMatch = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(afterMarker);
         if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
           inFence = false;
           fenceChar = '';
@@ -195,7 +223,7 @@ export function stripStreamingIncompleteOrbitUiTail(markdown: string): string {
 
     // Skip inline backtick code spans; protect an unclosed code span in the trailing streaming paragraph
     // so half-streamed code examples like `` `{{ui:action ...}} `` never momentarily mount as live controls.
-    if (ch === '`') {
+    if (ch === '`' && !isEscapedAt(markdown, i)) {
       let ticks = 0;
       while (i + ticks < n && markdown[i + ticks] === '`') ticks++;
       const delim = '`'.repeat(ticks);
@@ -207,16 +235,20 @@ export function stripStreamingIncompleteOrbitUiTail(markdown: string): string {
         const beforeOk = idx === 0 || markdown[idx - 1] !== '`';
         const afterOk = idx + ticks >= n || markdown[idx + ticks] !== '`';
         if (beforeOk && afterOk) {
-          i = idx + ticks;
-          closedSpan = true;
+          if (!BLANK_LINE_RE.test(markdown.slice(i + ticks, idx))) {
+            i = idx + ticks;
+            closedSpan = true;
+          }
           break;
         }
-        search = idx + 1;
+        let runEnd = idx + ticks;
+        while (runEnd < n && markdown[runEnd] === '`') runEnd++;
+        search = runEnd;
       }
       if (!closedSpan) {
         const tail = markdown.slice(i + ticks);
         // Inline code spans cannot cross paragraph breaks; if a blank line follows, treat backticks as literal prose.
-        if (/\r?\n[ \t]*\r?\n/.test(tail)) {
+        if (BLANK_LINE_RE.test(tail)) {
           i += ticks;
           continue;
         }
@@ -264,72 +296,162 @@ interface MdastNodeLike {
   value?: string;
   children?: MdastNodeLike[];
   data?: Record<string, unknown>;
+  position?: {
+    start?: { offset?: number };
+    end?: { offset?: number };
+  };
+}
+
+const HARD_BARRIER_TYPES = new Set(['code', 'inlineCode', 'html', 'image', 'break', 'orbitUiInline']);
+
+function containsHardBarrier(node: MdastNodeLike): boolean {
+  if (HARD_BARRIER_TYPES.has(node.type)) return true;
+  if (!Array.isArray(node.children)) return false;
+  return node.children.some(containsHardBarrier);
 }
 
 /**
- * Custom remark AST transform walking `text` nodes ONLY (never `code`, `inlineCode`, or `html`)
- * to replace closed `{{ui:...}}` tags with phrasing `<span data-orbit-ui-inline="...">` nodes.
+ * Reconstructs the pre-emphasis raw prose string of a non-barrier phrasing AST node
+ * using CommonMark `position.offset` delimiters around recursively reconstructed children
+ * (preserving `> ` blockquote prefix stripping performed by CommonMark).
+ */
+function reconstructPhrasingNode(node: MdastNodeLike, rawSrc: string): string {
+  if (node.type === 'text') return node.value ?? '';
+  if (!Array.isArray(node.children)) return node.value ?? '';
+  const startOff = node.position?.start?.offset;
+  const endOff = node.position?.end?.offset;
+  const hasSpan = rawSrc.length > 0 && startOff !== undefined && endOff !== undefined;
+  if (node.children.length === 0) {
+    return hasSpan ? rawSrc.slice(startOff, endOff) : '';
+  }
+  const firstStart = node.children[0].position?.start?.offset;
+  const lastEnd = node.children[node.children.length - 1].position?.end?.offset;
+  const openDelim = hasSpan && firstStart !== undefined ? rawSrc.slice(startOff, firstStart) : '';
+  const inner = node.children.map((c) => reconstructPhrasingNode(c, rawSrc)).join('');
+  const closeDelim = hasSpan && lastEnd !== undefined ? rawSrc.slice(lastEnd, endOff) : '';
+  return `${openDelim}${inner}${closeDelim}`;
+}
+
+function hasUnclosedInlineUiTag(text: string): boolean {
+  let cursor = 0;
+  while (cursor < text.length) {
+    const idx = text.indexOf('{{ui:', cursor);
+    if (idx === -1) return false;
+    const end = findInlineUiTagClose(text, idx);
+    if (end === -1) return true;
+    cursor = end;
+  }
+  return false;
+}
+
+function makeInlineUiNode(spec: OrbitUiInlineSpec): MdastNodeLike {
+  return {
+    type: 'orbitUiInline',
+    data: {
+      hName: 'span',
+      hProperties: {
+        'data-orbit-ui-inline': JSON.stringify(spec),
+      },
+    },
+  };
+}
+
+function parseTextWithInlineUi(
+  text: string,
+  startOrdinal: number,
+): { nodes: MdastNodeLike[]; count: number } {
+  const nodes: MdastNodeLike[] = [];
+  let cursor = 0;
+  let ordinal = startOrdinal;
+  while (cursor < text.length) {
+    const idx = text.indexOf('{{ui:', cursor);
+    if (idx === -1) {
+      nodes.push({ type: 'text', value: text.slice(cursor) });
+      break;
+    }
+    const end = findInlineUiTagClose(text, idx);
+    if (end === -1) {
+      nodes.push({ type: 'text', value: text.slice(cursor) });
+      break;
+    }
+    const rawTag = text.slice(idx, end);
+    const spec = parseOrbitUiInlineTag(rawTag, ordinal);
+    if (!spec) {
+      nodes.push({ type: 'text', value: text.slice(cursor, end) });
+      cursor = end;
+      continue;
+    }
+    if (idx > cursor) {
+      nodes.push({ type: 'text', value: text.slice(cursor, idx) });
+    }
+    ordinal += 1;
+    nodes.push(makeInlineUiNode(spec));
+    cursor = end;
+  }
+  return { nodes, count: ordinal - startOrdinal };
+}
+
+/**
+ * Custom remark AST transform walking non-code prose nodes ONLY (never `code`, `inlineCode`, or `html`).
+ * When CommonMark/GFM splits a `{{ui:...}}` tag across phrasing nodes (e.g. `*`, `_`, `~`, `[...]`, URLs),
+ * coalesces the minimal consecutive non-barrier phrasing run back into raw prose and replaces valid closed
+ * tags with phrasing `<span data-orbit-ui-inline="...">` nodes in document ordinal order.
  */
 export function remarkOrbitUiInline() {
-  return (tree: MdastNodeLike) => {
+  return (tree: MdastNodeLike, file?: unknown) => {
+    const rawSrc =
+      typeof file === 'string'
+        ? file
+        : file && typeof (file as { value?: unknown }).value === 'string'
+          ? (file as { value: string }).value
+          : String(file ?? '');
     let ordinal = 0;
+
     const walk = (node: MdastNodeLike) => {
       if (!node || !Array.isArray(node.children)) return;
       if (node.type === 'code' || node.type === 'inlineCode' || node.type === 'html') return;
 
+      const children = node.children;
       const nextChildren: MdastNodeLike[] = [];
-      for (const child of node.children) {
+      let i = 0;
+      while (i < children.length) {
+        const child = children[i];
         if (child.type === 'text' && typeof child.value === 'string' && child.value.includes('{{ui:')) {
-          const text = child.value;
-          let cursor = 0;
-          let replaced = false;
-          while (cursor < text.length) {
-            const idx = text.indexOf('{{ui:', cursor);
-            if (idx === -1) {
-              if (cursor < text.length) {
-                nextChildren.push({ type: 'text', value: text.slice(cursor) });
+          if (hasUnclosedInlineUiTag(child.value)) {
+            let buf = child.value;
+            let j = i;
+            while (j + 1 < children.length && hasUnclosedInlineUiTag(buf)) {
+              const next = children[j + 1];
+              if (containsHardBarrier(next)) break;
+              j += 1;
+              buf += reconstructPhrasingNode(next, rawSrc);
+            }
+            if (j > i) {
+              const parsed = parseTextWithInlineUi(buf, ordinal);
+              if (parsed.count > 0) {
+                nextChildren.push(...parsed.nodes);
+                ordinal += parsed.count;
+                i = j + 1;
+                continue;
               }
-              break;
-            }
-            const end = findInlineUiTagClose(text, idx);
-            if (end === -1) {
-              nextChildren.push({ type: 'text', value: text.slice(cursor) });
-              break;
-            }
-            const rawTag = text.slice(idx, end);
-            const spec = parseOrbitUiInlineTag(rawTag, ordinal);
-            if (!spec) {
-              // Invalid tag stays literal text.
-              nextChildren.push({ type: 'text', value: text.slice(cursor, end) });
-              cursor = end;
+              nextChildren.push(child);
+              i += 1;
               continue;
             }
-            if (idx > cursor) {
-              nextChildren.push({ type: 'text', value: text.slice(cursor, idx) });
-            }
-            ordinal += 1;
-            replaced = true;
-            nextChildren.push({
-              type: 'orbitUiInline',
-              data: {
-                hName: 'span',
-                hProperties: {
-                  'data-orbit-ui-inline': JSON.stringify(spec),
-                },
-              },
-            });
-            cursor = end;
           }
-          if (!replaced && cursor === 0) {
-            nextChildren.push(child);
-          }
-        } else {
-          walk(child);
-          nextChildren.push(child);
+          const parsed = parseTextWithInlineUi(child.value, ordinal);
+          nextChildren.push(...parsed.nodes);
+          ordinal += parsed.count;
+          i += 1;
+          continue;
         }
+        walk(child);
+        nextChildren.push(child);
+        i += 1;
       }
       node.children = nextChildren;
     };
+
     walk(tree);
   };
 }
