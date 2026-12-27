@@ -72,6 +72,10 @@ test('voiceCall pure helpers strip markdown/code, split sentences, classify VAD/
   expect(cleaned).toContain('先看结论');
   expect(cleaned).toContain('文档');
   expect(splitSpokenSentences(md)).toEqual(['先看结论。', '第二句在这里！', '详情见 文档。']);
+  const revisedSay = stripSpeakableMarkdown('~~初判耗时 10~20s 的钥匙串锁~~ → 查证是 agy -p 触发了登录。');
+  expect(revisedSay).not.toContain('初判');
+  expect(revisedSay).toContain('查证是 agy -p 触发了登录。');
+  expect(stripSpeakableMarkdown('~~整句划掉兜底~~')).toBe('整句划掉兜底');
 
   for (const [raw, mode, want] of [
     ['嗯', 'vad', 'ignore'], ['好的', 'vad', 'ignore'], ['ok hi', 'vad', 'ignore'],

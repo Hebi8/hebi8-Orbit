@@ -280,9 +280,9 @@ func allToolDefinitions(profile string) []mcpToolDef {
 			"properties": map[string]any{
 				"to":              map[string]any{"type": "string", "description": "Target: user, @parent, @root, taskId, or fanout selector"},
 				"end":             map[string]any{"type": "boolean", "description": "Mark to=user message as final answer (omit for progress)"},
-				"body":            map[string]any{"type": "string", "description": "Short conversational chat bubble (1-3 natural sentences for conclusions, progress, or questions; spoken by TTS in Voice Mode). Optional when detail is set for to=user."},
+				"body":            map[string]any{"type": "string", "description": "Short conversational chat bubble (1-3 natural sentences for upfront framing in parallel with first tools, key discoveries, conclusions, or questions; spoken by TTS in Voice Mode). Optional when detail is set for to=user."},
 				"detail":          map[string]any{"type": "string", "description": "Optional full-width Detail block (to=\"user\" only; repeatable mid-turn) for structured long-form content: multi-section breakdowns, Markdown tables, code blocks, mermaid diagrams, orbit-ui controls, or orbit-html surfaces. Keep long content here instead of bloating body."},
-				"edit_of":         map[string]any{"type": "string", "description": "Optional event_id (evt_...) of an earlier to=\"user\" bus_say message in this session to edit in place"},
+				"edit_of":         map[string]any{"type": "string", "description": "Optional event_id (evt_...) of an earlier to=\"user\" bus_say message in this session to edit in place (for live phase progress or revising an earlier hypothesis with ~~strikethrough~~ → verified fact)"},
 				"spoken":          map[string]any{"type": "string", "description": "Optional TTS spoken script (to=user only; set in Voice Mode when spoken language differs from written body, e.g. Japanese spoken line with Chinese body)"},
 				"reply_to":        map[string]any{"type": "string", "description": "Optional msg_id being replied to"},
 				"priority":        map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Priority (default normal)"},

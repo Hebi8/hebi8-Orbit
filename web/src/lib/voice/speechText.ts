@@ -55,7 +55,14 @@ export function stripSpeakableMarkdown(raw: string): string {
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/https?:\/\/\S+/g, ' ')
     .replace(/`([^`]+)`/g, '$1')
-    .replace(/^[#>*\-\s]+/gm, '')
+    .replace(/^[#>*\-\s]+/gm, '');
+  // Omit GFM ~~strikethrough~~ spans (e.g. edit_of hypothesis revisions `~~old guess~~ → verified fact`)
+  // from TTS speech unless the entire bubble was crossed out.
+  const withoutDeleted = text.replace(/~~(?:(?!~~)[^\n])+~~/g, ' ').replace(/\s*→\s*/g, ' ');
+  if (withoutDeleted.replace(/[*_~\s]+/g, '').length > 0) {
+    text = withoutDeleted;
+  }
+  text = text
     .replace(/[*_~]+/g, '')
     .replace(/\r/g, '');
   text = text.replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').trim();
