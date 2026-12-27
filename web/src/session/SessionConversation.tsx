@@ -20,14 +20,15 @@ import { MdLinkProvider } from '../components/Md';
 import { isApprovalTerminal } from '../lib/approvalCache';
 import { resolveActiveGenerationContextUsage } from '../lib/contextUsage';
 import { htmlSurfaceStore } from '../lib/htmlSurface';
+import { orbitUiStore } from '../lib/orbitUi';
 import { aggregateReactions } from '../lib/segments';
 import { getAttemptRawSyncController, hydrateAttemptRawUntilEvent, useMdLinkRecommendedSshHost } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import { HISTORICAL_RAW_CONCURRENCY, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
-import { PA_PROJECT_ID, hhmm, indexInboxByTask, isAttemptLive, taskTitle } from '../lib/format';
+import { PA_PROJECT_ID, hhmm, indexInboxByTask, isAttemptLive, isTaskBusy, taskTitle } from '../lib/format';
 import { collectProjectMachineRoots } from '../lib/fileLinks';
 import { resolveSessionFileContext } from '../lib/ide';
-import { resolveMachineAvailableMCPs } from '../lib/mcp';
+import { formatMCPNamesCSV, parseMCPNamesCSV, resolveMachineAvailableMCPs } from '../lib/mcp';
 import { navigate, paths } from '../lib/router';
 import { isSilentBackgroundWakeupTurn, parseBusWakePrompt } from '../lib/wakeup';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
@@ -529,6 +530,45 @@ export function SessionConversation({
   const activeAttempt = task.activeAttemptId
     ? tl.attempts.find((a) => a.attemptId === task.activeAttemptId)
     : undefined;
+
+  const orbitUiChannelStateRef = useRef({
+    busy: false,
+    canInjectInTurn: true,
+    readOnly: false,
+    projectId: '',
+    parentTaskId: undefined as string | undefined,
+  });
+  const persistedMcpsCsv = formatMCPNamesCSV(parseMCPNamesCSV(tl.runtimeConfig?.mcps));
+  const runningMcpsCsv = activeAttempt ? formatMCPNamesCSV(activeAttempt.mcps ?? []) : persistedMcpsCsv;
+  const taskBusyNow = isTaskBusy(task);
+  orbitUiChannelStateRef.current = {
+    busy: taskBusyNow,
+    canInjectInTurn: !(taskBusyNow && persistedMcpsCsv !== runningMcpsCsv),
+    readOnly: Boolean(displayOnly || worker || task.archivedAt),
+    projectId: task.projectId,
+    parentTaskId: task.parentTaskId,
+  };
+
+  useLayoutEffect(() => {
+    return orbitUiStore.bindTaskChannel(taskId, {
+      isBusy: () => orbitUiChannelStateRef.current.busy,
+      canInjectInTurn: () => orbitUiChannelStateRef.current.canInjectInTurn,
+      isReadOnly: () => orbitUiChannelStateRef.current.readOnly,
+      onDelivered: () => {
+        void qc.invalidateQueries({ queryKey: ['task-timeline', taskId] });
+        void qc.invalidateQueries({ queryKey: ['all-tasks'] });
+        void qc.invalidateQueries({ queryKey: ['bootstrap'] });
+        const { projectId, parentTaskId } = orbitUiChannelStateRef.current;
+        if (projectId === PA_PROJECT_ID) {
+          void qc.invalidateQueries({ queryKey: ['hebi8-main'] });
+          void qc.invalidateQueries({ queryKey: ['hebi8-inbox'] });
+        }
+        if (parentTaskId) {
+          void qc.invalidateQueries({ queryKey: ['task-children', parentTaskId] });
+        }
+      },
+    });
+  }, [taskId, qc]);
 
   const sessionFileCtx = useMemo(() => {
     const resolved = resolveSessionFileContext({

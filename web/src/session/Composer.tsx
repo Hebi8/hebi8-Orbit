@@ -73,6 +73,12 @@ import {
   uploadPromptFiles,
 } from '../lib/mediaUpload';
 import { useAnchoredPopover } from '../lib/popover';
+import {
+  formatStagedOrbitUiAdjustments,
+  orbitUiStore,
+  useStagedOrbitUiAdjustments,
+  type StagedOrbitUiAdjustment,
+} from '../lib/orbitUi';
 import { formatQuotaResetTime, resolveAgentQuota } from '../lib/quota';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { buildInlineRefOptions, InlineRefMenu, type InlineRefOption } from './InlineRefMenu';
@@ -1767,6 +1773,7 @@ function SessionComposer({
     useCallback((notify) => composerDrafts.subscribe(draftKey, notify), [draftKey]),
     () => composerDrafts.get(draftKey),
   );
+  const stagedUi = useStagedOrbitUiAdjustments(task.taskId);
   const [editText, setEditText] = useState('');
   const text = editing ? editText : draft.text;
   const refIds = draft.refIds;
@@ -2049,6 +2056,7 @@ function SessionComposer({
       referencedTaskIds?: string[];
       verifiedSite?: boolean;
       verifiedAttemptId?: string;
+      stagedUiSnapshot?: readonly StagedOrbitUiAdjustment[];
     }) => {
       return api.followup(v.submittedTaskId, {
         message: v.message,
@@ -2066,6 +2074,9 @@ function SessionComposer({
       const submitted = v.voiceMode ? null : composerDrafts.get(v.submittedTaskId);
       if (!v.voiceMode) {
         composerDrafts.clear(v.submittedTaskId);
+        if (v.stagedUiSnapshot && v.stagedUiSnapshot.length > 0) {
+          orbitUiStore.clearStaged(v.submittedTaskId);
+        }
       }
       if (activeTaskIdRef.current === v.submittedTaskId) {
         setModeOverride((cur) => nextModeOverrideAfterSend(cur, effectiveAdapter));
@@ -2090,7 +2101,7 @@ function SessionComposer({
         };
         return { ...tl, pendingInputs: [...tl.pendingInputs, input] };
       });
-      return { submitted, inputId, key };
+      return { submitted, stagedUiSnapshot: v.stagedUiSnapshot, inputId, key };
     },
     onSuccess: (res, v, optimistic) => {
       if (res.attempt) remember(`att:${res.attempt.attemptId}`, v.message);
@@ -2135,6 +2146,9 @@ function SessionComposer({
         if (optimistic.submitted && !draft.text && !draft.refIds.length && !(draft.attachments?.length)) {
           composerDrafts.set(v.submittedTaskId, optimistic.submitted);
         }
+        if (optimistic.stagedUiSnapshot && optimistic.stagedUiSnapshot.length > 0) {
+          orbitUiStore.restoreStaged(v.submittedTaskId, optimistic.stagedUiSnapshot);
+        }
       }
       toast(errMsg(e), 'err');
     },
@@ -2150,6 +2164,7 @@ function SessionComposer({
       mode: FollowupMode;
       verifiedSite?: boolean;
       verifiedAttemptId?: string;
+      stagedUiSnapshot?: readonly StagedOrbitUiAdjustment[];
     }) =>
       api.dispatchAnnotations(v.submittedTaskId, {
         annotationIds: v.ids,
@@ -2158,16 +2173,29 @@ function SessionComposer({
         verifiedSite: v.verifiedSite,
         verifiedAttemptId: v.verifiedAttemptId,
       }),
-    onMutate: (v) => composerDrafts.get(v.submittedTaskId),
-    onSuccess: (res, v, submitted) => {
+    onMutate: (v) => {
+      const submitted = composerDrafts.get(v.submittedTaskId);
+      if (v.stagedUiSnapshot && v.stagedUiSnapshot.length > 0) {
+        orbitUiStore.clearStaged(v.submittedTaskId);
+      }
+      return { submitted, stagedUiSnapshot: v.stagedUiSnapshot };
+    },
+    onSuccess: (res, v, ctx) => {
       clearDeselected(v.submittedTaskId);
-      composerDrafts.clearSubmitted(v.submittedTaskId, submitted);
+      if (ctx) {
+        composerDrafts.clearSubmitted(v.submittedTaskId, ctx.submitted);
+      }
       if (res.pendingInput) toast(`已入队 · ${v.ids.length} 条批注`);
       else if (res.dispatched === false) toast(STAGE2_LABELS.queuedUndispatched);
       else if (res.attempt) toast(`已连同 ${v.ids.length} 条批注发出`);
       refresh(v.submittedTaskId, v.submittedParentId, v.submittedProjectId);
     },
-    onError: (e) => toast(errMsg(e), 'err'),
+    onError: (e, v, ctx) => {
+      if (ctx?.stagedUiSnapshot && ctx.stagedUiSnapshot.length > 0) {
+        orbitUiStore.restoreStaged(v.submittedTaskId, ctx.stagedUiSnapshot);
+      }
+      toast(errMsg(e), 'err');
+    },
   });
 
   const activeAttemptId = task.activeAttemptId ?? null;
@@ -2211,7 +2239,8 @@ function SessionComposer({
   const needsVerifyGate = !editing && !busy && !!needsVerifyAttemptId;
   const hasAnnotations = !editing && openAnnotations.length > 0;
   const hasMediaAttachments = !editing && mediaAttachments.length > 0;
-  const hasPayload = !uploading && (!!text.trim() || hasAnnotations || hasMediaAttachments);
+  const hasStagedUi = !editing && stagedUi.length > 0;
+  const hasPayload = !uploading && (!!text.trim() || hasAnnotations || hasMediaAttachments || hasStagedUi);
   const canInjectInTurn = !hasAnnotations && !hasMediaAttachments && !refIds.length &&
     !hasAdapterChange && !hasModelChange && !hasEffortChange && !hasModeChange &&
     !mcpUpdating && !hasRunningMcpMismatch;
@@ -2242,6 +2271,11 @@ function SessionComposer({
       toast('/rollover 暂不支持同时携带媒体附件，请先移除附件或单独执行', 'err');
       return;
     }
+    const stagedUiSnapshot = orbitUiStore.getStaged(submittedTaskId);
+    const stagedUiBlock = formatStagedOrbitUiAdjustments(stagedUiSnapshot);
+    const composedMessage = stagedUiBlock
+      ? (msg ? `${msg}\n\n${stagedUiBlock}` : stagedUiBlock)
+      : msg;
     const mode: FollowupMode = busy
       ? (explicitMode ?? (isPA ? (canInjectInTurn ? 'inject' : 'queue') : resolveRunningFollowupMode(runningSendMode, canInjectInTurn)))
       : 'queue';
@@ -2249,11 +2283,12 @@ function SessionComposer({
       submittedTaskId,
       submittedParentId,
       submittedProjectId,
-      message: msg,
+      message: composedMessage,
       mode,
       deferToNextTurn: busy && mode === 'queue' ? true : undefined,
       verifiedSite: needsVerifyGate ? true : undefined,
       verifiedAttemptId: needsVerifyGate ? needsVerifyAttemptId : undefined,
+      stagedUiSnapshot: stagedUiSnapshot.length > 0 ? stagedUiSnapshot : undefined,
     };
     if (hasAnnotations) {
       dispatchAnns.mutate({ ...submission, ids: openAnnotations.map((a) => a.annotationId) });
@@ -2409,7 +2444,13 @@ function SessionComposer({
         type="button"
         className={`send-icon-btn ${canSend ? 'is-ready' : 'is-idle'}`}
         disabled={!canSend}
-        title={hasAnnotations ? '连同 Review 批注一起发送 (Enter)' : '发送 (Enter)'}
+        title={
+          hasAnnotations
+            ? '连同 Review 批注一起发送 (Enter)'
+            : hasStagedUi
+              ? '连同界面调整一起发送 (Enter)'
+              : '发送 (Enter)'
+        }
         aria-label="发送"
         onClick={() => submit()}
       >
@@ -2442,17 +2483,36 @@ function SessionComposer({
         </>
       }
       attachRow={
-        hasAnnotations ? (
+        hasAnnotations || hasStagedUi ? (
           <div className="composer-attach-row">
-            <button
-              type="button"
-              className="attach-chip"
-              title="发送将一并附带这些 Review 批注"
-              onClick={() => onOpenReview?.()}
-            >
-              <MessageSquare size={12} strokeWidth={1.8} />
-              <span>{openAnnotations.length} 条 Review 批注</span>
-            </button>
+            {hasAnnotations && (
+              <button
+                type="button"
+                className="attach-chip"
+                title="发送将一并附带这些 Review 批注"
+                onClick={() => onOpenReview?.()}
+              >
+                <MessageSquare size={12} strokeWidth={1.8} />
+                <span>{openAnnotations.length} 条 Review 批注</span>
+              </button>
+            )}
+            {hasStagedUi && (
+              <span
+                className="attach-chip orbit-ui-stage-chip"
+                title={stagedUi.map((item) => `${item.label}: ${item.displayValue}`).join('\n')}
+              >
+                <span>已附带 {stagedUi.length} 项界面调整</span>
+                <button
+                  type="button"
+                  className="orbit-ui-stage-clear"
+                  aria-label="清除界面调整"
+                  title="清除已暂存的界面调整"
+                  onClick={() => orbitUiStore.clearStaged(task.taskId)}
+                >
+                  <X size={11} strokeWidth={2} aria-hidden="true" />
+                </button>
+              </span>
+            )}
           </div>
         ) : undefined
       }

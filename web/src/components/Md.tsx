@@ -39,6 +39,15 @@ import {
   type ScannedOrbitHtmlFence,
 } from '../lib/htmlSurface';
 import {
+  parseOrbitUiFenceInfo,
+  parseOrbitUiFlowBody,
+  remarkOrbitUiInline,
+  scanOrbitUiFences,
+  stripStreamingIncompleteOrbitUiTail,
+  type OrbitUiInlineSpec,
+  type ScannedOrbitUiFence,
+} from '../lib/orbitUi';
+import {
   classifyMdHref,
   findFootnoteTargetInContainer,
   parseMdFileHref,
@@ -51,6 +60,7 @@ import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { AuthedInlineImage } from './AuthedInlineImage';
 import { FileContextMenu } from './FileContextMenu';
 import { HtmlSurfaceBlock } from './HtmlSurface';
+import { OrbitUiFlow, OrbitUiInline } from './OrbitUi';
 
 export {
   classifyMdHref,
@@ -385,11 +395,13 @@ export interface MdSurfaceContext {
 interface MdRenderContextValue {
   src: string;
   fences: readonly ScannedOrbitHtmlFence[];
+  uiFences: readonly ScannedOrbitUiFence[];
   surfaceContext?: MdSurfaceContext;
 }
 
 const MdRenderContext = createContext<MdRenderContextValue | null>(null);
 const EMPTY_FENCES: readonly ScannedOrbitHtmlFence[] = [];
+const EMPTY_UI_FENCES: readonly ScannedOrbitUiFence[] = [];
 
 interface HastCodeNodeLike {
   type?: string;
@@ -457,10 +469,87 @@ function MdPreBlock({ node, children }: { node?: unknown; children?: ReactNode }
     );
   }
 
+  if (lang === 'orbit-ui' && renderCtx?.surfaceContext?.taskId && renderCtx.surfaceContext.rootMessageId) {
+    const codeNode = findHastCodeChild(node);
+    const startLine = codeNode?.position?.start?.line;
+    const matched =
+      startLine !== undefined
+        ? renderCtx.uiFences.find((f) => f.startLine === startLine)
+        : undefined;
+    const rawBody = matched ? matched.body : extractNodeText(children).replace(/\n$/, '');
+    const ordinal = matched?.ordinal ?? 0;
+    const meta = matched
+      ? matched.meta
+      : parseOrbitUiFenceInfo(typeof codeNode?.data?.meta === 'string' ? codeNode.data.meta : '', ordinal);
+    const parsed = parseOrbitUiFlowBody(
+      rawBody,
+      meta.mode,
+      renderCtx.surfaceContext.streaming,
+      ordinal,
+      meta.explicitMode,
+    );
+    if (!renderCtx.surfaceContext.streaming && parsed.items.length === 0) {
+      return <MdCodeBlock>{children}</MdCodeBlock>;
+    }
+    const order =
+      renderCtx.surfaceContext.orderSeq !== undefined ||
+      renderCtx.surfaceContext.createdAt !== undefined ||
+      matched?.ordinal !== undefined
+        ? {
+            seq: renderCtx.surfaceContext.orderSeq,
+            createdAt: renderCtx.surfaceContext.createdAt,
+            ordinal,
+          }
+        : undefined;
+    return (
+      <OrbitUiFlow
+        taskId={renderCtx.surfaceContext.taskId}
+        rootMessageId={renderCtx.surfaceContext.rootMessageId}
+        blockId={meta.blockId}
+        groupId={meta.groupId}
+        defaultMode={meta.mode}
+        items={parsed.items}
+        streaming={renderCtx.surfaceContext.streaming}
+        hasPendingTail={parsed.hasPendingTail}
+        order={order}
+      />
+    );
+  }
+
   return <MdCodeBlock>{children}</MdCodeBlock>;
 }
 
+function MdInlineUiSpan({ rawSpec }: { rawSpec: string }) {
+  const renderCtx = useContext(MdRenderContext);
+  const spec = useMemo<OrbitUiInlineSpec | null>(() => {
+    try {
+      return JSON.parse(rawSpec) as OrbitUiInlineSpec;
+    } catch {
+      return null;
+    }
+  }, [rawSpec]);
+  if (!spec || !renderCtx?.surfaceContext?.taskId || !renderCtx.surfaceContext.rootMessageId) {
+    return null;
+  }
+  const order =
+    renderCtx.surfaceContext.orderSeq !== undefined || renderCtx.surfaceContext.createdAt !== undefined
+      ? {
+          seq: renderCtx.surfaceContext.orderSeq,
+          createdAt: renderCtx.surfaceContext.createdAt,
+        }
+      : undefined;
+  return (
+    <OrbitUiInline
+      taskId={renderCtx.surfaceContext.taskId}
+      rootMessageId={renderCtx.surfaceContext.rootMessageId}
+      spec={spec}
+      order={order}
+    />
+  );
+}
+
 const REMARK_PLUGINS = [remarkGfm];
+const REMARK_PLUGINS_ORBIT_UI = [remarkGfm, remarkOrbitUiInline];
 
 const MD_COMPONENTS: Components = {
   a({ href, children, id, ...rest }) {
@@ -541,6 +630,13 @@ const MD_COMPONENTS: Components = {
   pre({ node, children }) {
     return <MdPreBlock node={node}>{children}</MdPreBlock>;
   },
+  span({ node: _node, children, ...rest }) {
+    const rawSpec = (rest as Record<string, unknown>)['data-orbit-ui-inline'];
+    if (typeof rawSpec === 'string') {
+      return <MdInlineUiSpan rawSpec={rawSpec} />;
+    }
+    return <span {...rest}>{children}</span>;
+  },
   table({ children }) {
     return (
       <div className="md-table-wrap">
@@ -568,23 +664,33 @@ export const Md = memo(function Md({
 }) {
   const src = text ?? '';
   const hasSurfaceCtx = Boolean(surfaceContext?.taskId && surfaceContext.rootMessageId);
+  const processedSrc = useMemo(
+    () => (hasSurfaceCtx && surfaceContext?.streaming && src.includes('{{') ? stripStreamingIncompleteOrbitUiTail(src) : src),
+    [hasSurfaceCtx, surfaceContext?.streaming, src],
+  );
   const fences = useMemo(
-    () => (hasSurfaceCtx && src.includes('orbit-html') ? scanOrbitHtmlFences(src) : EMPTY_FENCES),
-    [hasSurfaceCtx, src],
+    () => (hasSurfaceCtx && processedSrc.includes('orbit-html') ? scanOrbitHtmlFences(processedSrc) : EMPTY_FENCES),
+    [hasSurfaceCtx, processedSrc],
+  );
+  const uiFences = useMemo(
+    () => (hasSurfaceCtx && processedSrc.includes('orbit-ui') ? scanOrbitUiFences(processedSrc) : EMPTY_UI_FENCES),
+    [hasSurfaceCtx, processedSrc],
   );
   const renderCtx = useMemo<MdRenderContextValue | null>(
-    () => (hasSurfaceCtx ? { src, fences, surfaceContext } : null),
-    [hasSurfaceCtx, src, fences, surfaceContext],
+    () => (hasSurfaceCtx ? { src: processedSrc, fences, uiFences, surfaceContext } : null),
+    [hasSurfaceCtx, processedSrc, fences, uiFences, surfaceContext],
   );
+  const remarkPlugins =
+    hasSurfaceCtx && processedSrc.includes('{{ui:') ? REMARK_PLUGINS_ORBIT_UI : REMARK_PLUGINS;
 
   const content = (
     <div className={`md ${className ?? ''}`.trim()}>
       <Markdown
-        remarkPlugins={REMARK_PLUGINS}
+        remarkPlugins={remarkPlugins}
         components={MD_COMPONENTS}
         urlTransform={resolveLocalImages ? safeMdPreviewUrlTransform : safeMdUrlTransform}
       >
-        {src}
+        {processedSrc}
       </Markdown>
     </div>
   );

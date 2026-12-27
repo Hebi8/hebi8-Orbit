@@ -457,26 +457,26 @@ export function HtmlSurfaceBlock({
 
   if (isWaitingClose) {
     return (
-      <div className="html-surface-placeholder" data-surface-state="streaming" role="status">
+      <div className="html-surface-placeholder" data-surface-state="streaming" data-filament="true" role="status">
         <span className="spin" aria-hidden="true" />
         <span className="ell">正在生成交互画布 · {meta.title}…</span>
       </div>
     );
   }
 
-  // Slot occupied in Right Split Stage: show quiet compact anchor pill (single live iframe invariant).
+  // Slot occupied in Right Split Stage: show quiet inline filament anchor (single live iframe invariant).
   if (isActiveInRight) {
     return (
-      <div className="html-surface-anchor" data-surface-key={surfaceKey} data-surface-slot="right">
+      <div className="html-surface-anchor" data-surface-key={surfaceKey} data-surface-slot="right" data-filament="true">
         <span className="html-surface-anchor-ico" aria-hidden="true">
           <PanelRight size={13} strokeWidth={1.6} />
         </span>
         <span className="html-surface-anchor-lbl ell">正在右侧交互 · {meta.title}</span>
         <div className="html-surface-anchor-acts">
-          <button type="button" className="html-surface-btn" onClick={focusRightStage}>
+          <button type="button" className="html-surface-btn is-link" onClick={focusRightStage}>
             聚焦右侧
           </button>
-          <button type="button" className="html-surface-btn" onClick={reclaimHere}>
+          <button type="button" className="html-surface-btn is-link" onClick={reclaimHere}>
             收回此处
           </button>
         </div>
@@ -484,19 +484,19 @@ export function HtmlSurfaceBlock({
     );
   }
 
-  // Slot occupied in Pop-out Window: show quiet compact anchor pill (single live iframe invariant).
+  // Slot occupied in Pop-out Window: show quiet inline filament anchor (single live iframe invariant).
   if (isOpenInWindow) {
     return (
-      <div className="html-surface-anchor" data-surface-key={surfaceKey} data-surface-slot="window">
+      <div className="html-surface-anchor" data-surface-key={surfaceKey} data-surface-slot="window" data-filament="true">
         <span className="html-surface-anchor-ico" aria-hidden="true">
           <ExternalLink size={12.5} strokeWidth={1.6} />
         </span>
         <span className="html-surface-anchor-lbl ell">已在独立窗口打开 · {meta.title}</span>
         <div className="html-surface-anchor-acts">
-          <button type="button" className="html-surface-btn" onClick={openRight}>
+          <button type="button" className="html-surface-btn is-link" onClick={openRight}>
             切回右侧
           </button>
-          <button type="button" className="html-surface-btn" onClick={reclaimHere}>
+          <button type="button" className="html-surface-btn is-link" onClick={reclaimHere}>
             收回此处
           </button>
         </div>
@@ -504,13 +504,15 @@ export function HtmlSurfaceBlock({
     );
   }
 
-  // Compact launcher card for narrow Say bubbles and collapsed slot="right" cards.
+  // Frameless inline filament launcher for narrow Say bubbles and compact card for collapsed slot="right".
   if (!wantsInlineFrame) {
+    const linkCls = isBubble ? ' is-link' : '';
     return (
       <div
         className={`html-surface-launcher ${isBubble ? 'is-bubble' : 'is-right-card'}`}
         data-surface-key={surfaceKey}
         data-surface-slot={meta.slot}
+        data-filament={isBubble ? 'true' : undefined}
       >
         <div className="html-surface-launcher-head">
           <span className="html-surface-anchor-ico" aria-hidden="true">
@@ -524,13 +526,13 @@ export function HtmlSurfaceBlock({
           )}
         </div>
         <div className="html-surface-launcher-acts">
-          <button type="button" className="html-surface-btn is-primary" onClick={openRight}>
+          <button type="button" className={`html-surface-btn is-primary${linkCls}`} onClick={openRight}>
             <PanelRight size={12} strokeWidth={1.7} />
             <span>{isBubble ? '在右侧交互' : '在右侧打开'}</span>
           </button>
           <button
             type="button"
-            className="html-surface-btn"
+            className={`html-surface-btn${linkCls}`}
             onClick={() => {
               setViewMode('preview');
               setInlineExpanded(true);
@@ -540,7 +542,7 @@ export function HtmlSurfaceBlock({
             <Maximize2 size={11.5} strokeWidth={1.7} />
             <span>内嵌展开</span>
           </button>
-          <button type="button" className="html-surface-btn" onClick={openWindow}>
+          <button type="button" className={`html-surface-btn${linkCls}`} onClick={openWindow}>
             <ExternalLink size={11.5} strokeWidth={1.7} />
             <span>弹出窗口</span>
           </button>

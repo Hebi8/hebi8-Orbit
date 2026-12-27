@@ -557,6 +557,21 @@ export const api = {
   }): Promise<BusMessagePeekResponse> {
     return apiFetch(busQuery('messages/peek', msgId ? { mailboxId, msgId } : { mailboxId, afterSeq, limit }));
   },
+  busSay(req: {
+    to: string;
+    body: string;
+    priority?: 'normal' | 'urgent';
+    wake?: boolean;
+    meta?: Record<string, unknown>;
+    idempotency_key?: string;
+  }): Promise<{ msg_id?: string; message?: { msg_id?: string }; deduplicated?: boolean }> {
+    const idempotency_key = req.idempotency_key || makeIdempotencyKey();
+    return apiFetch(`${bus}/say`, {
+      method: 'POST',
+      json: { ...req, idempotency_key },
+      idempotencyKey: idempotency_key,
+    });
+  },
   requestDesktopAuthHandoff(): Promise<{ code: string }> {
     return desktopRequest('RequestAuthHandoff', [], '/api/local-auth/handoff', {});
   },

@@ -433,7 +433,14 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
       event('acp.thought_batch', { text: '核对暗色与浅色语义 token 下的卡片边界与 Say 间距。' });
       event('acp.tool_call', { toolCallId: `step-${attempt.attemptId}-1`, name: 'read', title: 'web/src/index.css', status: 'completed' });
       const sayEv = event('acp.message_batch', {
-        text: '都核对过了：暗色与浅色下的 `1px` 细边与微底色卡片已经对齐，Say 对话流不再带多余标签框，直接审阅就行。',
+        text:
+          '都核对过了：暗色与浅色下的 `1px` 细边已经对齐，Say 对话流不再套多余卡片框。' +
+          '如果想顺手微调弱网参数，可以直接在句中切换 {{ui:seg id="conc" options="2|4*|6" label="并发"}} 并开启或关闭 {{ui:toggle id="prefetch" label="漫游预取" value=true}}：\n\n' +
+          '```orbit-ui id="roaming-tune" mode="async"\n' +
+          '{"type":"slider","id":"mem","label":"本地 Blob 缓存上限","min":64,"max":512,"step":32,"value":256,"unit":"MB"}\n' +
+          '{"type":"metric","id":"est","items":[{"label":"预计冷启","expr":"round(320 / $conc + ($mem > 256 ? 15 : 0))","unit":"ms"},{"label":"预估命中率","expr":"min(99, round(86 + $mem / 32 + ($prefetch ? 2 : 0)))","unit":"%"}]}\n' +
+          '{"type":"action","id":"apply_tune","label":"按此参数直接验证","mode":"sync"}\n' +
+          '```',
         spoken: 'はい、両方とも確認済みです。ダークもライトも細い枠線とカードのトーンがきれいに揃っているので、そのままレビューできますよ。',
         source: 'bus_say',
         phase: 'final_answer',
