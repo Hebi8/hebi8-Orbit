@@ -1163,3 +1163,242 @@ func TestBusSubscribeListSourcesAndGitHubAutoEnsure(t *testing.T) {
 		t.Fatalf("expected delegate subscribe unregistered warning, got %s", dlgSubWarnRaw)
 	}
 }
+
+func TestBusSubscribeGitHubGuardsConcurrencyAndUnsubscribe(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := newTransportHub(t)
+
+	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/actions/runs") {
+			fmt.Fprint(w, `{"workflow_runs":[]}`)
+			return
+		}
+		fmt.Fprint(w, `[]`)
+	}))
+	t.Cleanup(ghAPI.Close)
+	s.githubAPIBaseURL = ghAPI.URL
+	s.githubHTTPClient = ghAPI.Client()
+	s.githubTokenResolver = func(context.Context) string { return "" }
+
+	if err := s.store.SyncRegistry(ctx, s.hubConfigSnapshot().DataDir, protocol.ProjectsConfig{
+		Projects: map[string]protocol.ProjectConfig{
+			"orbit-proj": {
+				DisplayName:  "Orbit Project",
+				RepoIdentity: "https://github.com/Example-Org/Guard-Repo.git",
+			},
+		},
+	}, protocol.MachinesConfig{
+		Machines: map[string]protocol.MachineConfig{
+			"hub-node": {DisplayName: "Hub", Transport: protocol.TransportLocalWS, Capabilities: []string{"primary-dev"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// In-memory stateful busd subscription table (case-sensitive topic_id, matching real busd).
+	var subMu sync.Mutex
+	activeSubs := map[string]map[string]busSubscription{} // mailbox -> exact topic_id -> sub
+	attachTestDaemon(t, s, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/healthz":
+			fmt.Fprint(w, `{"status":"ok"}`)
+		case "/v1/mailboxes/upsert":
+			fmt.Fprint(w, `{"mailbox":{"mailbox_id":"ok"}}`)
+		case "/v1/subscriptions/upsert":
+			var req busUpsertSubscriptionRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			sub := busSubscription{
+				MailboxID: req.MailboxID,
+				TopicID:   req.TopicID,
+				TopicKind: req.TopicKind,
+				WakeMode:  req.WakeMode,
+				Active:    true,
+			}
+			subMu.Lock()
+			if activeSubs[req.MailboxID] == nil {
+				activeSubs[req.MailboxID] = map[string]busSubscription{}
+			}
+			activeSubs[req.MailboxID][req.TopicID] = sub
+			subMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"subscription": sub})
+		case "/v1/subscriptions/delete":
+			var req busDeleteSubscriptionRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			subMu.Lock()
+			if m := activeSubs[req.MailboxID]; m != nil {
+				delete(m, req.TopicID)
+			}
+			subMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "topic_id": req.TopicID})
+		case "/v1/subscriptions/list":
+			mb := r.URL.Query().Get("mailbox_id")
+			subMu.Lock()
+			list := make([]busSubscription, 0, len(activeSubs[mb]))
+			for _, sub := range activeSubs[mb] {
+				list = append(list, sub)
+			}
+			subMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"subscriptions": list})
+		default:
+			fmt.Fprint(w, `{}`)
+		}
+	})
+
+	createdTask, err := s.store.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:     "orbit-proj",
+		Goal:          "verify guards",
+		MachineID:     "hub-node",
+		Adapter:       protocol.AdapterAgy,
+		CreatedBy:     protocol.TaskCreatedByHuman,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	callDelegate := func(body map[string]any, wantStatus int) string {
+		t.Helper()
+		body["callerTaskId"] = createdTask.Task.TaskID
+		body["callerAttemptId"] = createdTask.Attempt.AttemptID
+		rawBody, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "/api/runner/delegate/bus-subscribe", bytes.NewReader(rawBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Orbit-Machine-Id", "hub-node")
+		w := httptest.NewRecorder()
+		s.handleRunnerDelegateBusSubscribe(w, req)
+		if w.Code != wantStatus {
+			t.Fatalf("delegate bus-subscribe(%v) status=%d want=%d body=%s", body["action"], w.Code, wantStatus, w.Body.String())
+		}
+		return w.Body.String()
+	}
+
+	assertNoGitHubSources := func(label string) {
+		t.Helper()
+		rows, err := s.store.ListGitHubSources(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 0 {
+			t.Fatalf("%s: expected 0 github_sources rows, got %+v", label, rows)
+		}
+	}
+
+	// 1. Invalid wake_mode / topic_kind MUST fail 400 BEFORE creating or enabling any github_sources row.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"rest_subscribe_bad_wake_mode", `{"action":"subscribe","mailbox_id":"custom:demo","topic_id":"github:Example-Org/Guard-Repo","wake_mode":"sometimes"}`},
+		{"rest_subscribe_bad_topic_kind", `{"action":"subscribe","mailbox_id":"custom:demo","topic_id":"github:Example-Org/Guard-Repo","wake_mode":"always","topic_kind":"bogus"}`},
+		{"rest_add_github_bad_wake_mode", `{"action":"add_github","mailbox_id":"custom:demo","repo":"Example-Org/Guard-Repo","wake_mode":"sometimes"}`},
+		{"rest_add_github_bad_topic_kind", `{"action":"add_github","mailbox_id":"custom:demo","repo":"Example-Org/Guard-Repo","topic_kind":"bogus"}`},
+	} {
+		callBusAdmin(t, s, http.MethodPost, "subscribe", tc.body, http.StatusBadRequest, nil)
+		assertNoGitHubSources(tc.name)
+	}
+	callDelegate(map[string]any{"action": "subscribe", "topic_id": "github:Example-Org/Guard-Repo", "wake_mode": "sometimes"}, http.StatusBadRequest)
+	callDelegate(map[string]any{"action": "add_github", "repo": "Example-Org/Guard-Repo", "wake_mode": "sometimes"}, http.StatusBadRequest)
+	assertNoGitHubSources("delegate_invalid_params")
+
+	// 2. spawn:<projectId> targets MUST NEVER auto-create github_sources via REST add_github (403) or subscribe (no auto-ensure).
+	callBusAdmin(t, s, http.MethodPost, "subscribe", `{"action":"add_github","mailbox_id":"spawn:orbit-proj","repo":"Example-Org/Guard-Repo"}`, http.StatusForbidden, nil)
+	assertNoGitHubSources("rest_add_github_spawn")
+
+	var spawnSub map[string]any
+	callBusAdmin(t, s, http.MethodPost, "subscribe", `{"action":"subscribe","mailbox_id":"spawn:orbit-proj","topic_id":"github:Example-Org/Guard-Repo","wake_mode":"always"}`, http.StatusOK, &spawnSub)
+	if spawnSub["source_active"] != false || strings.TrimSpace(fmt.Sprint(spawnSub["warning"])) == "" {
+		t.Fatalf("expected spawn: subscribe to skip auto-ensure with source_active=false + warning, got %+v", spawnSub)
+	}
+	assertNoGitHubSources("rest_subscribe_spawn")
+
+	// 3. Unsubscribe with mixed-case GITHUB:Org/Repo MUST remove canonical github:Org/Repo subscription (REST + delegate)
+	//    without creating or enabling any github_sources row.
+	callBusAdmin(t, s, http.MethodPost, "subscribe", `{"action":"subscribe","mailbox_id":"custom:case","topic_id":"GITHUB:Example-Org/Guard-Repo","wake_mode":"always"}`, http.StatusOK, nil)
+	subMu.Lock()
+	if len(activeSubs["custom:case"]) != 1 || activeSubs["custom:case"]["github:Example-Org/Guard-Repo"].TopicID == "" {
+		subMu.Unlock()
+		t.Fatalf("expected canonical active subscription for custom:case, got %+v", activeSubs["custom:case"])
+	}
+	subMu.Unlock()
+	callBusAdmin(t, s, http.MethodPost, "subscribe", `{"action":"unsubscribe","mailbox_id":"custom:case","topic_id":"GITHUB:Example-Org/Guard-Repo"}`, http.StatusOK, nil)
+	subMu.Lock()
+	if len(activeSubs["custom:case"]) != 0 {
+		subMu.Unlock()
+		t.Fatalf("expected REST unsubscribe(GITHUB:...) to delete canonical subscription, remaining=%+v", activeSubs["custom:case"])
+	}
+	subMu.Unlock()
+
+	// Disable the source, then verify delegate subscribe(GITHUB:...) + unsubscribe(GITHUB:...) leaves disabled source untouched on unsubscribe.
+	disabled := false
+	if _, _, err := s.store.UpsertGitHubSourceWithEvent(ctx, store.UpsertGitHubSourceParams{
+		SourceID: "disabled-unsub-check",
+		Repo:     "external-org/unsub-only",
+		Mode:     "inbox",
+		Enabled:  &disabled,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	callDelegate(map[string]any{"action": "subscribe", "topic_id": "GITHUB:EXTERNAL-ORG/UNSUB-ONLY", "wake_mode": "never"}, http.StatusOK)
+	mbTask := taskMailboxID(createdTask.Task.TaskID)
+	subMu.Lock()
+	if len(activeSubs[mbTask]) != 1 {
+		subMu.Unlock()
+		t.Fatalf("expected 1 active delegate subscription, got %+v", activeSubs[mbTask])
+	}
+	subMu.Unlock()
+	callDelegate(map[string]any{"action": "unsubscribe", "topic_id": "GITHUB:EXTERNAL-ORG/UNSUB-ONLY"}, http.StatusOK)
+	subMu.Lock()
+	if len(activeSubs[mbTask]) != 0 {
+		subMu.Unlock()
+		t.Fatalf("expected delegate unsubscribe(GITHUB:...) to clear subscription, remaining=%+v", activeSubs[mbTask])
+	}
+	subMu.Unlock()
+	stillDisabled, err := s.store.GetGitHubSource(ctx, "disabled-unsub-check")
+	if err != nil || stillDisabled.Enabled {
+		t.Fatalf("unsubscribe must never enable a disabled github source, got enabled=%v err=%v", stillDisabled.Enabled, err)
+	}
+
+	// 4. Concurrent add_github appending pulls & releases to an existing workflow_runs source MUST NEVER lose events.
+	for round := 0; round < 10; round++ {
+		srcID := fmt.Sprintf("conc-gh-%d", round)
+		repoSlug := fmt.Sprintf("example-org/conc-repo-%d", round)
+		enabledTrue := true
+		if _, _, err := s.store.UpsertGitHubSourceWithEvent(ctx, store.UpsertGitHubSourceParams{
+			SourceID: srcID,
+			Repo:     repoSlug,
+			Events:   []string{store.GitHubEventWorkflowRuns},
+			Mode:     "inbox",
+			Enabled:  &enabledTrue,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, ev := range []string{store.GitHubEventPulls, store.GitHubEventReleases} {
+			evName := ev
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				body := fmt.Sprintf(`{"action":"add_github","mailbox_id":"custom:conc","repo":%q,"events":[%q]}`, repoSlug, evName)
+				callBusAdmin(t, s, http.MethodPost, "subscribe", body, http.StatusOK, nil)
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		got, err := s.store.GetGitHubSource(ctx, srcID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		have := map[string]bool{}
+		for _, ev := range got.Events {
+			have[ev] = true
+		}
+		if !have[store.GitHubEventWorkflowRuns] || !have[store.GitHubEventPulls] || !have[store.GitHubEventReleases] {
+			t.Fatalf("round %d: concurrent add_github lost events; got %v", round, got.Events)
+		}
+	}
+}

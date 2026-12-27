@@ -137,6 +137,7 @@ type Server struct {
 	githubTokenMu         sync.Mutex
 	githubTokenCache      string
 	githubTokenCacheUntil time.Time
+	githubEnsureMu        sync.Mutex
 	githubPollMu          sync.Mutex
 	githubPollRunning     atomic.Bool
 
