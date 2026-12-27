@@ -150,8 +150,8 @@ export default defineConfig({
         manualChunks(id) {
           if (!id.includes('node_modules')) return undefined;
           // Keep static review dependencies in the same retryable chunk. WebKit caches
-          // failures per module URL. Grammars and themes remain separate dynamic imports.
-          if (/shiki|react-diff-view|diff-match-patch|gitdiff-parser/.test(id)) return undefined;
+          // failures per module URL. Grammars, themes, and Mermaid/ELK stay lazy dynamic imports.
+          if (/shiki|react-diff-view|diff-match-patch|gitdiff-parser|beautiful-mermaid|elkjs|entities/.test(id)) return undefined;
           return 'vendor';
         },
       },

@@ -60,6 +60,7 @@ import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { AuthedInlineImage } from './AuthedInlineImage';
 import { FileContextMenu } from './FileContextMenu';
 import { HtmlSurfaceBlock } from './HtmlSurface';
+import { MdMermaidBlock } from './MdMermaidBlock';
 import { OrbitUiFlow, OrbitUiInline } from './OrbitUi';
 
 export {
@@ -394,6 +395,7 @@ export interface MdSurfaceContext {
 
 interface MdRenderContextValue {
   src: string;
+  streaming: boolean;
   fences: readonly ScannedOrbitHtmlFence[];
   uiFences: readonly ScannedOrbitUiFence[];
   surfaceContext?: MdSurfaceContext;
@@ -425,6 +427,20 @@ function findHastCodeChild(node: unknown): HastCodeNodeLike | undefined {
 function MdPreBlock({ node, children }: { node?: unknown; children?: ReactNode }) {
   const renderCtx = useContext(MdRenderContext);
   const lang = extractCodeLang(children).toLowerCase();
+
+  if (lang === 'mermaid') {
+    const codeNode = findHastCodeChild(node);
+    const rawCode = extractNodeText(children).replace(/\n$/, '');
+    const streaming = Boolean(renderCtx?.streaming);
+    const closed =
+      !streaming ||
+      isFenceClosedInSource(
+        renderCtx?.src ?? '',
+        codeNode?.position?.start?.offset,
+        codeNode?.position?.end?.offset,
+      );
+    return <MdMermaidBlock code={rawCode} closed={closed} streaming={streaming} />;
+  }
 
   if (lang === 'orbit-html' && renderCtx?.surfaceContext?.taskId && renderCtx.surfaceContext.rootMessageId) {
     const codeNode = findHastCodeChild(node);
@@ -676,24 +692,25 @@ export const Md = memo(function Md({
     () => (hasSurfaceCtx && processedSrc.includes('orbit-ui') ? scanOrbitUiFences(processedSrc) : EMPTY_UI_FENCES),
     [hasSurfaceCtx, processedSrc],
   );
-  const renderCtx = useMemo<MdRenderContextValue | null>(
-    () => (hasSurfaceCtx ? { src: processedSrc, fences, uiFences, surfaceContext } : null),
-    [hasSurfaceCtx, processedSrc, fences, uiFences, surfaceContext],
+  const streaming = Boolean(surfaceContext?.streaming);
+  const renderCtx = useMemo<MdRenderContextValue>(
+    () => ({ src: processedSrc, streaming, fences, uiFences, surfaceContext: hasSurfaceCtx ? surfaceContext : undefined }),
+    [processedSrc, streaming, fences, uiFences, hasSurfaceCtx, surfaceContext],
   );
   const remarkPlugins =
     hasSurfaceCtx && processedSrc.includes('{{ui:') ? REMARK_PLUGINS_ORBIT_UI : REMARK_PLUGINS;
 
-  const content = (
-    <div className={`md ${className ?? ''}`.trim()}>
-      <Markdown
-        remarkPlugins={remarkPlugins}
-        components={MD_COMPONENTS}
-        urlTransform={resolveLocalImages ? safeMdPreviewUrlTransform : safeMdUrlTransform}
-      >
-        {processedSrc}
-      </Markdown>
-    </div>
+  return (
+    <MdRenderContext.Provider value={renderCtx}>
+      <div className={`md ${className ?? ''}`.trim()}>
+        <Markdown
+          remarkPlugins={remarkPlugins}
+          components={MD_COMPONENTS}
+          urlTransform={resolveLocalImages ? safeMdPreviewUrlTransform : safeMdUrlTransform}
+        >
+          {processedSrc}
+        </Markdown>
+      </div>
+    </MdRenderContext.Provider>
   );
-
-  return renderCtx ? <MdRenderContext.Provider value={renderCtx}>{content}</MdRenderContext.Provider> : content;
 });

@@ -80,6 +80,13 @@
   --filament: linear-gradient(90deg, transparent, var(--line2) 12%, var(--line) 72%, transparent);
   --filament-v: linear-gradient(180deg, transparent 10%, var(--line2) 36%, var(--line2) 64%, transparent 90%);
   --overlay: color-mix(in srgb, var(--raised) 78%, var(--panel));
+  --mmd-bg: var(--raised);
+  --mmd-fg: var(--fg);
+  --mmd-line: var(--line2);
+  --mmd-accent: var(--accent);
+  --mmd-muted: var(--muted);
+  --mmd-surface: var(--panel);
+  --mmd-border: var(--line2);
 }
 
 :root[data-mobile-kb] {
@@ -423,6 +430,41 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .md-code-copy:hover { background: var(--hover2); color: var(--fg); }
 .md-code-copy.is-copied { color: var(--ok); }
 .md-code-copy.is-failed { color: var(--bad); }
+.md-code-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.md-mermaid-tab {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: var(--muted);
+  flex: none;
+  transition: background var(--motion-fast), color var(--motion-fast);
+}
+.md-mermaid-tab:hover { background: var(--hover2); color: var(--fg); }
+.md-mermaid-tab.is-on { background: var(--accent-bg); color: var(--fg); }
+.md-mermaid-stage {
+  overflow-x: auto;
+  max-width: 100%;
+  padding: 10px 12px;
+  -webkit-overflow-scrolling: touch;
+}
+.md-mermaid-stage svg {
+  display: block;
+  height: auto;
+  max-width: none;
+}
+.md-mermaid-status {
+  padding: 10px 12px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
 .md pre,
 .md .md-code-pre {
   margin: 0; padding: 9px 12px; overflow-x: auto; max-width: 100%;
@@ -6173,10 +6215,11 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 }
 .orbit-ui-inl-seg {
   display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
+  align-items: stretch;
+  flex-wrap: nowrap;
   max-width: 100%;
   min-width: 0;
+  overflow-x: auto;
   padding: 2px;
   border-radius: 11px;
   border: 1px solid var(--line);
@@ -6184,16 +6227,21 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   gap: 2px;
 }
 .orbit-ui-inl-opt {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(220px, 100%);
   min-height: 19px;
   padding: 2px 7px;
   border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
   font-size: 11.5px;
   line-height: 1.3;
   color: var(--muted);
-  max-width: 100%;
   white-space: normal;
   overflow-wrap: anywhere;
-  text-align: left;
   transition: background var(--motion-fast), color var(--motion-fast);
 }
 .orbit-ui-inl-opt:hover {
@@ -6217,7 +6265,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  max-width: 100%;
+  max-width: min(260px, 100%);
   white-space: normal;
   overflow-wrap: anywhere;
   text-align: left;
@@ -6290,7 +6338,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  max-width: 100%;
+  max-width: min(260px, 100%);
   white-space: normal;
   overflow-wrap: anywhere;
   text-align: left;
@@ -6396,7 +6444,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  max-width: 100%;
+  max-width: min(260px, 100%);
   white-space: normal;
   overflow-wrap: anywhere;
   text-align: left;
@@ -6552,7 +6600,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  max-width: 100%;
+  max-width: min(260px, 100%);
   white-space: normal;
   overflow-wrap: anywhere;
   text-align: left;
