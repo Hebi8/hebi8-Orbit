@@ -2348,12 +2348,14 @@ type VoiceInterruptNote struct {
 	HeardSpoken string `json:"heardSpoken,omitempty"`
 }
 
-// VoiceInterruptRequest truncates a spoken bus_say bubble in place via POST /api/tasks/{taskId}/voice-interrupt.
+// VoiceInterruptRequest truncates a spoken bus_say bubble in place via POST /api/tasks/{taskId}/voice-interrupt,
+// or releases an active bus_read standby wait when ReleaseStandby is true.
 type VoiceInterruptRequest struct {
 	EventID        string `json:"eventId"`
 	HeardBody      string `json:"heardBody"`
 	HeardSpoken    string `json:"heardSpoken,omitempty"`
 	IdempotencyKey string `json:"idempotencyKey,omitempty"`
+	ReleaseStandby bool   `json:"releaseStandby,omitempty"`
 }
 
 // VoiceInterruptResponse confirms in-place truncation of a spoken bus_say bubble.

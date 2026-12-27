@@ -1227,6 +1227,19 @@ func (s *Server) followupTaskInternal(
 		RequireIdleUncancelled: requireIdleUncancelled,
 	}
 
+	var unlockFollowupMailbox func()
+	if s.bus != nil && !strings.HasPrefix(actorID, "bus:") {
+		unlockFollowupMailbox = s.bus.lockTaskMailbox(taskID)
+	}
+	releaseFollowupMailbox := func() {
+		if unlockFollowupMailbox != nil {
+			fn := unlockFollowupMailbox
+			unlockFollowupMailbox = nil
+			fn()
+		}
+	}
+	defer releaseFollowupMailbox()
+
 	subRes, err := s.store.SubmitFollowupAtomic(ctx, submitParams)
 	if errors.Is(err, store.ErrForbidden) {
 		return resp, nil, http.StatusForbidden, "ERR_FORBIDDEN", err
@@ -1272,6 +1285,8 @@ func (s *Server) followupTaskInternal(
 	// If steer targeted a live dispatched attempt, send attempt.cancel immediately
 	// (persisted cancel_requested=1 + steer_input_id ensures retry & auto-consume on cancel even if send fails).
 	if subRes.ActiveToCancel != nil {
+		s.closeBusReadStandby(taskID)
+		s.clearBusReadPendingAckForTask(taskID)
 		pendingID := ""
 		if subRes.PendingInput != nil {
 			pendingID = subRes.PendingInput.InputID
@@ -1292,8 +1307,9 @@ func (s *Server) followupTaskInternal(
 
 	if subRes.PendingInput != nil {
 		if busMirrorEligible && subRes.InjectEligible {
+			inStandby := subRes.ActiveAttempt != nil && s.hasBusReadStandby(taskID, subRes.ActiveAttempt.AttemptID)
 			handled := false
-			if mode == protocol.FollowupModeInject && subRes.ActiveAttempt != nil {
+			if mode == protocol.FollowupModeInject && subRes.ActiveAttempt != nil && !inStandby {
 				if subRes.ActiveAttempt.Adapter == protocol.AdapterAgy && s.runners.HasCapability(subRes.ActiveAttempt.MachineID, protocol.RunnerCapInjectV1) {
 					// AGY pulls directly from Hub SQLite via single-stage atomic /api/runner/in-turn/drain.
 					handled = true
@@ -1307,6 +1323,7 @@ func (s *Server) followupTaskInternal(
 							subRes.PendingInput.Payload = map[string]any{}
 						}
 						subRes.PendingInput.Payload["steeringInFlightAttemptId"] = subRes.ActiveAttempt.AttemptID
+						s.closeBusReadStandby(taskID)
 					} else {
 						_ = s.store.SetPendingInputSteeringInFlight(ctx, taskID, subRes.PendingInput.InputID, "")
 					}
@@ -1315,7 +1332,19 @@ func (s *Server) followupTaskInternal(
 			if !handled {
 				s.mirrorPendingInputToBus(ctx, subRes.Task, *subRes.PendingInput, actorKind, actorID)
 			}
+			switch mode {
+			case protocol.FollowupModeInject:
+				if inStandby || !handled || (subRes.ActiveAttempt != nil && subRes.ActiveAttempt.Adapter == protocol.AdapterAgy) {
+					s.wakeBusReadStandby(taskID)
+				}
+			case protocol.FollowupModeQueue:
+				s.closeBusReadStandby(taskID)
+			}
+		} else if mode == protocol.FollowupModeQueue || mode == protocol.FollowupModeInject {
+			// Deferred or override-bearing followups cannot inject mid-turn; release standby so the turn exits promptly.
+			s.closeBusReadStandby(taskID)
 		}
+		releaseFollowupMailbox()
 		resp = protocol.FollowupTaskResponse{
 			Mode:           mode,
 			Task:           subRes.Task,
@@ -1449,6 +1478,12 @@ func (s *Server) cancelTaskInternalWithGuards(ctx context.Context, taskID, actor
 	}
 	if res.ReplayedReceipt != nil {
 		return resp, res.ReplayedReceipt, http.StatusOK, "", nil
+	}
+	s.closeBusReadStandby(taskID)
+	s.clearBusReadPendingAckForTask(taskID)
+	for _, sid := range res.AffectedTaskIDs {
+		s.closeBusReadStandby(sid)
+		s.clearBusReadPendingAckForTask(sid)
 	}
 	if len(res.Events) > 0 {
 		s.broker.Broadcast(res.Events...)
@@ -1690,6 +1725,7 @@ func (s *Server) handleUpdateQueueInput(w http.ResponseWriter, r *http.Request) 
 	if ev != nil {
 		s.broker.Broadcast(*ev)
 	}
+	s.releaseBusReadPendingAckInputs(taskID, "", []string{pi.InputID})
 	s.refreshPendingInputMirror(r.Context(), taskID, pi, actorKindFromContext(r.Context()), actorFromContext(r.Context()))
 	writeJSON(w, http.StatusOK, pi)
 }
@@ -1713,6 +1749,7 @@ func (s *Server) handleDeleteQueueInput(w http.ResponseWriter, r *http.Request) 
 	if ev != nil {
 		s.broker.Broadcast(*ev)
 	}
+	s.releaseBusReadPendingAckInputs(taskID, "", []string{inputID})
 	s.ackPendingInputMirror(r.Context(), taskID, inputID)
 	s.reconcileTaskQueueAfterEdit(r.Context(), taskID)
 	s.idleCloseSettledReviewGateHelpersForTask(r.Context(), taskID)
@@ -1739,6 +1776,8 @@ func (s *Server) handleSteerQueueInput(w http.ResponseWriter, r *http.Request) {
 	if len(events) > 0 {
 		s.broker.Broadcast(events...)
 	}
+	s.closeBusReadStandby(taskID)
+	s.clearBusReadPendingAckForTask(taskID)
 	s.ackPendingInputMirrorAsync(taskID, inputID)
 
 	if activeToCancel != nil {
@@ -1976,6 +2015,12 @@ func (s *Server) handleArchiveTask(w http.ResponseWriter, r *http.Request) {
 		// inside ONE BEGIN IMMEDIATE SQLite write transaction to eliminate TOCTOU races.
 		cancelRes, cErr := s.store.CancelActiveAttemptIfArchivable(r.Context(), taskID, actorID, "归档前自动取消")
 		if cErr == nil {
+			s.closeBusReadStandby(taskID)
+			s.clearBusReadPendingAckForTask(taskID)
+			for _, sid := range cancelRes.AffectedTaskIDs {
+				s.closeBusReadStandby(sid)
+				s.clearBusReadPendingAckForTask(sid)
+			}
 			if len(cancelRes.Events) > 0 {
 				s.broker.Broadcast(cancelRes.Events...)
 			}
@@ -2038,6 +2083,10 @@ func (s *Server) handleArchiveTask(w http.ResponseWriter, r *http.Request) {
 	if len(events) > 0 {
 		s.broker.Broadcast(events...)
 		s.notifyChildTaskProgressAsync(events)
+	}
+	for _, aid := range affectedIDs {
+		s.closeBusReadStandby(aid)
+		s.clearBusReadPendingAckForTask(aid)
 	}
 	s.syncBusTaskTreeFromStore(r.Context(), affectedIDs)
 	for _, aid := range affectedIDs {

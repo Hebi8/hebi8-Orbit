@@ -839,6 +839,11 @@ func (b *BusBridge) UpdatePresence(ctx context.Context, mailboxID, presence stri
 func (b *BusBridge) Say(ctx context.Context, req busSayRequest) (busSayResponse, error) {
 	var resp busSayResponse
 	err := b.doJSON(ctx, nil, http.MethodPost, "/v1/messages/say", req, &resp)
+	if err == nil && !req.NoWake && !resp.Deduplicated && b.server != nil {
+		if targetTaskID, ok := parseTaskMailboxID(req.ToMailboxID); ok {
+			b.server.wakeBusReadStandbyForMsg(targetTaskID, resp.Message.MsgID)
+		}
+	}
 	return resp, err
 }
 

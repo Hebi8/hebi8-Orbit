@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
@@ -17,7 +18,362 @@ import (
 const (
 	maxInlineBusInjectRunes   = 600
 	maxPointerBusPreviewRunes = 80
+	maxBusReadWaitMs          = 60000
+	busReadPendingAckTTL      = 5 * time.Second
 )
+
+type busReadStandbyWaiter struct {
+	attemptID string
+	wakeCh    chan struct{}
+	closeCh   chan struct{}
+	closeOnce sync.Once
+	woken     bool
+	closed    bool
+}
+
+func (w *busReadStandbyWaiter) wake() {
+	select {
+	case w.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (w *busReadStandbyWaiter) close() {
+	w.closeOnce.Do(func() {
+		close(w.closeCh)
+	})
+}
+
+type standbyWokenEntry struct {
+	attemptID string
+	at        time.Time
+}
+
+type busReadPendingAck struct {
+	attemptID string
+	inputs    map[string]string // pending_input_id -> raw body SHA-256
+	expiresAt time.Time
+}
+
+func clampBusReadWaitMs(ms int) int {
+	if ms <= 0 {
+		return 0
+	}
+	if ms > maxBusReadWaitMs {
+		return maxBusReadWaitMs
+	}
+	return ms
+}
+
+func isStandbyBlockedPresenceMode(mode string) bool {
+	switch strings.TrimSpace(mode) {
+	case protocol.TurnPresenceUnattended, protocol.TurnPresenceHebi8Patrol, protocol.TurnPresenceSubscribedWakeup:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) registerBusReadStandby(taskID, attemptID string) (*busReadStandbyWaiter, func()) {
+	taskID = strings.TrimSpace(taskID)
+	attemptID = strings.TrimSpace(attemptID)
+	w := &busReadStandbyWaiter{
+		attemptID: attemptID,
+		wakeCh:    make(chan struct{}, 1),
+		closeCh:   make(chan struct{}),
+	}
+	s.standbyMu.Lock()
+	if s.standbyWaiters == nil {
+		s.standbyWaiters = map[string]*busReadStandbyWaiter{}
+	}
+	if prev := s.standbyWaiters[taskID]; prev != nil {
+		prev.closed = true
+		prev.close()
+	}
+	s.standbyWaiters[taskID] = w
+	s.standbyMu.Unlock()
+
+	var once sync.Once
+	return w, func() {
+		once.Do(func() {
+			s.standbyMu.Lock()
+			if s.standbyWaiters[taskID] == w {
+				delete(s.standbyWaiters, taskID)
+			}
+			s.standbyMu.Unlock()
+		})
+	}
+}
+
+func (s *Server) finishBusReadStandbyWait(taskID string, w *busReadStandbyWaiter) bool {
+	if w == nil {
+		return false
+	}
+	taskID = strings.TrimSpace(taskID)
+	s.standbyMu.Lock()
+	defer s.standbyMu.Unlock()
+	if s.standbyWaiters[taskID] == w {
+		delete(s.standbyWaiters, taskID)
+	}
+	return w.woken && !w.closed
+}
+
+func (s *Server) hasBusReadStandby(taskID, attemptID string) bool {
+	taskID = strings.TrimSpace(taskID)
+	attemptID = strings.TrimSpace(attemptID)
+	if taskID == "" {
+		return false
+	}
+	s.standbyMu.Lock()
+	defer s.standbyMu.Unlock()
+	w := s.standbyWaiters[taskID]
+	if w == nil || w.closed {
+		return false
+	}
+	return attemptID == "" || w.attemptID == attemptID
+}
+
+func (s *Server) wakeBusReadStandby(taskID string) bool {
+	return s.wakeBusReadStandbyForMsg(taskID, "")
+}
+
+func (s *Server) wakeBusReadStandbyForMsg(taskID, msgID string) bool {
+	taskID = strings.TrimSpace(taskID)
+	msgID = strings.TrimSpace(msgID)
+	if taskID == "" {
+		return false
+	}
+	s.standbyMu.Lock()
+	defer s.standbyMu.Unlock()
+	w := s.standbyWaiters[taskID]
+	if w == nil || w.closed {
+		return false
+	}
+	w.woken = true
+	w.wake()
+	if msgID != "" {
+		s.recordStandbyWokenMsgLocked(msgID, w.attemptID)
+	}
+	return true
+}
+
+func (s *Server) beginBusReadPendingAck(taskID, attemptID string, inputs map[string]string) (*busReadPendingAck, []string) {
+	taskID = strings.TrimSpace(taskID)
+	attemptID = strings.TrimSpace(attemptID)
+	if taskID == "" || attemptID == "" || len(inputs) == 0 {
+		return nil, nil
+	}
+	now := time.Now()
+	expiresAt := now.Add(busReadPendingAckTTL)
+	s.standbyMu.Lock()
+	defer s.standbyMu.Unlock()
+	if s.standbyPendingAcks == nil {
+		s.standbyPendingAcks = map[string]*busReadPendingAck{}
+	}
+	cur := s.standbyPendingAcks[taskID]
+	if cur != nil && cur.attemptID == attemptID && now.Before(cur.expiresAt) {
+		var added []string
+		for k, v := range inputs {
+			if _, exists := cur.inputs[k]; !exists {
+				added = append(added, k)
+			}
+			cur.inputs[k] = v
+		}
+		cur.expiresAt = expiresAt
+		return cur, added
+	}
+	copied := make(map[string]string, len(inputs))
+	added := make([]string, 0, len(inputs))
+	for k, v := range inputs {
+		copied[k] = v
+		added = append(added, k)
+	}
+	hold := &busReadPendingAck{
+		attemptID: attemptID,
+		inputs:    copied,
+		expiresAt: expiresAt,
+	}
+	s.standbyPendingAcks[taskID] = hold
+	return hold, added
+}
+
+func (s *Server) rollbackBusReadPendingAck(taskID, attemptID string, addedInputIDs []string) {
+	if len(addedInputIDs) == 0 {
+		return
+	}
+	s.releaseBusReadPendingAckInputs(taskID, attemptID, addedInputIDs)
+}
+
+func (s *Server) clearBusReadPendingAckForTask(taskID string) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	s.standbyMu.Lock()
+	delete(s.standbyPendingAcks, taskID)
+	s.standbyMu.Unlock()
+}
+
+func (s *Server) releaseBusReadPendingAckInputs(taskID, attemptID string, inputIDs []string) {
+	taskID = strings.TrimSpace(taskID)
+	attemptID = strings.TrimSpace(attemptID)
+	if taskID == "" || len(inputIDs) == 0 {
+		return
+	}
+	s.standbyMu.Lock()
+	cur := s.standbyPendingAcks[taskID]
+	if cur != nil && (attemptID == "" || cur.attemptID == attemptID) {
+		for _, id := range inputIDs {
+			delete(cur.inputs, strings.TrimSpace(id))
+		}
+		if len(cur.inputs) == 0 {
+			delete(s.standbyPendingAcks, taskID)
+		}
+	}
+	s.standbyMu.Unlock()
+}
+
+func (s *Server) isInputHeldByPendingAck(taskID, attemptID, inputID, bodySHA256 string) bool {
+	taskID = strings.TrimSpace(taskID)
+	attemptID = strings.TrimSpace(attemptID)
+	inputID = strings.TrimSpace(inputID)
+	if taskID == "" || inputID == "" {
+		return false
+	}
+	now := time.Now()
+	s.standbyMu.Lock()
+	defer s.standbyMu.Unlock()
+	cur := s.standbyPendingAcks[taskID]
+	if cur == nil {
+		return false
+	}
+	if now.After(cur.expiresAt) {
+		delete(s.standbyPendingAcks, taskID)
+		return false
+	}
+	if attemptID != "" && cur.attemptID != attemptID {
+		return false
+	}
+	heldHash, ok := cur.inputs[inputID]
+	return ok && heldHash == bodySHA256
+}
+
+// hasActiveBusReadPendingAck reports (while the caller holds lockTaskMailbox(taskID))
+// whether a two-phase bus_read(defer_ack=true) on attemptID is currently awaiting stdio ACK.
+func (s *Server) hasActiveBusReadPendingAck(taskID, attemptID string) bool {
+	taskID = strings.TrimSpace(taskID)
+	attemptID = strings.TrimSpace(attemptID)
+	if taskID == "" || attemptID == "" {
+		return false
+	}
+	now := time.Now()
+	s.standbyMu.Lock()
+	defer s.standbyMu.Unlock()
+	cur := s.standbyPendingAcks[taskID]
+	if cur == nil {
+		return false
+	}
+	if now.After(cur.expiresAt) || len(cur.inputs) == 0 {
+		delete(s.standbyPendingAcks, taskID)
+		return false
+	}
+	return cur.attemptID == attemptID
+}
+
+func (s *Server) recordStandbyWokenMsgLocked(msgID, attemptID string) {
+	now := time.Now()
+	if s.standbyWokenMsgIDs == nil {
+		s.standbyWokenMsgIDs = map[string]standbyWokenEntry{}
+	}
+	if len(s.standbyWokenMsgIDs) >= 256 {
+		cutoff := now.Add(-30 * time.Second)
+		for k, v := range s.standbyWokenMsgIDs {
+			if v.at.Before(cutoff) {
+				delete(s.standbyWokenMsgIDs, k)
+			}
+		}
+		if len(s.standbyWokenMsgIDs) >= 256 {
+			s.standbyWokenMsgIDs = map[string]standbyWokenEntry{}
+		}
+	}
+	s.standbyWokenMsgIDs[msgID] = standbyWokenEntry{attemptID: attemptID, at: now}
+}
+
+func (s *Server) markStandbyDeliveredMsgs(attemptID string, msgIDs []string) {
+	if len(msgIDs) == 0 {
+		return
+	}
+	s.standbyMu.Lock()
+	for _, id := range msgIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			s.recordStandbyWokenMsgLocked(trimmed, attemptID)
+		}
+	}
+	s.standbyMu.Unlock()
+}
+
+func (s *Server) consumeStandbyWokenMsg(msgID, attemptID string) bool {
+	msgID = strings.TrimSpace(msgID)
+	if msgID == "" {
+		return false
+	}
+	s.standbyMu.Lock()
+	defer s.standbyMu.Unlock()
+	entry, ok := s.standbyWokenMsgIDs[msgID]
+	if !ok {
+		return false
+	}
+	if attemptID != "" && entry.attemptID != "" && entry.attemptID != attemptID {
+		return false
+	}
+	delete(s.standbyWokenMsgIDs, msgID)
+	return true
+}
+
+func (s *Server) closeBusReadStandby(taskID string) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	s.standbyMu.Lock()
+	if w := s.standbyWaiters[taskID]; w != nil {
+		delete(s.standbyWaiters, taskID)
+		w.closed = true
+		w.close()
+	}
+	s.standbyMu.Unlock()
+}
+
+func (s *Server) wasBusMsgRecentlyRead(msgID string) bool {
+	msgID = strings.TrimSpace(msgID)
+	if msgID == "" {
+		return false
+	}
+	s.standbyMu.Lock()
+	defer s.standbyMu.Unlock()
+	entry, ok := s.standbyWokenMsgIDs[msgID]
+	if !ok {
+		return false
+	}
+	if time.Since(entry.at) > 30*time.Second {
+		delete(s.standbyWokenMsgIDs, msgID)
+		return false
+	}
+	return true
+}
+
+func (s *Server) closeAllBusReadStandby() {
+	s.standbyMu.Lock()
+	for _, w := range s.standbyWaiters {
+		if w != nil {
+			w.closed = true
+			w.close()
+		}
+	}
+	clear(s.standbyWaiters)
+	clear(s.standbyPendingAcks)
+	s.standbyMu.Unlock()
+}
 
 // FormatBusInTurnInjection formats a cross-session bus direct message for lossless in-turn injection.
 // Short messages without an explicit Claim Check payload are injected inline (and marked read on
@@ -148,6 +504,10 @@ func (s *Server) maybeInjectBusMessageToRunningTask(
 	if extractPendingInputIDFromMeta(msg.Meta) != "" || isNoWakeMetaRaw(msg.Meta) {
 		return false
 	}
+	if s.bus != nil {
+		unlockMailbox := s.bus.lockTaskMailbox(targetTaskID)
+		defer unlockMailbox()
+	}
 	task, err := s.store.GetTask(ctx, targetTaskID)
 	if err != nil || task.ArchivedAt != nil || strings.TrimSpace(task.ActiveAttemptID) == "" {
 		return false
@@ -155,6 +515,13 @@ func (s *Server) maybeInjectBusMessageToRunningTask(
 	att, err := s.store.GetAttemptRecord(ctx, task.ActiveAttemptID)
 	if err != nil || !protocol.IsActiveAttemptState(att.State) || att.CancelRequested || strings.TrimSpace(att.MachineID) == "" {
 		return false
+	}
+	if s.consumeStandbyWokenMsg(msg.MsgID, att.AttemptID) {
+		return true
+	}
+	if s.hasBusReadStandby(targetTaskID, att.AttemptID) {
+		s.wakeBusReadStandbyForMsg(targetTaskID, msg.MsgID)
+		return true
 	}
 	// AGY drains directly from Hub SQLite + busd on PreInvocation/Stop hooks; never push into a Runner mirror queue.
 	if att.Adapter == protocol.AdapterAgy || !s.runners.HasCapability(att.MachineID, protocol.RunnerCapInjectV1) {
@@ -332,47 +699,83 @@ func (s *Server) handleRunnerInTurnDrain(w http.ResponseWriter, r *http.Request)
 	}
 	defer s.writeGate.RUnlock()
 
+	var unlockDrainMailbox func()
+	if s.bus != nil {
+		unlockDrainMailbox = s.bus.lockTaskMailbox(req.TaskID)
+	}
+	releaseDrainMailbox := func() {
+		if unlockDrainMailbox != nil {
+			fn := unlockDrainMailbox
+			unlockDrainMailbox = nil
+			fn()
+		}
+	}
+	defer releaseDrainMailbox()
+
+	// Coordinate under lockTaskMailbox with any in-flight two-phase bus_read(defer_ack=true)
+	// delivery on this attempt so AGY PreInvocation never double-drains prior to ACK.
+	skipHumanDrain := s.hasActiveBusReadPendingAck(req.TaskID, req.AttemptID)
+
 	items := make([]runnerInTurnDrainItem, 0, len(candidateBus)+4)
 
 	// 2. Atomically pop eligible human mode='inject' inputs from Hub SQLite within the exact formatted JSON byte budget.
-	voiceSpokenLang := ""
-	if vs, vsErr := s.store.GetVoiceSettings(r.Context()); vsErr == nil {
-		voiceSpokenLang = vs.TTSSpokenLang
-	}
-	humanDrained, humanEvents, usedBytes, err := s.store.DrainInTurnHumanInputsWithFormatter(
-		r.Context(), req.TaskID, req.AttemptID, "agy_hook", store.MaxInTurnDrainJSONBytes,
-		func(h store.DrainedHumanInput) string {
-			return formatVoiceInTurnPromptFields(h.Body, h.VoiceMode, h.VoiceInterrupt, voiceSpokenLang)
-		},
+	var (
+		humanDrained []store.DrainedHumanInput
+		usedBytes    int
 	)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_IN_TURN_DRAIN", err.Error())
-		return
-	}
-	if len(humanEvents) > 0 {
-		s.broker.Broadcast(humanEvents...)
-	}
-	for _, h := range humanDrained {
-		items = append(items, runnerInTurnDrainItem{Source: "human", Body: h.FormattedBody})
+	if !skipHumanDrain {
+		voiceSpokenLang := ""
+		if vs, vsErr := s.store.GetVoiceSettings(r.Context()); vsErr == nil {
+			voiceSpokenLang = vs.TTSSpokenLang
+		}
+		var humanEvents []protocol.EventRecord
+		humanDrained, humanEvents, usedBytes, err = s.store.DrainInTurnHumanInputsWithFormatter(
+			r.Context(), req.TaskID, req.AttemptID, "agy_hook", store.MaxInTurnDrainJSONBytes,
+			func(h store.DrainedHumanInput) string {
+				return formatVoiceInTurnPromptFields(h.Body, h.VoiceMode, h.VoiceInterrupt, voiceSpokenLang)
+			},
+		)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "ERR_IN_TURN_DRAIN", err.Error())
+			return
+		}
+		if len(humanEvents) > 0 {
+			s.broker.Broadcast(humanEvents...)
+		}
+		for _, h := range humanDrained {
+			items = append(items, runnerInTurnDrainItem{Source: "human", Body: h.FormattedBody})
+		}
 	}
 
-	// 3. Record durable bus injection events for bus items that fit in the remaining byte budget.
+	// 3. Record durable bus injection events for bus items that fit in the remaining byte budget,
+	// re-checking under lockTaskMailbox that no concurrent bus_read consumed them during PeekUnreadMessages.
 	var (
 		busRecords  []store.InTurnBusInjectionRecord
 		busItems    []runnerInTurnDrainItem
 		busReceipts []store.InjectedBusReceipt
 	)
-	for _, cand := range candidateBus {
-		if len(items)+len(busItems) > 0 && usedBytes+cand.bytes > store.MaxInTurnDrainJSONBytes {
-			break
+	if len(candidateBus) > 0 {
+		recheckIDs := make([]string, 0, len(candidateBus))
+		for _, cand := range candidateBus {
+			recheckIDs = append(recheckIDs, cand.rec.MsgID)
 		}
-		if len(items)+len(busItems) == 0 && cand.bytes > store.MaxInTurnSingleItemJSONBytes {
-			continue
+		deliveredNow, _ := s.store.FindBusWakeDeliveredMsgIDs(r.Context(), req.TaskID, recheckIDs)
+		injectedNow, _ := s.store.FindBusInjectedMsgAckModes(r.Context(), req.TaskID, recheckIDs)
+		for _, cand := range candidateBus {
+			if deliveredNow[cand.rec.MsgID] || injectedNow[cand.rec.MsgID] != "" || s.wasBusMsgRecentlyRead(cand.rec.MsgID) {
+				continue
+			}
+			if len(items)+len(busItems) > 0 && usedBytes+cand.bytes > store.MaxInTurnDrainJSONBytes {
+				break
+			}
+			if len(items)+len(busItems) == 0 && cand.bytes > store.MaxInTurnSingleItemJSONBytes {
+				continue
+			}
+			busRecords = append(busRecords, cand.rec)
+			busItems = append(busItems, cand.item)
+			busReceipts = append(busReceipts, store.InjectedBusReceipt{MsgID: cand.rec.MsgID, AckMode: cand.rec.AckMode})
+			usedBytes += cand.bytes
 		}
-		busRecords = append(busRecords, cand.rec)
-		busItems = append(busItems, cand.item)
-		busReceipts = append(busReceipts, store.InjectedBusReceipt{MsgID: cand.rec.MsgID, AckMode: cand.rec.AckMode})
-		usedBytes += cand.bytes
 	}
 	if len(busRecords) > 0 {
 		busEvents, rErr := s.store.RecordInTurnBusInjections(r.Context(), req.TaskID, req.AttemptID, "agy_hook", busRecords)
@@ -385,6 +788,8 @@ func (s *Server) handleRunnerInTurnDrain(w http.ResponseWriter, r *http.Request)
 			busReceipts = nil
 		}
 	}
+
+	releaseDrainMailbox()
 
 	// 4. Write HTTP response IMMEDIATELY so hook latency never waits on busd settlement.
 	writeJSON(w, http.StatusOK, runnerInTurnDrainResponse{Items: items})
@@ -416,47 +821,92 @@ type runnerDelegateBusReadRequest struct {
 	Limit           int                        `json:"limit,omitempty"`
 	IncludeRead     bool                       `json:"include_read,omitempty"`
 	MsgID           string                     `json:"msg_id,omitempty"`
+	WaitMs          int                        `json:"wait_ms,omitempty"`
 }
 
-func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Request) {
-	runnerMachineID := strings.TrimSpace(r.Header.Get("X-Orbit-Machine-Id"))
-	var req runnerDelegateBusReadRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
-		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
-		return
+// Caller holds s.bus.lockTaskMailbox(taskID) (outer); mirrorPendingInputToBus acquires
+// s.bus.lockTaskSync(taskID) (inner), preserving the strict mailbox -> sync lock order.
+// Returns skipStandby=true when taskID already has queued next-turn work (e.g. DeferToNextTurn,
+// route/config overrides, FollowupModeQueue, or non-followup queued inputs) or a native
+// _session/steering input in flight, so bus_read(wait_ms>0) exits immediately without sleeping.
+func (s *Server) mirrorEligiblePendingInputsForBusRead(ctx context.Context, taskID, attemptID string) (skipStandby bool) {
+	items, err := s.store.ListPendingInputs(ctx, taskID)
+	if err != nil || len(items) == 0 {
+		return false
 	}
-	req.CallerTaskID = strings.TrimSpace(req.CallerTaskID)
-	req.CallerAttemptID = strings.TrimSpace(req.CallerAttemptID)
-	if st, code, err := s.verifyRunnerParentControl(r.Context(), runnerMachineID, req.CallerTaskID, req.CallerAttemptID); err != nil {
-		writeAPIError(w, st, code, err.Error())
-		return
-	}
-	if !s.bus.Enabled() {
-		writeAPIError(w, http.StatusServiceUnavailable, "ERR_BUS_UNAVAILABLE", errBusUnavailable.Error())
-		return
-	}
-
-	// Serialize bus_read with WakeClaimLoop delivery on the same task mailbox.
-	unlockMailbox := s.bus.lockTaskMailbox(req.CallerTaskID)
-	defer unlockMailbox()
-
-	if req.Ack != nil {
-		if len(req.Ack) > 100 {
-			writeAPIError(w, 400, "ERR_INVALID_INPUT", "too many receipts")
-			return
+	var taskSummary protocol.TaskSummary
+	taskLoaded := false
+	for _, pi := range items {
+		if pi.State != protocol.PendingInputQueued {
+			continue
 		}
-		if err := s.confirmInTurnInputs(r.Context(), req.CallerTaskID, req.CallerAttemptID, req.Ack); err != nil {
-			writeAPIError(w, 500, "ERR_INPUT_RECEIPT", err.Error())
-			return
+		if pi.Payload != nil {
+			if sid, _ := pi.Payload["steeringInFlightAttemptId"].(string); strings.TrimSpace(sid) != "" {
+				skipStandby = true
+				continue
+			}
 		}
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-		return
+		if pi.Kind != protocol.PendingInputFollowup || strings.TrimSpace(pi.Body) == "" {
+			skipStandby = true
+			continue
+		}
+		if pi.Payload != nil {
+			if modeStr, _ := pi.Payload["mode"].(string); protocol.FollowupMode(modeStr) == protocol.FollowupModeQueue {
+				skipStandby = true
+			}
+		}
+		eligible, _, _, iErr := s.store.InspectPendingInputForHook(ctx, taskID, pi.InputID, attemptID)
+		if iErr != nil || !eligible {
+			skipStandby = true
+			continue
+		}
+		if !taskLoaded {
+			t, tErr := s.store.GetTask(ctx, taskID)
+			if tErr != nil {
+				return skipStandby
+			}
+			taskSummary = t
+			taskLoaded = true
+		}
+		actorKind := protocol.ActorHuman
+		actorID := "user"
+		switch pi.Source {
+		case protocol.PendingSourcePA:
+			actorKind = protocol.ActorPA
+			actorID = "pa"
+		case protocol.PendingSourceAgent:
+			actorKind = protocol.ActorAgent
+			actorID = "agent"
+		case protocol.PendingSourceSystem:
+			actorKind = protocol.ActorSystem
+			actorID = "system"
+		}
+		s.mirrorPendingInputToBus(ctx, taskSummary, pi, actorKind, actorID)
 	}
-	reqMsgID := strings.TrimSpace(req.MsgID)
-	resp, err := s.bus.ReadMessages(r.Context(), taskMailboxID(req.CallerTaskID), req.Limit, req.IncludeRead, reqMsgID)
+	return skipStandby
+}
+
+type busReadPassResult struct {
+	resp          busReadMessagesResponse
+	receipts      []protocol.BusInputReceipt
+	receiptInputs map[string]string
+	skipStandby   bool
+}
+
+// Caller holds s.bus.lockTaskMailbox(req.CallerTaskID).
+func (s *Server) readBusMessagesOnce(
+	ctx context.Context,
+	req runnerDelegateBusReadRequest,
+	reqMsgID string,
+	standbyMode bool,
+) (busReadPassResult, int, string, error) {
+	var out busReadPassResult
+	if reqMsgID == "" && !req.IncludeRead {
+		out.skipStandby = s.mirrorEligiblePendingInputsForBusRead(ctx, req.CallerTaskID, req.CallerAttemptID)
+	}
+	resp, err := s.bus.ReadMessages(ctx, taskMailboxID(req.CallerTaskID), req.Limit, req.IncludeRead, reqMsgID)
 	if err != nil {
-		writeBusUpstreamError(w, err)
-		return
+		return out, 0, "", err
 	}
 
 	// Reconcile pending_input_id mirrors against authoritative Orbit Store task_pending_inputs,
@@ -472,8 +922,8 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 			candidateIDs = append(candidateIDs, msg.MsgID)
 		}
 	}
-	deliveredByWake, _ := s.store.FindBusWakeDeliveredMsgIDs(r.Context(), req.CallerTaskID, candidateIDs)
-	injectedAckModes, _ := s.store.FindBusInjectedMsgAckModes(r.Context(), req.CallerTaskID, candidateIDs)
+	deliveredByWake, _ := s.store.FindBusWakeDeliveredMsgIDs(ctx, req.CallerTaskID, candidateIDs)
+	injectedAckModes, _ := s.store.FindBusInjectedMsgAckModes(ctx, req.CallerTaskID, candidateIDs)
 
 	filtered := make([]busDirectMessage, 0, len(resp.Messages))
 	maxReadHop := 0
@@ -481,6 +931,8 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 	seenInputs := make(map[string]bool)
 	var staleIDs []string
 	var receipts []protocol.BusInputReceipt
+	receiptInputs := map[string]string{}
+	var standbyDeliveredBusMsgIDs []string
 	voiceSpokenLang := ""
 	voiceSettingsLoaded := false
 	for _, msg := range resp.Messages {
@@ -505,31 +957,48 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 						readTraceID = env.TraceID
 					}
 				}
+				if !req.IncludeRead && reqMsgID == "" && msg.MsgID != "" {
+					standbyDeliveredBusMsgIDs = append(standbyDeliveredBusMsgIDs, msg.MsgID)
+				}
+			} else if standbyMode && msg.MsgID != "" {
+				standbyDeliveredBusMsgIDs = append(standbyDeliveredBusMsgIDs, msg.MsgID)
 			}
 			filtered = append(filtered, msg)
 			continue
 		}
-		eligible, terminal, body, e := s.store.InspectPendingInputForHook(r.Context(), req.CallerTaskID, pendingID, req.CallerAttemptID)
+		eligible, terminal, body, e := s.store.InspectPendingInputForHook(ctx, req.CallerTaskID, pendingID, req.CallerAttemptID)
 		if e != nil {
-			writeAPIError(w, 500, "ERR_PENDING_INPUT", e.Error())
-			return
+			return out, http.StatusInternalServerError, "ERR_PENDING_INPUT", e
 		}
 		if terminal && msg.State == "unread" {
 			staleIDs = append(staleIDs, msg.MsgID)
 		}
 		if eligible {
+			var payload map[string]any
+			if pi, gErr := s.store.GetPendingInput(ctx, req.CallerTaskID, pendingID); gErr == nil {
+				payload = pi.Payload
+				if payload != nil {
+					if sid, _ := payload["steeringInFlightAttemptId"].(string); strings.TrimSpace(sid) != "" {
+						continue
+					}
+				}
+			}
+			bodyHash := store.InputBodyHash(body)
+			if standbyMode && s.isInputHeldByPendingAck(req.CallerTaskID, req.CallerAttemptID, pendingID, bodyHash) {
+				// Another standby bus_read on this attempt already handed this input to MCP and is awaiting ACK.
+				continue
+			}
 			if seenInputs[pendingID] {
+				if msg.State == "unread" {
+					staleIDs = append(staleIDs, msg.MsgID)
+				}
 				continue
 			}
 			seenInputs[pendingID] = true
-			var payload map[string]any
-			if pi, gErr := s.store.GetPendingInput(r.Context(), req.CallerTaskID, pendingID); gErr == nil {
-				payload = pi.Payload
-			}
 			if payload != nil {
 				if vm, ok := payload["voiceMode"].(bool); ok && vm && !voiceSettingsLoaded {
 					voiceSettingsLoaded = true
-					if vs, vsErr := s.store.GetVoiceSettings(r.Context()); vsErr == nil {
+					if vs, vsErr := s.store.GetVoiceSettings(ctx); vsErr == nil {
 						voiceSpokenLang = vs.TTSSpokenLang
 					}
 				}
@@ -537,30 +1006,185 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 			msg.Body = formatVoiceInTurnPrompt(body, payload, voiceSpokenLang)
 			filtered = append(filtered, msg)
 			receipts = append(receipts, protocol.BusInputReceipt{
-				MessageID: msg.MsgID, AttemptID: req.CallerAttemptID, BodySHA256: store.InputBodyHash(body),
+				MessageID: msg.MsgID, AttemptID: req.CallerAttemptID, BodySHA256: bodyHash,
 			})
+			receiptInputs[pendingID] = bodyHash
 			continue
 		}
 		// Not currently queued: if include_read or exact msg_id lookup was requested and it was genuinely
 		// dispatched before, keep latest body; if deleted/cancelled/withdrawn, drop it.
 		if req.IncludeRead || reqMsgID != "" {
-			if pi, gErr := s.store.GetPendingInput(r.Context(), req.CallerTaskID, pendingID); gErr == nil && pi.State == protocol.PendingInputDispatched {
+			if pi, gErr := s.store.GetPendingInput(ctx, req.CallerTaskID, pendingID); gErr == nil && pi.State == protocol.PendingInputDispatched {
 				msg.Body = pi.Body
 				filtered = append(filtered, msg)
 			}
 		}
 	}
 	if maxReadHop > 0 {
-		_ = s.store.RaiseTaskAutoHopCount(r.Context(), req.CallerTaskID, maxReadHop, readTraceID)
+		_ = s.store.RaiseTaskAutoHopCount(ctx, req.CallerTaskID, maxReadHop, readTraceID)
 	}
 	if len(staleIDs) > 0 {
-		_, _ = s.bus.AckMessages(r.Context(), taskMailboxID(req.CallerTaskID), staleIDs, nil)
+		_, _ = s.bus.AckMessages(ctx, taskMailboxID(req.CallerTaskID), staleIDs, nil)
+	}
+	if len(standbyDeliveredBusMsgIDs) > 0 {
+		s.markStandbyDeliveredMsgs(req.CallerAttemptID, standbyDeliveredBusMsgIDs)
 	}
 	resp.Messages = filtered
 	resp.RemainingUnread = max(0, resp.RemainingUnread-len(receipts)-len(staleIDs))
+	out.resp = resp
+	out.receipts = receipts
+	out.receiptInputs = receiptInputs
+	return out, 0, "", nil
+}
+
+func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Request) {
+	runnerMachineID := strings.TrimSpace(r.Header.Get("X-Orbit-Machine-Id"))
+	var req runnerDelegateBusReadRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
+		return
+	}
+	req.CallerTaskID = strings.TrimSpace(req.CallerTaskID)
+	req.CallerAttemptID = strings.TrimSpace(req.CallerAttemptID)
+	if st, code, err := s.verifyRunnerParentControl(r.Context(), runnerMachineID, req.CallerTaskID, req.CallerAttemptID); err != nil {
+		writeAPIError(w, st, code, err.Error())
+		return
+	}
+	if !s.bus.Enabled() {
+		writeAPIError(w, http.StatusServiceUnavailable, "ERR_BUS_UNAVAILABLE", errBusUnavailable.Error())
+		return
+	}
+
+	if req.Ack != nil {
+		// Serialize bus_read ack with WakeClaimLoop delivery on the same task mailbox.
+		unlockMailbox := s.bus.lockTaskMailbox(req.CallerTaskID)
+		defer unlockMailbox()
+		if len(req.Ack) > 100 {
+			writeAPIError(w, 400, "ERR_INVALID_INPUT", "too many receipts")
+			return
+		}
+		if err := s.confirmInTurnInputs(r.Context(), req.CallerTaskID, req.CallerAttemptID, req.Ack); err != nil {
+			writeAPIError(w, 500, "ERR_INPUT_RECEIPT", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+
+	reqMsgID := strings.TrimSpace(req.MsgID)
+	effectiveWaitMs := clampBusReadWaitMs(req.WaitMs)
+	if req.IncludeRead || reqMsgID != "" {
+		effectiveWaitMs = 0
+	}
+	if effectiveWaitMs > 0 {
+		att, aErr := s.store.GetAttemptRecord(r.Context(), req.CallerAttemptID)
+		if aErr != nil || !protocol.IsActiveAttemptState(att.State) || att.CancelRequested || att.SteerInputID != "" {
+			effectiveWaitMs = 0
+		} else {
+			turnMode := strings.TrimSpace(att.TurnPresenceMode)
+			if turnMode == "" {
+				if task, tErr := s.store.GetTask(r.Context(), req.CallerTaskID); tErr == nil {
+					turnMode = store.ResolveTurnPresenceMode(att.AttemptView, att.TriggerPayloadJSON, task.ParentTaskID, task.HumanSubscribed, "")
+				}
+			}
+			if isStandbyBlockedPresenceMode(turnMode) {
+				effectiveWaitMs = 0
+			}
+		}
+	}
+	if effectiveWaitMs > 0 && s.lifeCtx != nil && s.lifeCtx.Err() != nil {
+		effectiveWaitMs = 0
+	}
+
+	var (
+		waiter          *busReadStandbyWaiter
+		unregister      func()
+		ackHold         *busReadPendingAck
+		ackHoldAddedIDs []string
+	)
+
+	// Serialize bus_read with WakeClaimLoop and in-turn followup/drain delivery on the same task mailbox,
+	// registering standby ONLY after the initial unread pass confirms zero messages and releasing the lock BEFORE sleeping.
+	unlockMailbox := s.bus.lockTaskMailbox(req.CallerTaskID)
+	if effectiveWaitMs > 0 {
+		s.closeBusReadStandby(req.CallerTaskID)
+	}
+	pass, errStatus, errCode, err := s.readBusMessagesOnce(r.Context(), req, reqMsgID, effectiveWaitMs > 0)
+	if err == nil && req.DeferAck && len(pass.receiptInputs) > 0 {
+		ackHold, ackHoldAddedIDs = s.beginBusReadPendingAck(req.CallerTaskID, req.CallerAttemptID, pass.receiptInputs)
+	}
+	if err == nil && len(pass.resp.Messages) == 0 && effectiveWaitMs > 0 && !pass.skipStandby {
+		waiter, unregister = s.registerBusReadStandby(req.CallerTaskID, req.CallerAttemptID)
+		defer unregister()
+	}
+	unlockMailbox()
+	if err != nil {
+		if errStatus != 0 {
+			writeAPIError(w, errStatus, errCode, err.Error())
+		} else {
+			writeBusUpstreamError(w, err)
+		}
+		return
+	}
+
+	if waiter != nil {
+		timer := time.NewTimer(time.Duration(effectiveWaitMs) * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-waiter.closeCh:
+		case <-r.Context().Done():
+		case <-timer.C:
+		case <-waiter.wakeCh:
+		}
+		unlockPost := s.bus.lockTaskMailbox(req.CallerTaskID)
+		shouldReadAfterWake := s.finishBusReadStandbyWait(req.CallerTaskID, waiter) && r.Context().Err() == nil
+		if shouldReadAfterWake {
+			if att, aErr := s.store.GetAttemptRecord(r.Context(), req.CallerAttemptID); aErr != nil || !protocol.IsActiveAttemptState(att.State) || att.CancelRequested || att.SteerInputID != "" {
+				shouldReadAfterWake = false
+			}
+		}
+		if !shouldReadAfterWake {
+			unlockPost()
+			writeJSON(w, http.StatusOK, busReadMessagesResponse{Messages: []busDirectMessage{}})
+			return
+		}
+		pass, errStatus, errCode, err = s.readBusMessagesOnce(r.Context(), req, reqMsgID, true)
+		if err == nil && req.DeferAck && len(pass.receiptInputs) > 0 {
+			ackHold, ackHoldAddedIDs = s.beginBusReadPendingAck(req.CallerTaskID, req.CallerAttemptID, pass.receiptInputs)
+		}
+		unlockPost()
+		if err != nil {
+			if errStatus != 0 {
+				writeAPIError(w, errStatus, errCode, err.Error())
+			} else {
+				writeBusUpstreamError(w, err)
+			}
+			return
+		}
+	}
+	if unregister != nil {
+		unregister()
+	}
+
+	resp := pass.resp
+	receipts := pass.receipts
 	if req.DeferAck || len(receipts) == 0 {
 		resp.Receipts = receipts
-		writeJSON(w, http.StatusOK, resp)
+		if ackHold == nil {
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+		body, mErr := json.Marshal(resp)
+		if mErr != nil {
+			s.rollbackBusReadPendingAck(req.CallerTaskID, req.CallerAttemptID, ackHoldAddedIDs)
+			writeAPIError(w, http.StatusInternalServerError, "ERR_INPUT_READ", mErr.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		if n, wErr := w.Write(body); wErr != nil || n != len(body) {
+			s.rollbackBusReadPendingAck(req.CallerTaskID, req.CallerAttemptID, ackHoldAddedIDs)
+		}
 		return
 	}
 	// A pre-acknowledgement Runner cannot confirm stdio delivery. Retain the
@@ -576,6 +1200,8 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 	}
 	detCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 	defer cancel()
+	unlockConfirm := s.bus.lockTaskMailbox(req.CallerTaskID)
+	defer unlockConfirm()
 	if err := s.confirmInTurnInputs(detCtx, req.CallerTaskID, req.CallerAttemptID, receipts); err != nil {
 		log.Printf("hub bus: confirm legacy in-turn read: %v", err)
 	}
@@ -586,6 +1212,7 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 func (s *Server) confirmInTurnInputs(ctx context.Context, taskID, attemptID string, receipts []protocol.BusInputReceipt) error {
 	mb := taskMailboxID(taskID)
 	var ack []string
+	var settledInputs []string
 	for _, receipt := range receipts {
 		if receipt.AttemptID != attemptID || receipt.MessageID == "" {
 			continue
@@ -611,6 +1238,7 @@ func (s *Server) confirmInTurnInputs(ctx context.Context, taskID, attemptID stri
 		if consumed {
 			s.broker.Broadcast(*ev)
 			ack = append(ack, m.MsgID)
+			settledInputs = append(settledInputs, pendingID)
 		} else {
 			_, terminal, _, err := s.store.InspectPendingInputForHook(ctx, taskID, pendingID, attemptID)
 			if err != nil {
@@ -618,8 +1246,12 @@ func (s *Server) confirmInTurnInputs(ctx context.Context, taskID, attemptID stri
 			}
 			if terminal {
 				ack = append(ack, m.MsgID)
+				settledInputs = append(settledInputs, pendingID)
 			}
 		}
+	}
+	if len(settledInputs) > 0 {
+		s.releaseBusReadPendingAckInputs(taskID, attemptID, settledInputs)
 	}
 	_, err := s.bus.AckMessages(ctx, mb, ack, nil)
 	return err

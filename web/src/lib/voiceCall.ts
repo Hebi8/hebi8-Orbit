@@ -666,7 +666,11 @@ class VoiceCallController {
     }
   }
 
-  stop(): void {
+  stop(releaseStandby = true): void {
+    const prevTaskId = this.snapshot.active ? this.snapshot.taskId : null;
+    const wasPreview = this.isPreviewMode();
+    const interruptFn = this.hooks.interruptVoiceSay;
+
     this.callGen += 1;
     if (this.handoffTimer !== null) {
       clearTimeout(this.handoffTimer);
@@ -699,6 +703,13 @@ class VoiceCallController {
         level: 0,
         speakingEventId: null,
       });
+    }
+
+    if (releaseStandby && prevTaskId && (!wasPreview || interruptFn)) {
+      const release = interruptFn ?? ((tid: string, body: VoiceInterruptRequest) => api.interruptVoiceSay(tid, body));
+      void Promise.resolve(
+        release(prevTaskId, { eventId: '', heardBody: '', releaseStandby: true }),
+      ).catch(() => {});
     }
   }
 
@@ -1496,7 +1507,7 @@ class VoiceCallController {
   }
 
   resetForTests(): void {
-    this.stop();
+    this.stop(false);
     this.targets.clear();
     this.hooks = {};
     this.ttsFallbackNotified = false;

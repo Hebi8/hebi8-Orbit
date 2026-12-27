@@ -120,12 +120,35 @@ type hubDelegateBusSayPayload struct {
 	localDelegateBusSayInput
 }
 
+const (
+	defaultDelegateHTTPTimeout = 30 * time.Second
+	maxDelegateBusReadWaitMs   = 60000
+)
+
+func clampDelegateBusReadWaitMs(ms int) int {
+	if ms <= 0 {
+		return 0
+	}
+	if ms > maxDelegateBusReadWaitMs {
+		return maxDelegateBusReadWaitMs
+	}
+	return ms
+}
+
+// SetHTTPClientForTest overrides the Runner's delegate HTTP client in unit tests.
+func (r *Runner) SetHTTPClientForTest(cli *http.Client) {
+	if cli != nil {
+		r.httpClient = cli
+	}
+}
+
 type localDelegateBusReadInput struct {
 	DeferAck    bool                       `json:"defer_ack,omitempty"`
 	Ack         []protocol.BusInputReceipt `json:"ack,omitempty"`
 	Limit       int                        `json:"limit,omitempty"`
 	IncludeRead bool                       `json:"include_read,omitempty"`
 	MsgID       string                     `json:"msg_id,omitempty"`
+	WaitMs      int                        `json:"wait_ms,omitempty"`
 }
 
 type hubDelegateBusReadPayload struct {
@@ -369,6 +392,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		upstreamPayload  any
 		delegateIdempKey string
 		noAutoRetry      bool
+		busReadWaitMs    int
 		isBusSayToUser   bool
 		busSayUserBody   string
 		busSayUserIdem   string
@@ -543,6 +567,11 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		if in.Ack != nil && (len(in.Ack) == 0 || len(in.Ack) > 100) {
 			return http.StatusBadRequest, nil, errors.New("invalid input receipt count")
 		}
+		in.WaitMs = clampDelegateBusReadWaitMs(in.WaitMs)
+		if len(in.Ack) > 0 {
+			in.WaitMs = 0
+		}
+		busReadWaitMs = in.WaitMs
 		noAutoRetry = len(in.Ack) == 0
 		in.MsgID = strings.TrimSpace(in.MsgID)
 		upstreamPayload = hubDelegateBusReadPayload{
@@ -691,7 +720,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 
 	// Category 0: bus-hook-check must remain strict fail-open without multi-second retries.
 	if action == "bus-hook-check" {
-		status, respBytes, postErr := r.postHubDelegate(ctx, action, forwarded, false, "")
+		status, respBytes, postErr := r.postHubDelegate(ctx, action, forwarded, false, "", 0)
 		if postErr != nil {
 			return http.StatusBadGateway, nil, fmt.Errorf("forward delegate %s to hub: %w", action, postErr)
 		}
@@ -701,7 +730,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 	// Category A: bus-say(to="user") falls back to the attempt's local SQLite outbox with
 	// a deterministic evt_bussay_* ID so Hub reconnect ingestion deduplicates cleanly.
 	if isBusSayToUser {
-		status, respBytes, postErr := r.postHubDelegate(ctx, action, forwarded, false, "")
+		status, respBytes, postErr := r.postHubDelegate(ctx, action, forwarded, false, "", 0)
 		if !isTransientDelegateHubFailure(status, postErr) {
 			return status, respBytes, nil
 		}
@@ -747,7 +776,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			postErr   error
 		)
 		for attempt := 0; ; attempt++ {
-			status, respBytes, postErr = r.postHubDelegate(ctx, action, forwarded, false, "")
+			status, respBytes, postErr = r.postHubDelegate(ctx, action, forwarded, false, "", 0)
 			if !isTransientDelegateHubFailure(status, postErr) {
 				return status, respBytes, nil
 			}
@@ -784,7 +813,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 	// Stateful-consuming reads (bus-read, bus-news with peek=false) MUST NOT be auto-retried
 	// after dispatch because the first request may have already marked messages read or advanced cursors.
 	if noAutoRetry {
-		status, respBytes, postErr := r.postHubDelegate(ctx, action, forwarded, false, delegateIdempKey)
+		status, respBytes, postErr := r.postHubDelegate(ctx, action, forwarded, false, delegateIdempKey, busReadWaitMs)
 		if isTransientDelegateHubFailure(status, postErr) {
 			return http.StatusServiceUnavailable, hubUnreachableJSON(), nil
 		}
@@ -796,7 +825,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 	// retry up to 3 times with short backoff (~2.1s total) and then return 503 ERR_HUB_UNREACHABLE.
 	backoffs := r.effectiveDelegateRetryBackoffs()
 	for attempt := 0; ; attempt++ {
-		status, respBytes, postErr := r.postHubDelegate(ctx, action, forwarded, false, delegateIdempKey)
+		status, respBytes, postErr := r.postHubDelegate(ctx, action, forwarded, false, delegateIdempKey, 0)
 		if !isTransientDelegateHubFailure(status, postErr) {
 			return status, respBytes, nil
 		}
@@ -827,13 +856,25 @@ func buildBusSpoolDedupKey(action, target, taskID, callerKey string) string {
 	return string(raw)
 }
 
-func (r *Runner) postHubDelegate(ctx context.Context, action string, forwarded []byte, isSpoolReplay bool, idempotencyKey string) (int, []byte, error) {
+func (r *Runner) postHubDelegate(ctx context.Context, action string, forwarded []byte, isSpoolReplay bool, idempotencyKey string, waitMs int) (int, []byte, error) {
 	baseURL := strings.TrimRight(r.currentHubHTTPURL(), "/")
 	if baseURL == "" {
 		return http.StatusServiceUnavailable, nil, errors.New("hub HTTP URL is not configured on runner")
 	}
+	client := r.httpClient
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if waitMs > 0 {
+		reqCtx, cancel = context.WithTimeout(ctx, defaultDelegateHTTPTimeout+time.Duration(waitMs)*time.Millisecond)
+		defer cancel()
+		var transport http.RoundTripper
+		if client != nil {
+			transport = client.Transport
+		}
+		client = &http.Client{Transport: transport}
+	}
 	targetURL := baseURL + "/api/runner/delegate/" + action
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(forwarded))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(forwarded))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -848,7 +889,7 @@ func (r *Runner) postHubDelegate(ctx context.Context, action string, forwarded [
 	if tok := strings.TrimSpace(r.cfg.BearerToken); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	resp, err := r.httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -939,7 +980,7 @@ func (r *Runner) DrainBusSpoolOnce(ctx context.Context) error {
 				return ctx.Err()
 			}
 			callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			status, respBytes, postErr := r.postHubDelegate(callCtx, item.Action, []byte(item.PayloadJSON), true, "")
+			status, respBytes, postErr := r.postHubDelegate(callCtx, item.Action, []byte(item.PayloadJSON), true, "", 0)
 			cancel()
 
 			if postErr != nil {
@@ -1066,7 +1107,7 @@ func (r *Runner) handleTokenlessContextGoal(ctx context.Context, rawBody []byte)
 	if err != nil {
 		return http.StatusInternalServerError, nil, err
 	}
-	status, respBytes, postErr := r.postHubDelegate(ctx, "context-goal", forwarded, false, "")
+	status, respBytes, postErr := r.postHubDelegate(ctx, "context-goal", forwarded, false, "", 0)
 	if isTransientDelegateHubFailure(status, postErr) {
 		return http.StatusServiceUnavailable, hubUnreachableJSON(), nil
 	}

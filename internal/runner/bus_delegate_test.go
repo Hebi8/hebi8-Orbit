@@ -922,3 +922,122 @@ func TestRunner_BusSubscribeForwardsGitHubRepoAndEvents(t *testing.T) {
 		t.Fatalf("unexpected forwarded bus-subscribe add_github: path=%q body=%+v", capturedPath, capturedBody)
 	}
 }
+
+type runnerDeadlineSpyRT struct {
+	base http.RoundTripper
+	mu   sync.Mutex
+	dls  []time.Time
+}
+
+func (s *runnerDeadlineSpyRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	if dl, ok := req.Context().Deadline(); ok {
+		s.mu.Lock()
+		s.dls = append(s.dls, dl)
+		s.mu.Unlock()
+	}
+	return s.base.RoundTrip(req)
+}
+
+func TestRunner_BusReadWaitMsForwardingAndDeadline(t *testing.T) {
+	t.Parallel()
+	var (
+		mu             sync.Mutex
+		delayResponse  bool
+		capturedBodies []map[string]any
+	)
+	h := startBusDelegateHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		shouldDelay := delayResponse
+		capturedBodies = append(capturedBodies, body)
+		mu.Unlock()
+		if shouldDelay {
+			select {
+			case <-time.After(160 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"messages": []any{}})
+	}, protocol.AttemptDispatchFrame{
+		AttemptID:     "att_wait_1",
+		TaskID:        "tsk_wait_1",
+		ProjectID:     protocol.ScratchProjectID,
+		LeaseToken:    "lease_wait_1",
+		Adapter:       protocol.AdapterAgy,
+		WBSessionID:   "ses_wait_1",
+		DesiredConfig: map[string]string{"mode": "auto"},
+		Prompt:        "standby wait",
+	})
+
+	spy := &runnerDeadlineSpyRT{base: http.DefaultTransport}
+	h.r.SetHTTPClientForTest(&http.Client{
+		Transport: spy,
+		Timeout:   50 * time.Millisecond,
+	})
+
+	// 1. With 110ms Hub delay and wait_ms omitted, fixed 50ms client timeout fails with 503.
+	mu.Lock()
+	delayResponse = true
+	mu.Unlock()
+	if st, _ := h.post("bus-read", `{"defer_ack":true}`); st != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 timeout without wait_ms, got %d", st)
+	}
+
+	// 2. With wait_ms=45000, postHubDelegate drops fixed Timeout and sets 30s+45s context deadline.
+	before := time.Now()
+	if st, _ := h.post("bus-read", `{"defer_ack":true,"wait_ms":45000}`); st != http.StatusOK {
+		t.Fatalf("expected 200 for bus-read(wait_ms=45000), got %d", st)
+	}
+	spy.mu.Lock()
+	var dl45 time.Time
+	if len(spy.dls) > 0 {
+		dl45 = spy.dls[len(spy.dls)-1]
+	}
+	spy.mu.Unlock()
+	if delta := dl45.Sub(before); delta < 70*time.Second || delta > 78*time.Second {
+		t.Fatalf("expected ~75s (30s+45s) request context deadline, got %v", delta)
+	}
+
+	// 3. Clamping: >60000 -> 60000 (deadline ~90s), <=0 -> omitted, ack strips wait_ms.
+	mu.Lock()
+	delayResponse = false
+	mu.Unlock()
+	before60 := time.Now()
+	if st, _ := h.post("bus-read", `{"defer_ack":true,"wait_ms":120000}`); st != http.StatusOK {
+		t.Fatalf("expected 200 for clamped wait_ms=120000, got %d", st)
+	}
+	spy.mu.Lock()
+	dl60 := spy.dls[len(spy.dls)-1]
+	spy.mu.Unlock()
+	if delta := dl60.Sub(before60); delta < 85*time.Second || delta > 93*time.Second {
+		t.Fatalf("expected ~90s (30s+60s) clamped deadline, got %v", delta)
+	}
+	if st, _ := h.post("bus-read", `{"defer_ack":true,"wait_ms":-25}`); st != http.StatusOK {
+		t.Fatalf("expected 200 for negative wait_ms, got %d", st)
+	}
+	if st, _ := h.post("bus-read", `{"ack":[{"attempt_id":"att_wait_1","msg_id":"m1","body_sha256":"abc"}],"wait_ms":45000}`); st != http.StatusOK {
+		t.Fatalf("expected 200 for ack with wait_ms, got %d", st)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	// capturedBodies: [0]=no wait_ms, [1]=45000, [2]=120000->60000, [3]=-25->omitted, [4]=ack->omitted
+	if len(capturedBodies) != 5 {
+		t.Fatalf("expected 5 forwarded bodies, got %d", len(capturedBodies))
+	}
+	if capturedBodies[1]["wait_ms"] != float64(45000) || capturedBodies[1]["callerTaskId"] != "tsk_wait_1" {
+		t.Fatalf("unexpected 45000 forwarded body: %+v", capturedBodies[1])
+	}
+	if capturedBodies[2]["wait_ms"] != float64(60000) {
+		t.Fatalf("expected clamped wait_ms=60000, got %+v", capturedBodies[2])
+	}
+	if _, ok := capturedBodies[3]["wait_ms"]; ok {
+		t.Fatalf("expected negative wait_ms omitted, got %+v", capturedBodies[3])
+	}
+	if _, ok := capturedBodies[4]["wait_ms"]; ok {
+		t.Fatalf("expected ack request to omit wait_ms, got %+v", capturedBodies[4])
+	}
+}

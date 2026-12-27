@@ -1469,3 +1469,155 @@ func TestVoiceBargeInBusReadMirrorFormatsPromptAndHashesRawBody(t *testing.T) {
 		t.Fatalf("expected <inbound_message> before [Voice barge-in:] before raw prompt in low-budget recovery:\n%s", recovered)
 	}
 }
+
+func TestVoiceInterruptReleaseStandbyBreaksBusReadWait(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	fakeBus := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/healthz":
+			_, _ = w.Write([]byte(`{"status":"ok","db_rw":"ok","db_ro":"ok","instance_id":"fake_bus_release"}`))
+		case "/v1/wake/claim":
+			_, _ = w.Write([]byte(`{"tickets":[]}`))
+		case "/v1/messages/read":
+			_, _ = w.Write([]byte(`{"messages":[],"remaining_unread":0}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	t.Cleanup(fakeBus.Close)
+
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, tmp+"/orbit.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := protocol.DefaultHubConfig()
+	cfg.ListenAddr = "127.0.0.1:4310"
+	cfg.DataDir = tmp + "/data"
+	cfg.ConfigDir = tmp + "/cfg"
+	cfg.DevToken = "dev-secret"
+	cfg.DisableAutoBus = true
+	s, err := NewServer(ctx, ServerOptions{
+		HubConfig:      cfg,
+		Store:          st,
+		BusHTTPURL:     fakeBus.URL,
+		DisableAutoBus: true,
+	})
+	if err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	if err := s.bus.Start(ctx); err != nil {
+		s.Shutdown()
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		s.Shutdown()
+		_ = st.Close()
+	})
+
+	now := time.Now().UnixMilli()
+	if _, err := st.WriteDB().Exec(`
+		INSERT INTO machines (machine_id, transport_mode, status, capabilities_json, resources_json, adapters_json, updated_at)
+		VALUES ('hub-node', 'local_ws', 'online', '["primary-dev"]', '{}', '["agy"]', ?)
+	`, now); err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:     protocol.ScratchProjectID,
+		Goal:          "Voice standby hangup test",
+		MachineID:     "hub-node",
+		Adapter:       protocol.AdapterAgy,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start bus_read(wait_ms=10000) in a background goroutine.
+	readDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		readReq := httptest.NewRequest(http.MethodPost, "/api/runner/delegate/bus-read", strings.NewReader(
+			`{"callerTaskId":"`+res.Task.TaskID+`","callerAttemptId":"`+res.Attempt.AttemptID+`","defer_ack":true,"wait_ms":10000}`,
+		))
+		readReq.Header.Set("X-Orbit-Machine-Id", "hub-node")
+		rec := httptest.NewRecorder()
+		s.handleRunnerDelegateBusRead(rec, readReq)
+		readDone <- rec
+	}()
+
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for !s.hasBusReadStandby(res.Task.TaskID, res.Attempt.AttemptID) {
+		if time.Now().After(waitDeadline) {
+			t.Fatal("timed out waiting for bus_read standby registration")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	tlBefore, err := st.GetTaskTimeline(ctx, res.Task.TaskID, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// POST /api/tasks/{taskId}/voice-interrupt with releaseStandby=true breaks standby in <200ms with zero SQLite writes.
+	start := time.Now()
+	relReq := httptest.NewRequest(http.MethodPost, "/api/tasks/"+res.Task.TaskID+"/voice-interrupt", strings.NewReader(
+		`{"eventId":"","heardBody":"","releaseStandby":true}`,
+	))
+	relReq.RemoteAddr = "127.0.0.1:5000"
+	relReq.Header.Set("X-Orbit-Dev-Token", "dev-secret")
+	relReq.Header.Set("X-Orbit-Request", "1")
+	relReq.Header.Set("Content-Type", "application/json")
+	relW := httptest.NewRecorder()
+	s.Handler().ServeHTTP(relW, relReq)
+	if relW.Code != http.StatusOK {
+		t.Fatalf("voice-interrupt releaseStandby status=%d body=%s", relW.Code, relW.Body.String())
+	}
+	var relResp protocol.VoiceInterruptResponse
+	if err := json.Unmarshal(relW.Body.Bytes(), &relResp); err != nil || !relResp.OK {
+		t.Fatalf("unexpected releaseStandby response: %s", relW.Body.String())
+	}
+
+	select {
+	case rec := <-readDone:
+		elapsed := time.Since(start)
+		if elapsed > 200*time.Millisecond {
+			t.Fatalf("expected bus_read standby release in <200ms, took %v", elapsed)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("bus-read status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Messages []json.RawMessage `json:"messages"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || len(out.Messages) != 0 {
+			t.Fatalf("expected empty messages after standby release, got %s", rec.Body.String())
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for bus_read to exit after voice-interrupt releaseStandby")
+	}
+
+	// Verify zero SQLite writes occurred (event count and seq unchanged).
+	tlAfter, err := st.GetTaskTimeline(ctx, res.Task.TaskID, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tlAfter.Events) != len(tlBefore.Events) {
+		t.Fatalf("releaseStandby must not write SQLite events: before=%d after=%d", len(tlBefore.Events), len(tlAfter.Events))
+	}
+
+	// Direct invocation with empty taskId must return 400 ERR_INVALID_INPUT.
+	badReq := httptest.NewRequest(http.MethodPost, "/api/tasks//voice-interrupt", strings.NewReader(
+		`{"eventId":"","heardBody":"","releaseStandby":true}`,
+	))
+	badW := httptest.NewRecorder()
+	s.handleVoiceInterruptTask(badW, badReq)
+	if badW.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty taskId with releaseStandby, got %d %s", badW.Code, badW.Body.String())
+	}
+}

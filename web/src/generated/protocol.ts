@@ -2996,6 +2996,7 @@ export interface VoiceInterruptRequest {
   heardBody: string;
   heardSpoken?: string;
   idempotencyKey?: string;
+  releaseStandby?: boolean;
 }
 
 export interface VoiceInterruptResponse {

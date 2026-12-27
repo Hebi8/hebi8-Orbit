@@ -1028,6 +1028,15 @@ func (s *Server) handleVoiceInterruptTask(w http.ResponseWriter, r *http.Request
 	req.EventID = strings.TrimSpace(req.EventID)
 	req.HeardBody = strings.TrimSpace(req.HeardBody)
 	req.HeardSpoken = strings.TrimSpace(req.HeardSpoken)
+	if req.ReleaseStandby && req.EventID == "" {
+		if taskID == "" {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "taskId is required")
+			return
+		}
+		s.closeBusReadStandby(taskID)
+		writeJSON(w, http.StatusOK, protocol.VoiceInterruptResponse{OK: true})
+		return
+	}
 	if taskID == "" || req.EventID == "" || req.HeardBody == "" {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "eventId and heardBody are required")
 		return

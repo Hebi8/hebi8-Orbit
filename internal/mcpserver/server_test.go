@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/testutil"
 )
@@ -952,5 +953,274 @@ func TestMCPServer_UnifiedBusSubscribeSchemaAndRouting(t *testing.T) {
 				tc.check(t, cb.calls[0].Payload)
 			}
 		})
+	}
+}
+
+type deadlineSpyRoundTripper struct {
+	base http.RoundTripper
+	mu   sync.Mutex
+	dls  []time.Time
+}
+
+func (s *deadlineSpyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if dl, ok := req.Context().Deadline(); ok {
+		s.mu.Lock()
+		s.dls = append(s.dls, dl)
+		s.mu.Unlock()
+	}
+	return s.base.RoundTrip(req)
+}
+
+func TestMCPServer_BusReadWaitMsSchemaClampingAndDeadline(t *testing.T) {
+	t.Parallel()
+
+	// 1. Verify wait_ms schema property exists on bus_read across every profile.
+	for _, profile := range []string{ProfileTop, ProfilePA, ProfileChild, ProfileReviewer} {
+		var found bool
+		for _, def := range ToolDefinitionsForProfile(profile) {
+			if def.Name != "bus_read" {
+				continue
+			}
+			props, _ := def.InputSchema["properties"].(map[string]any)
+			if wm, ok := props["wait_ms"].(map[string]any); ok && wm["type"] == "integer" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("profile %q: bus_read schema missing integer wait_ms property", profile)
+		}
+	}
+
+	// 2. Verify wait_ms forwarding and [0, 60000] clamping via ServeStdio.
+	cb := &captureBackend{}
+	srv := New(cb, &bytes.Buffer{})
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_read","arguments":{"wait_ms":45000}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bus_read","arguments":{"wait_ms":999999}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bus_read","arguments":{"wait_ms":0}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bus_read","arguments":{"wait_ms":-50}}}`,
+	}, "\n") + "\n"
+	var out bytes.Buffer
+	if err := srv.ServeStdio(context.Background(), strings.NewReader(reqs), &out); err != nil {
+		t.Fatalf("ServeStdio: %v", err)
+	}
+	if len(cb.calls) != 4 {
+		t.Fatalf("expected 4 bus-read calls, got %d", len(cb.calls))
+	}
+	byID := map[int]map[string]any{}
+	for _, ln := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		var rpcResp struct {
+			ID     int `json:"id"`
+			Result struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(ln), &rpcResp); err != nil || len(rpcResp.Result.Content) == 0 {
+			t.Fatalf("bad JSON-RPC response line: %s", ln)
+		}
+		var body struct {
+			Payload map[string]any `json:"payload"`
+		}
+		if err := json.Unmarshal([]byte(rpcResp.Result.Content[0].Text), &body); err != nil {
+			t.Fatalf("bad tool payload JSON: %s", rpcResp.Result.Content[0].Text)
+		}
+		byID[rpcResp.ID] = body.Payload
+	}
+	if byID[1]["wait_ms"] != float64(45000) {
+		t.Fatalf("expected wait_ms=45000 forwarded for id=1, got %+v", byID[1])
+	}
+	if byID[2]["wait_ms"] != float64(60000) {
+		t.Fatalf("expected wait_ms clamped to 60000 for id=2, got %+v", byID[2])
+	}
+	for _, id := range []int{3, 4} {
+		if _, exists := byID[id]["wait_ms"]; exists {
+			t.Fatalf("id=%d expected wait_ms omitted for <=0, got %+v", id, byID[id])
+		}
+	}
+
+	// 3. Verify SocketBackend bypasses fixed client Timeout and sets 30s+waitMs context deadline when wait_ms > 0.
+	tmp := testutil.TempDir(t)
+	sockPath := filepath.Join(tmp, "wait.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+	})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/delegate/bus-read", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(160 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"messages":[]}`))
+	})
+	httpSrv := &http.Server{Handler: mux}
+	go func() { _ = httpSrv.Serve(ln) }()
+	t.Cleanup(func() { _ = httpSrv.Close() })
+
+	backend := NewSocketBackend(sockPath, "tok-wait")
+	spy := &deadlineSpyRoundTripper{base: backend.HTTPClient.Transport}
+	backend.HTTPClient.Transport = spy
+	backend.HTTPClient.Timeout = 50 * time.Millisecond
+
+	// Without wait_ms, the 50ms client Timeout aborts the 110ms server response.
+	if _, err := backend.CallDelegate(context.Background(), "bus-read", map[string]any{}); err == nil {
+		t.Fatal("expected fixed client timeout error when wait_ms is omitted")
+	}
+
+	// With wait_ms=45000, SocketBackend drops fixed client Timeout and uses a 30s+45s per-call context deadline.
+	before := time.Now()
+	raw, err := backend.CallDelegate(context.Background(), "bus-read", map[string]any{"wait_ms": 45000})
+	if err != nil {
+		t.Fatalf("expected bus-read(wait_ms=45000) to bypass fixed client timeout, got: %v", err)
+	}
+	if !strings.Contains(string(raw), `"messages"`) {
+		t.Fatalf("unexpected response: %s", raw)
+	}
+	spy.mu.Lock()
+	var gotDeadline time.Time
+	if len(spy.dls) > 0 {
+		gotDeadline = spy.dls[len(spy.dls)-1]
+	}
+	spy.mu.Unlock()
+	if gotDeadline.IsZero() {
+		t.Fatal("expected per-call context deadline for bus-read(wait_ms=45000)")
+	}
+	delta := gotDeadline.Sub(before)
+	if delta < 70*time.Second || delta > 78*time.Second {
+		t.Fatalf("expected deadline around 75s (30s+45s), got %v", delta)
+	}
+
+	// 4. Verify standby bus_read(wait_ms>0) in ServeStdio never blocks a following bus_say,
+	//    serializes stdout response writes, and still sends bus_read ACK strictly after writing stdout.
+	sayHit := make(chan time.Time, 1)
+	readEntered := make(chan struct{}, 1)
+	releaseRead := make(chan struct{})
+	ackSeen := make(chan struct{}, 1)
+	var orderMu sync.Mutex
+	var events []string
+	recordEvent := func(ev string) {
+		orderMu.Lock()
+		events = append(events, ev)
+		orderMu.Unlock()
+	}
+
+	concSock := filepath.Join(tmp, "conc.sock")
+	concLn, err := net.Listen("unix", concSock)
+	if err != nil {
+		t.Fatalf("listen conc unix: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = concLn.Close()
+		_ = os.Remove(concSock)
+	})
+	concMux := http.NewServeMux()
+	concMux.HandleFunc("/delegate/bus-read", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		if _, hasAck := body["ack"]; hasAck {
+			recordEvent("ack")
+			ackSeen <- struct{}{}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		readEntered <- struct{}{}
+		select {
+		case <-releaseRead:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = w.Write([]byte(`{"messages":[{"msg_id":"m_1","body":"hello"}],"input_receipts":[{"attempt_id":"att_1","msg_id":"m_1","body_sha256":"abc"}]}`))
+	})
+	concMux.HandleFunc("/delegate/bus-say", func(w http.ResponseWriter, r *http.Request) {
+		sayHit <- time.Now()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"delivered":"user"}`))
+	})
+	concHTTP := &http.Server{Handler: concMux}
+	go func() { _ = concHTTP.Serve(concLn) }()
+	t.Cleanup(func() { _ = concHTTP.Close() })
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- New(NewSocketBackend(concSock, "tok-conc"), &bytes.Buffer{}).ServeStdio(context.Background(), inR, outW)
+		_ = outW.Close()
+	}()
+
+	respLines := make(chan string, 4)
+	go func() {
+		sc := bufio.NewScanner(outR)
+		for sc.Scan() {
+			ln := sc.Text()
+			if strings.Contains(ln, `"id":101`) {
+				recordEvent("write_bus_read")
+			}
+			respLines <- ln
+		}
+		close(respLines)
+	}()
+
+	// Send bus_read(wait_ms=45000) FIRST, then bus_say immediately while bus_read is blocked in standby.
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"bus_read","arguments":{"wait_ms":45000}}}`+"\n")
+	select {
+	case <-readEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for standby bus_read to reach runner socket")
+	}
+	saySentAt := time.Now()
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","body":"spoken reply","end":true}}}`+"\n")
+
+	select {
+	case hitAt := <-sayHit:
+		if d := hitAt.Sub(saySentAt); d > 200*time.Millisecond {
+			t.Fatalf("bus_say was delayed by active standby bus_read: took %v", d)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("bus_say blocked behind standby bus_read(wait_ms=45000)")
+	}
+	select {
+	case firstResp := <-respLines:
+		if !strings.Contains(firstResp, `"id":102`) || !strings.Contains(firstResp, "delivered") {
+			t.Fatalf("expected bus_say response first while bus_read is waiting, got: %s", firstResp)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for bus_say JSON-RPC response")
+	}
+
+	// Release standby bus_read and verify response is written BEFORE ACK is sent and EOF waits cleanly.
+	close(releaseRead)
+	_ = inW.Close()
+
+	select {
+	case secondResp := <-respLines:
+		if !strings.Contains(secondResp, `"id":101`) || !strings.Contains(secondResp, "hello") || strings.Contains(secondResp, "input_receipts") {
+			t.Fatalf("unexpected standby bus_read JSON-RPC response: %s", secondResp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for standby bus_read JSON-RPC response")
+	}
+	select {
+	case <-ackSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for 2-phase bus_read ACK")
+	}
+	if err := <-serveDone; err != nil {
+		t.Fatalf("ServeStdio returned error: %v", err)
+	}
+	orderMu.Lock()
+	gotEvents := append([]string(nil), events...)
+	orderMu.Unlock()
+	if len(gotEvents) != 2 || gotEvents[0] != "write_bus_read" || gotEvents[1] != "ack" {
+		t.Fatalf("expected write_bus_read strictly before ack, got %v", gotEvents)
 	}
 }

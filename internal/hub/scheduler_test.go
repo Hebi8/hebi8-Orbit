@@ -64,6 +64,17 @@ func TestPerAttemptPresencePromptContract(t *testing.T) {
 		if need := EstimateContextUnits(dir+"\n\n") + 1; reserve < need {
 			t.Fatalf("maxTurnPresenceReserveUnits()=%d < mode=%q voice=%v need=%d", reserve, tc.mode, tc.voiceMode, need)
 		}
+		if tc.voiceMode && (tc.mode == protocol.TurnPresenceHumanPresent || tc.mode == protocol.TurnPresenceHebi8Human) {
+			if !strings.Contains(dir, "wait_ms=45000") || strings.Contains(dir, "wait_ms=20000") {
+				t.Fatalf("voice mode %q directive must expose wait_ms=45000 exclusively: %s", tc.mode, dir)
+			}
+		} else if tc.mode == protocol.TurnPresenceHumanPresent || tc.mode == protocol.TurnPresenceHebi8Human {
+			if !strings.Contains(dir, "wait_ms=20000") || strings.Contains(dir, "wait_ms=45000") {
+				t.Fatalf("text human mode %q directive must expose wait_ms=20000 exclusively: %s", tc.mode, dir)
+			}
+		} else if strings.Contains(dir, "wait_ms=") {
+			t.Fatalf("non-interactive mode %q directive must not advertise wait_ms: %s", tc.mode, dir)
+		}
 	}
 
 	// Verify GenUI hint budget cap and child role exclusion (no prose cement).

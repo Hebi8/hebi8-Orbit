@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
@@ -23,6 +24,8 @@ const (
 	serverVersion          = "0.3.2"
 	maxHeaderBytes         = 16 * 1024
 	maxFrameBytes          = 4 * 1024 * 1024
+	defaultDelegateTimeout = 30 * time.Second
+	maxBusReadWaitMs       = 60000
 
 	ProfileTop      = "top"
 	ProfileChild    = "child"
@@ -55,9 +58,32 @@ func NewSocketBackend(sockPath, delegateToken string) *SocketBackend {
 		DelegateToken: delegateToken,
 		HTTPClient: &http.Client{
 			Transport: transport,
-			Timeout:   30 * time.Second,
+			Timeout:   defaultDelegateTimeout,
 		},
 	}
+}
+
+func clampBusReadWaitMs(ms int) int {
+	if ms <= 0 {
+		return 0
+	}
+	if ms > maxBusReadWaitMs {
+		return maxBusReadWaitMs
+	}
+	return ms
+}
+
+func extractBusReadWaitMs(action string, bodyBytes []byte) int {
+	if action != "bus-read" || len(bodyBytes) == 0 {
+		return 0
+	}
+	var p struct {
+		WaitMs int `json:"wait_ms"`
+	}
+	if json.Unmarshal(bodyBytes, &p) != nil {
+		return 0
+	}
+	return clampBusReadWaitMs(p.WaitMs)
 }
 
 // CallDelegate posts payload to /delegate/<action> on the Runner Unix socket.
@@ -81,7 +107,21 @@ func (b *SocketBackend) CallDelegateJSON(ctx context.Context, action string, pay
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://orbit-runner/delegate/"+action, bytes.NewReader(bodyBytes))
+	client := b.HTTPClient
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if waitMs := extractBusReadWaitMs(action, bodyBytes); waitMs > 0 {
+		reqCtx, cancel = context.WithTimeout(ctx, defaultDelegateTimeout+time.Duration(waitMs)*time.Millisecond)
+		defer cancel()
+		if client != nil {
+			cloned := *client
+			cloned.Timeout = 0
+			client = &cloned
+		} else {
+			client = &http.Client{}
+		}
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://orbit-runner/delegate/"+action, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +130,7 @@ func (b *SocketBackend) CallDelegateJSON(ctx context.Context, action string, pay
 		req.Header.Set("X-Orbit-Delegate-Token", tok)
 	}
 
-	resp, err := b.HTTPClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("call runner socket /delegate/%s: %w", action, err)
 	}
@@ -432,6 +472,7 @@ func allToolDefinitions(profile string) []mcpToolDef {
 					"limit":        map[string]any{"type": "integer", "description": "Max messages (default 20, max 100)"},
 					"include_read": map[string]any{"type": "boolean", "description": "Include read messages (default false)"},
 					"msg_id":       map[string]any{"type": "string", "description": "Fetch exact message ID full body"},
+					"wait_ms":      map[string]any{"type": "integer", "description": "Optional bounded standby wait in ms (0..60000) when mailbox is currently empty; e.g. 45000 in Voice Mode or 20000 on conversational turns without pending file-edit delivery"},
 				},
 			},
 		},
@@ -486,20 +527,88 @@ func allToolDefinitions(profile string) []mcpToolDef {
 	}
 }
 
+func isStandbyBusReadRequest(req jsonRPCRequest) bool {
+	if req.Method != "tools/call" || len(req.Params) == 0 {
+		return false
+	}
+	var params struct {
+		Name      string         `json:"name"`
+		Arguments map[string]any `json:"arguments"`
+	}
+	if json.Unmarshal(req.Params, &params) != nil || params.Name != "bus_read" {
+		return false
+	}
+	n, ok := intArg(params.Arguments, "wait_ms", "waitMs")
+	return ok && clampBusReadWaitMs(n) > 0
+}
+
 // ServeStdio reads JSON-RPC 2.0 MCP frames from r and writes responses to w until EOF or ctx cancellation.
 // Supports both standard MCP newline-delimited JSON and Content-Length LSP-style framing.
+// Standby bus_read(wait_ms>0) requests execute off the read loop so sibling calls (such as bus_say in a
+// parallel batch) are never blocked while standby waits; response writes remain strictly serialized and
+// always precede 2-phase bus_read ACK confirmation.
 func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+
+	var (
+		writeMu  sync.Mutex
+		errMu    sync.Mutex
+		writeErr error
+		wg       sync.WaitGroup
+	)
+	recordWriteErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if writeErr == nil {
+			writeErr = err
+		}
+		errMu.Unlock()
+		cancelServe()
+	}
+	getWriteErr := func() error {
+		errMu.Lock()
+		defer errMu.Unlock()
+		return writeErr
+	}
+	emitResponse := func(resp jsonRPCResponse, framed bool) error {
+		writeMu.Lock()
+		wErr := writeFrame(w, resp, framed)
+		writeMu.Unlock()
+		if wErr != nil {
+			return wErr
+		}
+		if resp.confirm != nil {
+			if err := resp.confirm(serveCtx); err != nil {
+				fmt.Fprintf(s.stderr, "h8o mcp-serve: bus_read receipt: %v\n", err)
+			}
+		}
+		return nil
+	}
+
 	br := bufio.NewReaderSize(r, 1<<20)
 	for {
+		if err := getWriteErr(); err != nil {
+			cancelServe()
+			wg.Wait()
+			return err
+		}
 		if err := ctx.Err(); err != nil {
+			cancelServe()
+			wg.Wait()
 			return nil
 		}
 		payload, framed, err := readFrame(br)
 		if errors.Is(err, io.EOF) {
-			return nil
+			wg.Wait()
+			return getWriteErr()
 		}
 		if err != nil {
 			fmt.Fprintf(s.stderr, "h8o mcp-serve: read frame error: %v\n", err)
+			cancelServe()
+			wg.Wait()
 			return err
 		}
 		if len(bytes.TrimSpace(payload)) == 0 {
@@ -512,23 +621,39 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 				JSONRPC: "2.0",
 				Error:   &jsonRPCError{Code: -32700, Message: "parse error: " + err.Error()},
 			}
-			if wErr := writeFrame(w, resp, framed); wErr != nil {
-				return wErr
+			if wErr := emitResponse(resp, framed); wErr != nil {
+				recordWriteErr(wErr)
+				wg.Wait()
+				return getWriteErr()
 			}
 			continue
 		}
 
-		resp, hasResp := s.handleRequest(ctx, req)
+		if isStandbyBusReadRequest(req) {
+			reqCopy := req
+			framedCopy := framed
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				resp, hasResp := s.handleRequest(serveCtx, reqCopy)
+				if !hasResp {
+					return
+				}
+				if wErr := emitResponse(resp, framedCopy); wErr != nil {
+					recordWriteErr(wErr)
+				}
+			}()
+			continue
+		}
+
+		resp, hasResp := s.handleRequest(serveCtx, req)
 		if !hasResp {
 			continue
 		}
-		if err := writeFrame(w, resp, framed); err != nil {
-			return err
-		}
-		if resp.confirm != nil {
-			if err := resp.confirm(ctx); err != nil {
-				fmt.Fprintf(s.stderr, "h8o mcp-serve: bus_read receipt: %v\n", err)
-			}
+		if wErr := emitResponse(resp, framed); wErr != nil {
+			recordWriteErr(wErr)
+			wg.Wait()
+			return getWriteErr()
 		}
 	}
 }
@@ -863,6 +988,11 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		}
 		if v := strArg(args, "msg_id", "msgId"); v != "" {
 			payload["msg_id"] = v
+		}
+		if n, ok := intArg(args, "wait_ms", "waitMs"); ok {
+			if clamped := clampBusReadWaitMs(n); clamped > 0 {
+				payload["wait_ms"] = clamped
+			}
 		}
 
 	case "bus_news":

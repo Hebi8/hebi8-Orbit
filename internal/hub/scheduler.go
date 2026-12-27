@@ -607,7 +607,7 @@ func buildOrbitSystemPromptAppend(taskID, projectID string, isPlainFolder bool, 
 	} else {
 		base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`), `bus_read`, `bus_news`, and `bus_subscribe` for live mid-turn replies, async mail, and wakeups—prefer event wakeups (`webhook:<source>`, RSS `add_rss`, or `github:<owner>/<repo>`) over fallback `cron`/timers (alias `bus_schedule` / `h8o bus sched`)."
 	}
-	base += "\nCall `bus_read` only when notified of unread messages or at mid-run checkpoints during long multi-step work (adapt without cancelling and drain remaining unread pages as needed); do not blindly poll `bus_read` on short turns or right before finishing."
+	base += "\nCall `bus_read` when notified of unread messages, at mid-run checkpoints during long multi-step work (adapt without cancelling and drain remaining unread pages as needed), or with bounded `wait_ms` standby when directed by `<turn_presence>`; do not blindly poll `bus_read` without `wait_ms` on short turns."
 	if strings.TrimSpace(parentTaskID) == "" {
 		base += "\nWhen phase goals advance or clearly shift, update this session's GoalTrail directly in concise Chinese via `h8o context goal --action <start|pivot|park|resume|finish> --title \"...\"`; add `--propose` only when an ambiguous or destructive pivot discarding unfinished work warrants human confirmation."
 		base += topLevelConversationalUIHint
@@ -667,14 +667,20 @@ func (s *Server) buildAttemptDispatchFrame(
 	return frame, err
 }
 
-func buildTurnPresenceDirectiveForMode(mode string) string {
+func buildTurnPresenceBaseForMode(mode string, includeTextStandby bool) string {
 	switch mode {
 	case protocol.TurnPresenceHebi8Human:
-		return `<turn_presence mode="hebi8_human">Human is active. Chat via bus_say(to="user", body=..., detail=...) (1-3 sentence body; tables/code/diagrams/UI in repeatable detail; reply_to supported). Cadence: answer 1-2 step turns directly; on >=3-step/long work, send an upfront framing bus_say in parallel with your first tools, post a new bus_say on key discoveries/pivots, and update routine progress or revise earlier hypotheses in place via edit_of (use ~~old claim~~ → verified fact; confirm write/spawn tools before reporting completion with end=true). Finish with end=true and close with Done. (folded silently).</turn_presence>`
+		if includeTextStandby {
+			return `<turn_presence mode="hebi8_human">Human is active. Chat via bus_say(to="user", body=..., detail=...) (1-3 sentence body; tables/code/diagrams/UI in repeatable detail; reply_to supported). Cadence: answer 1-2 step turns directly; on >=3-step/long work, send an upfront framing bus_say in parallel with your first tools, post a new bus_say on key discoveries/pivots, and update routine progress or revise earlier hypotheses in place via edit_of (use ~~old claim~~ → verified fact; confirm write/spawn tools before reporting completion with end=true). On conversational/Q&A/UI-choice turns with zero uncommitted project file edits, pair concluding bus_say(..., end=true) with bus_read(wait_ms=20000) to hold the live turn for follow-ups (skip wait_ms when delivering file edits), then close with Done. (folded silently) once empty.</turn_presence>`
+		}
+		return `<turn_presence mode="hebi8_human">Human is active. Chat via bus_say(to="user", body=..., detail=...) (1-3 sentence body; tables/code/diagrams/UI in repeatable detail; reply_to supported). Cadence: answer 1-2 step turns directly; on >=3-step/long work, send an upfront framing bus_say in parallel with your first tools, post a new bus_say on key discoveries/pivots, and update routine progress or revise earlier hypotheses in place via edit_of (use ~~old claim~~ → verified fact; confirm write/spawn tools before reporting completion with end=true).</turn_presence>`
 	case protocol.TurnPresenceHebi8Patrol:
 		return `<turn_presence mode="hebi8_patrol">Background wakeup (no human; includes child_result/timer/feed). Stay silent (zero bus_say, no prose) and end with Done. if nothing actionable; else report via bus_say(to="user", body=..., detail=..., end=true).</turn_presence>`
 	case protocol.TurnPresenceHumanPresent:
-		return `<turn_presence mode="human_present">Human is active. Communicate via bus_say(to="user", body=..., detail=...) (short 1-3 sentence body; structured tables/code/diagrams/UI in repeatable detail). Cadence: answer 1-2 step turns directly; on >=3-step/long work, send an upfront framing bus_say in parallel with your first tools (zero extra step), post a new bus_say on key discoveries/pivots, and update routine progress or revise earlier hypotheses in place via edit_of (use ~~old claim~~ → verified fact rather than waiting in silence; never narrate file-by-file reads). Finish with end=true and close with Done. (folded silently).</turn_presence>`
+		if includeTextStandby {
+			return `<turn_presence mode="human_present">Human is active. Communicate via bus_say(to="user", body=..., detail=...) (short 1-3 sentence body; structured tables/code/diagrams/UI in repeatable detail). Cadence: answer 1-2 step turns directly; on >=3-step/long work, send an upfront framing bus_say in parallel with your first tools (zero extra step), post a new bus_say on key discoveries/pivots, and update routine progress or revise earlier hypotheses in place via edit_of (use ~~old claim~~ → verified fact rather than waiting in silence; never narrate file-by-file reads). On conversational/Q&A/UI-choice turns with zero uncommitted project file edits, pair concluding bus_say(..., end=true) with bus_read(wait_ms=20000) to hold the live turn for follow-ups (skip wait_ms when delivering file edits), then close with Done. (folded silently) once empty.</turn_presence>`
+		}
+		return `<turn_presence mode="human_present">Human is active. Communicate via bus_say(to="user", body=..., detail=...) (short 1-3 sentence body; structured tables/code/diagrams/UI in repeatable detail). Cadence: answer 1-2 step turns directly; on >=3-step/long work, send an upfront framing bus_say in parallel with your first tools (zero extra step), post a new bus_say on key discoveries/pivots, and update routine progress or revise earlier hypotheses in place via edit_of (use ~~old claim~~ → verified fact rather than waiting in silence; never narrate file-by-file reads).</turn_presence>`
 	case protocol.TurnPresenceSubscribedWakeup:
 		return `<turn_presence mode="subscribed_wakeup">Subscribed wakeup (no human). Stay silent (zero bus_say, no prose) and end with Done. if nothing actionable; else report via bus_say(to="user", body=..., detail=..., end=true) + Done.</turn_presence>`
 	case protocol.TurnPresenceUnattended:
@@ -684,8 +690,12 @@ func buildTurnPresenceDirectiveForMode(mode string) string {
 	}
 }
 
+func buildTurnPresenceDirectiveForMode(mode string) string {
+	return buildTurnPresenceBaseForMode(mode, true)
+}
+
 func buildVoiceModeDirectiveClause(spokenLang string) string {
-	base := " Voice Mode is active (full-duplex micro-beats): (1) before calling tools or reading files, emit one ultra-short (<=15 chars) spoken reflex bus_say(to=\"user\", body=...); (2) TTS speaks ONLY spoken/body—keep every body to 1-2 short natural spoken sentences (target <=45 spoken CJK/Japanese chars or <=25 English words per bubble; split multi-part answers into 2 short beats, zero code blocks, Markdown tables, or long paths), put visual tables, code, or structured breakdowns in detail, and finish with bus_say(..., end=true) + Done."
+	base := " Voice Mode is active (full-duplex micro-beats): (1) before calling tools or reading files, emit one ultra-short (<=15 chars) spoken reflex bus_say(to=\"user\", body=...); (2) TTS speaks ONLY spoken/body—keep every body to 1-2 short natural spoken sentences (target <=45 spoken CJK/Japanese chars or <=25 English words per bubble; split multi-part answers into 2 short beats, zero code blocks, Markdown tables, or long paths), put visual tables, code, or structured breakdowns in detail, and pair concluding bus_say(..., end=true) with bus_read(wait_ms=45000) to hold the live turn open for the next spoken utterance until bus_read returns empty, then close with Done."
 	if lang := strings.TrimSpace(spokenLang); lang != "" {
 		base += fmt.Sprintf(" (3) TTS spoken language is %s: when it differs from the written language, write concise screen text in body and natural spoken %s in spoken; omit spoken when written and spoken languages match.", lang, lang)
 	}
@@ -700,7 +710,8 @@ func buildTurnInteractiveSurfaceCue(mode string, voiceMode bool) string {
 }
 
 func buildTurnPresenceDirectiveForVoiceMode(mode string, voiceMode bool, spokenLang string) string {
-	dir := buildTurnPresenceDirectiveForMode(mode)
+	isVoiceHuman := voiceMode && (mode == protocol.TurnPresenceHumanPresent || mode == protocol.TurnPresenceHebi8Human)
+	dir := buildTurnPresenceBaseForMode(mode, !isVoiceHuman)
 	if dir == "" {
 		return ""
 	}
@@ -709,7 +720,7 @@ func buildTurnPresenceDirectiveForVoiceMode(mode string, voiceMode bool, spokenL
 		return dir
 	}
 	var clause string
-	if voiceMode && (mode == protocol.TurnPresenceHumanPresent || mode == protocol.TurnPresenceHebi8Human) {
+	if isVoiceHuman {
 		clause = buildVoiceModeDirectiveClause(spokenLang)
 	} else {
 		clause = buildTurnInteractiveSurfaceCue(mode, voiceMode)

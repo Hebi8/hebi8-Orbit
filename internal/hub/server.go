@@ -130,6 +130,11 @@ type Server struct {
 	hebi8BusCursorTarget  int64
 	hebi8BusCursorRunning bool
 
+	standbyMu          sync.Mutex
+	standbyWaiters     map[string]*busReadStandbyWaiter
+	standbyWokenMsgIDs map[string]standbyWokenEntry
+	standbyPendingAcks map[string]*busReadPendingAck
+
 	githubAPIBaseURL      string
 	githubHTTPClient      *http.Client
 	githubTokenResolver   func(context.Context) string
@@ -378,6 +383,7 @@ func (s *Server) startBG(fn func()) bool {
 // Shutdown closes active runner/client WebSocket connections and waits for background tasks.
 func (s *Server) Shutdown() {
 	s.lifeCancel()
+	s.closeAllBusReadStandby()
 	if s.updates != nil {
 		s.updates.mu.Lock()
 		s.updates.stopped = true

@@ -975,3 +975,59 @@ test('VoiceCallController review regressions: recording/ASR playback lock, captu
   compactFollowupSpy.mockRestore();
   voiceCallController.resetForTests();
 });
+
+test('VoiceCallController stop() fires releaseStandby voice-interrupt on hangup while respecting preview purity and unbound targets', async () => {
+  const h = createVoiceCallHarness();
+  const unregBound = voiceCallController.registerTarget({
+    scopeKey: 'call:standby-1', taskId: 'tsk_standby_1', isBusy: () => true, onSubmitUtterance: () => {},
+  });
+  await voiceCallController.start('call:standby-1');
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+
+  voiceCallController.stop();
+  expect(h.interruptCalls).toHaveLength(1);
+  expect(h.interruptCalls[0]).toEqual({
+    taskId: 'tsk_standby_1',
+    req: { eventId: '', heardBody: '', releaseStandby: true },
+  });
+
+  // Repeated stop() on already-idle controller must not fire duplicate release requests.
+  voiceCallController.stop();
+  expect(h.interruptCalls).toHaveLength(1);
+  unregBound();
+
+  // Unbound target (taskId=null, e.g. standalone NewThread) does not fire releaseStandby.
+  const unregUnbound = voiceCallController.registerTarget({
+    scopeKey: 'call:standby-unbound', taskId: null, isBusy: () => false, onSubmitUtterance: () => {},
+  });
+  await voiceCallController.start('call:standby-unbound');
+  voiceCallController.stop();
+  expect(h.interruptCalls).toHaveLength(1);
+  unregUnbound();
+
+  // Non-preview mode without injected hook routes through api.interruptVoiceSay.
+  voiceCallController.resetForTests();
+  const apiSpy = vi.spyOn(api, 'interruptVoiceSay').mockResolvedValue({ ok: true, eventId: '', revisionEventId: '', seq: 0 });
+  createVoiceCallHarness({ interruptVoiceSay: null });
+  const unregApi = voiceCallController.registerTarget({
+    scopeKey: 'call:standby-api', taskId: 'tsk_standby_api', isBusy: () => true, onSubmitUtterance: () => {},
+  });
+  await voiceCallController.start('call:standby-api');
+  voiceCallController.stop();
+  expect(apiSpy).toHaveBeenCalledTimes(1);
+  expect(apiSpy).toHaveBeenCalledWith('tsk_standby_api', { eventId: '', heardBody: '', releaseStandby: true });
+  unregApi();
+
+  // Preview mode without injected hook preserves preview purity (zero API calls).
+  apiSpy.mockClear();
+  voiceCallController.resetForTests();
+  voiceCallController.setTestHooks({ previewMode: true });
+  const unregPrev = voiceCallController.registerTarget({
+    scopeKey: 'call:standby-preview', taskId: 'tsk_standby_prev', isBusy: () => true, onSubmitUtterance: () => {},
+  });
+  await voiceCallController.start('call:standby-preview');
+  voiceCallController.stop();
+  expect(apiSpy).not.toHaveBeenCalled();
+  unregPrev();
+  apiSpy.mockRestore();
+});
