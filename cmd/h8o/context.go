@@ -14,17 +14,49 @@ import (
 
 	"github.com/Hebi8/hebi8-Orbit/internal/mcpserver"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/runner"
 )
+
+// resolveActiveWorktreeIdentity queries ORBIT_RUNNER_SOCK /delegate/whoami with os.Getwd()
+// (<=150ms fail-open) when running inside an active Orbit worktree.
+func resolveActiveWorktreeIdentity(ctx context.Context) (runner.LocalWhoamiResponse, bool) {
+	sock := strings.TrimSpace(os.Getenv("ORBIT_RUNNER_SOCK"))
+	if sock == "" || sock == "none" {
+		return runner.LocalWhoamiResponse{}, false
+	}
+	cwd, err := os.Getwd()
+	if err != nil || strings.TrimSpace(cwd) == "" {
+		return runner.LocalWhoamiResponse{}, false
+	}
+	return queryRunnerWhoami(ctx, sock, cwd, strings.TrimSpace(os.Getenv("ORBIT_TASK_ID")), busHookDefaultTimeout)
+}
+
+// resolveContextTaskID resolves the target taskId from positional args, ORBIT_TASK_ID,
+// or /delegate/whoami on ORBIT_RUNNER_SOCK for the current working directory.
+func resolveContextTaskID(ctx context.Context, args []string) string {
+	if len(args) > 0 {
+		if tid := strings.TrimSpace(args[0]); tid != "" {
+			return tid
+		}
+	}
+	if tid := strings.TrimSpace(os.Getenv("ORBIT_TASK_ID")); tid != "" {
+		return tid
+	}
+	if who, ok := resolveActiveWorktreeIdentity(ctx); ok {
+		return strings.TrimSpace(who.TaskID)
+	}
+	return ""
+}
 
 func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		fmt.Fprintln(stdout, `Usage:
-  h8o context decisions <taskId> [--json]
-  h8o context decide <taskId> --rule <id> --change <set_focus|preserve|restrict|replace|release> [options]
-  h8o context goals <taskId> [--json]
+  h8o context decisions [taskId] [--json]
+  h8o context decide [taskId] --rule <id> --change <set_focus|preserve|restrict|replace|release> [options]
+  h8o context goals [taskId] [--json]
   h8o context goal <taskId> --action <start|pivot|park|resume|finish> [--title "..."] [--goal-id <id>] [--input <inputId>] [--json]
-  h8o context inputs <taskId> [--limit 20] [--json]
-  h8o context view <taskId> [--adapter <agy|claude|codex>] [--json]`)
+  h8o context inputs [taskId] [--limit 20] [--json]
+  h8o context view [taskId] [--adapter <agy|claude|codex>] [--json]`)
 		return nil
 	}
 	switch args[0] {
@@ -58,10 +90,10 @@ func runContextDecisions(ctx context.Context, args []string, stdout, stderr io.W
 	if err := parseFlagsPermuted(fs, args); err != nil {
 		return err
 	}
-	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: h8o context decisions <taskId> [--json]")
+	taskID := resolveContextTaskID(ctx, fs.Args())
+	if taskID == "" {
+		return fmt.Errorf("usage: h8o context decisions [taskId] [--json]")
 	}
-	taskID := strings.TrimSpace(fs.Arg(0))
 	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
 	raw, err := c.doJSON(ctx, http.MethodGet, "/api/tasks/"+url.PathEscape(taskID)+"/context/decisions", nil)
 	if err != nil {
@@ -166,10 +198,10 @@ func runContextDecide(ctx context.Context, args []string, stdout, stderr io.Writ
 	if err := parseFlagsPermuted(fs, args); err != nil {
 		return err
 	}
-	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: h8o context decide <taskId> --rule <id> --change <kind> [--summary ...] [--why ...]")
+	taskID := resolveContextTaskID(ctx, fs.Args())
+	if taskID == "" {
+		return fmt.Errorf("usage: h8o context decide [taskId] --rule <id> --change <kind> [--summary ...] [--why ...]")
 	}
-	taskID := strings.TrimSpace(fs.Arg(0))
 	req := protocol.RecordContextDecisionRequest{
 		InputID: strings.TrimSpace(*inputFlag),
 		PartID:  strings.TrimSpace(*partFlag),
@@ -216,17 +248,20 @@ func runContextDecide(ctx context.Context, args []string, stdout, stderr io.Writ
 	var raw []byte
 	var err error
 	envTaskID := strings.TrimSpace(os.Getenv("ORBIT_TASK_ID"))
-	if sock, tok, ok := useDelegateSocket(*hubURLFlag); ok && (envTaskID == "" || envTaskID == taskID) {
-		var payload map[string]any
-		b, mErr := json.Marshal(req)
-		if mErr != nil {
-			return mErr
+	if strings.TrimSpace(*hubURLFlag) == "" {
+		if sock, tok, ok := useDelegateSocket(*hubURLFlag); ok && (envTaskID == "" || envTaskID == taskID) {
+			var payload map[string]any
+			b, mErr := json.Marshal(req)
+			if mErr != nil {
+				return mErr
+			}
+			if uErr := json.Unmarshal(b, &payload); uErr != nil {
+				return uErr
+			}
+			raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "context-decision", payload)
 		}
-		if uErr := json.Unmarshal(b, &payload); uErr != nil {
-			return uErr
-		}
-		raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "context-decision", payload)
-	} else {
+	}
+	if raw == nil && err == nil {
 		c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
 		headers := runnerContextDecisionHeaders()
 		raw, err = c.doJSONWithHeaders(ctx, http.MethodPost, "/api/tasks/"+url.PathEscape(taskID)+"/context/decisions", req, headers)
@@ -259,10 +294,10 @@ func runContextGoals(ctx context.Context, args []string, stdout, stderr io.Write
 	if err := parseFlagsPermuted(fs, args); err != nil {
 		return err
 	}
-	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: h8o context goals <taskId> [--json]")
+	taskID := resolveContextTaskID(ctx, fs.Args())
+	if taskID == "" {
+		return fmt.Errorf("usage: h8o context goals [taskId] [--json]")
 	}
-	taskID := strings.TrimSpace(fs.Arg(0))
 	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
 	raw, err := c.doJSON(ctx, http.MethodGet, "/api/tasks/"+url.PathEscape(taskID)+"/context/goals", nil)
 	if err != nil {
@@ -361,10 +396,10 @@ func runContextInputs(ctx context.Context, args []string, stdout, stderr io.Writ
 	if err := parseFlagsPermuted(fs, args); err != nil {
 		return err
 	}
-	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: h8o context inputs <taskId> [--limit 20] [--json]")
+	taskID := resolveContextTaskID(ctx, fs.Args())
+	if taskID == "" {
+		return fmt.Errorf("usage: h8o context inputs [taskId] [--limit 20] [--json]")
 	}
-	taskID := strings.TrimSpace(fs.Arg(0))
 	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
 	raw, err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/api/tasks/%s/context/inputs?limit=%d", url.PathEscape(taskID), *limitFlag), nil)
 	if err != nil {
@@ -402,10 +437,10 @@ func runContextWorkingView(ctx context.Context, args []string, stdout, stderr io
 	if err := parseFlagsPermuted(fs, args); err != nil {
 		return err
 	}
-	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: h8o context view <taskId> [--adapter agy] [--json]")
+	taskID := resolveContextTaskID(ctx, fs.Args())
+	if taskID == "" {
+		return fmt.Errorf("usage: h8o context view [taskId] [--adapter agy] [--json]")
 	}
-	taskID := strings.TrimSpace(fs.Arg(0))
 	q := url.Values{}
 	if strings.TrimSpace(*adapterFlg) != "" {
 		q.Set("adapter", strings.TrimSpace(*adapterFlg))

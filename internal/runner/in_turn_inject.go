@@ -82,6 +82,18 @@ func EnsureAgyBridgeDir(dataDir, orbitBinPath string) (string, error) {
 					"timeout": 2,
 				},
 			},
+			"PreToolUse": []map[string]any{
+				{
+					"matcher": "invoke_subagent|define_subagent|swarm|schedule",
+					"hooks": []map[string]any{
+						{
+							"type":    "command",
+							"command": cmdStr,
+							"timeout": 2,
+						},
+					},
+				},
+			},
 			"Stop": []map[string]any{
 				{
 					"type":    "command",

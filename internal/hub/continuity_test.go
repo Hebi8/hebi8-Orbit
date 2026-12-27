@@ -839,7 +839,15 @@ func TestHebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
 	}
 	dfH2 := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
 
-	envelope := strings.TrimSuffix(dfH2.Prompt, userMsg)
+	tpBlock := extractXMLBlock(dfH2.Prompt, `<turn_presence mode="hebi8_human">`, "</turn_presence>")
+	if tpBlock == "" || !strings.HasSuffix(dfH2.Prompt, "\n\n"+tpBlock) {
+		t.Fatalf("expected trailing balanced hebi8_human <turn_presence> in post-fold prompt:\n%s", dfH2.Prompt)
+	}
+	withoutTP := strings.TrimSuffix(dfH2.Prompt, "\n\n"+tpBlock)
+	if !strings.HasSuffix(withoutTP, userMsg) {
+		t.Fatalf("expected userMsg right before trailing <turn_presence>:\n%s", dfH2.Prompt)
+	}
+	envelope := strings.TrimSuffix(withoutTP, userMsg) + "\n\n" + tpBlock
 	if units := hub.EstimateContextUnits(envelope); units > hub.WorkingViewMaxTotalUnits {
 		t.Fatalf("combined turn_presence + fold opening + spine + inbox exceeded %d units: got %d", hub.WorkingViewMaxTotalUnits, units)
 	}
@@ -1462,16 +1470,30 @@ func TestFallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
 	if inboxStart < 0 {
 		t.Fatalf("expected <hebi8_participated_inbox> in synchronous idle turn 2 prompt")
 	}
-	inboxPrefixUnits := hub.EstimateContextUnits(strings.TrimSuffix(dfH2.Prompt[inboxStart:], userMsg))
+	promptTP := extractXMLBlock(dfH2.Prompt, `<turn_presence mode="hebi8_human">`, "</turn_presence>")
+	if promptTP == "" || !strings.HasSuffix(dfH2.Prompt, "\n\n"+promptTP) {
+		t.Fatalf("expected trailing <turn_presence mode=\"hebi8_human\"> in turn 2 prompt:\n%s", dfH2.Prompt)
+	}
+	promptWithoutTP := strings.TrimSuffix(dfH2.Prompt, "\n\n"+promptTP)
+	if !strings.HasSuffix(promptWithoutTP, userMsg) {
+		t.Fatalf("expected userMsg right before trailing <turn_presence> in turn 2 prompt")
+	}
+	inboxPrefixUnits := hub.EstimateContextUnits(strings.TrimSuffix(promptWithoutTP[inboxStart:], userMsg))
 	if inboxPrefixUnits < 1000 || unconstrainedWV.TotalUnits+inboxPrefixUnits <= hub.WorkingViewMaxTotalUnits {
 		t.Fatalf("test sanity failed: unconstrainedWV=%d inboxPrefix=%d", unconstrainedWV.TotalUnits, inboxPrefixUnits)
 	}
-	if extractXMLBlock(dfH2.FallbackFreshPrompt, "<session_recovery_opening", "</session_recovery_opening>") == "" || !strings.HasSuffix(dfH2.FallbackFreshPrompt, userMsg) {
-		t.Fatalf("expected balanced FallbackFreshPrompt ending with raw user message")
+	fbTP := extractXMLBlock(dfH2.FallbackFreshPrompt, `<turn_presence mode="hebi8_human">`, "</turn_presence>")
+	if extractXMLBlock(dfH2.FallbackFreshPrompt, "<session_recovery_opening", "</session_recovery_opening>") == "" ||
+		fbTP == "" || !strings.HasSuffix(dfH2.FallbackFreshPrompt, "\n\n"+fbTP) {
+		t.Fatalf("expected balanced FallbackFreshPrompt with trailing <turn_presence>:\n%s", dfH2.FallbackFreshPrompt)
 	}
-	fbUnits := hub.EstimateContextUnits(strings.TrimSuffix(dfH2.FallbackFreshPrompt, userMsg))
+	fbWithoutTP := strings.TrimSuffix(dfH2.FallbackFreshPrompt, "\n\n"+fbTP)
+	if !strings.HasSuffix(fbWithoutTP, userMsg) {
+		t.Fatalf("expected FallbackFreshPrompt user message immediately before trailing <turn_presence>")
+	}
+	fbUnits := hub.EstimateContextUnits(strings.TrimSuffix(fbWithoutTP, userMsg) + "\n\n" + fbTP)
 	if fbUnits > hub.WorkingViewMaxTotalUnits {
-		t.Fatalf("FallbackFreshPrompt envelope (with inbox prefix) exceeded %d units: got %d", hub.WorkingViewMaxTotalUnits, fbUnits)
+		t.Fatalf("FallbackFreshPrompt envelope (with inbox prefix + trailing turn_presence) exceeded %d units: got %d", hub.WorkingViewMaxTotalUnits, fbUnits)
 	}
 	if extractXMLBlock(dfH2.FallbackFreshPrompt, "<hebi8_participated_inbox", "</hebi8_participated_inbox>") == "" {
 		t.Fatalf("FallbackFreshPrompt missing balanced <hebi8_participated_inbox>")
@@ -1729,5 +1751,108 @@ func TestHistoricalRolloverDBCompatibility(t *testing.T) {
 	}
 	if !strings.Contains(df2.Prompt, "Continue directly without rollover interception") {
 		t.Fatalf("unexpected followup prompt: %s", df2.Prompt)
+	}
+}
+
+func TestSplitContextInputPartsTrailingTurnPresence(t *testing.T) {
+	t.Parallel()
+	const sampleTP = `<turn_presence mode="human_present">Human is active. Sync via bus_say(to="user", body=...).</turn_presence>`
+
+	cases := []struct {
+		name       string
+		provenance protocol.InputProvenanceKind
+		raw        string
+		wantHuman  []string
+		wantTP     bool
+	}{
+		{
+			name:       "leading delta plus human plus trailing turn_presence",
+			provenance: protocol.InputProvenanceHumanDirect,
+			raw:        "<network_delta>\nnode hub-node online\n</network_delta>\n\n保留纯 Go 零 CGO 约束，不要引入新状态机。\n\n" + sampleTP,
+			wantHuman:  []string{"保留纯 Go 零 CGO 约束，不要引入新状态机。"},
+			wantTP:     true,
+		},
+		{
+			name:       "human prose mentioning bare turn_presence tag followed by real trailing directive",
+			provenance: protocol.InputProvenanceHumanDirect,
+			raw:        "Explain how <turn_presence> works in Orbit prompts.\n\n" + sampleTP,
+			wantHuman:  []string{"Explain how <turn_presence> works in Orbit prompts."},
+			wantTP:     true,
+		},
+		{
+			name:       "human prose starting with bare turn_presence tag followed by real trailing directive",
+			provenance: protocol.InputProvenanceHumanDirect,
+			raw:        "<turn_presence> 是什么？\n\n" + sampleTP,
+			wantHuman:  []string{"<turn_presence> 是什么？"},
+			wantTP:     true,
+		},
+		{
+			name:       "human prose mentioning open and close tags followed by real trailing directive",
+			provenance: protocol.InputProvenanceHumanDirect,
+			raw:        "Explain <turn_presence> and </turn_presence> tags.\n\n" + sampleTP,
+			wantHuman:  []string{"Explain <turn_presence> and </turn_presence> tags."},
+			wantTP:     true,
+		},
+		{
+			name:       "structured human annotation batch strips trailing turn_presence from last item",
+			provenance: protocol.InputProvenanceHumanAnnotation,
+			raw: "请逐条处理以下审阅批注：\n补充说明: 优先修复边界情况\n\n" +
+				"1. [diff: web/src/App.tsx:10-20]\n   批注: 保留桌面端 review 入口，不要删除快捷键\n\n" +
+				sampleTP,
+			wantHuman: []string{"优先修复边界情况", "保留桌面端 review 入口，不要删除快捷键"},
+			wantTP:    true,
+		},
+		{
+			name:       "legacy leading turn_presence directive remains untrusted system_delta",
+			provenance: protocol.InputProvenanceHumanDirect,
+			raw:        sampleTP + "\n\n继续核对边界条件。",
+			wantHuman:  []string{"继续核对边界条件。"},
+			wantTP:     true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parts, hasHuman := store.SplitContextInputParts("inp_tp", tc.raw, tc.provenance, protocol.ActorHuman)
+			if !hasHuman {
+				t.Fatalf("expected hasHuman=true, got false (parts=%+v)", parts)
+			}
+			var gotHuman []string
+			foundTP := false
+			for _, pt := range parts {
+				if tc.raw[pt.StartByte:pt.EndByte] != pt.Text {
+					t.Fatalf("part %s byte slice mismatch: %q != %q", pt.PartID, tc.raw[pt.StartByte:pt.EndByte], pt.Text)
+				}
+				if pt.SHA256 != sha256HexStr(pt.Text) {
+					t.Fatalf("part %s sha256 mismatch", pt.PartID)
+				}
+				if pt.Text == sampleTP {
+					foundTP = true
+					if pt.Trusted || pt.Kind != protocol.InputPartSystemDelta {
+						t.Fatalf("turn_presence must be untrusted system_delta, got %+v", pt)
+					}
+				}
+				if pt.Kind == protocol.InputPartHuman {
+					if !pt.Trusted {
+						t.Fatalf("human part must be trusted: %+v", pt)
+					}
+					if strings.Contains(pt.Text, sampleTP) {
+						t.Fatalf("trailing turn_presence leaked into trusted human part: %+v", pt)
+					}
+					gotHuman = append(gotHuman, pt.Text)
+				}
+			}
+			if foundTP != tc.wantTP {
+				t.Fatalf("foundTP=%v, want %v (parts=%+v)", foundTP, tc.wantTP, parts)
+			}
+			if len(gotHuman) != len(tc.wantHuman) {
+				t.Fatalf("human parts mismatch: got %q want %q (all parts=%+v)", gotHuman, tc.wantHuman, parts)
+			}
+			for i := range tc.wantHuman {
+				if gotHuman[i] != tc.wantHuman[i] {
+					t.Fatalf("human[%d] = %q, want %q", i, gotHuman[i], tc.wantHuman[i])
+				}
+			}
+		})
 	}
 }

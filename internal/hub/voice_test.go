@@ -910,17 +910,19 @@ func TestVoiceModePersistenceBusSaySpokenAndTurnPresenceBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(df.Prompt, `<turn_presence mode="human_present">`) || !strings.Contains(df.Prompt, "ja-JP") || !strings.Contains(df.Prompt, "</turn_presence>") {
-		t.Fatalf("expected voice-mode <turn_presence> with ja-JP in dispatch Prompt, got:\n%s", df.Prompt)
+	if !strings.Contains(df.Prompt, `<turn_presence mode="human_present">`) || !strings.Contains(df.Prompt, "ja-JP") || !strings.Contains(df.Prompt, "spoken") || !strings.HasSuffix(df.Prompt, "</turn_presence>") {
+		t.Fatalf("expected trailing voice-mode <turn_presence> with ja-JP and spoken in dispatch Prompt, got:\n%s", df.Prompt)
 	}
-	if !strings.Contains(df.SystemPromptAppend, "ja-JP") || !strings.Contains(df.SystemPromptAppend, "spoken") {
-		t.Fatalf("expected voice spoken guidance in SystemPromptAppend, got:\n%s", df.SystemPromptAppend)
+	if strings.Contains(df.SystemPromptAppend, "ja-JP") {
+		t.Fatalf("expected SystemPromptAppend to stay session-stable without per-turn voice guidance, got:\n%s", df.SystemPromptAppend)
 	}
 	reserve := maxTurnPresenceReserveUnits()
 	for _, mode := range []string{protocol.TurnPresenceHumanPresent, protocol.TurnPresenceHebi8Human} {
-		need := EstimateContextUnits(buildTurnPresenceDirectiveForVoiceMode(mode, true, "ja-JP")+"\n\n") + 1
-		if reserve < need {
-			t.Fatalf("maxTurnPresenceReserveUnits()=%d < voice mode %q need=%d", reserve, mode, need)
+		for _, voice := range []bool{false, true} {
+			need := EstimateContextUnits(buildTurnPresenceDirectiveForVoiceMode(mode, voice, "ja-JP")+"\n\n") + 1
+			if reserve < need {
+				t.Fatalf("maxTurnPresenceReserveUnits()=%d < mode %q voice=%v need=%d", reserve, mode, voice, need)
+			}
 		}
 	}
 

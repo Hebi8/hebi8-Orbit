@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
@@ -545,27 +546,13 @@ func isHumanPresentAttempt(att store.AttemptRecord, parentTaskID string) bool {
 	return view.InitiatorActorKind == protocol.ActorHuman
 }
 
-func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFolder bool, projectSystemPrompt, parentTaskID, delegatedRole string, isHumanTurn bool) string {
-	turnMode := protocol.TurnPresenceUnattended
-	if projectID == protocol.PAProjectID && strings.TrimSpace(parentTaskID) == "" {
-		if isHumanTurn {
-			turnMode = protocol.TurnPresenceHebi8Human
-		} else {
-			turnMode = protocol.TurnPresenceHebi8Patrol
-		}
-	} else if isHumanTurn {
-		turnMode = protocol.TurnPresenceHumanPresent
-	}
-	return buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID, isPlainFolder, projectSystemPrompt, parentTaskID, delegatedRole, turnMode)
-}
-
 const topLevelConversationalUIHint = "\n\nConversational UI (orbit-ui & orbit-html):\n" +
 	"- Skip in Voice Mode; in bus_say/Response for choices/tuning/views.\n" +
 	"- {{ui:seg id=m options=\"A|B*\" label=M}}, {{ui:toggle id=f label=F value=true}}, {{ui:num id=n min=1 max=9 step=1 value=4 unit=x}}, {{ui:action id=go label=Go mode=sync}} (async=stage,sync=followup,inbox=no-wake).\n" +
 	"- NDJSON<=24: ```orbit-ui id=g mode=async (type:seg|switch|checks|slider|input|metric items:[{label,expr}] $id|action).\n" +
 	"- ```orbit-html id=s title=T slot=right (top/right/popout; --bg,--paper,--fg,--muted,--line,--acc; window.orbit.{getState,setState,onState,select({label,text})}; connect-src 'none', no external URLs)."
 
-func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, isPlainFolder bool, projectSystemPrompt, parentTaskID, delegatedRole, turnMode string) string {
+func buildOrbitSystemPromptAppend(taskID, projectID string, isPlainFolder bool, projectSystemPrompt, parentTaskID, delegatedRole string) string {
 	isPA := projectID == protocol.PAProjectID && strings.TrimSpace(parentTaskID) == ""
 	var base string
 	switch {
@@ -636,26 +623,6 @@ func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, is
 			"- Delegated sub-sessions are live-observable in the Orbit UI so the user can inspect, take over, steer, or approve them directly.\n" +
 			"- When a child session finishes, Orbit automatically delivers its summary back to you; inspect child delivery diffs with `h8o deliveries diff <deliveryId>` and do not poll in a loop."
 	}
-	if !isPA {
-		switch turnMode {
-		case protocol.TurnPresenceHumanPresent:
-			base += "\n\nTurn Presence & Response Contract (Human Present):\n" +
-				"- The user is actively present in this turn. Sync frequently with brief, natural `bus_say(to=\"user\", body=...)` messages at key checkpoints (confirming understanding/plan, surfacing unexpected forks, responding to mid-turn interjections, and wrapping up).\n" +
-				"- Deliver a formal Response on demand only:\n" +
-				"  - If your `bus_say` messages already communicate the conclusion clearly, finish with `bus_say(to=\"user\", body=..., end=true)` and close the model turn with a single brief non-empty status token (e.g. `Done.`, which Orbit folds silently without notifying the user) instead of repeating a redundant final Response or emitting empty output.\n" +
-				"  - Output a formal final Response only when structured long-form content (such as a comparison table, root-cause analysis, or full checklist) genuinely adds reviewability beyond short Say updates. In that case, precede it with a short `bus_say` lead-in (without `end=true`) and keep the two complementary without duplication."
-		case protocol.TurnPresenceSubscribedWakeup:
-			base += "\n\nTurn Presence & Response Contract (Subscribed Wakeup):\n" +
-				"- The user has subscribed to this session, but no human is actively present in this background wakeup.\n" +
-				"- For routine checks or renewing timers with nothing the user needs to know, stay completely silent (zero `bus_say(to=\"user\", ...)` calls and no user-facing prose) and end the model turn with a single minimal status token (e.g. `Done.`) rather than empty output.\n" +
-				"- When you have actionable progress, results, anomalies, or choices for the user, communicate naturally via `bus_say(to=\"user\", body=..., end=true)` and close the turn with a minimal status token like `Done.` (folded silently by Orbit without notifying the user).\n" +
-				"- Append a formal final Response after a non-end `bus_say` lead-in only when structured long-form content (such as a comparison table or checklist) genuinely adds clarity."
-		default:
-			base += "\n\nTurn Presence & Response Contract (Unattended):\n" +
-				"- No human initiated this turn (delegated run, timer, feed, wake gate, or cross-session wakeup). Do not send chatty `bus_say(to=\"user\", ...)` progress chatter; focus on execution and deliver one clear, complete standard Response at the end of the turn.\n" +
-				"- Dynamic upgrade: if a human joins mid-turn (via `bus_read` or live injected user input), immediately switch to interactive `bus_say(to=\"user\", body=...)` updates to finish the turn with them."
-		}
-	}
 	if mcpProfile == "child" || mcpProfile == "reviewer" {
 		base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`) and `bus_read` for live mid-turn replies and async mail."
 	} else {
@@ -672,14 +639,18 @@ func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, is
 	if custom := strings.TrimSpace(projectSystemPrompt); custom != "" {
 		base += "\n\nProject Instructions:\n" + custom
 	}
-	return base + "\n\nattempt=" + attemptID
+	return base
+}
+
+func isReadOnlyDelegatedRole(delegatedRole string) bool {
+	r := strings.ToLower(strings.TrimSpace(delegatedRole))
+	return r == "reviewer" || r == "arbiter" || r == "researcher" ||
+		strings.HasSuffix(r, "-reviewer") || strings.HasSuffix(r, "_reviewer")
 }
 
 func resolveOrbitMCPProfile(projectID, parentTaskID, delegatedRole string) string {
 	if strings.TrimSpace(parentTaskID) != "" {
-		r := strings.ToLower(strings.TrimSpace(delegatedRole))
-		if r == "reviewer" || r == "arbiter" || r == "researcher" ||
-			strings.HasSuffix(r, "-reviewer") || strings.HasSuffix(r, "_reviewer") {
+		if isReadOnlyDelegatedRole(delegatedRole) {
 			return "reviewer"
 		}
 		return "child"
@@ -744,28 +715,32 @@ func buildVoiceModeDirectiveClause(spokenLang string) string {
 	return base
 }
 
+func buildTurnInteractiveSurfaceCue(mode string, voiceMode bool) string {
+	if voiceMode || (mode != protocol.TurnPresenceHumanPresent && mode != protocol.TurnPresenceHebi8Human) {
+		return ""
+	}
+	return " Inline {{ui:...}} / orbit-ui controls and orbit-html canvases are supported when interactive choices or visual views help."
+}
+
 func buildTurnPresenceDirectiveForVoiceMode(mode string, voiceMode bool, spokenLang string) string {
 	dir := buildTurnPresenceDirectiveForMode(mode)
-	if !voiceMode || dir == "" || (mode != protocol.TurnPresenceHumanPresent && mode != protocol.TurnPresenceHebi8Human) {
-		return dir
+	if dir == "" {
+		return ""
 	}
 	const closeTag = "</turn_presence>"
 	if !strings.HasSuffix(dir, closeTag) {
 		return dir
 	}
-	return strings.TrimSuffix(dir, closeTag) + buildVoiceModeDirectiveClause(spokenLang) + closeTag
-}
-
-func buildVoiceModeSystemPromptAppend(spokenLang string) string {
-	var b strings.Builder
-	b.WriteString("Voice Mode Spoken Contract (Full-Duplex Micro-Beats / Duet):\n")
-	b.WriteString("- Respond in short conversational micro-beats: if thinking, reading files, or running tools is needed, emit an ultra-short (<=15-char) spoken reflex `bus_say(to=\"user\", ...)` FIRST before calling tools.\n")
-	b.WriteString("- Even on pure chat turns, keep each `bus_say` to 1-2 short natural spoken sentences (target <=45 spoken CJK/Japanese chars or <=25 English words per bubble; split multi-part answers into 2 short `bus_say` beats rather than one 20-second monologue).\n")
-	b.WriteString("- Keep `bus_say` free of fenced code blocks, Markdown tables, and long file paths; close with `bus_say(..., end=true)` and `Done.`, adding a non-duplicate `Response` card only when structured tables or long analysis truly help.")
-	if lang := strings.TrimSpace(spokenLang); lang != "" {
-		fmt.Fprintf(&b, "\n- Spoken TTS language is `%s`: when `%s` differs from the user's written language, keep `body` concise for reading and provide the natural spoken script in `%s` via the optional `spoken` parameter on `bus_say(to=\"user\", ...)`; omit `spoken` when both languages match.", lang, lang, lang)
+	var clause string
+	if voiceMode && (mode == protocol.TurnPresenceHumanPresent || mode == protocol.TurnPresenceHebi8Human) {
+		clause = buildVoiceModeDirectiveClause(spokenLang)
+	} else {
+		clause = buildTurnInteractiveSurfaceCue(mode, voiceMode)
 	}
-	return b.String()
+	if clause == "" {
+		return dir
+	}
+	return strings.TrimSuffix(dir, closeTag) + clause + closeTag
 }
 
 func buildTurnPresenceDirective(projectID string, isHumanTurn bool) string {
@@ -781,6 +756,24 @@ func buildTurnPresenceDirective(projectID string, isHumanTurn bool) string {
 	return buildTurnPresenceDirectiveForMode(protocol.TurnPresenceUnattended)
 }
 
+// splitTrailingTurnPresence splits a complete trailing <turn_presence mode="...">...</turn_presence>
+// block (at start of string or on its own trailing line) from s so body + trailing == s.
+func splitTrailingTurnPresence(s string) (body string, trailing string, ok bool) {
+	start, _, ok := protocol.FindTrailingTurnPresenceBounds(s)
+	if !ok {
+		return s, "", false
+	}
+	body = strings.TrimRight(s[:start], "\r\n")
+	return body, s[len(body):], true
+}
+
+func hasTurnPresenceDirective(prompt string) bool {
+	if _, _, ok := splitTrailingTurnPresence(prompt); ok {
+		return true
+	}
+	return protocol.HasLeadingTurnPresenceDirective(prompt)
+}
+
 func maxTurnPresenceReserveUnits() int {
 	maxUnits := 0
 	for _, mode := range []string{
@@ -791,6 +784,9 @@ func maxTurnPresenceReserveUnits() int {
 		protocol.TurnPresenceHebi8Patrol,
 	} {
 		if u := EstimateContextUnits(buildTurnPresenceDirectiveForMode(mode) + "\n\n"); u > maxUnits {
+			maxUnits = u
+		}
+		if u := EstimateContextUnits(buildTurnPresenceDirectiveForVoiceMode(mode, false, "") + "\n\n"); u > maxUnits {
 			maxUnits = u
 		}
 		if u := EstimateContextUnits(buildTurnPresenceDirectiveForVoiceMode(mode, true, "ja-JP") + "\n\n"); u > maxUnits {
@@ -829,28 +825,66 @@ func (s *Server) buildSessionRecoveryPrompt(
 	closeTag := "\n</session_recovery_opening>\n\n"
 
 	budget := WorkingViewMaxTotalUnits - EstimateContextUnits(open+closeTag)
-	prefix := strings.TrimSuffix(decorated, raw)
+	withoutTurnPresence, trailingTurnPresence, hasTrailing := splitTrailingTurnPresence(decorated)
+	if !hasTrailing && turnPresence != "" && !protocol.HasLeadingTurnPresenceDirective(decorated) {
+		if strings.TrimSpace(decorated) != "" {
+			trailingTurnPresence = "\n\n" + turnPresence
+		} else {
+			trailingTurnPresence = turnPresence
+		}
+		decorated += trailingTurnPresence
+	}
+	rawBody, _, _ := splitTrailingTurnPresence(raw)
+	prefix := withoutTurnPresence
+	if rawBody != "" {
+		if strings.HasSuffix(withoutTurnPresence, rawBody) {
+			prefix = strings.TrimSuffix(withoutTurnPresence, rawBody)
+		} else if trimmedNoTP := strings.TrimRightFunc(withoutTurnPresence, unicode.IsSpace); strings.HasSuffix(trimmedNoTP, rawBody) {
+			prefix = strings.TrimSuffix(trimmedNoTP, rawBody)
+		}
+	}
 	prefixUnits := EstimateContextUnits(prefix)
-	if budget-prefixUnits < 600 {
-		decorated = raw
+	trailingUnits := 0
+	if trailingTurnPresence != "" {
+		trailingUnits = EstimateContextUnits(trailingTurnPresence) + 1
+	}
+	if budget-prefixUnits-trailingUnits < 600 {
+		decorated = rawBody
 		prefixForInbound := strings.TrimSpace(prefix)
 		if bargeInLine != "" {
 			if strings.HasSuffix(prefixForInbound, bargeInLine) {
 				prefixForInbound = strings.TrimSpace(strings.TrimSuffix(prefixForInbound, bargeInLine))
 			}
-			decorated = bargeInLine + "\n\n" + decorated
+			if decorated != "" {
+				decorated = bargeInLine + "\n\n" + decorated
+			} else {
+				decorated = bargeInLine
+			}
 			budget -= EstimateContextUnits(bargeInLine+"\n\n") + 1
 		}
 		if inbound := extractTrailingInboundMessageHeader(prefixForInbound); inbound != "" {
-			decorated = inbound + "\n\n" + decorated
+			if decorated != "" {
+				decorated = inbound + "\n\n" + decorated
+			} else {
+				decorated = inbound
+			}
 			budget -= EstimateContextUnits(inbound+"\n\n") + 1
 		}
-		if turnPresence != "" && !strings.HasPrefix(strings.TrimSpace(decorated), "<turn_presence") {
-			decorated = turnPresence + "\n\n" + decorated
-			budget -= EstimateContextUnits(turnPresence+"\n\n") + 1
+		effTP := strings.TrimSpace(trailingTurnPresence)
+		if effTP == "" {
+			effTP = turnPresence
+		}
+		if effTP != "" && !hasTurnPresenceDirective(decorated) {
+			if strings.TrimSpace(decorated) != "" {
+				decorated = decorated + "\n\n" + effTP
+				budget -= EstimateContextUnits("\n\n"+effTP) + 1
+			} else {
+				decorated = effTP
+				budget -= EstimateContextUnits(effTP) + 1
+			}
 		}
 	} else {
-		budget -= prefixUnits
+		budget -= prefixUnits + trailingUnits
 	}
 	wv, err := s.AssembleWorkingView(ctx, WorkingViewRequest{
 		TaskID:             att.TaskID,
@@ -958,9 +992,15 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 			}
 		}
 	}
-	rawUserPrompt := prompt
-	if (meta.promptPreDecorated || usedOverride) && undecoratedPrompt != "" && strings.HasSuffix(prompt, undecoratedPrompt) {
-		rawUserPrompt = undecoratedPrompt
+	promptBody, _, _ := splitTrailingTurnPresence(prompt)
+	undecoratedBody, _, _ := splitTrailingTurnPresence(undecoratedPrompt)
+	rawUserPrompt := promptBody
+	if (meta.promptPreDecorated || usedOverride) && undecoratedBody != "" {
+		if strings.HasSuffix(promptBody, undecoratedBody) {
+			rawUserPrompt = undecoratedBody
+		} else if trimmedBody := strings.TrimRightFunc(promptBody, unicode.IsSpace); strings.HasSuffix(trimmedBody, undecoratedBody) {
+			rawUserPrompt = undecoratedBody
+		}
 	}
 	isSlashPrompt := strings.HasPrefix(strings.TrimSpace(rawUserPrompt), "/")
 	if !meta.promptPreDecorated && !usedOverride {
@@ -1050,8 +1090,12 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 			}
 		}
 		turnPresence = buildTurnPresenceDirectiveForVoiceMode(turnMode, voiceHumanTurn, voiceSpokenLang)
-		if turnPresence != "" && !strings.HasPrefix(strings.TrimSpace(prompt), "<turn_presence") {
-			prompt = turnPresence + "\n\n" + prompt
+		if turnPresence != "" && !hasTurnPresenceDirective(prompt) {
+			if strings.TrimSpace(prompt) == "" {
+				prompt = turnPresence
+			} else {
+				prompt = prompt + "\n\n" + turnPresence
+			}
 		}
 	}
 
@@ -1230,10 +1274,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 	}
 
-	sysPromptAppend := buildOrbitSystemPromptAppendForMode(att.TaskID, att.ProjectID, att.AttemptID, isInPlace, proj.SystemPrompt, parentTaskID, delegatedRole, turnMode)
-	if voiceHumanTurn {
-		sysPromptAppend += "\n\n" + buildVoiceModeSystemPromptAppend(voiceSpokenLang)
-	}
+	sysPromptAppend := buildOrbitSystemPromptAppend(att.TaskID, att.ProjectID, isInPlace, proj.SystemPrompt, parentTaskID, delegatedRole)
 	if strings.TrimSpace(parentTaskID) != "" {
 		if groupCtx := s.buildGroupSharedContext(ctx, parentTaskID, att.TaskID); groupCtx != "" {
 			sysPromptAppend += "\n\n" + groupCtx

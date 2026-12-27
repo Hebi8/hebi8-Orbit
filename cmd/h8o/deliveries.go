@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -20,6 +21,8 @@ func runDeliveries(ctx context.Context, args []string, stdout, stderr io.Writer)
 		return nil
 	}
 	switch args[0] {
+	case "list", "ls":
+		return runDeliveriesList(ctx, args[1:], stdout, stderr)
 	case "show", "get":
 		return runDeliveriesShow(ctx, args[1:], stdout, stderr)
 	case "diff":
@@ -29,14 +32,129 @@ func runDeliveries(ctx context.Context, args []string, stdout, stderr io.Writer)
 			return runDeliveriesShow(ctx, args, stdout, stderr)
 		}
 		printDeliveriesUsage(stderr)
-		return fmt.Errorf("unknown deliveries subcommand %q (try: show, diff)", args[0])
+		return fmt.Errorf("unknown deliveries subcommand %q (try: list, show, diff)", args[0])
 	}
 }
 
 func printDeliveriesUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage:
+  h8o deliveries list [--task <taskId>] [--project <projectId>] [--since-hours 168] [--json]
   h8o deliveries show <deliveryId> [--json]
   h8o deliveries diff <deliveryId> [--file <path>] [--stat] [--json]`)
+}
+
+func runDeliveriesList(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("deliveries list", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		taskFlag   = fs.String("task", "", "task ID to list deliveries for")
+		projectFlg = fs.String("project", "", "project ID to list recent deliveries for")
+		sinceHours = fs.Int("since-hours", 168, "lookback window in hours when listing by --project")
+		hubURLFlag = fs.String("hub", "", "h8o-hub base URL")
+		tokenFlag  = fs.String("token", "", "optional auth token")
+		configDir  = fs.String("config-dir", "", "orbit config directory")
+		dataDirFlg = fs.String("data-dir", "", "orbit data directory")
+		jsonOut    = fs.Bool("json", false, "output JSON")
+	)
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+
+	taskID := strings.TrimSpace(*taskFlag)
+	projectID := strings.TrimSpace(*projectFlg)
+	if taskID == "" && projectID == "" {
+		if envTask := strings.TrimSpace(os.Getenv("ORBIT_TASK_ID")); envTask != "" {
+			taskID = envTask
+		} else if who, ok := resolveActiveWorktreeIdentity(ctx); ok {
+			taskID = strings.TrimSpace(who.TaskID)
+			projectID = strings.TrimSpace(who.ProjectID)
+		}
+	}
+	if taskID == "" && projectID == "" {
+		return fmt.Errorf("usage: h8o deliveries list --task <taskId> | --project <projectId> [--since-hours 168] [--json]")
+	}
+
+	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
+	if taskID != "" {
+		raw, err := c.doJSON(ctx, http.MethodGet, "/api/tasks/"+url.PathEscape(taskID)+"/timeline", nil)
+		if err != nil {
+			return err
+		}
+		var tl protocol.TaskTimelineResponse
+		if err := json.Unmarshal(raw, &tl); err != nil {
+			return err
+		}
+		deliveries := tl.Deliveries
+		if deliveries == nil {
+			deliveries = []protocol.DeliveryView{}
+		}
+		effProject := strings.TrimSpace(tl.Task.ProjectID)
+		if effProject == "" {
+			effProject = projectID
+		}
+		if *jsonOut {
+			outBytes, err := json.Marshal(map[string]any{
+				"projectId":  effProject,
+				"taskId":     taskID,
+				"deliveries": deliveries,
+			})
+			if err != nil {
+				return err
+			}
+			return writeRawJSON(stdout, outBytes)
+		}
+		fmt.Fprintf(stdout, "Deliveries for task %s (project=%s, %d):\n", taskID, effProject, len(deliveries))
+		if len(deliveries) == 0 {
+			fmt.Fprintln(stdout, "  (none)")
+			return nil
+		}
+		for _, d := range deliveries {
+			fmt.Fprintf(stdout, "  - %s %s..%s (+%d/-%d) %s\n",
+				d.DeliveryID, shortSHA(d.BaseSHA), shortSHA(d.HeadSHA), d.Manifest.Insertions, d.Manifest.Deletions, strings.TrimSpace(d.Summary))
+		}
+		return nil
+	}
+
+	hours := *sinceHours
+	if hours <= 0 {
+		hours = 168
+	}
+	raw, err := c.doJSON(ctx, http.MethodPost, "/api/pa/brief", protocol.PABriefRequest{
+		SinceHours: hours,
+		ProjectID:  projectID,
+	})
+	if err != nil {
+		return err
+	}
+	var brief protocol.PABriefResponse
+	if err := json.Unmarshal(raw, &brief); err != nil {
+		return err
+	}
+	deliveries := brief.RecentDeliveries
+	if deliveries == nil {
+		deliveries = []protocol.DeliveryView{}
+	}
+	if *jsonOut {
+		outBytes, err := json.Marshal(map[string]any{
+			"projectId":  projectID,
+			"sinceHours": hours,
+			"deliveries": deliveries,
+		})
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, outBytes)
+	}
+	fmt.Fprintf(stdout, "Recent deliveries for project %s (last %dh, %d):\n", projectID, hours, len(deliveries))
+	if len(deliveries) == 0 {
+		fmt.Fprintln(stdout, "  (none)")
+		return nil
+	}
+	for _, d := range deliveries {
+		fmt.Fprintf(stdout, "  - %s task=%s %s..%s (+%d/-%d) %s\n",
+			d.DeliveryID, d.TaskID, shortSHA(d.BaseSHA), shortSHA(d.HeadSHA), d.Manifest.Insertions, d.Manifest.Deletions, strings.TrimSpace(d.Summary))
+	}
+	return nil
 }
 
 func runDeliveriesShow(ctx context.Context, args []string, stdout, stderr io.Writer) error {

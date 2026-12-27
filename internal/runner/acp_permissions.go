@@ -372,9 +372,10 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 
 	orbitMCPServerName, hasOrbitMCP := activeOrbitMCPServerForSlot(slot)
 	matchedOrbitMCPTool := ""
+	var trackedMCP *trackedToolCallMCP
 	if hasOrbitMCP {
-		tracked := trackedMCPForToolCall(att.tracker, req.ToolCall.ToolCallId)
-		if toolName, ok := matchOrbitBuiltinMCPTool(req, orbitMCPServerName, tracked); ok {
+		trackedMCP = trackedMCPForToolCall(att.tracker, req.ToolCall.ToolCallId)
+		if toolName, ok := matchOrbitBuiltinMCPTool(req, orbitMCPServerName, trackedMCP); ok {
 			matchedOrbitMCPTool = toolName
 		}
 	}
@@ -390,7 +391,9 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 	autoOpt, allow := r.cfg.PermissionPolicy(worktreePath, policyMode, req)
 	orbitMCPTool := ""
 	if (!allow || autoOpt == "") && matchedOrbitMCPTool != "" {
-		if isReadOnlyOrbitMCPTool(matchedOrbitMCPTool) || !isReadOnlySessionMode(appliedMode) {
+		if isReadOnlyOrbitMCPTool(matchedOrbitMCPTool) ||
+			!isReadOnlySessionMode(appliedMode) ||
+			(matchedOrbitMCPTool == "bus_say" && isReadOnlyBusSayPermissionRequest(req, trackedMCP)) {
 			if optID, found := selectAllowPermissionOption(req.Options); found {
 				autoOpt = optID
 				allow = true
@@ -1034,6 +1037,86 @@ func isReadOnlyOrbitMCPTool(canonical string) bool {
 		canonical == "orbit_read_child" ||
 		canonical == "bus_read" ||
 		canonical == "bus_news"
+}
+
+func isReadOnlyBusSayPermissionRequest(req acp.RequestPermissionRequest, tracked *trackedToolCallMCP) bool {
+	target, ok := extractOrbitBusSayTarget(req.ToolCall, tracked)
+	if !ok {
+		return false
+	}
+	_, allowed := canonicalBusSayReservedTarget(target)
+	return allowed
+}
+
+func extractOrbitBusSayTarget(tc acp.ToolCallUpdate, tracked *trackedToolCallMCP) (string, bool) {
+	effectiveName := ""
+	if v, ok := tc.Name.Value(); ok {
+		effectiveName = strings.TrimSpace(v)
+	} else if tracked != nil && tracked.HasName {
+		effectiveName = strings.TrimSpace(tracked.Name)
+	}
+
+	var effectiveRawInput json.RawMessage
+	if v, ok := tc.RawInput.Value(); ok {
+		effectiveRawInput = v
+	} else if tracked != nil && len(tracked.RawInput) > 0 {
+		effectiveRawInput = tracked.RawInput
+	}
+	if len(effectiveRawInput) == 0 {
+		return "", false
+	}
+
+	argsRaw := effectiveRawInput
+	lowerName := strings.ToLower(effectiveName)
+	if lowerName == "call_mcp_tool" {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(effectiveRawInput, &fields) != nil || len(fields) == 0 {
+			return "", false
+		}
+		var rawArgs json.RawMessage
+		seen := false
+		for _, k := range []string{"Arguments", "arguments"} {
+			if v, present := fields[k]; present {
+				if seen {
+					return "", false
+				}
+				seen = true
+				rawArgs = v
+			}
+		}
+		if !seen || len(rawArgs) == 0 {
+			return "", false
+		}
+		argsRaw = rawArgs
+	} else if lowerName == "" {
+		// codex-acp nameless MCP form: {server, tool, arguments: {...}}
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(effectiveRawInput, &fields) != nil || len(fields) == 0 {
+			return "", false
+		}
+		rawArgs, present := fields["arguments"]
+		if !present || len(rawArgs) == 0 {
+			return "", false
+		}
+		argsRaw = rawArgs
+	}
+
+	if err := rejectDuplicateTopLevelJSONKeys(argsRaw); err != nil {
+		return "", false
+	}
+	var argsFields map[string]json.RawMessage
+	if json.Unmarshal(argsRaw, &argsFields) != nil || len(argsFields) == 0 {
+		return "", false
+	}
+	rawTo, present := argsFields["to"]
+	if !present || len(rawTo) == 0 {
+		return "", false
+	}
+	var target string
+	if json.Unmarshal(rawTo, &target) != nil {
+		return "", false
+	}
+	return strings.TrimSpace(target), true
 }
 
 type trackedToolCallMCP struct {

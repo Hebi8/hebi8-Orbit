@@ -356,6 +356,7 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 				detail = "Reviewer 未输出 <review_verdict status=\"approved|changes_requested\"> 裁决标签"
 			}
 		}
+		detail = s.appendReadOnlyRoleDirtyWarning(ctx, gate.ReviewerTaskID, ev.AttemptID, detail)
 
 		if verdict == "approved" {
 			updatedGate, transitioned, triggeredGates, busEv, mErr := s.store.MarkReviewGateApprovedForReviewerAttemptWithEvent(ctx, gate.WorkerTaskID, ev.AttemptID, detail)
@@ -469,6 +470,7 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 			detail = "Arbiter 未输出 <arbiter_verdict ruling=\"uphold_worker|uphold_reviewer|split\"> 裁决标签"
 		}
 	}
+	detail = s.appendReadOnlyRoleDirtyWarning(ctx, ev.TaskID, ev.AttemptID, detail)
 	updatedGate, transitioned, cErr := s.store.CompleteReviewGateArbitration(ctx, gate.WorkerTaskID, ruling, detail)
 	if cErr != nil {
 		log.Printf("hub dag: CompleteReviewGateArbitration(%s) failed: %v", gate.WorkerTaskID, cErr)
@@ -528,7 +530,7 @@ func (s *Server) executeReviewGatePendingStep(ctx context.Context, initial store
 			return
 		}
 
-		anatomy, violations := s.inspectDeliveryAnatomy(ctx, workerTask.ProjectID, resCtx.DeliveryID, resCtx.FolderChanges, gate.AllowedFiles)
+		anatomy, violations := s.inspectDeliveryAnatomy(ctx, workerTask.ProjectID, resCtx.DeliveryID, resCtx.FolderChanges, gate.AllowedFiles, workerTask.DelegatedRole)
 		reviewPrompt := buildReviewGateReviewerPrompt(workerTask, resCtx, gate, anatomy, violations)
 		revCfg := map[string]string{}
 		if strings.TrimSpace(gate.DesiredConfigJSON) != "" {
@@ -741,7 +743,7 @@ func (s *Server) executeReviewGatePendingStep(ctx context.Context, initial store
 			}
 		}
 
-		anatomy, violations := s.inspectDeliveryAnatomy(ctx, workerTask.ProjectID, resCtx.DeliveryID, resCtx.FolderChanges, gate.AllowedFiles)
+		anatomy, violations := s.inspectDeliveryAnatomy(ctx, workerTask.ProjectID, resCtx.DeliveryID, resCtx.FolderChanges, gate.AllowedFiles, workerTask.DelegatedRole)
 		arbiterPrompt := buildReviewGateArbiterPrompt(workerTask, resCtx, gate, anatomy, violations)
 
 		notifyFalse := false
@@ -777,6 +779,21 @@ func (s *Server) executeReviewGatePendingStep(ctx context.Context, initial store
 			failOpenEscalation(fmt.Sprintf("failed to spawn arbiter: %v", cErr))
 		}
 	}
+}
+
+func (s *Server) appendReadOnlyRoleDirtyWarning(ctx context.Context, taskID, attemptID, detail string) string {
+	rc, err := s.store.GetAttemptChildResultContext(ctx, taskID, attemptID)
+	if err != nil {
+		return detail
+	}
+	warn := s.inspectReadOnlyRoleDirtyWarning(ctx, rc.DeliveryID, rc.FolderChanges, rc.ChildRole)
+	if warn == "" {
+		return detail
+	}
+	if strings.TrimSpace(detail) == "" {
+		return warn
+	}
+	return strings.TrimSpace(detail) + "\n" + warn
 }
 
 func (s *Server) resolveArbiterRoute(proj protocol.ProjectView, workerTask protocol.TaskSummary, gate store.TaskReviewGateRecord) (protocol.Adapter, resolvedRoute, error) {

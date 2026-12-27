@@ -49,7 +49,7 @@ func TestSteerVsHumanCancelAndLeasedCancel(t *testing.T) {
 
 		select {
 		case p2 := <-promptEntered:
-			if !strings.HasSuffix(p2, "steered urgent msg") {
+			if !strings.HasSuffix(stripTrailingTurnPresenceForTest(p2), "steered urgent msg") {
 				t.Fatalf("expected steered urgent msg auto-started, got %q", p2)
 			}
 		case <-time.After(3 * time.Second):

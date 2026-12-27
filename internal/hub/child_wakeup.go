@@ -441,7 +441,7 @@ func (s *Server) deliverSingleChildNotification(
 	}
 
 	resCtx.DeliveryAnatomy, resCtx.BoundaryViolations = s.inspectDeliveryAnatomy(
-		ctx, resCtx.ChildProjectID, resCtx.DeliveryID, resCtx.FolderChanges, resCtx.AllowedFiles,
+		ctx, resCtx.ChildProjectID, resCtx.DeliveryID, resCtx.FolderChanges, resCtx.AllowedFiles, resCtx.ChildRole,
 	)
 
 	meta := buildChildResultMeta(resCtx)
@@ -721,7 +721,7 @@ func (s *Server) deliverBarrierBatchNotificationWithKey(
 			return childNotifDeferredError
 		}
 		resCtx.DeliveryAnatomy, resCtx.BoundaryViolations = s.inspectDeliveryAnatomy(
-			ctx, resCtx.ChildProjectID, resCtx.DeliveryID, resCtx.FolderChanges, resCtx.AllowedFiles,
+			ctx, resCtx.ChildProjectID, resCtx.DeliveryID, resCtx.FolderChanges, resCtx.AllowedFiles, resCtx.ChildRole,
 		)
 		contexts = append(contexts, resCtx)
 		attemptIDs = append(attemptIDs, n.ChildAttemptID)

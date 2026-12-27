@@ -64,7 +64,7 @@ func (b *SocketBackend) CallDelegate(ctx context.Context, action string, payload
 		return nil, errors.New("ORBIT_RUNNER_SOCK is not set")
 	}
 	tok := strings.TrimSpace(b.DelegateToken)
-	if tok == "" && action != "bus-hook-check" {
+	if tok == "" && action != "bus-hook-check" && action != "whoami" {
 		return nil, errors.New("ORBIT_DELEGATE_TOKEN is not set")
 	}
 	if payload == nil {
@@ -231,8 +231,8 @@ func ToolDefinitions() []mcpToolDef {
 
 // ToolDefinitionsForProfile returns the tools allowed for profile in canonical order.
 func ToolDefinitionsForProfile(profile string) []mcpToolDef {
-	all := allToolDefinitions()
 	norm := NormalizeProfile(profile)
+	all := allToolDefinitions(norm)
 	if norm == ProfileTop {
 		return all
 	}
@@ -246,7 +246,7 @@ func ToolDefinitionsForProfile(profile string) []mcpToolDef {
 	return out
 }
 
-func allToolDefinitions() []mcpToolDef {
+func allToolDefinitions(profile string) []mcpToolDef {
 	readOnly := func() *mcpToolAnnotations {
 		return &mcpToolAnnotations{ReadOnlyHint: true, DestructiveHint: false, OpenWorldHint: false}
 	}
@@ -256,11 +256,61 @@ func allToolDefinitions() []mcpToolDef {
 	alwaysLoadMeta := func() map[string]any {
 		return map[string]any{"antigravity/alwaysLoad": true}
 	}
+	isTopOrPA := profile == ProfileTop || profile == ProfilePA
+	topOrPAAlwaysLoad := func() map[string]any {
+		if isTopOrPA {
+			return alwaysLoadMeta()
+		}
+		return nil
+	}
+	busSayDef := mcpToolDef{
+		Name:        "bus_say",
+		Description: "Send a live message without ending your turn: to=\"user\" (timeline bubble), \"@parent\", \"@root\" (urgent leaf escalation), an authorized taskId, or fanout selector (@all/@alls/@proj:<id>/@tag:<tag>).",
+		Annotations: coord(),
+		Meta:        alwaysLoadMeta(),
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"to":              map[string]any{"type": "string", "description": "Target: user, @parent, @root, taskId, or fanout selector"},
+				"end":             map[string]any{"type": "boolean", "description": "Mark to=user bubble as final answer (omit for progress)"},
+				"body":            map[string]any{"type": "string", "description": "Message body"},
+				"edit_of":         map[string]any{"type": "string", "description": "Optional event_id (evt_...) of an earlier to=\"user\" bus_say bubble in this session to edit in place"},
+				"spoken":          map[string]any{"type": "string", "description": "Optional TTS spoken script (to=user only; set in Voice Mode when spoken language differs from written body, e.g. Japanese spoken line with Chinese body)"},
+				"reply_to":        map[string]any{"type": "string", "description": "Optional msg_id being replied to"},
+				"priority":        map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Priority (default normal)"},
+				"idempotency_key": map[string]any{"type": "string", "description": "Deduplication key"},
+				"wake":            map[string]any{"type": "boolean", "description": "Wake idle targets on fanout (default false)"},
+				"claim_check":     map[string]any{"type": "object", "description": "Claim Check pointer (delivery_id, blob_sha256, artifact_path, ref, uri)"},
+			},
+			"required": []string{"to", "body"},
+		},
+	}
+	if !isTopOrPA {
+		busSayDef = mcpToolDef{
+			Name:        "bus_say",
+			Description: "Send a live message without ending your turn: \"@parent\" (parent session), \"@root\" (urgent leaf escalation), or an authorized sibling taskId.",
+			Annotations: coord(),
+			Meta:        alwaysLoadMeta(),
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"to":              map[string]any{"type": "string", "description": "Target: @parent, @root, or authorized sibling taskId"},
+					"body":            map[string]any{"type": "string", "description": "Message body"},
+					"reply_to":        map[string]any{"type": "string", "description": "Optional msg_id being replied to"},
+					"priority":        map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Priority (default normal)"},
+					"idempotency_key": map[string]any{"type": "string", "description": "Deduplication key"},
+					"claim_check":     map[string]any{"type": "object", "description": "Claim Check pointer (delivery_id, blob_sha256, artifact_path, ref, uri)"},
+				},
+				"required": []string{"to", "body"},
+			},
+		}
+	}
 	return []mcpToolDef{
 		{
 			Name:        "orbit_spawn_child",
 			Description: "Spawn an observable Orbit child session (max depth = 1; child sessions cannot spawn grandchildren). Results auto-deliver to parent.",
 			Annotations: coord(),
+			Meta:        topOrPAAlwaysLoad(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -310,6 +360,7 @@ func allToolDefinitions() []mcpToolDef {
 			Name:        "orbit_list_children",
 			Description: "List direct child sessions (from parent) or same-parent sibling sessions (from child).",
 			Annotations: readOnly(),
+			Meta:        topOrPAAlwaysLoad(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -338,6 +389,7 @@ func allToolDefinitions() []mcpToolDef {
 			Name:        "orbit_read_child",
 			Description: "Read compact per-turn transcript and delivery stats of a child or sibling session.",
 			Annotations: readOnly(),
+			Meta:        topOrPAAlwaysLoad(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -360,28 +412,7 @@ func allToolDefinitions() []mcpToolDef {
 				"required": []string{"child_task_id"},
 			},
 		},
-		{
-			Name:        "bus_say",
-			Description: "Send a live message without ending your turn: to=\"user\" (timeline bubble), \"@parent\", \"@root\" (urgent leaf escalation), an authorized taskId, or fanout selector (@all/@alls/@proj:<id>/@tag:<tag>).",
-			Annotations: coord(),
-			Meta:        alwaysLoadMeta(),
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"to":              map[string]any{"type": "string", "description": "Target: user, @parent, @root, taskId, or fanout selector"},
-					"end":             map[string]any{"type": "boolean", "description": "Mark to=user bubble as final answer (omit for progress)"},
-					"body":            map[string]any{"type": "string", "description": "Message body"},
-					"edit_of":         map[string]any{"type": "string", "description": "Optional event_id (evt_...) of an earlier to=\"user\" bus_say bubble in this session to edit in place"},
-					"spoken":          map[string]any{"type": "string", "description": "Optional TTS spoken script (to=user only; set in Voice Mode when spoken language differs from written body, e.g. Japanese spoken line with Chinese body)"},
-					"reply_to":        map[string]any{"type": "string", "description": "Optional msg_id being replied to"},
-					"priority":        map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Priority (default normal)"},
-					"idempotency_key": map[string]any{"type": "string", "description": "Deduplication key"},
-					"wake":            map[string]any{"type": "boolean", "description": "Wake idle targets on fanout (default false)"},
-					"claim_check":     map[string]any{"type": "object", "description": "Claim Check pointer (delivery_id, blob_sha256, artifact_path, ref, uri)"},
-				},
-				"required": []string{"to", "body"},
-			},
-		},
+		busSayDef,
 		{
 			Name:        "bus_read",
 			Description: "Read unread or recent direct messages from this session mailbox, or fetch one full message by msg_id. Human follow-ups come first; adapt without cancelling the turn.",
@@ -771,6 +802,10 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		body := strArg(args, "body")
 		if to == "" || body == "" {
 			return "to and body are required", true
+		}
+		switch strings.ToLower(to) {
+		case "user", "@parent", "@root":
+			to = strings.ToLower(to)
 		}
 		action = "bus-say"
 		payload = map[string]any{

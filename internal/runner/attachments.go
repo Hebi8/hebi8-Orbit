@@ -234,11 +234,25 @@ func buildAttachmentPromptBlocks(promptText string, staged []stagedPromptAttachm
 	manifest.WriteString("</attached_media>")
 
 	trimmed := strings.TrimSpace(promptText)
-	userPortion := strings.TrimSpace(leadingTurnPresenceRe.ReplaceAllString(trimmed, ""))
+	prefix, trailing, hasTrailing := splitTrailingTurnPresence(promptText)
+	userCheck := trimmed
+	if hasTrailing {
+		userCheck = strings.TrimSpace(prefix)
+	}
+	userPortion := strings.TrimSpace(leadingTurnPresenceRe.ReplaceAllString(userCheck, ""))
+
 	var finalText string
 	switch {
 	case trimmed == "":
 		finalText = "Please inspect the attached media/files.\n\n" + manifest.String()
+	case hasTrailing && userPortion == "":
+		if strings.TrimSpace(prefix) == "" {
+			finalText = "Please inspect the attached media/files.\n\n" + manifest.String() + "\n\n" + trailing
+		} else {
+			finalText = strings.TrimRight(prefix, "\n") + "\n\nPlease inspect the attached media/files.\n\n" + manifest.String() + "\n\n" + trailing
+		}
+	case hasTrailing:
+		finalText = strings.TrimRight(prefix, "\n") + "\n\n" + manifest.String() + "\n\n" + trailing
 	case userPortion == "":
 		finalText = trimmed + "\n\nPlease inspect the attached media/files.\n\n" + manifest.String()
 	default:
@@ -249,4 +263,16 @@ func buildAttachmentPromptBlocks(promptText string, staged []stagedPromptAttachm
 	blocks = append(blocks, acp.TextBlock(finalText))
 	blocks = append(blocks, imageBlocks...)
 	return blocks
+}
+
+// splitTrailingTurnPresence detects a trailing <turn_presence mode="...">...</turn_presence> block
+// without matching across earlier <turn_presence> blocks in the prompt.
+func splitTrailingTurnPresence(s string) (prefix, trailing string, ok bool) {
+	start, end, ok := protocol.FindTrailingTurnPresenceBounds(s)
+	if !ok {
+		return s, "", false
+	}
+	trailing = s[start:end]
+	prefix = strings.TrimRight(s[:start], " \t\r\n")
+	return prefix, trailing, true
 }

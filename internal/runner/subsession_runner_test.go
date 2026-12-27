@@ -811,18 +811,19 @@ func TestRunner_MCPAutoAllowHardeningAndPlanSocketGuard(t *testing.T) {
 	// auto-allows in auto mode, respects plan mode read-only vs write rules, and rejects spoofed calls.
 	t.Run("codex_acp_wire_sequence_and_plan_mode", func(t *testing.T) {
 		for _, tc := range []struct {
-			name            string
-			mode            string
-			wantReadAllowed bool
-			wantSayAllowed  bool
+			name              string
+			mode              string
+			wantReadAllowed   bool
+			wantSayUserAllow  bool
+			wantSayOtherAllow bool
 		}{
-			{name: "auto_mode", mode: "auto", wantReadAllowed: true, wantSayAllowed: true},
-			{name: "plan_mode", mode: "plan", wantReadAllowed: true, wantSayAllowed: false},
+			{name: "auto_mode", mode: "auto", wantReadAllowed: true, wantSayUserAllow: true, wantSayOtherAllow: true},
+			{name: "plan_mode", mode: "plan", wantReadAllowed: true, wantSayUserAllow: true, wantSayOtherAllow: false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				drv := NewFakeAcpDriver()
 				var r *runner.Runner
-				var readAllowed, sayAllowed, noMetaBlocked, shellBlocked, editBlocked, staticBlocked atomic.Bool
+				var readAllowed, sayUserAllowed, sayOtherAllowed, noMetaBlocked, shellBlocked, editBlocked, staticBlocked atomic.Bool
 				wbSessionID := "ses_codex_mcp_" + tc.name
 				attemptID := "att_codex_mcp_" + tc.name
 
@@ -853,28 +854,51 @@ func TestRunner_MCPAutoAllowHardeningAndPlanSocketGuard(t *testing.T) {
 					})
 					readAllowed.Store(rRead.Outcome.Selected != nil && rRead.Outcome.Selected.OptionId == "allow")
 
-					// 2. Valid write bus_say (allowed in auto, blocked in plan)
+					// 2a. Valid conversational bus_say(to=user) (allowed in auto and plan)
 					_ = d.EmitUpdate(pctx, sid, acp.SessionUpdate{ToolCall: &acp.SessionUpdateToolCall{
-						ToolCallId: "tc_codex_say",
+						ToolCallId: "tc_codex_say_user",
 						Kind:       acp.ToolKindExecute,
 						Title:      srvName + ": bus_say",
 						Status:     acp.ToolCallStatusInProgress,
 						Meta:       callMeta,
 						RawInput:   json.RawMessage(`{"server":"` + srvName + `","tool":"bus_say","arguments":{"to":"user","body":"hi"}}`),
 					}})
-					cSay, cancelSay := context.WithTimeout(pctx, 200*time.Millisecond)
-					rSay, _ := d.AskPermission(cSay, acp.RequestPermissionRequest{
+					cSayUser, cancelSayUser := context.WithTimeout(pctx, 200*time.Millisecond)
+					rSayUser, _ := d.AskPermission(cSayUser, acp.RequestPermissionRequest{
 						SessionId: sid,
 						Meta:      approvalMeta,
 						ToolCall: acp.ToolCallUpdate{
-							ToolCallId: "tc_codex_say",
+							ToolCallId: "tc_codex_say_user",
 							Kind:       acp.PatchSet(acp.ToolKindExecute),
 							Status:     acp.PatchSet(acp.ToolCallStatusPending),
 						},
 						Options: opts,
 					})
-					cancelSay()
-					sayAllowed.Store(rSay.Outcome.Selected != nil && rSay.Outcome.Selected.OptionId == "allow")
+					cancelSayUser()
+					sayUserAllowed.Store(rSayUser.Outcome.Selected != nil && rSayUser.Outcome.Selected.OptionId == "allow")
+
+					// 2b. Valid cross-session/fanout bus_say (allowed in auto, blocked in plan)
+					_ = d.EmitUpdate(pctx, sid, acp.SessionUpdate{ToolCall: &acp.SessionUpdateToolCall{
+						ToolCallId: "tc_codex_say_other",
+						Kind:       acp.ToolKindExecute,
+						Title:      srvName + ": bus_say",
+						Status:     acp.ToolCallStatusInProgress,
+						Meta:       callMeta,
+						RawInput:   json.RawMessage(`{"server":"` + srvName + `","tool":"bus_say","arguments":{"to":"@all","body":"hi"}}`),
+					}})
+					cSayOther, cancelSayOther := context.WithTimeout(pctx, 200*time.Millisecond)
+					rSayOther, _ := d.AskPermission(cSayOther, acp.RequestPermissionRequest{
+						SessionId: sid,
+						Meta:      approvalMeta,
+						ToolCall: acp.ToolCallUpdate{
+							ToolCallId: "tc_codex_say_other",
+							Kind:       acp.PatchSet(acp.ToolKindExecute),
+							Status:     acp.PatchSet(acp.ToolCallStatusPending),
+						},
+						Options: opts,
+					})
+					cancelSayOther()
+					sayOtherAllowed.Store(rSayOther.Outcome.Selected != nil && rSayOther.Outcome.Selected.OptionId == "allow")
 
 					// 3. Spoof: missing is_mcp_tool_call / is_mcp_tool_approval meta -> MUST block
 					_ = d.EmitUpdate(pctx, sid, acp.SessionUpdate{ToolCall: &acp.SessionUpdateToolCall{
@@ -995,9 +1019,9 @@ func TestRunner_MCPAutoAllowHardeningAndPlanSocketGuard(t *testing.T) {
 				if err := r.WaitAttemptDone(ctx, attemptID); err != nil {
 					t.Fatal(err)
 				}
-				if readAllowed.Load() != tc.wantReadAllowed || sayAllowed.Load() != tc.wantSayAllowed {
-					t.Fatalf("mode=%s unexpected allow flags: readAllowed=%v (want %v), sayAllowed=%v (want %v)",
-						tc.mode, readAllowed.Load(), tc.wantReadAllowed, sayAllowed.Load(), tc.wantSayAllowed)
+				if readAllowed.Load() != tc.wantReadAllowed || sayUserAllowed.Load() != tc.wantSayUserAllow || sayOtherAllowed.Load() != tc.wantSayOtherAllow {
+					t.Fatalf("mode=%s unexpected allow flags: readAllowed=%v (want %v), sayUserAllowed=%v (want %v), sayOtherAllowed=%v (want %v)",
+						tc.mode, readAllowed.Load(), tc.wantReadAllowed, sayUserAllowed.Load(), tc.wantSayUserAllow, sayOtherAllowed.Load(), tc.wantSayOtherAllow)
 				}
 				if !noMetaBlocked.Load() || !shellBlocked.Load() || !editBlocked.Load() || !staticBlocked.Load() {
 					t.Fatalf("mode=%s spoof guard failed: noMeta=%v shell=%v edit=%v static=%v",

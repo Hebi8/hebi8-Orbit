@@ -11,57 +11,78 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
 
-func TestSystemPromptKeepsAttemptAfterProjectInstructions(t *testing.T) {
+func TestSystemPromptRemainsSessionStableAcrossAttemptsAndModes(t *testing.T) {
 	t.Parallel()
 	for _, project := range []string{protocol.PAProjectID, protocol.ScratchProjectID, "demo-app", "folder"} {
-		for _, humanTurn := range []bool{true, false} {
-			t.Run(project, func(t *testing.T) {
-				prompt := func(id string) string {
-					return buildOrbitSystemPromptAppend("task", project, id, project == "folder", "Keep changes local", "", "", humanTurn)
-				}
-				prefix, ok := strings.CutSuffix(prompt("att_one"), "attempt=att_one")
-				if !ok || !strings.HasSuffix(prefix, "Keep changes local\n\n") || prefix+"attempt=att_two" != prompt("att_two") {
-					t.Fatalf("attempt disrupted stable prefix: %s", prompt("att_one"))
-				}
-			})
-		}
+		t.Run(project, func(t *testing.T) {
+			baseline := buildOrbitSystemPromptAppend("task", project, project == "folder", "Keep changes local", "", "")
+			if strings.Contains(baseline, "attempt=") {
+				t.Fatalf("SystemPromptAppend must not embed per-attempt suffix: %s", baseline)
+			}
+			if !strings.HasSuffix(baseline, "Project Instructions:\nKeep changes local") {
+				t.Fatalf("expected SystemPromptAppend to end cleanly with Project Instructions: %s", baseline)
+			}
+			if got := buildOrbitSystemPromptAppend("task", project, project == "folder", "Keep changes local", "", ""); got != baseline {
+				t.Fatalf("SystemPromptAppend was non-deterministic:\nwant:\n%s\ngot:\n%s", baseline, got)
+			}
+		})
 	}
 }
 
 func TestPerAttemptPresencePromptContract(t *testing.T) {
 	t.Parallel()
 
-	paPrompt := buildOrbitSystemPromptAppend("pa_main", protocol.PAProjectID, "att_1", false, "", "", "", true)
+	paPrompt := buildOrbitSystemPromptAppend("pa_main", protocol.PAProjectID, false, "", "", "")
 	for _, want := range []string{"bus_say", "edit_of", "orbit_spawn_child", "h8o tasks new"} {
 		if !strings.Contains(paPrompt, want) {
 			t.Fatalf("expected Hebi8 prompt to expose structural identifier %q:\n%s", want, paPrompt)
 		}
 	}
 
-	humanPrompt := buildOrbitSystemPromptAppend("tsk_1", "demo-app", "att_1", false, "", "", "", true)
-	for _, want := range []string{"bus_say", "end=true", "bus_read", "orbit_spawn_child"} {
-		if !strings.Contains(humanPrompt, want) {
-			t.Fatalf("expected human-present prompt to expose structural identifier %q:\n%s", want, humanPrompt)
+	topPrompt := buildOrbitSystemPromptAppend("tsk_1", "demo-app", false, "", "", "")
+	for _, want := range []string{"bus_say", "bus_read", "orbit_spawn_child"} {
+		if !strings.Contains(topPrompt, want) {
+			t.Fatalf("expected top-level prompt to expose structural identifier %q:\n%s", want, topPrompt)
 		}
 	}
 
-	unattendedPrompt := buildOrbitSystemPromptAppend("tsk_1", "demo-app", "att_2", false, "", "", "", false)
-	for _, want := range []string{"bus_say", "bus_read", "orbit_spawn_child"} {
-		if !strings.Contains(unattendedPrompt, want) {
-			t.Fatalf("expected unattended prompt to expose structural identifier %q:\n%s", want, unattendedPrompt)
-		}
+	if strings.Contains(topPrompt, "attempt=") || strings.Contains(paPrompt, "attempt=") {
+		t.Fatalf("SystemPromptAppend must not include attempt= suffix")
 	}
-	stripAttempt := func(s string) string {
-		if idx := strings.LastIndex(s, "\n\nattempt="); idx >= 0 {
-			return s[:idx]
-		}
-		return s
-	}
-	if stripAttempt(humanPrompt) == stripAttempt(unattendedPrompt) {
-		t.Fatalf("expected distinct SystemPromptAppend contracts for human_present vs unattended modes")
-	}
-	if stripAttempt(paPrompt) == stripAttempt(humanPrompt) || stripAttempt(paPrompt) == stripAttempt(unattendedPrompt) {
+	if paPrompt == topPrompt {
 		t.Fatalf("expected distinct SystemPromptAppend contract for PA vs non-PA modes")
+	}
+
+	// Verify per-turn interactive surface cue seam and reserve budget across voice / non-voice modes.
+	reserve := maxTurnPresenceReserveUnits()
+	for _, tc := range []struct {
+		mode      string
+		voiceMode bool
+		wantCue   bool
+	}{
+		{protocol.TurnPresenceHumanPresent, false, true},
+		{protocol.TurnPresenceHebi8Human, false, true},
+		{protocol.TurnPresenceHumanPresent, true, false},
+		{protocol.TurnPresenceHebi8Human, true, false},
+		{protocol.TurnPresenceSubscribedWakeup, false, false},
+		{protocol.TurnPresenceUnattended, false, false},
+		{protocol.TurnPresenceHebi8Patrol, false, false},
+	} {
+		cue := buildTurnInteractiveSurfaceCue(tc.mode, tc.voiceMode)
+		if (cue != "") != tc.wantCue {
+			t.Fatalf("buildTurnInteractiveSurfaceCue(%q, voice=%v) = %q, wantCue=%v", tc.mode, tc.voiceMode, cue, tc.wantCue)
+		}
+		dir := buildTurnPresenceDirectiveForVoiceMode(tc.mode, tc.voiceMode, "ja-JP")
+		if !strings.HasPrefix(dir, "<turn_presence ") || !strings.HasSuffix(dir, "</turn_presence>") {
+			t.Fatalf("unbalanced <turn_presence> for mode=%q voice=%v: %s", tc.mode, tc.voiceMode, dir)
+		}
+		hasUICue := strings.Contains(dir, "{{ui:") && strings.Contains(dir, "orbit-ui") && strings.Contains(dir, "orbit-html")
+		if hasUICue != tc.wantCue {
+			t.Fatalf("mode=%q voice=%v: hasUICue=%v, want %v (dir=%s)", tc.mode, tc.voiceMode, hasUICue, tc.wantCue, dir)
+		}
+		if need := EstimateContextUnits(dir+"\n\n") + 1; reserve < need {
+			t.Fatalf("maxTurnPresenceReserveUnits()=%d < mode=%q voice=%v need=%d", reserve, tc.mode, tc.voiceMode, need)
+		}
 	}
 
 	// Verify per-attempt presence classification across triggers and origins.
@@ -206,10 +227,27 @@ machines:
 		t.Fatal(err)
 	}
 
-	// 1. Human-initiated initial turn -> Human Present contract.
+	assertTrailingTurnPresence := func(t *testing.T, label, fullPrompt, userText, wantMode string) {
+		t.Helper()
+		openTag := `<turn_presence mode="` + wantMode + `">`
+		tpIdx := strings.LastIndex(fullPrompt, openTag)
+		if tpIdx < 0 || !strings.HasSuffix(fullPrompt, `</turn_presence>`) {
+			t.Fatalf("%s: expected trailing balanced %s...</turn_presence>, got:\n%s", label, openTag, fullPrompt)
+		}
+		if strings.Count(fullPrompt, "<turn_presence") != 1 {
+			t.Fatalf("%s: expected exactly one <turn_presence> directive, got:\n%s", label, fullPrompt)
+		}
+		userIdx := strings.Index(fullPrompt, userText)
+		if userIdx < 0 || !(userIdx+len(userText) <= tpIdx) {
+			t.Fatalf("%s: expected <turn_presence> trailing AFTER user text %q (userIdx=%d, tpIdx=%d):\n%s", label, userText, userIdx, tpIdx, fullPrompt)
+		}
+	}
+
+	// 1. Human-initiated initial turn -> Human Present trailing directive.
+	humanGoal := "Compare two caching designs"
 	humanTask, err := st.CreateTask(ctx, store.CreateTaskParams{
 		ProjectID:     protocol.ScratchProjectID,
-		Goal:          "Compare two caching designs",
+		Goal:          humanGoal,
 		MachineID:     "hub-node",
 		Adapter:       protocol.AdapterAgy,
 		CreatedBy:     protocol.TaskCreatedByHuman,
@@ -219,30 +257,46 @@ machines:
 	if err != nil {
 		t.Fatal(err)
 	}
-	stripAttemptSuffix := func(s string) string {
-		if idx := strings.LastIndex(s, "\n\nattempt="); idx >= 0 {
-			return s[:idx]
-		}
-		return s
-	}
 	dfHuman, err := srv.buildAttemptDispatchFrame(ctx, *humanTask.Attempt, scratchProj, protocol.ProjectAnchorConfig{}, "", 0, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(dfHuman.Prompt, `<turn_presence mode="human_present">`) || !strings.Contains(dfHuman.Prompt, `</turn_presence>`) {
-		t.Fatalf("expected balanced human_present <turn_presence> directive in Prompt, got:\n%s", dfHuman.Prompt)
+	if strings.Contains(dfHuman.SystemPromptAppend, "attempt=") {
+		t.Fatalf("SystemPromptAppend must not include attempt= suffix, got:\n%s", dfHuman.SystemPromptAppend)
+	}
+	assertTrailingTurnPresence(t, "dfHuman.Prompt", dfHuman.Prompt, humanGoal, protocol.TurnPresenceHumanPresent)
+	if !strings.Contains(dfHuman.Prompt, "orbit-html") {
+		t.Fatalf("expected non-voice human_present trailing directive to include compact UI cue, got:\n%s", dfHuman.Prompt)
 	}
 
-	// 2. Bus timer wakeup on the same subscribed session (with existing providerSessionId for reuse & fallback recovery) -> subscribed_wakeup directive in BOTH Prompt and FallbackFreshPrompt.
+	// 1b. VoiceMode toggle on the same session MUST keep SystemPromptAppend identical while switching trailing <turn_presence>.
+	voiceAtt := *humanTask.Attempt
+	voiceAtt.AttemptID = "att_voice_check"
+	voiceAtt.VoiceMode = true
+	dfVoice, err := srv.buildAttemptDispatchFrame(ctx, voiceAtt, scratchProj, protocol.ProjectAnchorConfig{}, "", 0, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dfVoice.SystemPromptAppend != dfHuman.SystemPromptAppend {
+		t.Fatalf("expected session-stable SystemPromptAppend across voiceMode toggle:\nnon-voice:\n%s\nvoice:\n%s", dfHuman.SystemPromptAppend, dfVoice.SystemPromptAppend)
+	}
+	assertTrailingTurnPresence(t, "dfVoice.Prompt", dfVoice.Prompt, humanGoal, protocol.TurnPresenceHumanPresent)
+	if strings.Contains(dfVoice.Prompt, "orbit-html") {
+		t.Fatalf("voice-mode <turn_presence> must not include non-voice UI cue, got:\n%s", dfVoice.Prompt)
+	}
+
+	// 2. Bus timer wakeup on the same subscribed session (with existing providerSessionId for reuse & fallback recovery) ->
+	//    identical SystemPromptAppend, trailing subscribed_wakeup directive in BOTH Prompt and FallbackFreshPrompt.
 	if err := srv.failUndispatchedAttemptDetached(ctx, humanTask.Attempt.AttemptID, "TEST_DONE", "done"); err != nil {
 		t.Fatal(err)
 	}
+	wakeMsg := "[Bus Wakeup · timer]\nCheck build status"
 	_, wakeAtt, _, err := st.CreateNextAttempt(ctx, store.CreateNextAttemptParams{
 		TaskID:      humanTask.Task.TaskID,
 		MachineID:   "hub-node",
 		Adapter:     protocol.AdapterAgy,
 		TriggerKind: protocol.TriggerFollowup,
-		Prompt:      "[Bus Wakeup · timer]\nCheck build status",
+		Prompt:      wakeMsg,
 		TriggerPayload: map[string]any{
 			"busWakeReason":   "timer",
 			"busWakeTicketId": "wt_sched_1",
@@ -258,17 +312,14 @@ machines:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stripAttemptSuffix(dfWake.SystemPromptAppend) == stripAttemptSuffix(dfHuman.SystemPromptAppend) {
-		t.Fatalf("expected distinct SystemPromptAppend on subscribed wakeup vs human initial turn")
+	if dfWake.SystemPromptAppend != dfHuman.SystemPromptAppend {
+		t.Fatalf("expected session-stable SystemPromptAppend on subscribed wakeup vs human initial turn:\nwake:\n%s\nhuman:\n%s", dfWake.SystemPromptAppend, dfHuman.SystemPromptAppend)
 	}
-	if !strings.Contains(dfWake.Prompt, `<turn_presence mode="subscribed_wakeup">`) || !strings.Contains(dfWake.Prompt, `</turn_presence>`) {
-		t.Fatalf("expected balanced subscribed_wakeup directive in reused-session Prompt, got:\n%s", dfWake.Prompt)
-	}
-	if !strings.Contains(dfWake.FallbackFreshPrompt, `<turn_presence mode="subscribed_wakeup">`) || !strings.Contains(dfWake.FallbackFreshPrompt, `</turn_presence>`) {
-		t.Fatalf("expected balanced subscribed_wakeup directive in FallbackFreshPrompt, got:\n%s", dfWake.FallbackFreshPrompt)
-	}
+	assertTrailingTurnPresence(t, "dfWake.Prompt", dfWake.Prompt, wakeMsg, protocol.TurnPresenceSubscribedWakeup)
+	assertTrailingTurnPresence(t, "dfWake.FallbackFreshPrompt", dfWake.FallbackFreshPrompt, wakeMsg, protocol.TurnPresenceSubscribedWakeup)
 
-	// 2b. Once muted (humanSubscribed=false), a bus timer wakeup falls back to Unattended in BOTH Prompt and FallbackFreshPrompt.
+	// 2b. Once muted (humanSubscribed=false), a bus timer wakeup falls back to Unattended in BOTH Prompt and FallbackFreshPrompt
+	//     while SystemPromptAppend remains strictly identical.
 	if _, _, err := st.SetTaskHumanSubscription(ctx, humanTask.Task.TaskID, false, "owner"); err != nil {
 		t.Fatal(err)
 	}
@@ -276,18 +327,13 @@ machines:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stripAttemptSuffix(dfMutedWake.SystemPromptAppend) == stripAttemptSuffix(dfWake.SystemPromptAppend) ||
-		stripAttemptSuffix(dfMutedWake.SystemPromptAppend) == stripAttemptSuffix(dfHuman.SystemPromptAppend) {
-		t.Fatalf("expected distinct SystemPromptAppend on muted unattended wakeup")
+	if dfMutedWake.SystemPromptAppend != dfWake.SystemPromptAppend || dfMutedWake.SystemPromptAppend != dfHuman.SystemPromptAppend {
+		t.Fatalf("expected session-stable SystemPromptAppend on muted unattended wakeup")
 	}
-	if !strings.Contains(dfMutedWake.Prompt, `<turn_presence mode="unattended">`) || !strings.Contains(dfMutedWake.Prompt, `</turn_presence>`) {
-		t.Fatalf("expected balanced unattended directive on muted task Prompt, got:\n%s", dfMutedWake.Prompt)
-	}
-	if !strings.Contains(dfMutedWake.FallbackFreshPrompt, `<turn_presence mode="unattended">`) || !strings.Contains(dfMutedWake.FallbackFreshPrompt, `</turn_presence>`) {
-		t.Fatalf("expected balanced unattended directive on muted task FallbackFreshPrompt, got:\n%s", dfMutedWake.FallbackFreshPrompt)
-	}
+	assertTrailingTurnPresence(t, "dfMutedWake.Prompt", dfMutedWake.Prompt, wakeMsg, protocol.TurnPresenceUnattended)
+	assertTrailingTurnPresence(t, "dfMutedWake.FallbackFreshPrompt", dfMutedWake.FallbackFreshPrompt, wakeMsg, protocol.TurnPresenceUnattended)
 
-	// 3. Leading slash command (/compact) must NEVER prepend <turn_presence>.
+	// 3. Leading slash command (/compact) must NEVER attach <turn_presence>.
 	if err := srv.failUndispatchedAttemptDetached(ctx, wakeAtt.AttemptID, "TEST_DONE", "done"); err != nil {
 		t.Fatal(err)
 	}
@@ -308,13 +354,14 @@ machines:
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(strings.TrimSpace(dfSlash.Prompt), "/compact") || strings.Contains(dfSlash.Prompt, "<turn_presence") {
-		t.Fatalf("slash command must not be prefixed by <turn_presence>, got:\n%s", dfSlash.Prompt)
+		t.Fatalf("slash command must not attach <turn_presence>, got:\n%s", dfSlash.Prompt)
 	}
 
-	// 4. Hebi8 (_pa) human turn vs background patrol turn -> distinct hebi8_human / hebi8_patrol directives.
+	// 4. Hebi8 (_pa) human turn vs background patrol turn -> identical SystemPromptAppend, distinct trailing hebi8_human / hebi8_patrol directives.
+	paGoal := "Daily check-in"
 	paTask, err := st.CreateTask(ctx, store.CreateTaskParams{
 		ProjectID:     protocol.PAProjectID,
-		Goal:          "Daily check-in",
+		Goal:          paGoal,
 		MachineID:     "hub-node",
 		Adapter:       protocol.AdapterAgy,
 		CreatedBy:     protocol.TaskCreatedByHuman,
@@ -333,9 +380,7 @@ machines:
 			t.Fatalf("expected PA SystemPromptAppend to expose %q, got:\n%s", want, dfPA.SystemPromptAppend)
 		}
 	}
-	if !strings.Contains(dfPA.Prompt, `<turn_presence mode="hebi8_human">`) || !strings.Contains(dfPA.Prompt, `</turn_presence>`) {
-		t.Fatalf("expected balanced hebi8_human <turn_presence> directive in PA human Prompt, got:\n%s", dfPA.Prompt)
-	}
+	assertTrailingTurnPresence(t, "dfPA.Prompt", dfPA.Prompt, paGoal, protocol.TurnPresenceHebi8Human)
 	const inboundPrefix = `<inbound_message id="`
 	inIdx := strings.Index(dfPA.Prompt, inboundPrefix)
 	if inIdx < 0 {
@@ -351,12 +396,13 @@ machines:
 	if err := srv.failUndispatchedAttemptDetached(ctx, paTask.Attempt.AttemptID, "TEST_DONE", "done"); err != nil {
 		t.Fatal(err)
 	}
+	paPatrolMsg := "[Bus Wakeup · timer]\nCheck CI silently"
 	_, paPatrol, _, err := st.CreateNextAttempt(ctx, store.CreateNextAttemptParams{
 		TaskID:      paTask.Task.TaskID,
 		MachineID:   "hub-node",
 		Adapter:     protocol.AdapterAgy,
 		TriggerKind: protocol.TriggerFollowup,
-		Prompt:      "[Bus Wakeup · timer]\nCheck CI silently",
+		Prompt:      paPatrolMsg,
 		TriggerPayload: map[string]any{
 			"busWakeReason":   "timer",
 			"busWakeTicketId": "wt_pa_1",
@@ -371,16 +417,17 @@ machines:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(dfPAPatrol.Prompt, `<turn_presence mode="hebi8_patrol">`) || !strings.Contains(dfPAPatrol.Prompt, `</turn_presence>`) {
-		t.Fatalf("expected balanced hebi8_patrol <turn_presence> directive in PA wakeup Prompt, got:\n%s", dfPAPatrol.Prompt)
+	if dfPAPatrol.SystemPromptAppend != dfPA.SystemPromptAppend {
+		t.Fatalf("expected session-stable PA SystemPromptAppend across human vs patrol turns")
 	}
+	assertTrailingTurnPresence(t, "dfPAPatrol.Prompt", dfPAPatrol.Prompt, paPatrolMsg, protocol.TurnPresenceHebi8Patrol)
 	if strings.Contains(dfPAPatrol.Prompt, "<inbound_message") {
 		t.Fatalf("PA patrol wakeup must not inject <inbound_message>, got:\n%s", dfPAPatrol.Prompt)
 	}
 
 	// 4b. PA human turn #2 with a large decorated prefix (e.g. long referenced conversations exceeding the
-	//     recovery prefix threshold) MUST preserve both <turn_presence mode="hebi8_human"> and
-	//     <inbound_message id="..." /> in FallbackFreshPrompt within WorkingViewMaxTotalUnits.
+	//     recovery prefix threshold) MUST preserve <inbound_message id="..." /> before user text and
+	//     trailing <turn_presence mode="hebi8_human"> after user text in FallbackFreshPrompt within WorkingViewMaxTotalUnits.
 	if err := srv.failUndispatchedAttemptDetached(ctx, paPatrol.AttemptID, "TEST_DONE", "done"); err != nil {
 		t.Fatal(err)
 	}
@@ -414,17 +461,103 @@ machines:
 	if !strings.Contains(dfPAFallback.Prompt, wantInbound) {
 		t.Fatalf("expected normal PA Prompt to retain %s", wantInbound)
 	}
-	if !strings.Contains(dfPAFallback.FallbackFreshPrompt, `<turn_presence mode="hebi8_human">`) ||
-		!strings.Contains(dfPAFallback.FallbackFreshPrompt, `</turn_presence>`) ||
-		!strings.Contains(dfPAFallback.FallbackFreshPrompt, wantInbound) {
-		t.Fatalf("expected shrunk FallbackFreshPrompt to retain both hebi8_human and %s, got:\n%s", wantInbound, dfPAFallback.FallbackFreshPrompt)
+	assertTrailingTurnPresence(t, "dfPAFallback.Prompt", dfPAFallback.Prompt, paHuman2.PromptText, protocol.TurnPresenceHebi8Human)
+	assertTrailingTurnPresence(t, "dfPAFallback.FallbackFreshPrompt", dfPAFallback.FallbackFreshPrompt, paHuman2.PromptText, protocol.TurnPresenceHebi8Human)
+	if !strings.Contains(dfPAFallback.FallbackFreshPrompt, wantInbound) {
+		t.Fatalf("expected shrunk FallbackFreshPrompt to retain %s, got:\n%s", wantInbound, dfPAFallback.FallbackFreshPrompt)
+	}
+	if strings.Index(dfPAFallback.FallbackFreshPrompt, wantInbound) > strings.Index(dfPAFallback.FallbackFreshPrompt, paHuman2.PromptText) {
+		t.Fatalf("expected %s before user text in FallbackFreshPrompt, got:\n%s", wantInbound, dfPAFallback.FallbackFreshPrompt)
 	}
 	if strings.Contains(dfPAFallback.FallbackFreshPrompt, "<referenced_conversations>") {
 		t.Fatalf("expected oversized referenced_conversations prefix to be dropped in FallbackFreshPrompt")
 	}
-	recoveryOverhead := strings.TrimSuffix(dfPAFallback.FallbackFreshPrompt, paHuman2.PromptText)
+	tpIdx := strings.LastIndex(dfPAFallback.FallbackFreshPrompt, `<turn_presence mode="hebi8_human">`)
+	withoutTP := strings.TrimSuffix(dfPAFallback.FallbackFreshPrompt[:tpIdx], "\n\n")
+	if !strings.HasSuffix(withoutTP, paHuman2.PromptText) {
+		t.Fatalf("expected FallbackFreshPrompt user text right before trailing <turn_presence>, got:\n%s", dfPAFallback.FallbackFreshPrompt)
+	}
+	recoveryOverhead := strings.TrimSuffix(withoutTP, paHuman2.PromptText) + "\n\n" + dfPAFallback.FallbackFreshPrompt[tpIdx:]
 	if units := EstimateContextUnits(recoveryOverhead); units > WorkingViewMaxTotalUnits {
 		t.Fatalf("FallbackFreshPrompt recovery overhead exceeded budget: %d > %d", units, WorkingViewMaxTotalUnits)
+	}
+
+	// 4c. Pre-decorated oversized PA prompt ALREADY carrying a trailing <turn_presence> (same OR
+	//     different directive text) MUST still drop oversized prefixes, keep <inbound_message> before
+	//     user text, keep trailing <turn_presence> after user text, and stay <= WorkingViewMaxTotalUnits.
+	for _, tc := range []struct {
+		name      string
+		existing  string
+		rawHasTP  bool
+	}{
+		{"identical_trailing", buildTurnPresenceDirectiveForVoiceMode(protocol.TurnPresenceHebi8Human, false, ""), false},
+		{"distinct_trailing", `<turn_presence mode="hebi8_human">Pre-decorated trailing directive.</turn_presence>`, false},
+		{"raw_also_carries_trailing", `<turn_presence mode="hebi8_human">Pre-decorated trailing directive.</turn_presence>`, true},
+	} {
+		t.Run("predecorated_oversized/"+tc.name, func(t *testing.T) {
+			decoratedWithTP := decoratedOversized + "\n\n" + tc.existing
+			rawArg := paHuman2.PromptText
+			if tc.rawHasTP {
+				rawArg = paHuman2.PromptText + "\n\n" + tc.existing
+			}
+			dfPre, _, _, _, _, err := srv.buildAttemptDispatchFrameWithMeta(ctx, paHuman2, paProj, protocol.ProjectAnchorConfig{}, attemptDispatchMeta{
+				promptOverride:     decoratedWithTP,
+				rawPrompt:          rawArg,
+				promptPreDecorated: true,
+			}, "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertTrailingTurnPresence(t, "dfPre.Prompt", dfPre.Prompt, paHuman2.PromptText, protocol.TurnPresenceHebi8Human)
+			assertTrailingTurnPresence(t, "dfPre.FallbackFreshPrompt", dfPre.FallbackFreshPrompt, paHuman2.PromptText, protocol.TurnPresenceHebi8Human)
+			if strings.Contains(dfPre.FallbackFreshPrompt, "<referenced_conversations>") {
+				t.Fatalf("oversized referenced_conversations leaked into FallbackFreshPrompt:\n%s", dfPre.FallbackFreshPrompt)
+			}
+			if !strings.Contains(dfPre.FallbackFreshPrompt, wantInbound) {
+				t.Fatalf("FallbackFreshPrompt dropped %s:\n%s", wantInbound, dfPre.FallbackFreshPrompt)
+			}
+			if strings.Index(dfPre.FallbackFreshPrompt, wantInbound) > strings.Index(dfPre.FallbackFreshPrompt, paHuman2.PromptText) {
+				t.Fatalf("expected %s before user text in FallbackFreshPrompt:\n%s", wantInbound, dfPre.FallbackFreshPrompt)
+			}
+			bodyPre, trailPre, okPre := splitTrailingTurnPresence(dfPre.FallbackFreshPrompt)
+			if !okPre || !strings.HasSuffix(bodyPre, paHuman2.PromptText) {
+				t.Fatalf("unexpected FallbackFreshPrompt trailing split: ok=%v body=%q trail=%q", okPre, bodyPre, trailPre)
+			}
+			overhead := strings.TrimSuffix(bodyPre, paHuman2.PromptText) + trailPre
+			if units := EstimateContextUnits(overhead); units > WorkingViewMaxTotalUnits {
+				t.Fatalf("pre-decorated FallbackFreshPrompt overhead exceeded budget: %d > %d", units, WorkingViewMaxTotalUnits)
+			}
+		})
+	}
+
+	// 4d. User prose mentioning or starting with <turn_presence> still receives the trailing directive,
+	//     while an already-decorated prompt ending in a complete directive avoids duplicate injection.
+	for _, prosePrompt := range []string{
+		"Explain how <turn_presence> works in Orbit prompts.",
+		"<turn_presence> 是什么？",
+		`<turn_presence mode="human_present">example</turn_presence> 是什么？`,
+	} {
+		dfProse, _, _, _, _, err := srv.buildAttemptDispatchFrameWithMeta(ctx, *humanTask.Attempt, scratchProj, protocol.ProjectAnchorConfig{}, attemptDispatchMeta{
+			promptOverride: prosePrompt,
+			rawPrompt:      prosePrompt,
+		}, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(dfProse.Prompt, prosePrompt+"\n\n<turn_presence mode=\"human_present\">") || !strings.HasSuffix(dfProse.Prompt, "</turn_presence>") {
+			t.Fatalf("expected trailing <turn_presence> after prose %q, got:\n%s", prosePrompt, dfProse.Prompt)
+		}
+		dfNoDup, _, _, _, _, err := srv.buildAttemptDispatchFrameWithMeta(ctx, *humanTask.Attempt, scratchProj, protocol.ProjectAnchorConfig{}, attemptDispatchMeta{
+			promptOverride:     dfProse.Prompt,
+			rawPrompt:          prosePrompt,
+			promptPreDecorated: true,
+		}, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dfNoDup.Prompt != dfProse.Prompt {
+			t.Fatalf("expected pre-decorated trailing <turn_presence> not to duplicate for %q:\nwant:\n%s\ngot:\n%s", prosePrompt, dfProse.Prompt, dfNoDup.Prompt)
+		}
 	}
 }
 
@@ -459,7 +592,7 @@ func TestResolveOrbitMCPProfileAndDispatchFrame(t *testing.T) {
 		}
 	}
 
-	topPrompt := buildOrbitSystemPromptAppend("tsk_1", "demo-app", "att_1", false, "", "", "", true)
+	topPrompt := buildOrbitSystemPromptAppend("tsk_1", "demo-app", false, "", "", "")
 	if !strings.Contains(topPrompt, "(`orbit_spawn_child`)") {
 		t.Fatalf("expected top-level prompt to reference (`orbit_spawn_child`), got:\n%s", topPrompt)
 	}
@@ -475,7 +608,7 @@ func TestResolveOrbitMCPProfileAndDispatchFrame(t *testing.T) {
 		}
 	}
 
-	childPrompt := buildOrbitSystemPromptAppend("tsk_c", "demo-app", "att_1", false, "", "tsk_p", "worker", false)
+	childPrompt := buildOrbitSystemPromptAppend("tsk_c", "demo-app", false, "", "tsk_p", "worker")
 	for _, want := range []string{"orbit_list_children", "orbit_send_child", "orbit_read_child", "bus_say", "bus_read"} {
 		if !strings.Contains(childPrompt, want) {
 			t.Fatalf("expected child prompt to mention %s, got:\n%s", want, childPrompt)
@@ -488,7 +621,7 @@ func TestResolveOrbitMCPProfileAndDispatchFrame(t *testing.T) {
 	}
 
 	for _, role := range []string{"reviewer", "arbiter", "researcher", "code-reviewer"} {
-		revPrompt := buildOrbitSystemPromptAppend("tsk_r", "demo-app", "att_1", false, "", "tsk_p", role, false)
+		revPrompt := buildOrbitSystemPromptAppend("tsk_r", "demo-app", false, "", "tsk_p", role)
 		for _, want := range []string{"orbit_list_children", "orbit_read_child", "bus_say", "bus_read"} {
 			if !strings.Contains(revPrompt, want) {
 				t.Fatalf("expected %s prompt to mention %s, got:\n%s", role, want, revPrompt)
@@ -501,7 +634,7 @@ func TestResolveOrbitMCPProfileAndDispatchFrame(t *testing.T) {
 		}
 	}
 
-	paPrompt := buildOrbitSystemPromptAppend("tsk_pa", protocol.PAProjectID, "att_1", false, "", "", "", true)
+	paPrompt := buildOrbitSystemPromptAppend("tsk_pa", protocol.PAProjectID, false, "", "", "")
 	for _, want := range []string{"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule"} {
 		if !strings.Contains(paPrompt, want) {
 			t.Fatalf("expected PA prompt to mention %s, got:\n%s", want, paPrompt)

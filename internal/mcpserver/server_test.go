@@ -151,8 +151,11 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 		t.Fatalf("decode raw tools/list: %v", err)
 	}
 	wantAlwaysLoad := map[string]bool{
-		"bus_say":  true,
-		"bus_read": true,
+		"orbit_spawn_child":   true,
+		"orbit_list_children": true,
+		"orbit_read_child":    true,
+		"bus_say":             true,
+		"bus_read":            true,
 	}
 	for i, w := range wantNames {
 		if listResp.Result.Tools[i].Name != w {
@@ -438,9 +441,11 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 	}
 
 	profileCases := []struct {
-		profile   string
-		wantNames []string
-		disallowed []string
+		profile        string
+		wantNames      []string
+		wantAlwaysLoad map[string]bool
+		narrowBusSay   bool
+		disallowed     []string
 	}{
 		{
 			profile: ProfileTop,
@@ -449,6 +454,13 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 				"orbit_cancel_child",
 				"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule",
 			},
+			wantAlwaysLoad: map[string]bool{
+				"orbit_spawn_child":   true,
+				"orbit_list_children": true,
+				"orbit_read_child":    true,
+				"bus_say":             true,
+				"bus_read":            true,
+			},
 		},
 		{
 			profile: ProfileChild,
@@ -456,7 +468,12 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 				"orbit_list_children", "orbit_send_child", "orbit_read_child",
 				"bus_say", "bus_read",
 			},
-			disallowed: []string{"orbit_spawn_child", "orbit_cancel_child", "bus_news", "bus_subscribe", "bus_schedule"},
+			wantAlwaysLoad: map[string]bool{
+				"bus_say":  true,
+				"bus_read": true,
+			},
+			narrowBusSay: true,
+			disallowed:   []string{"orbit_spawn_child", "orbit_cancel_child", "bus_news", "bus_subscribe", "bus_schedule"},
 		},
 		{
 			profile: ProfileReviewer,
@@ -464,13 +481,25 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 				"orbit_list_children", "orbit_read_child",
 				"bus_say", "bus_read",
 			},
-			disallowed: []string{"orbit_spawn_child", "orbit_send_child", "orbit_cancel_child", "bus_news", "bus_subscribe", "bus_schedule"},
+			wantAlwaysLoad: map[string]bool{
+				"bus_say":  true,
+				"bus_read": true,
+			},
+			narrowBusSay: true,
+			disallowed:   []string{"orbit_spawn_child", "orbit_send_child", "orbit_cancel_child", "bus_news", "bus_subscribe", "bus_schedule"},
 		},
 		{
 			profile: ProfilePA,
 			wantNames: []string{
 				"orbit_spawn_child", "orbit_list_children", "orbit_send_child", "orbit_read_child", "orbit_cancel_child",
 				"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule",
+			},
+			wantAlwaysLoad: map[string]bool{
+				"orbit_spawn_child":   true,
+				"orbit_list_children": true,
+				"orbit_read_child":    true,
+				"bus_say":             true,
+				"bus_read":            true,
 			},
 		},
 	}
@@ -497,8 +526,10 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 			var listResp struct {
 				Result struct {
 					Tools []struct {
-						Name string         `json:"name"`
-						Meta map[string]any `json:"_meta"`
+						Name        string         `json:"name"`
+						Description string         `json:"description"`
+						InputSchema map[string]any `json:"inputSchema"`
+						Meta        map[string]any `json:"_meta"`
 					} `json:"tools"`
 				} `json:"result"`
 			}
@@ -513,12 +544,36 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 				if got.Name != want {
 					t.Fatalf("profile %s tool[%d]=%q, want %q", tc.profile, i, got.Name, want)
 				}
-				if want == "bus_say" || want == "bus_read" {
+				if tc.wantAlwaysLoad[want] {
 					if got.Meta == nil || got.Meta["antigravity/alwaysLoad"] != true {
 						t.Fatalf("profile %s tool %s missing alwaysLoad _meta: %+v", tc.profile, want, got.Meta)
 					}
 				} else if got.Meta != nil {
 					t.Fatalf("profile %s tool %s must omit _meta: %+v", tc.profile, want, got.Meta)
+				}
+				if want == "bus_say" {
+					props, _ := got.InputSchema["properties"].(map[string]any)
+					toProp, _ := props["to"].(map[string]any)
+					toDesc, _ := toProp["description"].(string)
+					if tc.narrowBusSay {
+						if strings.Contains(strings.ToLower(got.Description), "user") || strings.Contains(got.Description, "@all") {
+							t.Fatalf("profile %s bus_say description must omit user/fanout promotion: %q", tc.profile, got.Description)
+						}
+						if !strings.Contains(toDesc, "@parent") || !strings.Contains(toDesc, "@root") || strings.Contains(strings.ToLower(toDesc), "user") || strings.Contains(strings.ToLower(toDesc), "fanout") {
+							t.Fatalf("profile %s bus_say properties[to] must narrow to upward/sibling targets: %q", tc.profile, toDesc)
+						}
+						for _, omitted := range []string{"edit_of", "spoken", "end", "wake"} {
+							if _, present := props[omitted]; present {
+								t.Fatalf("profile %s bus_say schema must omit %q, got props=%+v", tc.profile, omitted, props)
+							}
+						}
+					} else {
+						for _, presentKey := range []string{"edit_of", "spoken", "end", "wake"} {
+							if _, present := props[presentKey]; !present {
+								t.Fatalf("profile %s bus_say schema must include %q", tc.profile, presentKey)
+							}
+						}
+					}
 				}
 			}
 
@@ -569,6 +624,21 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 	}
 	if len(cb.calls) != 0 {
 		t.Fatalf("retired board tool calls must never hit backend, got %+v", cb.calls)
+	}
+
+	// Child/reviewer wire compatibility: bus_say calls remain compatible even with narrower schema.
+	childCB := &captureBackend{}
+	childSrv := NewWithProfile(childCB, ProfileChild, &bytes.Buffer{})
+	var childOut bytes.Buffer
+	childReqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"@parent","body":"ready"}}}`,
+		`{"jsonrpc":"2.0","id":202,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","body":"compat","edit_of":"evt_1","spoken":"hi"}}}`,
+	}, "\n") + "\n"
+	if err := childSrv.ServeStdio(context.Background(), strings.NewReader(childReqs), &childOut); err != nil {
+		t.Fatalf("ServeStdio child wire compat: %v", err)
+	}
+	if len(childCB.calls) != 2 || childCB.calls[0].Payload["to"] != "@parent" || childCB.calls[1].Payload["edit_of"] != "evt_1" || childCB.calls[1].Payload["spoken"] != "hi" {
+		t.Fatalf("expected child bus_say wire compatibility, got %+v", childCB.calls)
 	}
 }
 
@@ -644,8 +714,8 @@ func TestBusSaySpokenFieldForwarding(t *testing.T) {
 	cb := &captureBackend{}
 	srv := New(cb, &bytes.Buffer{})
 	reqs := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","body":"检查完成","spoken":"確認が終わりました。","end":true}}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"tsk_peer","body":"ping","spoken":"ignored for peer"}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":" USER ","body":"检查完成","spoken":"確認が終わりました。","end":true}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"tsk_PeerMixed","body":"ping","spoken":"ignored for peer"}}}`,
 	}, "\n") + "\n"
 	var out bytes.Buffer
 	if err := srv.ServeStdio(context.Background(), strings.NewReader(reqs), &out); err != nil {
@@ -654,8 +724,11 @@ func TestBusSaySpokenFieldForwarding(t *testing.T) {
 	if len(cb.calls) != 2 {
 		t.Fatalf("expected 2 delegate calls, got %d", len(cb.calls))
 	}
-	if cb.calls[0].Payload["spoken"] != "確認が終わりました。" || cb.calls[0].Payload["end"] != true {
-		t.Fatalf("expected spoken+end forwarded for to=user, got %+v", cb.calls[0].Payload)
+	if cb.calls[0].Payload["to"] != "user" || cb.calls[0].Payload["spoken"] != "確認が終わりました。" || cb.calls[0].Payload["end"] != true {
+		t.Fatalf("expected normalized to=user + spoken + end forwarded, got %+v", cb.calls[0].Payload)
+	}
+	if cb.calls[1].Payload["to"] != "tsk_PeerMixed" {
+		t.Fatalf("expected non-reserved taskId to preserve case, got %+v", cb.calls[1].Payload)
 	}
 	if _, exists := cb.calls[1].Payload["spoken"]; exists {
 		t.Fatalf("spoken must be omitted for non-user target, got %+v", cb.calls[1].Payload)

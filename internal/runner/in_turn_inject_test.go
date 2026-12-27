@@ -248,8 +248,44 @@ func TestEnsureAgyBridgeDirAndSingleStageDrain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), "PreInvocation") || !strings.Contains(string(raw), "Stop") || !strings.Contains(string(raw), "bus agy-hook") {
-		t.Fatalf("unexpected hooks.json: %s", string(raw))
+	var hooksDoc map[string]struct {
+		PreInvocation []struct {
+			Type    string `json:"type"`
+			Command string `json:"command"`
+			Timeout int    `json:"timeout"`
+		} `json:"PreInvocation"`
+		PreToolUse []struct {
+			Matcher string `json:"matcher"`
+			Hooks   []struct {
+				Type    string `json:"type"`
+				Command string `json:"command"`
+				Timeout int    `json:"timeout"`
+			} `json:"hooks"`
+		} `json:"PreToolUse"`
+		Stop []struct {
+			Type    string `json:"type"`
+			Command string `json:"command"`
+			Timeout int    `json:"timeout"`
+		} `json:"Stop"`
+	}
+	if err := json.Unmarshal(raw, &hooksDoc); err != nil {
+		t.Fatalf("decode hooks.json: %v\n%s", err, string(raw))
+	}
+	hookCfg, ok := hooksDoc["orbit-in-turn-inject"]
+	if !ok || len(hookCfg.PreInvocation) != 1 || len(hookCfg.Stop) != 1 || len(hookCfg.PreToolUse) != 1 {
+		t.Fatalf("unexpected hooks.json structure: %+v\n%s", hooksDoc, string(raw))
+	}
+	wantCmd := shellQuoteExecutable("/usr/local/bin/h8o") + " bus agy-hook"
+	if hookCfg.PreInvocation[0].Command != wantCmd || hookCfg.Stop[0].Command != wantCmd {
+		t.Fatalf("unexpected PreInvocation/Stop command: %+v", hookCfg)
+	}
+	preTool := hookCfg.PreToolUse[0]
+	if preTool.Matcher != "invoke_subagent|define_subagent|swarm|schedule" ||
+		len(preTool.Hooks) != 1 ||
+		preTool.Hooks[0].Type != "command" ||
+		preTool.Hooks[0].Command != wantCmd ||
+		preTool.Hooks[0].Timeout != 2 {
+		t.Fatalf("unexpected PreToolUse group: %+v", preTool)
 	}
 
 	drv := NewAdapterDriver(protocol.AdapterAgy, AgyDriverConfig{AgyBridgeDir: bridgeDir})

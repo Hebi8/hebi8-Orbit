@@ -56,11 +56,12 @@ func editOnPrompt(_ context.Context, d *FakeAcpDriver, sid acp.SessionId, prompt
 	d.mu.Lock()
 	dir := d.sessionCWD[sid]
 	d.mu.Unlock()
+	body := stripTrailingTurnPresenceForTest(prompt)
 	var err error
 	switch {
-	case strings.HasSuffix(prompt, "publish"):
+	case strings.HasSuffix(body, "publish"):
 		err = os.WriteFile(filepath.Join(dir, "draft.txt"), []byte("delivered"), 0o644)
-	case strings.HasSuffix(prompt, "fail prompt"):
+	case strings.HasSuffix(body, "fail prompt"):
 		err = errors.New("prompt rejected before output")
 	}
 	return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, err

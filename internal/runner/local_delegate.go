@@ -247,6 +247,19 @@ type localDelegateBusHookCheckInput struct {
 	TaskID string `json:"taskId,omitempty"`
 }
 
+type localDelegateWhoamiInput struct {
+	CWD    string `json:"cwd,omitempty"`
+	TaskID string `json:"task_id,omitempty"`
+}
+
+// LocalWhoamiResponse is returned by POST /delegate/whoami on ORBIT_RUNNER_SOCK.
+type LocalWhoamiResponse struct {
+	Matched   bool   `json:"matched"`
+	TaskID    string `json:"task_id,omitempty"`
+	AttemptID string `json:"attempt_id,omitempty"`
+	ProjectID string `json:"project_id,omitempty"`
+}
+
 type hubDelegateBusHookCheckPayload struct {
 	CallerTaskID    string `json:"callerTaskId"`
 	CallerAttemptID string `json:"callerAttemptId"`
@@ -311,6 +324,11 @@ func rejectDuplicateTopLevelJSONKeys(raw []byte) error {
 // on ORBIT_RUNNER_SOCK, enforces plan/read-only write guards, strictly decodes caller fields,
 // and forwards a freshly constructed typed payload with authoritative parentTaskId/parentAttemptId to Hub.
 func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken string, rawBody []byte) (int, []byte, error) {
+	// Read-only worktree/attempt identity resolution always matches active attempts by CWD/task_id
+	// without mutating attempt state or requiring X-Orbit-Delegate-Token.
+	if action == "whoami" {
+		return r.handleTokenlessWhoami(rawBody)
+	}
 	delegateToken = strings.TrimSpace(delegateToken)
 	if delegateToken == "" {
 		// Allow read-only PostToolUse hook probe without X-Orbit-Delegate-Token by matching
@@ -373,7 +391,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		effectiveMode = desiredMode
 	}
 	parentFullPerm := attExplicitFull && protocol.IsFullBypassMode(appliedMode)
-	if (action == "spawn" || action == "cancel" || action == "bus-say") && isReadOnlySessionMode(effectiveMode) {
+	if (action == "spawn" || action == "cancel") && isReadOnlySessionMode(effectiveMode) {
 		return http.StatusForbidden, nil, fmt.Errorf("delegate action %q is forbidden in %s mode", action, effectiveMode)
 	}
 
@@ -503,17 +521,20 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
 			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate bus-say JSON: %w", err)
 		}
-		trimmedTo := strings.TrimSpace(in.To)
+		normalizedTo, isReservedTarget := canonicalBusSayReservedTarget(in.To)
+		if isReadOnlySessionMode(effectiveMode) && !isReservedTarget {
+			return http.StatusForbidden, nil, fmt.Errorf("delegate action %q to %q is forbidden in %s mode", action, normalizedTo, effectiveMode)
+		}
 		trimmedEditOf := strings.TrimSpace(in.EditOf)
-		if in.End && trimmedTo != "user" {
+		if in.End && normalizedTo != "user" {
 			return http.StatusBadRequest, nil, errors.New("end requires to=user")
 		}
-		if trimmedEditOf != "" && trimmedTo != "user" {
+		if trimmedEditOf != "" && normalizedTo != "user" {
 			return http.StatusBadRequest, nil, errors.New("edit_of requires to=user")
 		}
 		trimmedBody := strings.TrimSpace(in.Body)
 		idemKey := strings.TrimSpace(in.IdempotencyKey)
-		if strings.EqualFold(trimmedTo, "user") {
+		if normalizedTo == "user" {
 			if idemKey == "" && trimmedBody != "" {
 				idemKey = "bussay:" + ulid.Make().String()
 			}
@@ -526,25 +547,25 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 				// into offline local outbox without Hub validation.
 				delegateIdempKey = idemKey
 			}
-		} else if trimmedTo != "" && trimmedBody != "" {
+		} else if normalizedTo != "" && trimmedBody != "" {
 			isSpoolable = true
 			spoolID = "spl_" + ulid.Make().String()
 			if idemKey == "" {
 				idemKey = "spool:" + spoolID
 			}
 			spoolPayloadKey = idemKey
-			spoolTarget = normalizeBusSpoolMailboxTarget(trimmedTo)
+			spoolTarget = normalizeBusSpoolMailboxTarget(normalizedTo)
 			spoolRowKey = buildBusSpoolDedupKey("bus-say", spoolTarget, snap.TaskID, idemKey)
 		}
 		spokenText := ""
-		if strings.EqualFold(trimmedTo, "user") {
+		if normalizedTo == "user" {
 			spokenText = strings.TrimSpace(in.Spoken)
 		}
 		upstreamPayload = hubDelegateBusSayPayload{
 			End:             in.End,
 			CallerTaskID:    snap.TaskID,
 			CallerAttemptID: snap.AttemptID,
-			To:              in.To,
+			To:              normalizedTo,
 			Body:            in.Body,
 			EditOf:          trimmedEditOf,
 			Spoken:          spokenText,
@@ -1057,10 +1078,54 @@ func (r *Runner) handleTokenlessBusHookCheck(ctx context.Context, rawBody []byte
 	return resp.StatusCode, respBytes, nil
 }
 
+// canonicalBusSayReservedTarget normalizes the three reserved conversational/upward targets
+// ("user", "@parent", "@root") case-insensitively after trimming whitespace, while preserving
+// original case for ordinary task IDs and selectors.
+func canonicalBusSayReservedTarget(to string) (string, bool) {
+	trimmed := strings.TrimSpace(to)
+	switch strings.ToLower(trimmed) {
+	case "user":
+		return "user", true
+	case "@parent":
+		return "@parent", true
+	case "@root":
+		return "@root", true
+	default:
+		return trimmed, false
+	}
+}
+
+// handleTokenlessWhoami serves read-only worktree/attempt identity resolution for hooks and CLI
+// commands running inside an Orbit worktree without X-Orbit-Delegate-Token.
+func (r *Runner) handleTokenlessWhoami(rawBody []byte) (int, []byte, error) {
+	var in localDelegateWhoamiInput
+	if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
+		return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate whoami JSON: %w", err)
+	}
+	taskID, attemptID, projectID, ok := r.findUniqueActiveAttempt(in.CWD, in.TaskID)
+	resp := LocalWhoamiResponse{Matched: ok}
+	if ok {
+		resp.TaskID = taskID
+		resp.AttemptID = attemptID
+		resp.ProjectID = projectID
+	}
+	body, err := json.Marshal(resp)
+	if err != nil {
+		return http.StatusInternalServerError, nil, err
+	}
+	return http.StatusOK, body, nil
+}
+
 func (r *Runner) findUniqueActiveAttemptForHookCheck(rawCWD, rawTaskID string) (taskID, attemptID string, ok bool) {
+	taskID, attemptID, _, ok = r.findUniqueActiveAttempt(rawCWD, rawTaskID)
+	return taskID, attemptID, ok
+}
+
+func (r *Runner) findUniqueActiveAttempt(rawCWD, rawTaskID string) (taskID, attemptID, projectID string, ok bool) {
 	type activeInfo struct {
 		taskID    string
 		attemptID string
+		projectID string
 		wt        string
 	}
 	r.mu.Lock()
@@ -1071,16 +1136,17 @@ func (r *Runner) findUniqueActiveAttemptForHookCheck(rawCWD, rawTaskID string) (
 		wt := a.worktreePath
 		tid := a.dispatch.TaskID
 		aid := a.dispatch.AttemptID
+		pid := a.dispatch.ProjectID
 		a.mu.Unlock()
 		if !isActive || tid == "" || aid == "" {
 			continue
 		}
-		active = append(active, activeInfo{taskID: tid, attemptID: aid, wt: wt})
+		active = append(active, activeInfo{taskID: tid, attemptID: aid, projectID: pid, wt: wt})
 	}
 	r.mu.Unlock()
 
 	if len(active) == 0 {
-		return "", "", false
+		return "", "", "", false
 	}
 
 	reqTaskID := strings.TrimSpace(rawTaskID)
@@ -1089,19 +1155,19 @@ func (r *Runner) findUniqueActiveAttemptForHookCheck(rawCWD, rawTaskID string) (
 		for i := range active {
 			if active[i].taskID == reqTaskID {
 				if matched != nil {
-					return "", "", false // ambiguous
+					return "", "", "", false // ambiguous
 				}
 				matched = &active[i]
 			}
 		}
 		if matched != nil {
-			return matched.taskID, matched.attemptID, true
+			return matched.taskID, matched.attemptID, matched.projectID, true
 		}
 	}
 
 	cwd := strings.TrimSpace(rawCWD)
 	if cwd == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 	if realCWD, err := filepath.EvalSymlinks(cwd); err == nil {
 		cwd = realCWD
@@ -1131,7 +1197,7 @@ func (r *Runner) findUniqueActiveAttemptForHookCheck(rawCWD, rawTaskID string) (
 		}
 	}
 	if best == nil || ambiguous {
-		return "", "", false
+		return "", "", "", false
 	}
-	return best.taskID, best.attemptID, true
+	return best.taskID, best.attemptID, best.projectID, true
 }

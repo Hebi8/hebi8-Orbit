@@ -1,6 +1,10 @@
 package protocol
 
-import "slices"
+import (
+	"slices"
+	"strings"
+	"unicode"
+)
 
 // ContinuityTier classifies a task's continuity lifecycle policy.
 type ContinuityTier string
@@ -252,4 +256,121 @@ type WorkingViewResponse struct {
 	SubjectSkippedReason string                     `json:"subjectSkippedReason,omitempty"`
 	Sections             []WorkingViewSectionMetric `json:"sections"`
 	Rendered             string                     `json:"rendered"`
+}
+
+func findLastASCIICaseInsensitive(s, needle string) int {
+	n := len(needle)
+	if n == 0 || len(s) < n {
+		return -1
+	}
+	for i := len(s) - n; i >= 0; i-- {
+		if strings.EqualFold(s[i:i+n], needle) {
+			return i
+		}
+	}
+	return -1
+}
+
+// HasTurnPresenceModeAttr reports whether openTag is a well-formed `<turn_presence ... mode="...">` opening tag.
+func HasTurnPresenceModeAttr(openTag string) bool {
+	const prefix = "<turn_presence"
+	if len(openTag) < len(`<turn_presence mode="a">`) || openTag[0] != '<' || openTag[len(openTag)-1] != '>' {
+		return false
+	}
+	if !strings.EqualFold(openTag[:len(prefix)], prefix) {
+		return false
+	}
+	ch := openTag[len(prefix)]
+	if ch != ' ' && ch != '\t' {
+		return false
+	}
+	inner := openTag[len(prefix)+1 : len(openTag)-1]
+	if strings.ContainsAny(inner, "<\n\r") {
+		return false
+	}
+	for _, quote := range []byte{'"', '\''} {
+		needle := "mode=" + string(quote)
+		idx := findLastASCIICaseInsensitive(inner, needle)
+		if idx < 0 {
+			continue
+		}
+		if idx > 0 && inner[idx-1] != ' ' && inner[idx-1] != '\t' {
+			continue
+		}
+		valStart := idx + len(needle)
+		if valEndRel := strings.IndexByte(inner[valStart:], quote); valEndRel > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// FindTrailingTurnPresenceBounds locates a complete trailing `<turn_presence mode="...">...</turn_presence>`
+// block (at start of string or on its own trailing line) and returns its `[start, end)` byte bounds in `s`.
+func FindTrailingTurnPresenceBounds(s string) (start, end int, ok bool) {
+	const closeTag = "</turn_presence>"
+	trimmedRight := strings.TrimRightFunc(s, unicode.IsSpace)
+	trimEnd := len(trimmedRight)
+	if trimEnd < len(closeTag) || !strings.EqualFold(s[trimEnd-len(closeTag):trimEnd], closeTag) {
+		return 0, 0, false
+	}
+	closeStart := trimEnd - len(closeTag)
+	openIdx := findLastASCIICaseInsensitive(s[:closeStart], "<turn_presence")
+	if openIdx < 0 {
+		return 0, 0, false
+	}
+	if openIdx > 0 && strings.TrimSpace(s[:openIdx]) != "" && s[openIdx-1] != '\n' {
+		return 0, 0, false
+	}
+	openEndRel := strings.IndexByte(s[openIdx:closeStart], '>')
+	if openEndRel < 0 {
+		return 0, 0, false
+	}
+	openTag := s[openIdx : openIdx+openEndRel+1]
+	if !HasTurnPresenceModeAttr(openTag) {
+		return 0, 0, false
+	}
+	if findLastASCIICaseInsensitive(s[openIdx+openEndRel+1:closeStart], closeTag) >= 0 {
+		return 0, 0, false
+	}
+	return openIdx, trimEnd, true
+}
+
+// HasLeadingTurnPresenceDirective reports whether s begins with a complete `<turn_presence mode="...">...</turn_presence>` line/block.
+func HasLeadingTurnPresenceDirective(s string) bool {
+	const closeTag = "</turn_presence>"
+	trimmedLeft := strings.TrimLeftFunc(s, unicode.IsSpace)
+	if len(trimmedLeft) < len(`<turn_presence mode="a"></turn_presence>`) {
+		return false
+	}
+	if !strings.EqualFold(trimmedLeft[:len("<turn_presence")], "<turn_presence") {
+		return false
+	}
+	ch := trimmedLeft[len("<turn_presence")]
+	if ch != ' ' && ch != '\t' {
+		return false
+	}
+	openEndRel := strings.IndexByte(trimmedLeft, '>')
+	if openEndRel < 0 || !HasTurnPresenceModeAttr(trimmedLeft[:openEndRel+1]) {
+		return false
+	}
+	closeRel := findLastASCIICaseInsensitiveFirst(trimmedLeft[openEndRel+1:], closeTag)
+	if closeRel < 0 {
+		return false
+	}
+	afterClose := trimmedLeft[openEndRel+1+closeRel+len(closeTag):]
+	return strings.TrimSpace(afterClose) == "" || strings.HasPrefix(afterClose, "\n") || strings.HasPrefix(afterClose, "\r\n")
+}
+
+func findLastASCIICaseInsensitiveFirst(s, needle string) int {
+	n := len(needle)
+	if n == 0 || len(s) < n {
+		return -1
+	}
+	for i := 0; i+n <= len(s); i++ {
+		if strings.EqualFold(s[i:i+n], needle) {
+			return i
+		}
+	}
+	return -1
 }

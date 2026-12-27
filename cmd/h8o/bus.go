@@ -1134,9 +1134,54 @@ func runBusHookCheck(ctx context.Context, args []string, stdout, stderr io.Write
 	return nil
 }
 
-// runBusAgyHook implements the <=150ms strict fail-open AGY PreInvocation/Stop command hook.
-// Single-stage atomic drain: queries Runner (/in-turn/agy-drain -> Hub SQLite + busd) once and
-// prints protojson injectSteps (PreInvocation) or continue decision (Stop), or "{}\n" on no-op/error.
+// queryRunnerWhoami performs a <=150ms strict fail-open tokenless POST /delegate/whoami
+// against ORBIT_RUNNER_SOCK. Returns (resp, true) only when HTTP 200 and resp.Matched is true.
+func queryRunnerWhoami(ctx context.Context, sockPath, cwd, taskID string, timeout time.Duration) (runner.LocalWhoamiResponse, bool) {
+	sock := strings.TrimSpace(sockPath)
+	if sock == "" || sock == "none" {
+		return runner.LocalWhoamiResponse{}, false
+	}
+	if timeout <= 0 || timeout > busHookMaxTimeout {
+		timeout = busHookMaxTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	payload := map[string]any{}
+	if c := strings.TrimSpace(cwd); c != "" {
+		payload["cwd"] = c
+	}
+	if tid := strings.TrimSpace(taskID); tid != "" {
+		payload["task_id"] = tid
+	}
+	backend := mcpserver.NewSocketBackend(sock, "")
+	backend.HTTPClient.Timeout = timeout
+	raw, err := backend.CallDelegate(probeCtx, "whoami", payload)
+	if err != nil {
+		return runner.LocalWhoamiResponse{}, false
+	}
+	var out runner.LocalWhoamiResponse
+	if err := json.Unmarshal(raw, &out); err != nil || !out.Matched {
+		return runner.LocalWhoamiResponse{}, false
+	}
+	return out, true
+}
+
+func agyPreToolUseRedirectReason(toolName string) string {
+	switch strings.TrimSpace(toolName) {
+	case "invoke_subagent", "define_subagent", "swarm":
+		return "In an active Orbit session, use Orbit's orbit_spawn_child MCP tool (and orbit_list_children / orbit_read_child / orbit_send_child) instead of hidden host subagent/swarm tools so child sessions stay observable in Orbit."
+	case "schedule":
+		return "In an active Orbit session, use Orbit's bus_schedule MCP tool instead of the host schedule tool so reminders stay observable and lifecycle-managed by Orbit."
+	default:
+		return ""
+	}
+}
+
+// runBusAgyHook implements the <=150ms strict fail-open AGY PreInvocation/PreToolUse/Stop command hook.
+// PreToolUse redirects hidden host subagent/timer tools to Orbit MCP tools strictly when /delegate/whoami
+// matches a unique active attempt for cwd. PreInvocation/Stop perform single-stage atomic drain against
+// Runner (/in-turn/agy-drain -> Hub SQLite + busd). Any error, non-match, or timeout outputs "{}\n".
 func runBusAgyHook(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
 	writeNoop := func() error {
 		_, _ = stdout.Write([]byte("{}\n"))
@@ -1168,6 +1213,10 @@ func runBusAgyHook(ctx context.Context, args []string, stdin io.Reader, stdout i
 		InvocationNum     int    `json:"invocationNum"`
 		TerminationReason string `json:"terminationReason"`
 		Error             string `json:"error"`
+		ToolCall          *struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"toolCall"`
 	}
 	if stdin != nil {
 		type readRes struct {
@@ -1191,6 +1240,36 @@ func runBusAgyHook(ctx context.Context, args []string, stdin io.Reader, stdout i
 
 	eventName := strings.TrimSpace(hookIn.HookEventName)
 	switch eventName {
+	case "PreToolUse":
+		toolName := ""
+		if hookIn.ToolCall != nil {
+			toolName = strings.TrimSpace(hookIn.ToolCall.Name)
+		}
+		reason := agyPreToolUseRedirectReason(toolName)
+		if reason == "" {
+			return writeNoop()
+		}
+		cwd := strings.TrimSpace(hookIn.CWD)
+		if cwd == "" {
+			if wd, err := os.Getwd(); err == nil {
+				cwd = strings.TrimSpace(wd)
+			}
+		}
+		if _, ok := queryRunnerWhoami(hookCtx, sock, cwd, "", effTimeout); !ok {
+			return writeNoop()
+		}
+		out, err := json.Marshal(struct {
+			Decision string `json:"decision"`
+			Reason   string `json:"reason"`
+		}{
+			Decision: "deny",
+			Reason:   reason,
+		})
+		if err != nil {
+			return writeNoop()
+		}
+		_, _ = stdout.Write(append(out, '\n'))
+		return nil
 	case "PreInvocation":
 		if hookIn.InvocationNum < 1 {
 			return writeNoop()

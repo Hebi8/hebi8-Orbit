@@ -432,32 +432,63 @@ func TestCLI_BusAgyHook(t *testing.T) {
 
 	var mu sync.Mutex
 	hits := 0
+	whoamiHits := 0
+	var lastWhoamiCWD string
 	mode := "items"
+	whoamiMode := "matched"
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/in-turn/agy-drain" {
-			http.NotFound(w, r)
-			return
-		}
-		mu.Lock()
-		hits++
-		m := mode
-		mu.Unlock()
-		switch m {
-		case "slow":
-			select {
-			case <-time.After(400 * time.Millisecond):
-			case <-r.Context().Done():
+		switch r.URL.Path {
+		case "/in-turn/agy-drain":
+			mu.Lock()
+			hits++
+			m := mode
+			mu.Unlock()
+			switch m {
+			case "slow":
+				select {
+				case <-time.After(400 * time.Millisecond):
+				case <-r.Context().Done():
+				}
+				return
+			case "empty":
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]string{
+						{"source": "human", "body": "focus on auth.go"},
+						{"source": "bus", "body": "[来自 worker 的实时消息]: tests green"},
+					},
+				})
 			}
-			return
-		case "empty":
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+		case "/delegate/whoami":
+			var reqBody map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&reqBody)
+			mu.Lock()
+			whoamiHits++
+			lastWhoamiCWD = reqBody["cwd"]
+			wm := whoamiMode
+			mu.Unlock()
+			switch wm {
+			case "slow":
+				select {
+				case <-time.After(400 * time.Millisecond):
+				case <-r.Context().Done():
+				}
+				return
+			case "unmatched":
+				_ = json.NewEncoder(w).Encode(map[string]any{"matched": false})
+			case "error":
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"matched":    true,
+					"task_id":    "tsk_active_1",
+					"attempt_id": "att_active_1",
+					"project_id": "demo-app",
+				})
+			}
 		default:
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"items": []map[string]string{
-					{"source": "human", "body": "focus on auth.go"},
-					{"source": "bus", "body": "[来自 worker 的实时消息]: tests green"},
-				},
-			})
+			http.NotFound(w, r)
 		}
 	})}
 	go func() { _ = srv.Serve(ln) }()
@@ -517,5 +548,82 @@ func TestCLI_BusAgyHook(t *testing.T) {
 	}
 	if strings.TrimSpace(out.String()) != "{}" || time.Since(start) > 350*time.Millisecond {
 		t.Fatalf("expected <=150ms fail-open {}, got %q in %v", out.String(), time.Since(start))
+	}
+
+	// 5. PreToolUse denies hidden host subagent/swarm/schedule tools strictly when /delegate/whoami matches.
+	for _, tc := range []struct {
+		tool      string
+		wantGuide string
+	}{
+		{"invoke_subagent", "orbit_spawn_child"},
+		{"define_subagent", "orbit_spawn_child"},
+		{"swarm", "orbit_spawn_child"},
+		{"schedule", "bus_schedule"},
+	} {
+		out.Reset()
+		in := `{"hookEventName":"PreToolUse","cwd":"/home/orbit/wt/demo","toolCall":{"id":"tc_1","name":"` + tc.tool + `"}}`
+		if err := runBusAgyHook(context.Background(), nil, strings.NewReader(in), &out); err != nil {
+			t.Fatalf("PreToolUse %s failed: %v", tc.tool, err)
+		}
+		var denyOut struct {
+			Decision string `json:"decision"`
+			Reason   string `json:"reason"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &denyOut); err != nil || denyOut.Decision != "deny" || !strings.Contains(denyOut.Reason, tc.wantGuide) {
+			t.Fatalf("PreToolUse %s expected deny redirecting to %s, got %q err=%v", tc.tool, tc.wantGuide, out.String(), err)
+		}
+		mu.Lock()
+		gotCWD := lastWhoamiCWD
+		mu.Unlock()
+		if gotCWD != "/home/orbit/wt/demo" {
+			t.Fatalf("PreToolUse %s expected whoami cwd=/home/orbit/wt/demo, got %q", tc.tool, gotCWD)
+		}
+	}
+
+	// 6. PreToolUse ignores unguarded tools locally without hitting /delegate/whoami.
+	mu.Lock()
+	hitsBeforeUnguarded := whoamiHits
+	mu.Unlock()
+	out.Reset()
+	if err := runBusAgyHook(context.Background(), nil, strings.NewReader(`{"hookEventName":"PreToolUse","cwd":"/home/orbit/wt/demo","toolCall":{"id":"tc_2","name":"run_command"}}`), &out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("expected {} for unguarded tool, got %q", out.String())
+	}
+	mu.Lock()
+	if whoamiHits != hitsBeforeUnguarded {
+		t.Fatalf("unguarded tool must not hit /delegate/whoami (before=%d after=%d)", hitsBeforeUnguarded, whoamiHits)
+	}
+	mu.Unlock()
+
+	// 7. PreToolUse strictly fails open ({}) on unmatched whoami, server error, slow timeout, unreachable/absent socket.
+	for _, wm := range []string{"unmatched", "error", "slow"} {
+		mu.Lock()
+		whoamiMode = wm
+		mu.Unlock()
+		out.Reset()
+		start := time.Now()
+		in := `{"hookEventName":"PreToolUse","cwd":"/home/orbit/other","toolCall":{"id":"tc_3","name":"invoke_subagent"}}`
+		if err := runBusAgyHook(context.Background(), []string{"--timeout", "5s"}, strings.NewReader(in), &out); err != nil {
+			t.Fatalf("PreToolUse whoami=%s returned error: %v", wm, err)
+		}
+		if strings.TrimSpace(out.String()) != "{}" {
+			t.Fatalf("PreToolUse whoami=%s must fail open with {}, got %q", wm, out.String())
+		}
+		if wm == "slow" && time.Since(start) > 350*time.Millisecond {
+			t.Fatalf("PreToolUse slow whoami exceeded clamped <=150ms timeout: %v", time.Since(start))
+		}
+	}
+	for _, badSock := range []string{"", "none", filepath.Join(t.TempDir(), "missing.sock")} {
+		t.Setenv("ORBIT_RUNNER_SOCK", badSock)
+		out.Reset()
+		in := `{"hookEventName":"PreToolUse","cwd":"/home/orbit/wt/demo","toolCall":{"id":"tc_4","name":"swarm"}}`
+		if err := runBusAgyHook(context.Background(), nil, strings.NewReader(in), &out); err != nil {
+			t.Fatalf("PreToolUse sock=%q returned error: %v", badSock, err)
+		}
+		if strings.TrimSpace(out.String()) != "{}" {
+			t.Fatalf("PreToolUse sock=%q must fail open with {}, got %q", badSock, out.String())
+		}
 	}
 }

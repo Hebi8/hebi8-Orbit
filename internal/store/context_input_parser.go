@@ -128,6 +128,7 @@ var xmlMachineTagDefs = []xmlMachineTagDef{
 	{name: "orbit_working_view", kind: protocol.InputPartSystemDelta},
 	{name: "orbit_presence", kind: protocol.InputPartSystemDelta},
 	{name: "orbit_contract", kind: protocol.InputPartSystemDelta},
+	{name: "turn_presence", kind: protocol.InputPartSystemDelta},
 	{name: "spine_context", kind: protocol.InputPartSystemDelta},
 	{name: "bus_envelope", kind: protocol.InputPartBusEnvelope},
 	{name: "bus_wake", kind: protocol.InputPartBusEnvelope},
@@ -222,10 +223,32 @@ func SplitContextInputParts(
 		}}, false
 	}
 
+	// Isolate any complete trailing <turn_presence mode="...">...</turn_presence> directive FIRST
+	// so it can never leak into structured annotation bodies or cause bare <turn_presence> mentions
+	// inside user prose to swallow intervening text up to the trailing close tag.
+	trailingTP, hasTrailingTP := findTrailingTurnPresenceSpan(rawBody)
+	effectiveEnd := len(rawBody)
+	if hasTrailingTP {
+		effectiveEnd = trailingTP.start
+	}
+	effectiveBody := rawBody[:effectiveEnd]
+
 	// Structured human annotation batch: preserve exact human notes/annotation bodies as Trusted human parts,
 	// while framing boilerplate stays InputPartAnnotationContext.
 	if provenance == protocol.InputProvenanceHumanAnnotation {
-		if parts, ok := splitAnnotationBatchParts(inputID, rawBody); ok {
+		if parts, ok := splitAnnotationBatchParts(inputID, effectiveBody); ok {
+			if hasTrailingTP {
+				tpText := rawBody[trailingTP.start:trailingTP.end]
+				parts = append(parts, protocol.ContextInputPart{
+					PartID:    fmt.Sprintf("%s/%s/0", inputID, protocol.InputPartSystemDelta),
+					Kind:      protocol.InputPartSystemDelta,
+					Text:      tpText,
+					StartByte: trailingTP.start,
+					EndByte:   trailingTP.end,
+					SHA256:    sha256Hex(tpText),
+					Trusted:   false,
+				})
+			}
 			hasHuman := false
 			for _, p := range parts {
 				if p.Trusted && p.Kind == protocol.InputPartHuman {
@@ -240,9 +263,9 @@ func SplitContextInputParts(
 	// Special case: human Board mention message "[Board @target] <human body>"
 	var machineSpans []byteSpan
 	scanFrom := 0
-	if loc := boardPrefixRegexp.FindStringIndex(rawBody); loc != nil && loc[0] == 0 {
+	if loc := boardPrefixRegexp.FindStringIndex(effectiveBody); loc != nil && loc[0] == 0 {
 		prefixEnd := loc[1]
-		ps, pe := trimByteRange(rawBody, 0, prefixEnd)
+		ps, pe := trimByteRange(effectiveBody, 0, prefixEnd)
 		if pe > ps {
 			machineSpans = append(machineSpans, byteSpan{start: ps, end: pe, kind: protocol.InputPartBusEnvelope})
 		}
@@ -252,13 +275,13 @@ func SplitContextInputParts(
 	// Pass 1: Detect all XML-tagged machine blocks with exact matching close tags (or self-closing tags).
 	pos := scanFrom
 	var xmlSpans []byteSpan
-	for pos < len(rawBody) {
-		lt := strings.IndexByte(rawBody[pos:], '<')
+	for pos < effectiveEnd {
+		lt := strings.IndexByte(effectiveBody[pos:], '<')
 		if lt < 0 {
 			break
 		}
 		tagStart := pos + lt
-		if span, matched := matchXMLMachineBlock(rawBody, tagStart); matched {
+		if span, matched := matchXMLMachineBlock(effectiveBody, tagStart); matched {
 			xmlSpans = append(xmlSpans, span)
 			machineSpans = append(machineSpans, span)
 			pos = span.end
@@ -270,10 +293,13 @@ func SplitContextInputParts(
 	// Pass 2: Scan line-anchored bracketed machine/receipt blocks across the full region while
 	// preserving machine-envelope parser state across nested XML spans (e.g. <review_quote> inside
 	// a child-session report so trailing machine conclusions after </review_quote> stay machine).
-	allMachine := make([]byteSpan, 0, len(machineSpans)+2)
+	allMachine := make([]byteSpan, 0, len(machineSpans)+3)
 	allMachine = append(allMachine, machineSpans...)
-	if scanFrom < len(rawBody) {
-		allMachine = append(allMachine, scanLineAnchoredMachineSpans(rawBody, scanFrom, len(rawBody), xmlSpans)...)
+	if scanFrom < effectiveEnd {
+		allMachine = append(allMachine, scanLineAnchoredMachineSpans(effectiveBody, scanFrom, effectiveEnd, xmlSpans)...)
+	}
+	if hasTrailingTP {
+		allMachine = append(allMachine, trailingTP)
 	}
 
 	// Normalize & merge overlapping spans cleanly in byte order.
@@ -341,6 +367,18 @@ func SplitContextInputParts(
 	return parts, hasHuman
 }
 
+func findTrailingTurnPresenceSpan(rawBody string) (byteSpan, bool) {
+	start, end, ok := protocol.FindTrailingTurnPresenceBounds(rawBody)
+	if !ok {
+		return byteSpan{}, false
+	}
+	return byteSpan{
+		start: start,
+		end:   end,
+		kind:  protocol.InputPartSystemDelta,
+	}, true
+}
+
 func matchXMLMachineBlock(s string, start int) (byteSpan, bool) {
 	if start >= len(s) || s[start] != '<' {
 		return byteSpan{}, false
@@ -359,6 +397,9 @@ func matchXMLMachineBlock(s string, start int) (byteSpan, bool) {
 			return byteSpan{}, false
 		}
 		openTag := rest[:openEndRel]
+		if def.name == "turn_presence" && !protocol.HasTurnPresenceModeAttr(s[start:start+1+openEndRel+1]) {
+			continue
+		}
 		// Self-closing tag: <orbit_presence .../>
 		if strings.HasSuffix(strings.TrimSpace(openTag), "/") {
 			return byteSpan{

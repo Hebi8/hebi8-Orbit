@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/testutil"
 )
 
 func clearRunnerEnvVars(t *testing.T) {
@@ -256,5 +259,133 @@ func TestCLIMCPServe_ProfileFlagAndEnv(t *testing.T) {
 	}
 	if got := listTools([]string{"--profile", "pa"}); len(got) != 10 {
 		t.Fatalf("--profile pa override: got %d tools (%v), want 10", len(got), got)
+	}
+}
+
+func TestCLIDeliveriesList_ExplicitAndWorktreeWhoamiAutoAddressing(t *testing.T) {
+	clearRunnerEnvVars(t)
+	ctx := context.Background()
+
+	var lastBriefReq protocol.PABriefRequest
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/tasks/tsk_auto_1/timeline", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(protocol.TaskTimelineResponse{
+			Task: protocol.TaskSummary{
+				TaskID:    "tsk_auto_1",
+				ProjectID: "hebi8-orbit",
+			},
+			Deliveries: []protocol.DeliveryView{
+				{
+					DeliveryID: "dlv_task_1",
+					ProjectID:  "hebi8-orbit",
+					TaskID:     "tsk_auto_1",
+					BaseSHA:    "1111111aaaa",
+					HeadSHA:    "2222222bbbb",
+					Summary:    "Task auto delivery",
+					Manifest:   protocol.DeliveryManifest{Insertions: 10, Deletions: 2},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("POST /api/pa/brief", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&lastBriefReq)
+		_ = json.NewEncoder(w).Encode(protocol.PABriefResponse{
+			ProjectID:  lastBriefReq.ProjectID,
+			SinceHours: lastBriefReq.SinceHours,
+			RecentDeliveries: []protocol.DeliveryView{
+				{
+					DeliveryID: "dlv_proj_1",
+					ProjectID:  lastBriefReq.ProjectID,
+					TaskID:     "tsk_proj_9",
+					BaseSHA:    "aaaaaaa1111",
+					HeadSHA:    "bbbbbbb2222",
+					Summary:    "Project recent delivery",
+					Manifest:   protocol.DeliveryManifest{Insertions: 5, Deletions: 1},
+				},
+			},
+		})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// 1. Outside an active attempt with no --task/--project returns a clear usage error.
+	var out, errBuf bytes.Buffer
+	if err := run(ctx, []string{"deliveries", "list", "--hub", ts.URL}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "usage: h8o deliveries list") {
+		t.Fatalf("expected clear usage error outside active attempt, got err=%v", err)
+	}
+
+	// 2. Explicit --task and --project work directly.
+	out.Reset()
+	if err := run(ctx, []string{"deliveries", "list", "--task", "tsk_auto_1", "--hub", ts.URL}, &out, &errBuf); err != nil {
+		t.Fatalf("deliveries list --task failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "dlv_task_1") || !strings.Contains(out.String(), "Task auto delivery") {
+		t.Fatalf("unexpected deliveries list --task output:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := run(ctx, []string{"deliveries", "list", "--project", "hebi8-orbit", "--since-hours", "48", "--hub", ts.URL}, &out, &errBuf); err != nil {
+		t.Fatalf("deliveries list --project failed: %v", err)
+	}
+	if lastBriefReq.ProjectID != "hebi8-orbit" || lastBriefReq.SinceHours != 48 || !strings.Contains(out.String(), "dlv_proj_1") {
+		t.Fatalf("unexpected deliveries list --project result: req=%+v out=%s", lastBriefReq, out.String())
+	}
+
+	// 3. Inside active worktree: /delegate/whoami defaults --task / --project when omitted.
+	whoamiResp := map[string]any{
+		"matched":    true,
+		"task_id":    "tsk_auto_1",
+		"attempt_id": "att_auto_1",
+		"project_id": "hebi8-orbit",
+	}
+	sockPath := filepath.Join(testutil.TempDir(t), "dlv-whoami.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+	}()
+	sockMux := http.NewServeMux()
+	sockMux.HandleFunc("/delegate/whoami", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(whoamiResp)
+	})
+	sockSrv := &http.Server{Handler: sockMux}
+	go func() { _ = sockSrv.Serve(ln) }()
+	defer func() { _ = sockSrv.Close() }()
+
+	t.Setenv("ORBIT_RUNNER_SOCK", sockPath)
+	out.Reset()
+	if err := run(ctx, []string{"deliveries", "list", "--hub", ts.URL, "--json"}, &out, &errBuf); err != nil {
+		t.Fatalf("deliveries list via whoami failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	var listJSON struct {
+		ProjectID  string                  `json:"projectId"`
+		TaskID     string                  `json:"taskId"`
+		Deliveries []protocol.DeliveryView `json:"deliveries"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &listJSON); err != nil || listJSON.TaskID != "tsk_auto_1" || listJSON.ProjectID != "hebi8-orbit" || len(listJSON.Deliveries) != 1 || listJSON.Deliveries[0].DeliveryID != "dlv_task_1" {
+		t.Fatalf("unexpected deliveries list --json via whoami: err=%v out=%s", err, out.String())
+	}
+
+	// 4. Project-only whoami match falls back to project deliveries list.
+	whoamiResp = map[string]any{
+		"matched":    true,
+		"project_id": "hebi8-orbit",
+	}
+	out.Reset()
+	if err := run(ctx, []string{"deliveries", "list", "--hub", ts.URL}, &out, &errBuf); err != nil {
+		t.Fatalf("deliveries list project-only whoami failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "dlv_proj_1") {
+		t.Fatalf("expected project delivery via project-only whoami, got:\n%s", out.String())
+	}
+
+	// 5. Unmatched whoami returns clear usage error.
+	whoamiResp = map[string]any{"matched": false}
+	out.Reset()
+	if err := run(ctx, []string{"deliveries", "list", "--hub", ts.URL}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "usage: h8o deliveries list") {
+		t.Fatalf("expected clear usage error when whoami unmatched, got err=%v", err)
 	}
 }

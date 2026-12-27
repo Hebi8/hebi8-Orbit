@@ -170,13 +170,13 @@ machines:
 func TestSchedulerPromptByRole(t *testing.T) {
 	t.Parallel()
 	// 1. Top-level normal project session keeps orbit_spawn_child delegation instructions
-	topPrompt := buildOrbitSystemPromptAppend("tsk_top", "demo-app", "att_1", false, "", "", "", true)
+	topPrompt := buildOrbitSystemPromptAppend("tsk_top", "demo-app", false, "", "", "")
 	if !strings.Contains(topPrompt, "orbit_spawn_child") {
 		t.Fatalf("expected top-level session prompt to include orbit_spawn_child, got: %s", topPrompt)
 	}
 
 	// 2. Child session forbids grandchild spawning and allows only sibling collaboration tools
-	childPrompt := buildOrbitSystemPromptAppend("tsk_child", "demo-app", "att_2", false, "", "tsk_top", "backend", false)
+	childPrompt := buildOrbitSystemPromptAppend("tsk_child", "demo-app", false, "", "tsk_top", "backend")
 	if strings.Contains(childPrompt, "orbit_spawn_child") {
 		t.Fatalf("child session prompt must NOT suggest orbit_spawn_child, got: %s", childPrompt)
 	}
@@ -187,7 +187,7 @@ func TestSchedulerPromptByRole(t *testing.T) {
 	}
 
 	// 3. Hebi8 / PA session exposes hidden background child spawning and SNS conversational guidance
-	paPrompt := buildOrbitSystemPromptAppend("tsk_pa", protocol.PAProjectID, "att_3", false, "", "", "", true)
+	paPrompt := buildOrbitSystemPromptAppend("tsk_pa", protocol.PAProjectID, false, "", "", "")
 	for _, want := range []string{"bus_say", "orbit_spawn_child", "edit_of", "h8o tasks new"} {
 		if !strings.Contains(paPrompt, want) {
 			t.Fatalf("expected PA/Hebi8 prompt to include %q, got: %s", want, paPrompt)

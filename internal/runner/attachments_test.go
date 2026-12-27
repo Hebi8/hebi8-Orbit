@@ -197,31 +197,41 @@ func TestRunnerStagesPromptAttachmentsOutsideWorktreeAndVerifiesIntegrity(t *tes
 	}
 	defer func() { _ = r.Close(context.Background()) }()
 
-	dispatch := func(attemptID, lease string, atts []protocol.PromptAttachment) {
+	dispatch := func(attemptID, lease, prompt string, atts []protocol.PromptAttachment) {
 		r.HandleDispatch(protocol.AttemptDispatchFrame{
 			Type: protocol.RunnerMsgAttemptDispatch, AttemptID: attemptID, TaskID: "tsk_media_1",
 			ProjectID: protocol.ScratchProjectID, LeaseToken: lease, Adapter: protocol.AdapterAgy,
 			WBSessionID: "ses_media_1", IsPlainFolder: true, WorktreePath: wtDir,
-			Prompt: `<turn_presence mode="human_present">active</turn_presence>`, Attachments: atts,
+			Prompt: prompt, Attachments: atts,
 		})
 		if err := r.WaitAttemptDone(ctx, attemptID); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	// 1. Image-capable driver: read-only stage outside clean worktree, ImageBlock only for PNG, cleanup on finish.
-	dispatch("att_media_1", "lease-1", []protocol.PromptAttachment{
+	// 1. Image-capable driver with standalone <turn_presence>: read-only stage outside clean worktree,
+	// ImageBlock only for PNG, non-empty lead-in + <attached_media> spliced BEFORE <turn_presence>, cleanup on finish.
+	standalonePresence := `<turn_presence mode="human_present">active</turn_presence>`
+	dispatch("att_media_1", "lease-1", standalonePresence, []protocol.PromptAttachment{
 		{SHA256: pngSHA, Name: "../dir/shot.png", MimeType: "image/png", SizeBytes: int64(len(pngData))},
 		{SHA256: pdfSHA, Name: "spec.pdf", MimeType: "application/pdf", SizeBytes: int64(len(pdfData))},
 	})
 	if !stagedReadOnly || !stagedOutside || !gitClean {
 		t.Fatalf("staging invariant failed: readOnly=%v outside=%v gitClean=%v", stagedReadOnly, stagedOutside, gitClean)
 	}
-	if len(captured) != 2 || captured[0].Text == nil ||
-		!strings.Contains(captured[0].Text.Text, "<attached_media>") ||
-		!strings.Contains(captured[0].Text.Text, "1-shot.png") ||
-		!strings.Contains(captured[0].Text.Text, "2-spec.pdf") {
+	if len(captured) != 2 || captured[0].Text == nil {
 		t.Fatalf("unexpected manifest block: %+v", captured)
+	}
+	gotStandalone := captured[0].Text.Text
+	openIdx := strings.Index(gotStandalone, "<attached_media>\n")
+	closeIdx := strings.Index(gotStandalone, "\n</attached_media>")
+	presIdx := strings.Index(gotStandalone, standalonePresence)
+	if openIdx <= 0 || closeIdx <= openIdx || presIdx <= closeIdx ||
+		strings.TrimSpace(gotStandalone[:openIdx]) == "" ||
+		!strings.Contains(gotStandalone[openIdx:closeIdx], "1-shot.png") ||
+		!strings.Contains(gotStandalone[openIdx:closeIdx], "2-spec.pdf") ||
+		!strings.HasSuffix(gotStandalone, standalonePresence) {
+		t.Fatalf("expected non-empty lead-in + balanced <attached_media> before standalone <turn_presence>, got:\n%s", gotStandalone)
 	}
 	if wantB64 := base64.StdEncoding.EncodeToString(pngData); captured[1].Image == nil || captured[1].Image.Data != wantB64 {
 		t.Fatalf("unexpected image block: %+v", captured[1])
@@ -230,9 +240,61 @@ func TestRunnerStagesPromptAttachmentsOutsideWorktreeAndVerifiesIntegrity(t *tes
 		t.Fatalf("expected staging dir removed after completion, err=%v", err)
 	}
 
+	// 1b. Trailing <turn_presence> with non-empty user text: splice <attached_media> directly between
+	// user text and trailing <turn_presence>, keeping <turn_presence> in the final recency slot.
+	trailingPrompt := "Check the chart spacing.\n\n" + standalonePresence
+	dispatch("att_media_trailing", "lease-1b", trailingPrompt, []protocol.PromptAttachment{
+		{SHA256: pdfSHA, Name: "spec.pdf", MimeType: "application/pdf", SizeBytes: int64(len(pdfData))},
+	})
+	if len(captured) != 1 || captured[0].Text == nil {
+		t.Fatalf("unexpected trailing prompt blocks: %+v", captured)
+	}
+	gotTrailing := captured[0].Text.Text
+	openIdx = strings.Index(gotTrailing, "<attached_media>\n")
+	closeIdx = strings.Index(gotTrailing, "\n</attached_media>")
+	if openIdx <= 0 || closeIdx <= openIdx ||
+		strings.TrimSpace(gotTrailing[:openIdx]) != "Check the chart spacing." ||
+		!strings.HasSuffix(gotTrailing, "\n</attached_media>\n\n"+standalonePresence) {
+		t.Fatalf("expected <attached_media> spliced directly between user text and trailing <turn_presence>, got:\n%s", gotTrailing)
+	}
+
+	// 1c. Leading <turn_presence> with non-empty user text: keep user text intact and append <attached_media>.
+	leadingPrompt := standalonePresence + "\n\nInspect this diagram."
+	dispatch("att_media_leading", "lease-1c", leadingPrompt, []protocol.PromptAttachment{
+		{SHA256: pdfSHA, Name: "spec.pdf", MimeType: "application/pdf", SizeBytes: int64(len(pdfData))},
+	})
+	if len(captured) != 1 || captured[0].Text == nil {
+		t.Fatalf("unexpected leading prompt blocks: %+v", captured)
+	}
+	gotLeading := captured[0].Text.Text
+	openIdx = strings.Index(gotLeading, "<attached_media>\n")
+	if openIdx <= 0 ||
+		strings.TrimSpace(gotLeading[:openIdx]) != leadingPrompt ||
+		!strings.HasSuffix(gotLeading, "</attached_media>") {
+		t.Fatalf("unexpected leading <turn_presence> attachment formatting:\n%s", gotLeading)
+	}
+
+	// 1d. Both leading and trailing <turn_presence> around user text: preserve user text and splice before trailing block.
+	bothPrefix := `<turn_presence mode="unattended">lead</turn_presence>` + "\n\nKeep user body."
+	bothPrompt := bothPrefix + "\n\n" + standalonePresence
+	dispatch("att_media_both", "lease-1d", bothPrompt, []protocol.PromptAttachment{
+		{SHA256: pdfSHA, Name: "spec.pdf", MimeType: "application/pdf", SizeBytes: int64(len(pdfData))},
+	})
+	if len(captured) != 1 || captured[0].Text == nil {
+		t.Fatalf("unexpected both-presence prompt blocks: %+v", captured)
+	}
+	gotBoth := captured[0].Text.Text
+	openIdx = strings.Index(gotBoth, "<attached_media>\n")
+	closeIdx = strings.Index(gotBoth, "\n</attached_media>")
+	if openIdx <= 0 || closeIdx <= openIdx ||
+		strings.TrimSpace(gotBoth[:openIdx]) != bothPrefix ||
+		!strings.HasSuffix(gotBoth, "\n</attached_media>\n\n"+standalonePresence) {
+		t.Fatalf("unexpected both-presence attachment formatting:\n%s", gotBoth)
+	}
+
 	// 2. Non-image driver + tampered SHA rejection.
 	drv.supportsImage = false
-	dispatch("att_media_2", "lease-2", []protocol.PromptAttachment{{SHA256: pngSHA, Name: "shot.png", MimeType: "image/png"}})
+	dispatch("att_media_2", "lease-2", standalonePresence, []protocol.PromptAttachment{{SHA256: pngSHA, Name: "shot.png", MimeType: "image/png"}})
 	if len(captured) != 1 || captured[0].Text == nil || !strings.Contains(captured[0].Text.Text, "inline_image=no") {
 		t.Fatalf("expected text-only manifest when SupportsImagePrompt=false, got %+v", captured)
 	}
@@ -243,7 +305,7 @@ func TestRunnerStagesPromptAttachmentsOutsideWorktreeAndVerifiesIntegrity(t *tes
 		calledOnTamper = true
 		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
 	}
-	dispatch("att_media_tamper", "lease-3", []protocol.PromptAttachment{{SHA256: pngSHA, Name: "shot.png", MimeType: "image/png"}})
+	dispatch("att_media_tamper", "lease-3", standalonePresence, []protocol.PromptAttachment{{SHA256: pngSHA, Name: "shot.png", MimeType: "image/png"}})
 	if calledOnTamper {
 		t.Fatalf("PromptBlocks must not run when SHA-256 verification fails")
 	}

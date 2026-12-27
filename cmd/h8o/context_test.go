@@ -263,4 +263,89 @@ projects:
 	if err := runContext(ctx, []string{"goal", taskID, "--hub", ts.URL, "--action", "start", "--title", "Agent goal"}, &out, &errOut); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("expected 403 for runner agent context goal mutation, got err=%v", err)
 	}
+
+	// 6. Worktree CWD auto-addressing via /delegate/whoami when ORBIT_TASK_ID and positional <taskId> are omitted.
+	whoamiMatched := true
+	var gotWhoamiCWD string
+	whoamiSockPath := filepath.Join(testutil.TempDir(t), "whoami.sock")
+	whoamiLn, err := net.Listen("unix", whoamiSockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = whoamiLn.Close()
+		_ = os.Remove(whoamiSockPath)
+	}()
+	whoamiMux := http.NewServeMux()
+	whoamiMux.HandleFunc("/delegate/whoami", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotWhoamiCWD = body["cwd"]
+		if !whoamiMatched {
+			_ = json.NewEncoder(w).Encode(map[string]any{"matched": false})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"matched":    true,
+			"task_id":    taskID,
+			"attempt_id": created.Attempt.AttemptID,
+			"project_id": "demo-app",
+		})
+	})
+	whoamiSrv := &http.Server{Handler: whoamiMux}
+	go func() { _ = whoamiSrv.Serve(whoamiLn) }()
+	defer func() { _ = whoamiSrv.Close() }()
+
+	t.Setenv("ORBIT_RUNNER_SOCK", whoamiSockPath)
+	t.Setenv("ORBIT_DELEGATE_TOKEN", "")
+	t.Setenv("ORBIT_TASK_ID", "")
+	t.Setenv("ORBIT_ATTEMPT_ID", "")
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"decisions", []string{"decisions", "--hub", ts.URL}, taskID},
+		{"goals", []string{"goals", "--hub", ts.URL}, "Pivoted continuity goal"},
+		{"inputs", []string{"inputs", "--hub", ts.URL}, inputs[0].InputID},
+		{"view", []string{"view", "--hub", ts.URL}, taskID},
+		{"decide", []string{"decide", "--hub", ts.URL, "--rule", "auto-cwd", "--change", "restrict", "--summary", "Resolved from whoami", "--json"}, `"ruleId"`},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if err := runContext(ctx, tc.args, &out, &errOut); err != nil {
+			t.Fatalf("context %s via /delegate/whoami failed: %v (stderr=%s)", tc.name, err, errOut.String())
+		}
+		if !strings.Contains(out.String(), tc.want) {
+			t.Fatalf("context %s output missing %q: %s", tc.name, tc.want, out.String())
+		}
+		if gotWhoamiCWD == "" {
+			t.Fatalf("context %s did not send cwd to /delegate/whoami", tc.name)
+		}
+	}
+
+	// 7. ORBIT_TASK_ID fallback without socket resolves taskId cleanly.
+	t.Setenv("ORBIT_RUNNER_SOCK", "")
+	t.Setenv("ORBIT_TASK_ID", taskID)
+	out.Reset()
+	errOut.Reset()
+	if err := runContext(ctx, []string{"decisions", "--hub", ts.URL}, &out, &errOut); err != nil || !strings.Contains(out.String(), taskID) {
+		t.Fatalf("context decisions via ORBIT_TASK_ID failed: err=%v out=%s", err, out.String())
+	}
+
+	// 8. Outside an active attempt (unmatched whoami or absent socket) with no positional arg returns clear usage error.
+	t.Setenv("ORBIT_TASK_ID", "")
+	whoamiMatched = false
+	for _, sock := range []string{"", whoamiSockPath} {
+		t.Setenv("ORBIT_RUNNER_SOCK", sock)
+		for _, sub := range []string{"decisions", "goals", "inputs", "view", "decide"} {
+			out.Reset()
+			errOut.Reset()
+			err := runContext(ctx, []string{sub, "--hub", ts.URL}, &out, &errOut)
+			if err == nil || !strings.Contains(err.Error(), "usage: h8o context "+sub) {
+				t.Fatalf("expected clear usage error for %s (sock=%q), got err=%v", sub, sock, err)
+			}
+		}
+	}
 }

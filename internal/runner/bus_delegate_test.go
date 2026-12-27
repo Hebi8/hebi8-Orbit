@@ -125,9 +125,49 @@ func TestRunner_BusDelegateSocketPlanGuardAndAntiSpoofing(t *testing.T) {
 		t.Fatalf("expected 400 on duplicate key, got %d", st)
 	}
 
-	// Plan mode blocks write bus operations with 403.
-	if st := postSock("bus-say", `{"to":"user","body":"hello"}`); st != http.StatusForbidden {
-		t.Fatalf("expected 403 for bus-say in plan mode, got %d", st)
+	// Plan mode allows direct self/upward bus-say targets (normalizing reserved target case/whitespace
+	// so Hub receives canonical "user"/"@parent"/"@root") while blocking cross-session/fanout targets and write ops.
+	for _, tc := range []struct {
+		name   string
+		body   string
+		wantTo string
+	}{
+		{"user", `{"to":"user","body":"hello"}`, "user"},
+		{"user_case_trim_end", `{"to":" USER ","body":"hello","end":true}`, "user"},
+		{"parent_case_trim", `{"to":" @PARENT ","body":"status update"}`, "@parent"},
+		{"root_case_trim", `{"to":" @ROOT ","body":"urgent question"}`, "@root"},
+	} {
+		if st := postSock("bus-say", tc.body); st != http.StatusOK {
+			t.Fatalf("expected 200 for bus-say(%s) in plan mode, got %d", tc.name, st)
+		}
+		mu.Lock()
+		if capturedPath != "/api/runner/delegate/bus-say" ||
+			capturedBody["callerTaskId"] != "tsk_plan_1" ||
+			capturedBody["callerAttemptId"] != "att_plan_1" ||
+			capturedBody["to"] != tc.wantTo {
+			t.Fatalf("unexpected forwarded bus-say(%s): path=%q body=%+v (want to=%q)", tc.name, capturedPath, capturedBody, tc.wantTo)
+		}
+		mu.Unlock()
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"cross_task", `{"to":"tsk_other","body":"ping"}`},
+		{"fanout_all", `{"to":"@all","body":"broadcast"}`},
+		{"fanout_alls", `{"to":"@alls","body":"broadcast"}`},
+		{"fanout_proj", `{"to":"@proj:demo","body":"broadcast"}`},
+		{"fanout_tag", `{"to":"@tag:ops","body":"broadcast"}`},
+	} {
+		if st := postSock("bus-say", tc.body); st != http.StatusForbidden {
+			t.Fatalf("expected 403 for bus-say(%s) in plan mode, got %d", tc.name, st)
+		}
+	}
+	if st := postSock("spawn", `{"goal":"do work"}`); st != http.StatusForbidden {
+		t.Fatalf("expected 403 for spawn in plan mode, got %d", st)
+	}
+	if st := postSock("cancel", `{"childTaskId":"tsk_c1"}`); st != http.StatusForbidden {
+		t.Fatalf("expected 403 for cancel in plan mode, got %d", st)
 	}
 	if st := postSock("bus-subscribe", `{"action":"subscribe","topic_id":"webhook:ci"}`); st != http.StatusForbidden {
 		t.Fatalf("expected 403 for bus-subscribe(subscribe) in plan mode, got %d", st)
@@ -185,21 +225,42 @@ func TestRunner_BusMCPToolsAutoPermissionAndPlanGate(t *testing.T) {
 			{OptionId: "allow_once", Name: "Allow once", Kind: acp.PermissionOptionKindAllowOnce},
 			{OptionId: "reject_once", Name: "Reject once", Kind: acp.PermissionOptionKindRejectOnce},
 		}
-		for _, tool := range []string{"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule"} {
+		type toolCase struct {
+			key      string
+			tool     string
+			rawInput string
+		}
+		cases := []toolCase{
+			{key: "bus_say", tool: "bus_say"},
+			{key: "bus_say_user", tool: "bus_say", rawInput: `{"to":"user","body":"thinking out loud"}`},
+			{key: "bus_say_parent", tool: "bus_say", rawInput: `{"to":"@parent","body":"need input"}`},
+			{key: "bus_say_root", tool: "bus_say", rawInput: `{"to":"@root","body":"escalate"}`},
+			{key: "bus_say_other", tool: "bus_say", rawInput: `{"to":"tsk_other","body":"cross session"}`},
+			{key: "bus_say_all", tool: "bus_say", rawInput: `{"to":"@all","body":"fanout"}`},
+			{key: "bus_read", tool: "bus_read"},
+			{key: "bus_news", tool: "bus_news"},
+			{key: "bus_subscribe", tool: "bus_subscribe"},
+			{key: "bus_schedule", tool: "bus_schedule"},
+		}
+		for _, tc := range cases {
 			c, cancelAsk := context.WithTimeout(pctx, 250*time.Millisecond)
+			update := acp.ToolCallUpdate{
+				ToolCallId: acp.ToolCallId("tc_" + promptText + "_" + tc.key),
+				Name:       acp.PatchSet("mcp_" + srvName + "_" + tc.tool),
+				Title:      acp.PatchSet("Run " + tc.tool),
+			}
+			if tc.rawInput != "" {
+				update.RawInput = acp.PatchSet(json.RawMessage(tc.rawInput))
+			}
 			resp, _ := d.AskPermission(c, acp.RequestPermissionRequest{
 				SessionId: sid,
-				ToolCall: acp.ToolCallUpdate{
-					ToolCallId: acp.ToolCallId("tc_" + promptText + "_" + tool),
-					Name:       acp.PatchSet("mcp_" + srvName + "_" + tool),
-					Title:      acp.PatchSet("Run " + tool),
-				},
-				Options: opts,
+				ToolCall:  update,
+				Options:   opts,
 			})
 			cancelAsk()
 			selected := resp.Outcome.Selected != nil && string(resp.Outcome.Selected.OptionId) == "allow_once"
 			resultsMu.Lock()
-			autoAllowed[promptText+":"+tool] = selected
+			autoAllowed[promptText+":"+tc.key] = selected
 			resultsMu.Unlock()
 		}
 		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
@@ -262,14 +323,14 @@ func TestRunner_BusMCPToolsAutoPermissionAndPlanGate(t *testing.T) {
 			t.Fatalf("expected %s to auto-allow in auto mode", tool)
 		}
 	}
-	for _, tool := range []string{"bus_read", "bus_news"} {
-		if !autoAllowed["ses_bus_plan:"+tool] {
-			t.Fatalf("expected read-only %s to auto-allow in plan mode", tool)
+	for _, key := range []string{"bus_read", "bus_news", "bus_say_user", "bus_say_parent", "bus_say_root"} {
+		if !autoAllowed["ses_bus_plan:"+key] {
+			t.Fatalf("expected %s to auto-allow in plan mode", key)
 		}
 	}
-	for _, tool := range []string{"bus_say", "bus_subscribe", "bus_schedule"} {
-		if autoAllowed["ses_bus_plan:"+tool] {
-			t.Fatalf("expected mutating %s NOT to auto-allow in plan mode", tool)
+	for _, key := range []string{"bus_say", "bus_say_other", "bus_say_all", "bus_subscribe", "bus_schedule"} {
+		if autoAllowed["ses_bus_plan:"+key] {
+			t.Fatalf("expected %s NOT to auto-allow in plan mode", key)
 		}
 	}
 }
@@ -387,6 +448,20 @@ func TestRunner_TokenlessBusHookCheckMatchesCWDAndRejectsAmbiguity(t *testing.T)
 	}
 	mu.Unlock()
 
+	// 1b. Tokenless POST /delegate/whoami matches unique active attempt for nested subdir.
+	whoamiBody, _ := json.Marshal(map[string]any{"cwd": subDir})
+	req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "http://orbit-runner/delegate/whoami", bytes.NewReader(whoamiBody))
+	resp, err = unixClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /delegate/whoami: %v", err)
+	}
+	var whoResp runner.LocalWhoamiResponse
+	_ = json.NewDecoder(resp.Body).Decode(&whoResp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !whoResp.Matched || whoResp.TaskID != "tsk_cwd_1" || whoResp.AttemptID != "att_cwd_1" || whoResp.ProjectID != "demo-app" {
+		t.Fatalf("expected tokenless /delegate/whoami match, got %d %+v", resp.StatusCode, whoResp)
+	}
+
 	// 2. Tokenless request from an unrelated directory returns fail-open should_remind=false without calling Hub.
 	bodyBytes, _ = json.Marshal(map[string]any{"cwd": otherDir})
 	req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "http://orbit-runner/delegate/bus-hook-check", bytes.NewReader(bodyBytes))
@@ -399,6 +474,19 @@ func TestRunner_TokenlessBusHookCheckMatchesCWDAndRejectsAmbiguity(t *testing.T)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || hcResp["should_remind"] != false {
 		t.Fatalf("expected silent should_remind=false for unrelated cwd, got %d %+v", resp.StatusCode, hcResp)
+	}
+
+	// 2b. Tokenless /delegate/whoami for unrelated directory returns HTTP 200 {matched: false}.
+	req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "http://orbit-runner/delegate/whoami", bytes.NewReader(bodyBytes))
+	resp, err = unixClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /delegate/whoami unrelated cwd: %v", err)
+	}
+	whoResp = runner.LocalWhoamiResponse{}
+	_ = json.NewDecoder(resp.Body).Decode(&whoResp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || whoResp.Matched {
+		t.Fatalf("expected unmatched /delegate/whoami for unrelated cwd, got %d %+v", resp.StatusCode, whoResp)
 	}
 
 	// 3. Tokenless request to any OTHER delegate endpoint (e.g. bus-say) MUST still return 401!
@@ -456,6 +544,33 @@ func TestRunner_TokenlessBusHookCheckMatchesCWDAndRejectsAmbiguity(t *testing.T)
 	}
 	mu.Unlock()
 
+	// Ambiguous CWD on /delegate/whoami returns {matched: false}; explicit task_id disambiguates.
+	bodyBytes, _ = json.Marshal(map[string]any{"cwd": subDir})
+	req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "http://orbit-runner/delegate/whoami", bytes.NewReader(bodyBytes))
+	resp, err = unixClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /delegate/whoami ambiguous cwd: %v", err)
+	}
+	whoResp = runner.LocalWhoamiResponse{}
+	_ = json.NewDecoder(resp.Body).Decode(&whoResp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || whoResp.Matched {
+		t.Fatalf("expected unmatched /delegate/whoami on ambiguous cwd, got %d %+v", resp.StatusCode, whoResp)
+	}
+
+	bodyBytes, _ = json.Marshal(map[string]any{"cwd": subDir, "task_id": "tsk_cwd_2"})
+	req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "http://orbit-runner/delegate/whoami", bytes.NewReader(bodyBytes))
+	resp, err = unixClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /delegate/whoami disambiguated task_id: %v", err)
+	}
+	whoResp = runner.LocalWhoamiResponse{}
+	_ = json.NewDecoder(resp.Body).Decode(&whoResp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !whoResp.Matched || whoResp.TaskID != "tsk_cwd_2" || whoResp.AttemptID != "att_cwd_2" || whoResp.ProjectID != "demo-app" {
+		t.Fatalf("expected disambiguated /delegate/whoami match, got %d %+v", resp.StatusCode, whoResp)
+	}
+
 	// Explicit taskId resolves ambiguity cleanly.
 	bodyBytes, _ = json.Marshal(map[string]any{"cwd": subDir, "taskId": "tsk_cwd_2"})
 	req, _ = http.NewRequestWithContext(ctx, http.MethodPost, "http://orbit-runner/bus/hook-check", bytes.NewReader(bodyBytes))
@@ -484,6 +599,7 @@ func TestRunner_BusSaySpokenOnlineAndOfflineOutboxFallback(t *testing.T) {
 	var (
 		mu             sync.Mutex
 		failHub        bool
+		capturedTo     string
 		capturedSpoken string
 	)
 	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -497,6 +613,7 @@ func TestRunner_BusSaySpokenOnlineAndOfflineOutboxFallback(t *testing.T) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		mu.Lock()
+		capturedTo, _ = body["to"].(string)
 		capturedSpoken, _ = body["spoken"].(string)
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
@@ -584,10 +701,30 @@ func TestRunner_BusSaySpokenOnlineAndOfflineOutboxFallback(t *testing.T) {
 	}
 	mu.Lock()
 	gotSpoken := capturedSpoken
+	gotTo := capturedTo
+	mu.Unlock()
+	if gotTo != "user" || gotSpoken != "チェックが完了しました。" {
+		t.Fatalf("expected online to=user + spoken forwarded, got to=%q spoken=%q", gotTo, gotSpoken)
+	}
+
+	// 1b. Non-reserved task ID target preserves original case when forwarded.
+	reqTask, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://orbit-runner/delegate/bus-say",
+		strings.NewReader(`{"to":" tsk_MixedCase_01 ","body":"ping"}`))
+	reqTask.Header.Set("X-Orbit-Delegate-Token", tok)
+	respTask, err := unixClient.Do(reqTask)
+	if err != nil {
+		t.Fatalf("online bus-say taskId: %v", err)
+	}
+	respTask.Body.Close()
+	if respTask.StatusCode != http.StatusOK {
+		t.Fatalf("online bus-say taskId status=%d", respTask.StatusCode)
+	}
+	mu.Lock()
+	gotTaskTo := capturedTo
 	failHub = true
 	mu.Unlock()
-	if gotSpoken != "チェックが完了しました。" {
-		t.Fatalf("expected online spoken forwarded, got %q", gotSpoken)
+	if gotTaskTo != "tsk_MixedCase_01" {
+		t.Fatalf("expected non-reserved taskId to preserve case, got %q", gotTaskTo)
 	}
 
 	// 2. Offline Category A fallback queues local SQLite outbox event preserving spoken.

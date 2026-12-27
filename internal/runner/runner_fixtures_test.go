@@ -498,3 +498,10 @@ func eventually(t *testing.T, timeout time.Duration, cond func() bool, msg strin
 	}
 	t.Fatalf("timeout after %v: %s", timeout, msg)
 }
+
+func stripTrailingTurnPresenceForTest(s string) string {
+	if start, _, ok := protocol.FindTrailingTurnPresenceBounds(s); ok {
+		return strings.TrimRight(s[:start], "\r\n")
+	}
+	return s
+}

@@ -11,16 +11,11 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
 
-// inspectDeliveryAnatomy computes a compact objective change skeleton (DeliveryAnatomy)
-// and any file paths violating allowedFiles from either the Git mirror diff (when deliveryID
-// and proj.MirrorBarePath exist) or plain-folder folderChanges.
-func (s *Server) inspectDeliveryAnatomy(
+func (s *Server) collectDeliveryDiffStats(
 	ctx context.Context,
-	projectID string,
 	deliveryID string,
 	folderChanges *protocol.FolderChangesSummary,
-	allowedFiles []string,
-) (string, []string) {
+) []protocol.DiffFileStat {
 	var stats []protocol.DiffFileStat
 
 	deliveryID = strings.TrimSpace(deliveryID)
@@ -59,14 +54,56 @@ func (s *Server) inspectDeliveryAnatomy(
 		}
 	}
 
+	return stats
+}
+
+// inspectDeliveryAnatomy computes a compact objective change skeleton (DeliveryAnatomy)
+// and any file paths violating allowedFiles from either the Git mirror diff (when deliveryID
+// and proj.MirrorBarePath exist) or plain-folder folderChanges.
+func (s *Server) inspectDeliveryAnatomy(
+	ctx context.Context,
+	projectID string,
+	deliveryID string,
+	folderChanges *protocol.FolderChangesSummary,
+	allowedFiles []string,
+	delegatedRole string,
+) (string, []string) {
+	stats := s.collectDeliveryDiffStats(ctx, deliveryID, folderChanges)
 	if len(stats) == 0 {
 		return "", nil
 	}
 
-	return buildDeliveryAnatomyFromStats(stats, allowedFiles)
+	return buildDeliveryAnatomyFromStats(stats, allowedFiles, delegatedRole)
 }
 
-func buildDeliveryAnatomyFromStats(stats []protocol.DiffFileStat, allowedFiles []string) (string, []string) {
+func (s *Server) inspectReadOnlyRoleDirtyWarning(
+	ctx context.Context,
+	deliveryID string,
+	folderChanges *protocol.FolderChangesSummary,
+	delegatedRole string,
+) string {
+	if !isReadOnlyDelegatedRole(delegatedRole) {
+		return ""
+	}
+	return formatReadOnlyRoleDirtyWarning(delegatedRole, s.collectDeliveryDiffStats(ctx, deliveryID, folderChanges))
+}
+
+func formatReadOnlyRoleDirtyWarning(delegatedRole string, stats []protocol.DiffFileStat) string {
+	if !isReadOnlyDelegatedRole(delegatedRole) || len(stats) == 0 {
+		return ""
+	}
+	changedPaths := make([]string, 0, len(stats))
+	for _, st := range stats {
+		if p := normalizeRelPath(st.Path); p != "" {
+			changedPaths = append(changedPaths, p)
+		}
+	}
+	sort.Strings(changedPaths)
+	return fmt.Sprintf("- ⚠️ Read-only role modified workspace files (%s, %d files): %s",
+		strings.TrimSpace(delegatedRole), len(stats), joinCappedList(changedPaths, 6))
+}
+
+func buildDeliveryAnatomyFromStats(stats []protocol.DiffFileStat, allowedFiles []string, delegatedRole string) (string, []string) {
 	if len(stats) == 0 {
 		return "", nil
 	}
@@ -150,6 +187,9 @@ func buildDeliveryAnatomyFromStats(stats []protocol.DiffFileStat, allowedFiles [
 	}
 	if len(violations) > 0 {
 		lines = append(lines, fmt.Sprintf("- ⚠️ Boundary violations (outside allowed_files, %d): %s", len(violations), joinCappedList(violations, 6)))
+	}
+	if warn := formatReadOnlyRoleDirtyWarning(delegatedRole, sortedStats); warn != "" {
+		lines = append(lines, warn)
 	}
 	return strings.Join(lines, "\n"), violations
 }
