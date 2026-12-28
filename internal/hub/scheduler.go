@@ -530,7 +530,7 @@ const topLevelConversationalUIHint = "\n\nSay vs Detail & 4-Tier Visual UI:\n" +
 	"- 1) Inline choice (body/detail): {{ui:seg id=m options=\"A|B*\" label=M}}, {{ui:toggle id=f label=F value=true}}, {{ui:num id=n min=1 max=9 step=1 value=4 unit=x}}, {{ui:action id=go label=Go mode=sync}} (async=stage,sync=followup,inbox=no-wake).\n" +
 	"- 2) Multi-field tuning (detail): ```orbit-ui id=\"g\" mode=\"async\" NDJSON<=24 (seg[req options],switch,checks[req options],slider[min,max,step],input,metric[items:[{label,expr}] $id arith/?:+min/max/round/floor/ceil/abs; no && || !],action).\n" +
 	"- 3) Static diagram (detail): ```mermaid (flow/sequence/state/ER).\n" +
-	"- 4) Interactive HTML (detail): ```orbit-html id=\"s\" title=\"T\" slot=\"right\" (slot=\"right|top\" only; --bg,--paper,--fg,--muted,--line,--acc; window.orbit.{getState,setState,onState,select({label,text})}; connect-src 'none', no external URLs)."
+	"- 4) Interactive HTML (detail; data/explainers, never mock UI artboards for repo code): ```orbit-html id=\"s\" title=\"T\" slot=\"right\" (slot=\"right|top\" only; --bg,--paper,--fg,--muted,--line,--acc; window.orbit.{getState,setState,onState,select({label,text})}; connect-src 'none', no external URLs)."
 
 func buildOrbitSystemPromptAppend(taskID, projectID string, isPlainFolder bool, projectSystemPrompt, parentTaskID, delegatedRole string) string {
 	return buildOrbitSystemPromptAppendForAdapter(taskID, projectID, isPlainFolder, projectSystemPrompt, parentTaskID, delegatedRole, "")
@@ -715,7 +715,7 @@ func buildTurnInteractiveSurfaceCue(mode string, voiceMode bool) string {
 	if voiceMode || (mode != protocol.TurnPresenceHumanPresent && mode != protocol.TurnPresenceHebi8Human) {
 		return ""
 	}
-	return " Prefer {{ui:...}} or orbit-ui (in detail) over plain numbered text when offering choices/tuning, mermaid for static diagrams, and orbit-html (slot=\"right\") for interactive views."
+	return " Prefer {{ui:...}} or orbit-ui (in detail) over plain numbered text when offering choices/tuning, mermaid for static diagrams, and orbit-html (slot=\"right\") for data/explainer views (never mock HTML artboards for frontend UI edits—use real component ?preview=1)."
 }
 
 func buildTurnPresenceDirectiveForVoiceMode(mode string, voiceMode bool, spokenLang string) string {

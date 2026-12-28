@@ -6,8 +6,8 @@ Orbit organizes conversational visual output under a unified **`Say` (`bus_say.b
 
 1. **Sentence-Inline Micro-Controls (`{{ui:...}}`)** — Native phrasing controls woven directly into a `body` or `detail` prose sentence (zero boxes, zero borders, zero iframe overhead).
 2. **Frameless Progressive Control Flows (```` ```orbit-ui ````)** — Line-by-line streaming NDJSON/JSON parameter & decision controls placed in full-width `detail` (or unattended `TurnDetailBlock`) with live pure-arithmetic `$id` metrics.
-3. **Static Diagrams (```` ```mermaid ````)** — Lazy `beautiful-mermaid` flowcharts, sequence, state, and ER diagrams placed in `detail` (rendered across all `<Md>` contexts).
-4. **Sandboxed Interactive HTML Canvas (```` ```orbit-html ````)** — Custom visualizations, charts, or mini-apps placed in `detail` (`slot="right|top"` ONLY) and mounted in a hardened `srcdoc` iframe across three user-switchable slots (**Top/Inline**, **Right Split Stage**, and **Pop-out Window**).
+3. **Static Diagrams (```` ```mermaid ````)** — Lazy `beautiful-mermaid` flowcharts, sequence, state, and ER diagrams (`MdMermaidBlock.tsx`, excluded from eager `vendor` chunk) rendered across all `<Md>` contexts (with or without `surfaceContext`) using `:root` `--mmd-*` Lunar Umbra aliases for 0ms dark/light switching, raw-source streaming closure guard (`mermaid · 生成中…`), defense-in-depth SVG sanitization, `图形`/`源码` toggle with raw-source copy, and graceful `<pre>` fallback on unsupported/invalid syntax.
+4. **Sandboxed Interactive HTML Canvas (```` ```orbit-html ````)** — Custom data visualizations, simulations, explainers, or mini-apps placed in `detail` (`slot="right|top"` ONLY; never used as throwaway mock UI artboards when editing Orbit's own React frontend) and mounted in a hardened `srcdoc` iframe across three user-switchable slots (**Top/Inline**, **Right Split Stage**, and **Pop-out Window**).
 
 ---
 
@@ -207,6 +207,7 @@ Never reparent `iframe` DOM nodes (`moveBefore` / `appendChild`); slot transitio
 | **UI Components & Integration** | `web/src/components/OrbitUi.tsx` | `<OrbitUiInline>` and `<OrbitUiFlow>` frameless Lunar Umbra renderers, IME/slider-drag coordination, inline delivery status |
 | | `web/src/components/HtmlSurface.tsx` | `<HtmlSurfaceInline>`, `<HtmlSurfaceRightStage>`, `<HtmlSurfaceSelectionBar>`, iframe theme/state/error bridge, filament anchors |
 | | `web/src/components/Md.tsx` | Assistant-only `surfaceContext` gating, streaming tail/fence guards, `remarkOrbitUiInline`, `<OrbitUiFlow>` & `<HtmlSurfaceInline>` dispatch |
+| | `web/src/components/MdMermaidBlock.tsx` | Dynamic `beautiful-mermaid` loader, `--mmd-*` theme aliasing, streaming closure guard, SVG sanitizer, `图形`/`源码` toggle & `<pre>` fallback |
 | | `web/src/session/{Segments,Composer,SessionConversation,SessionPage}.tsx` | `surfaceContext` projection, `Composer` staging chip & `topSlot`, `orbitUiStore.bindTaskChannel`, foreground gate & right split stage |
 | | `web/src/pages/{PAPage,SurfaceWindowPage}.tsx` | Hebi8 `RightDock` `'surface'` mode & standalone `#/surface/<taskId>/<ref>` pop-out window hydration |
 | | `web/src/hooks/useRealtimeSync.ts` | Non-replaying live event stamping (`stampLiveHtmlSurfaceEvent`) |

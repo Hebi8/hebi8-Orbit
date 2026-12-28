@@ -309,7 +309,7 @@ A1 defines current spacing, orbital phase glyphs, ghost-pill control treatments 
 - Settings (`设置`) uses a desktop left rail (`>= 780px`) and mobile top sticky tabs (`< 780px`) organized into 4 sections (`general | network | machines | updates`; global linear session rollover and `SettingsSessionSection` are retired):
   1. **常规与外观** (`general`): workspace name, network ID copy, theme, default IDE, voice settings, desktop network switch & logout;
   2. **网络与主控** (`network`): duty priority drag ordering & handover panel, Tailscale external access, LAN discovery, logged-in client devices;
-  3. **机器与 Agent** (`machines`): `?machine=` deep link expand (cleared on exit without bounce), alias/role/SSH alias, `AgentList`, MCP catalog, directory allowlist, and two-step removal;
+  3. **机器与 Agent** (`machines`): `?machine=` deep link expand (cleared on exit without bounce), alias/role/SSH alias, `AgentList`, `MachineMcpBlock` right below `AgentList` on expanded `isExec` cards (read-only `availableMcps` with zero `/mcps` calls for `isWorker`; lazy `/api/machines/{machineId}/mcps` enable/disable switch, form + JSON snippet import without `localStorage` secret persistence, inline 2-step removal, and `?preview=1` in-memory support for full machines), Codex-style `~` directory allowlist picker with editable breadcrumb, and expandable non-local machines with two-step removal;
   4. **版本与更新** (`updates`): GitHub Releases auto-check, release notes, unified fleet version table (local desktop `.app`/`h8o-client` + Hub + Runners), per-node & coordinated two-step fleet update, and desktop `本机核心与 CLI`.
 
 ### Serving host and update navigation
