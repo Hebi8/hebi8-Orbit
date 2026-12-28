@@ -31,7 +31,7 @@ func allowDesktopPagePermission(req mygo.PermissionRequest, allowedOrigin string
 // while PageOptions.ZoomControl remains off to prevent accidental trackpad/wheel page scaling.
 func resolveDesktopMainWindowOptions(targetURL string) mygo.WindowOptions {
 	return mygo.WindowOptions{
-		Title: "hebi8/orbit",
+		Title: "Hebi8/Orbit",
 		URL:   targetURL,
 		// The active Hub can change without recreating the window. Each binding checks the live origin.
 		Page: mygo.PageOptions{
@@ -85,7 +85,7 @@ func resolveDesktopSurfaceWindowOptions(req mygo.WindowOpenRequest, gatewayOrigi
 		return nil
 	}
 	return &mygo.WindowOptions{
-		Title:           "hebi8/orbit · Surface",
+		Title:           "Hebi8/Orbit · Surface",
 		Width:           960,
 		Height:          720,
 		MinWidth:        420,

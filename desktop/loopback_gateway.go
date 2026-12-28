@@ -836,7 +836,7 @@ func (g *LoopbackGateway) readIndexHTML(hubURL string) []byte {
 			return data
 		}
 	}
-	return []byte(`<!doctype html><html><head><meta charset="utf-8"><title>hebi8/orbit</title></head><body><div id="root">Orbit offline shell</div></body></html>`)
+	return []byte(`<!doctype html><html><head><meta charset="utf-8"><title>Hebi8/Orbit</title></head><body><div id="root">Orbit offline shell</div></body></html>`)
 }
 
 func injectHubOriginMeta(indexHTML []byte, hubURL, localMachineID string) []byte {

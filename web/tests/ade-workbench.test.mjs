@@ -505,6 +505,11 @@ test('Sidebar places 总览/产物 directly below 新建线程, hides idle unpin
   await render(h(Sidebar, { boot, route: { name: 'home' }, onAddProject }));
   await tick(20);
 
+  expect(get('.side-top.window-drag .traffic-space')).not.toBeNull();
+  expect(get('.side-top .brand-id .brand-name').textContent).toBe('Hebi8/Orbit');
+  expect(get('.side-top .brand-acts [aria-label="搜索"]')).not.toBeNull();
+  expect(get('.side-top .brand-acts [aria-label="收起侧栏"]')).not.toBeNull();
+
   expect(all('.quick .qi').map((b) => b.textContent.replace('⌘N', '').trim())).toEqual(['新建线程', 'Hebi8', '管道']);
   // 总览 & 产物 sit at the very top of the scrollable container right below 新建线程.
   expect(get('.projects').firstElementChild.classList.contains('side-scroll-nav')).toBe(true);

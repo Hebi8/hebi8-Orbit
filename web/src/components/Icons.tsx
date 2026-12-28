@@ -47,7 +47,7 @@ export const BrandMark = ({ size = 18 }: { size?: number }) => (
 
 export const BrandWordmark = () => (
   <b className="brand-name">
-    hebi8<span className="brand-slash">/</span>orbit
+    Hebi8<span className="brand-slash">/</span>Orbit
   </b>
 );
 

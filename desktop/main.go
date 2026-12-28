@@ -211,7 +211,7 @@ func main() {
 	}
 
 	mygo.BindAs("OrbitDesktop", bridge)
-	mygo.App.SetName("hebi8/orbit")
+	mygo.App.SetName("Hebi8/Orbit")
 	mygo.App.SetVersion(Version)
 	if runtime.GOOS == "darwin" {
 		mygo.App.OnWindowAllClosed(func() {})
@@ -521,7 +521,7 @@ func buildAppMenuWithGateway(
 	}
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{
-			Label: "hebi8/orbit",
+			Label: "Hebi8/Orbit",
 			Submenu: []*mygo.MenuItem{
 				{
 					Label: "检查更新…",

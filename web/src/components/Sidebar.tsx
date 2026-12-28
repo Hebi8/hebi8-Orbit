@@ -779,10 +779,12 @@ export function Sidebar({
   return (
     <aside className={`side ${mobileNavOpen ? 'mobile-open' : ''}`}>
       <div className="side-in">
-        <div className="window-drag traffic-space" aria-hidden="true" />
-        <div className="brand window-drag">
-          <BrandMark />
-          <BrandWordmark />
+        <div className="side-top brand window-drag">
+          <div className="traffic-space" aria-hidden="true" />
+          <div className="brand-id">
+            <BrandMark />
+            <BrandWordmark />
+          </div>
           <div className="brand-acts">
             <button type="button" className="ib" title="快速跳转 (⌘K)" aria-label="搜索" onClick={() => setCmdkOpen(true)}>
               <Search size={13.5} strokeWidth={1.6} />

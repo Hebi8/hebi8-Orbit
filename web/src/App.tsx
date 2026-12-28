@@ -209,7 +209,7 @@ function BootError({ error, onRetry }: { error: unknown; onRetry: () => void }) 
       const res = await api.pairClient(trimmed, deviceName);
       setStoredClientToken(res.clientToken);
       setStoredDevToken('');
-      toast(`已配对并登录到 ${res.workspaceName || 'hebi8/orbit'}`);
+      toast(`已配对并登录到 ${res.workspaceName || 'Hebi8/Orbit'}`);
       onRetry();
     } catch (e) {
       setPairErr(errMsg(e));

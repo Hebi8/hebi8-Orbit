@@ -343,7 +343,7 @@ func TestResolveDesktopSurfaceWindowOptions(t *testing.T) {
 			if got == nil {
 				t.Fatalf("resolveDesktopSurfaceWindowOptions(%+v) = nil, want non-nil WindowOptions", tc.req)
 			}
-			if got.Title != "hebi8/orbit · Surface" ||
+			if got.Title != "Hebi8/Orbit · Surface" ||
 				got.Width != 960 || got.Height != 720 ||
 				got.MinWidth != 420 || got.MinHeight != 320 ||
 				got.TitleBarStyle != mygo.TitleBarHiddenInset ||
@@ -360,7 +360,7 @@ func TestResolveDesktopSurfaceWindowOptions(t *testing.T) {
 func TestResolveDesktopMainWindowOptions(t *testing.T) {
 	const target = "http://127.0.0.1:54321/?orbitDesktop=1"
 	got := resolveDesktopMainWindowOptions(target)
-	if got.Title != "hebi8/orbit" ||
+	if got.Title != "Hebi8/Orbit" ||
 		got.URL != target ||
 		got.Width != 1360 || got.Height != 860 ||
 		got.MinWidth != 960 || got.MinHeight != 620 ||

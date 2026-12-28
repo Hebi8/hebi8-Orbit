@@ -264,7 +264,7 @@ export function OnboardingPage({ boot }: { boot: BootstrapResponse }) {
               </button>
               {inDesktop && (
                 <button type="button" className="onb-link" onClick={() => openDesktopSetup()}>
-                  <ArrowLeftRight size={13} strokeWidth={1.6} /> 切换到已有 hebi8/orbit 网络
+                  <ArrowLeftRight size={13} strokeWidth={1.6} /> 切换到已有 Hebi8/Orbit 网络
                 </button>
               )}
             </div>

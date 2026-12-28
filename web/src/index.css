@@ -235,7 +235,9 @@ select.field {
 
 .side { background: var(--filament-v) right / 1px 100% no-repeat var(--side); display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
 .side-in { width: 248px; display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.brand { height: 46px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 14px; flex: none; min-width: 0; }
+.brand { height: 42px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 14px; flex: none; min-width: 0; }
+.brand-id { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.traffic-space { display: none; }
 .brand-mark-svg { flex: none; display: block; color: var(--fg); }
 .brand b, .brand-name { font-weight: 600; letter-spacing: -0.015em; font-size: 13px; white-space: nowrap; flex: none; }
 .brand-slash { color: var(--faint); font-weight: 400; margin: 0 1px; }
@@ -4668,7 +4670,34 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 }
 [data-desktop] .window-drag { --app-region: drag; user-select: none; }
 [data-desktop] :is(button, input, select, textarea, a, summary, label, [role="button"], [role="menu"], [contenteditable]) { --app-region: no-drag; }
-[data-desktop] .traffic-space { height: max(var(--chrome-height), var(--mygo-titlebar-controls-bottom, 0px)); flex: none; }
+@media (min-width: 768px) {
+  [data-desktop] .side-top {
+    height: auto;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: max(var(--chrome-height), var(--mygo-titlebar-controls-bottom, 0px)) 24px;
+    align-items: center;
+    gap: 0 6px;
+    padding: 0 8px 2px 14px;
+  }
+  [data-desktop] .side-top .traffic-space {
+    display: block;
+    grid-column: 1;
+    grid-row: 1;
+    height: 100%;
+    min-width: max(0px, calc(var(--chrome-left) - 6px));
+  }
+  [data-desktop] .side-top .brand-acts {
+    grid-column: 2;
+    grid-row: 1;
+    margin-left: 0;
+  }
+  [data-desktop] .side-top .brand-id {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    padding-right: 4px;
+  }
+}
 [data-desktop] .window-drag:is(.thead, .route-banner) { min-height: var(--chrome-height); padding-right: calc(var(--chrome-right) + 14px); }
 [data-desktop] .side-collapsed .window-drag:is(.thead, .route-banner) { padding-left: calc(var(--chrome-left) + 12px); }
 [data-desktop] .side-collapsed .window-drag.thead:not(.thead-session) { height: var(--chrome-height); min-height: var(--chrome-height); }

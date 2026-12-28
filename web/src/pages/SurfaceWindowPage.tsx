@@ -365,7 +365,7 @@ export function SurfaceWindowPage({
       projectedMatch.status === 'ready');
 
   useEffect(() => {
-    document.title = `${title} · hebi8/orbit`;
+    document.title = `${title} · Hebi8/Orbit`;
   }, [title]);
 
   return (
