@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Mechanical test-suite health gate (non-increasing ratchet ceilings):
+# Mechanical test-suite & source-file health gate (non-increasing ratchet ceilings):
 # 1. Web tests must not add new readFileSync scans against application source files (src/).
 # 2. Hub tests must not add new real h8o-busd daemon fixture calls beyond the current ceiling.
 # 3. Runner tests must not add new serial (non-t.Parallel) top-level tests beyond the ceiling
 #    justified by t.Setenv or process-global logger mutations.
+# 4. Production source files (<= 1,200 LOC) and test files (<= 1,500 LOC) must not exceed
+#    default ceilings or per-file legacy ratchet ceilings; split cohesive sibling modules instead.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -14,6 +16,7 @@ python3 - <<'PY'
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -22,6 +25,76 @@ MAX_WEB_SRC_READFILESYNC = 0
 MAX_HUB_BUSD_FIXTURES = 64
 # Justified serial runner tests: 8 using t.Setenv (directly or via helpers) + 1 redirecting global log/slog output.
 MAX_RUNNER_SERIAL_TESTS = 9
+
+# File-size ceilings (non-generated source & test files).
+# Legacy files above the default ceiling carry a small bugfix buffer and must only ratchet down
+# (remove entries here once a module split brings a file below the default ceiling).
+MAX_PROD_FILE_LINES = 1200
+MAX_TEST_FILE_LINES = 1500
+SOURCE_CHECK_EXTS = (".go", ".ts", ".tsx", ".mjs", ".cjs", ".js", ".jsx")
+
+LEGACY_PROD_FILE_CEILINGS: dict[str, int] = {
+    "busd/internal/store/wake.go": 1350,
+    "cmd/h8o/bus.go": 1650,
+    "cmd/h8o/commands.go": 1850,
+    "cmd/h8o/mesh_cli.go": 1350,
+    "cmd/h8o/network.go": 1550,
+    "desktop/loopback_gateway.go": 1550,
+    "desktop/managed.go": 1400,
+    "internal/hub/bus_handlers.go": 1900,
+    "internal/hub/dag_orchestrator.go": 1600,
+    "internal/hub/handlers_tasks.go": 2300,
+    "internal/hub/hebi8_line.go": 2100,
+    "internal/hub/in_turn.go": 1300,
+    "internal/hub/machines_api.go": 1850,
+    "internal/hub/passkey_elevation.go": 1400,
+    "internal/hub/runner_gateway.go": 1350,
+    "internal/hub/ryugi.go": 1550,
+    "internal/hub/scheduler.go": 1900,
+    "internal/hub/server.go": 1650,
+    "internal/hub/working_view.go": 1600,
+    "internal/mcpserver/server.go": 1450,
+    "internal/protocol/dto.go": 2450,
+    "internal/protocol/enums.go": 1400,
+    "internal/runner/acp_permissions.go": 1450,
+    "internal/runner/agent_auth.go": 2000,
+    "internal/runner/agent_manager.go": 1650,
+    "internal/runner/attempt_exec.go": 1550,
+    "internal/runner/driver.go": 1450,
+    "internal/runner/hub_ws.go": 1350,
+    "internal/runner/local_delegate.go": 1300,
+    "internal/runner/session_config.go": 1650,
+    "internal/speech/speech_darwin.go": 1500,
+    "internal/store/approvals.go": 1550,
+    "internal/store/attempts.go": 1700,
+    "internal/store/children.go": 1500,
+    "internal/store/hebi8.go": 1950,
+    "internal/store/onboarding.go": 2000,
+    "internal/store/outbox.go": 1850,
+    "internal/store/pending_inputs.go": 1350,
+    "internal/store/project_composition.go": 1350,
+    "internal/store/store.go": 1450,
+    "internal/store/task_views.go": 1500,
+    "internal/store/tasks.go": 1400,
+    "web/src/hooks/queries.ts": 1300,
+    "web/src/lib/api.ts": 1800,
+    "web/src/lib/voiceCall.ts": 1600,
+    "web/src/lib/voiceDictation.ts": 1350,
+    "web/src/preview/api.ts": 1450,
+    "web/src/session/SessionConversation.tsx": 1450,
+}
+
+LEGACY_TEST_FILE_CEILINGS: dict[str, int] = {
+    "busd/internal/store/store_test.go": 1850,
+    "internal/hub/bus_integration_test.go": 2100,
+    "internal/hub/continuity_test.go": 1700,
+    "internal/hub/ssh_archive_ryugi_test.go": 1700,
+    "internal/hub/subsession_test.go": 1750,
+    "internal/hub/voice_test.go": 1700,
+    "internal/runner/bin_identity_test.go": 1900,
+    "internal/runner/subsession_runner_test.go": 1950,
+    "internal/store/children_test.go": 1700,
+}
 
 WEB_SRC_ROOT = Path("web/src").resolve()
 WEB_STATIC_ASSET_ALLOWLIST = (
@@ -453,6 +526,57 @@ def check_runner_serial_tests() -> tuple[int, list[str]]:
     return len(serial), serial
 
 
+def list_candidate_source_files() -> list[str]:
+    try:
+        out = subprocess.check_output(
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+            text=True,
+        )
+        return sorted(set(line.strip() for line in out.splitlines() if line.strip()))
+    except Exception:
+        skip_dirs = {".git", "node_modules", "dist", "bin"}
+        found: list[str] = []
+        for p in Path(".").rglob("*"):
+            if any(part in skip_dirs for part in p.parts):
+                continue
+            if p.is_file():
+                found.append(p.as_posix())
+        return sorted(found)
+
+
+def is_test_source_file(rel: str) -> bool:
+    return (
+        rel.endswith("_test.go")
+        or ".test." in rel
+        or ".spec." in rel
+        or rel.startswith("web/tests/")
+        or "/__tests__/" in rel
+    )
+
+
+def check_oversized_files() -> list[str]:
+    hits: list[str] = []
+    for rel in list_candidate_source_files():
+        if not rel.endswith(SOURCE_CHECK_EXTS):
+            continue
+        if rel.startswith("web/src/generated/") or "/generated/" in rel:
+            continue
+        p = Path(rel)
+        if not p.is_file():
+            continue
+        with p.open("r", encoding="utf-8", errors="replace") as fp:
+            line_count = sum(1 for _ in fp)
+        if is_test_source_file(rel):
+            ceiling = LEGACY_TEST_FILE_CEILINGS.get(rel, MAX_TEST_FILE_LINES)
+            kind = "test"
+        else:
+            ceiling = LEGACY_PROD_FILE_CEILINGS.get(rel, MAX_PROD_FILE_LINES)
+            kind = "prod"
+        if line_count > ceiling:
+            hits.append(f"{rel} ({kind}): {line_count} > ceiling {ceiling}")
+    return hits
+
+
 failures: list[str] = []
 
 web_count, web_hits = check_web_readfilesync()
@@ -479,6 +603,15 @@ if runner_serial_count > MAX_RUNNER_SERIAL_TESTS:
         + "\n  ".join(runner_serial_hits)
     )
 
+oversized_hits = check_oversized_files()
+if oversized_hits:
+    failures.append(
+        f"[oversized-files] {len(oversized_hits)} file(s) exceed line-count ceiling "
+        f"(default prod <= {MAX_PROD_FILE_LINES}, test <= {MAX_TEST_FILE_LINES}; "
+        "extract cohesive sibling modules or consolidate table-driven tests instead of expanding monoliths):\n  "
+        + "\n  ".join(oversized_hits)
+    )
+
 if failures:
     print("TEST HEALTH CHECK FAILED:", file=sys.stderr)
     for f in failures:
@@ -489,6 +622,7 @@ print(
     f"check-test-health: OK "
     f"(web-src-readFileSync={web_count}/{MAX_WEB_SRC_READFILESYNC}, "
     f"hub-busd-fixtures={hub_count}/{MAX_HUB_BUSD_FIXTURES}, "
-    f"runner-serial-tests={runner_serial_count}/{MAX_RUNNER_SERIAL_TESTS})"
+    f"runner-serial-tests={runner_serial_count}/{MAX_RUNNER_SERIAL_TESTS}, "
+    f"oversized-files=0 [prod<={MAX_PROD_FILE_LINES}, test<={MAX_TEST_FILE_LINES}])"
 )
 PY
