@@ -317,13 +317,32 @@ func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
 		t.Fatalf("non-final edit of earlier bubble must not overwrite newer latest say, got %+v", got)
 	}
 
-	// Post-human-input fallback updates in place when editing the fallback bubble.
-	var pFallback replyProjection
-	pFallback.append("evt_pre", assistantChunk{Text: "Draft reply", Source: "bus_say", Phase: protocol.PhaseFinalAnswer})
-	pFallback.resetForHumanInput()
-	pFallback.append("evt_pre_edit", assistantChunk{Text: "Corrected draft reply", Source: "bus_say", EditOf: "evt_pre"})
-	if got := pFallback.answer(); got.eventID != "evt_pre" || got.text != "Corrected draft reply" {
-		t.Fatalf("fallback editOf should update fallback text in place, got %+v", got)
+	// Post-human-input editOf targeting a pre-input bubble claims the new epoch (with or without end=true)
+	// and beats trailing raw ACP prose, while preserving original bubble anchor; voice interrupt does NOT claim the epoch.
+	for _, tc := range []struct {
+		name  string
+		phase protocol.AssistantPhase
+	}{
+		{name: "without_end", phase: ""},
+		{name: "with_end", phase: protocol.PhaseFinalAnswer},
+	} {
+		var pCross replyProjection
+		pCross.append("evt_pre", assistantChunk{Text: "Draft reply", Source: "bus_say"})
+		pCross.resetForHumanInput()
+		pCross.append("evt_pre_edit", assistantChunk{Text: "Corrected draft reply", Source: "bus_say", EditOf: "evt_pre", Phase: tc.phase})
+		pCross.append("evt_post_raw", assistantChunk{Text: "Trailing raw ACP epilogue.", Phase: protocol.PhaseFinalAnswer})
+		if got := pCross.answer(); got.eventID != "evt_pre" || got.text != "Corrected draft reply" || !got.isBusSay {
+			t.Fatalf("%s: cross-input editOf should claim post-input epoch and beat trailing prose, got %+v", tc.name, got)
+		}
+	}
+
+	var pInterrupt replyProjection
+	pInterrupt.append("evt_pre", assistantChunk{Text: "Long spoken bubble", Source: "bus_say", Phase: protocol.PhaseFinalAnswer})
+	pInterrupt.resetForHumanInput()
+	pInterrupt.append("evt_pre_int", assistantChunk{Text: "Long spoken…", Source: "bus_say", EditOf: "evt_pre", Phase: protocol.PhaseFinalAnswer, Interrupted: true})
+	pInterrupt.append("evt_post_real", assistantChunk{Text: "New answer after barge-in."})
+	if got := pInterrupt.answer(); got.eventID != "evt_post_real" || got.text != "New answer after barge-in." {
+		t.Fatalf("voice interrupt on pre-input bubble must not claim post-input epoch over real reply, got %+v", got)
 	}
 
 	// 2. Store-level RecordBusSayToUserEditAndNotify + cross-attempt edit.
@@ -416,6 +435,10 @@ func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("orig non-final bus_say: %v", err)
 	}
+	// Pre-finish non-final edit on Attempt A BEFORE it settled with historical non-sentinel prose evt_prose_a.
+	if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, resCross.Task.TaskID, attA, "agent:hub", origNonFinal.EventID, "Pre-finish non-final progress edit", "", "cross-prefin-edit", false); err != nil {
+		t.Fatalf("pre-finish non-final edit: %v", err)
+	}
 	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		if _, err := insertEventTx(ctx, tx, eventInsert{
 			EventID:    "evt_prose_a",
@@ -454,6 +477,14 @@ func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Historical Attempt A with only a pre-finish non-final edit MUST preserve its persisted non-sentinel prose anchor.
+	tlPreCross, err := st.GetTaskTimeline(ctx, resCross.Task.TaskID, 0, false)
+	if err != nil {
+		t.Fatalf("GetTaskTimeline before cross-attempt edit: %v", err)
+	}
+	if tlPreCross.ReplyEventIDs[attA] != "evt_prose_a" {
+		t.Fatalf("historical non-sentinel prose anchor must be preserved with only pre-finish non-final edit, got %+v", tlPreCross.ReplyEventIDs)
+	}
 	_, attB, _, err := st.CreateNextAttempt(ctx, CreateNextAttemptParams{
 		TaskID:      resCross.Task.TaskID,
 		Adapter:     protocol.AdapterAgy,
@@ -465,6 +496,18 @@ func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Post-finish NON-final cross-attempt edit MUST still preserve historical non-sentinel prose anchor.
+	if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, resCross.Task.TaskID, attB.AttemptID, "agent:hub", origNonFinal.EventID, "Post-finish non-final revision", "", "cross-edit-nonfinal", false); err != nil {
+		t.Fatalf("cross-attempt non-final edit: %v", err)
+	}
+	tlAfterNonFinal, err := st.GetTaskTimeline(ctx, resCross.Task.TaskID, 0, false)
+	if err != nil {
+		t.Fatalf("GetTaskTimeline after non-final edit: %v", err)
+	}
+	if tlAfterNonFinal.ReplyEventIDs[attA] != "evt_prose_a" {
+		t.Fatalf("post-finish non-final edit must preserve historical non-sentinel prose anchor, got %+v", tlAfterNonFinal.ReplyEventIDs)
+	}
+	// Post-finish EXPLICIT final (end=true) cross-attempt edit promotes ReplyEventIDs[A] to origNonFinal.EventID.
 	if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, resCross.Task.TaskID, attB.AttemptID, "agent:hub", origNonFinal.EventID, "Final revised bubble", "", "cross-edit-final", true); err != nil {
 		t.Fatalf("cross-attempt final edit: %v", err)
 	}

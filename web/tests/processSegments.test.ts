@@ -230,6 +230,71 @@ test('mid-turn human input starts a fresh reply epoch and falls back only when n
   assert.equal(selectTurnReply(withPostReply, false), withPostReply[2]);
   const vLive = projectTurnMessages(withPostReply, selectTurnReply(withPostReply, true), true, { isPA: false });
   assert.deepEqual(vLive.map((s) => s.kind), ['busReply', 'input', 'msg']);
+
+  // Cross-human-input editOf targeting pre-input bubble claims the post-input epoch (with or without end=true),
+  // preserves original bubble position & eventId, and folds trailing raw ACP prose in both live and terminal modes.
+  for (const editPhase of [undefined, 'final_answer'] as const) {
+    const crossEdit = buildSegments(
+      [
+        ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Initial wrap-up' }),
+        ev(4, 'acp.message_batch', {
+          source: 'bus_say',
+          editOf: 'e1',
+          text: 'Updated wrap-up including dark mode',
+          ...(editPhase ? { phase: editPhase } : {}),
+        }),
+        ev(5, 'acp.message_batch', { text: 'Trailing raw ACP epilogue.', phase: 'final_answer' }),
+      ],
+      [input],
+    );
+    assert.deepEqual(crossEdit.map((s) => s.kind), ['busReply', 'input', 'msg']);
+    assert.equal(crossEdit[0].kind === 'busReply' && crossEdit[0].eventId, 'e1');
+    assert.equal(crossEdit[0].kind === 'busReply' && crossEdit[0].text, 'Updated wrap-up including dark mode');
+    for (const isPA of [false, true]) {
+      for (const live of [true, false]) {
+        const reply = selectTurnReply(crossEdit, live);
+        assert.equal(reply, crossEdit[0], `phase=${editPhase} isPA=${isPA} live=${live}`);
+        const projected = projectTurnMessages(crossEdit, reply, live, { isPA });
+        assert.deepEqual(projected.map((s) => s.kind), ['busReply', 'input', 'work']);
+      }
+    }
+  }
+
+  // Subsequent second human input without another edit/bus_say opens a fresh epoch where real prose wins again.
+  const input2 = { seq: 6, inputId: 'inp-2', attemptId: 'a1', createdAt: 6000, body: 'Also check light mode' };
+  const secondEpochAfterEdit = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Initial wrap-up' }),
+      ev(4, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', text: 'Updated for dark mode', phase: 'final_answer' }),
+      ev(5, 'acp.message_batch', { text: 'Folded epilogue after edit.' }),
+      ev(7, 'acp.message_batch', { text: 'Light mode verified too.' }),
+    ],
+    [input, input2],
+  );
+  assert.equal(selectTurnReply(secondEpochAfterEdit, false), secondEpochAfterEdit[4]);
+  assert.deepEqual(
+    projectTurnMessages(secondEpochAfterEdit, selectTurnReply(secondEpochAfterEdit, false), false, { isPA: false }).map((s) => s.kind),
+    ['busReply', 'input', 'work', 'input', 'msg'],
+  );
+  assert.deepEqual(
+    projectTurnMessages(secondEpochAfterEdit, selectTurnReply(secondEpochAfterEdit, true), true, { isPA: false }).map((s) => s.kind),
+    ['busReply', 'input', 'work', 'input', 'msg'],
+  );
+
+  // Voice interrupt (interrupted=true) on a pre-input bubble after input must NOT claim the post-input epoch.
+  const interruptedCrossInput = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { source: 'bus_say', phase: 'final_answer', text: 'Long spoken bubble' }),
+      ev(4, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', phase: 'final_answer', interrupted: true, text: 'Long spoken…' }),
+      ev(5, 'acp.message_batch', { text: 'New answer after barge-in.' }),
+    ],
+    [input],
+  );
+  assert.equal(selectTurnReply(interruptedCrossInput, false), interruptedCrossInput[2]);
+  assert.deepEqual(
+    projectTurnMessages(interruptedCrossInput, selectTurnReply(interruptedCrossInput, false), false, { isPA: false }).map((s) => s.kind),
+    ['busReply', 'input', 'msg'],
+  );
 });
 
 test('Hebi8 projection keeps Say-only flow, folds silent wakeup epilogues, and retains human fallback prose', () => {

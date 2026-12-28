@@ -16,12 +16,17 @@ export type WorkItem =
   | { kind: 'progress'; key: string; text: string; eventIds?: string[] }
   | { kind: 'tool'; key: string; step: ToolStep };
 
+export interface BusReplyEditMark {
+  seq: number;
+  phase?: AssistantPhase;
+}
+
 export type Segment =
   | { kind: 'work'; key: string; items: WorkItem[]; startedAt: number; endedAt: number }
   | { kind: 'input'; key: string; input: InTurnInput }
-  | { kind: 'msg'; key: string; text: string; spoken?: string; targetId?: string; eventIds?: string[];
+  | { kind: 'msg'; key: string; seq?: number; text: string; spoken?: string; targetId?: string; eventIds?: string[];
       messageId?: string; phase?: AssistantPhase; createdAt?: number; unsolicited?: boolean; late?: boolean }
-  | { kind: 'busReply'; key: string; eventId: string; seq: number; text: string; detail?: string; spoken?: string; createdAt: number; editedAt?: number; interrupted?: boolean; replyTo?: string; phase?: AssistantPhase; late?: boolean }
+  | { kind: 'busReply'; key: string; eventId: string; seq: number; text: string; detail?: string; spoken?: string; createdAt: number; editedAt?: number; edits?: BusReplyEditMark[]; initialPhase?: AssistantPhase | null; interrupted?: boolean; replyTo?: string; phase?: AssistantPhase; late?: boolean }
   | { kind: 'compact'; key: string; status: string; summary: string; usedBefore?: number; usedAfter?: number }
   | { kind: 'board'; key: string; author: string; mention: string; body: string; seq: number }
   | { kind: 'note'; key: string; text: string };
@@ -91,8 +96,10 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
   const segs: Segment[] = [];
   const stepById = new Map<string, ToolStep>();
   const seenBusReplyIds = new Set<string>();
+  let msgBreak = false;
   const sorted = [...events, ...inputs].sort((a, b) => a.seq - b.seq);
   const work = (ev: EventRecord) => {
+    msgBreak = false;
     const last = segs[segs.length - 1];
     if (last?.kind === 'work') { last.endedAt = ev.createdAt; return last; }
     const next: Extract<Segment, { kind: 'work' }> = { kind: 'work', key: `w${ev.seq}`, items: [], startedAt: ev.createdAt, endedAt: ev.createdAt };
@@ -101,6 +108,7 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
   };
   for (const ev of sorted) {
     if ('inputId' in ev) {
+      msgBreak = false;
       segs.push({ kind: 'input', key: 'input-' + ev.inputId, input: ev });
       continue;
     }
@@ -146,8 +154,16 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
               existing.interrupted = interrupted;
               if (spoken) existing.spoken = spoken;
               if (replyTo) existing.replyTo = replyTo;
-              if (phase) existing.phase = phase;
+              if (phase && !late) {
+                if (existing.initialPhase === undefined) existing.initialPhase = existing.phase ?? null;
+                existing.phase = phase;
+              }
+              if (!late && !interrupted) {
+                (existing.edits ??= []).push({ seq: ev.seq, ...(phase ? { phase } : {}) });
+                msgBreak = true;
+              }
             } else {
+              msgBreak = false;
               segs.push({
                 kind: 'busReply',
                 key: `br-${editOf}`,
@@ -166,6 +182,7 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
             }
             break;
           }
+          msgBreak = false;
           segs.push({
             kind: 'busReply',
             key: evId ? `br-${evId}` : `br${ev.seq}`,
@@ -184,7 +201,7 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
         const messageId = str(p.messageId) || undefined;
         const spoken = str(p.spoken).trim() || undefined;
         const unsolicited = p.unsolicited === true;
-        if (last?.kind === 'msg' && last.unsolicited === unsolicited && last.late === late &&
+        if (!msgBreak && last?.kind === 'msg' && last.unsolicited === unsolicited && last.late === late &&
             (!messageId || last.messageId === messageId) && (!phase || last.phase === phase)) {
           last.text += t;
           if (spoken && !last.spoken) last.spoken = spoken;
@@ -194,9 +211,11 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
             else if (!last.eventIds.includes(chunkId)) last.eventIds.push(chunkId);
           }
         } else if (t.trim()) {
+          msgBreak = false;
           segs.push({
             kind: 'msg',
             key: `m${ev.seq}`,
+            seq: ev.seq,
             text: t, ...(spoken ? { spoken } : {}), messageId, phase, unsolicited, late, createdAt: ev.createdAt,
             targetId: chunkId || undefined,
             eventIds: chunkId ? [chunkId] : undefined,
@@ -270,6 +289,17 @@ export function isSilentTurnCloseText(text: string): boolean {
   return t === 'done' || t === 'done.';
 }
 
+function segmentSeq(s: Segment, fallbackIndex: number): number {
+  if (s.kind === 'input') return s.input.seq;
+  if (s.kind === 'busReply') return s.seq;
+  if (s.kind === 'msg') {
+    if (s.seq !== undefined) return s.seq;
+    const m = /^m(\d+)$/.exec(s.key);
+    return m ? Number(m[1]) : fallbackIndex;
+  }
+  return fallbackIndex;
+}
+
 /** The Hub records the result anchor at completion. Older history and in-flight
  * replies use the same order as the Store. Don't promote a partially loaded
  * prefix if the known answer has not been hydrated yet. */
@@ -281,7 +311,9 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
   let fallback: Reply | undefined;
   let matchedSilentAnchor = false;
 
-  for (const s of segs) {
+  const hasEdits = segs.some((s) => s.kind === 'busReply' && !s.late && Boolean(s.edits?.length));
+
+  const visitSegment = (s: Segment): Reply | undefined => {
     if (s.kind === 'input') {
       const prev = finalSay ?? say ?? finalText ?? prose;
       if (prev) fallback = prev;
@@ -289,25 +321,74 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
       finalText = undefined;
       prose = undefined;
       say = undefined;
-      continue;
+      return undefined;
     }
     if (s.kind === 'busReply' && !s.late) {
       if (s.eventId === replyEventId && replyEventId) return s;
       prose = undefined;
-      if (s.phase === 'final_answer') finalSay = s;
+      const createdPhase = hasEdits && s.initialPhase !== undefined ? (s.initialPhase ?? undefined) : s.phase;
+      if (createdPhase === 'final_answer') finalSay = s;
       say = s;
-    } else if (s.kind === 'msg' && !s.late && !s.unsolicited && s.phase !== 'commentary') {
+      return undefined;
+    }
+    if (s.kind === 'msg' && !s.late && !s.unsolicited && s.phase !== 'commentary') {
       const isSilentClose = isSilentTurnCloseText(s.text);
       if (replyEventId && (s.targetId === replyEventId || s.eventIds?.includes(replyEventId))) {
         if (isSilentClose) {
           matchedSilentAnchor = true;
-          continue;
+          return undefined;
         }
         return s;
       }
-      if (isSilentClose) continue;
+      if (isSilentClose) return undefined;
       if (s.phase === 'final_answer') finalText = s;
       else prose = s;
+    }
+    return undefined;
+  };
+
+  if (!hasEdits) {
+    for (const s of segs) {
+      const matched = visitSegment(s);
+      if (matched) return matched;
+    }
+  } else {
+    type TimelineStep =
+      | { seq: number; order: number; seg: Segment; editTarget?: undefined; editPhase?: undefined }
+      | { seq: number; order: number; seg?: undefined; editTarget: Extract<Segment, { kind: 'busReply' }>; editPhase?: AssistantPhase };
+    const steps: TimelineStep[] = [];
+    let order = 0;
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      if (s.kind === 'input' || s.kind === 'busReply' || s.kind === 'msg') {
+        steps.push({ seq: segmentSeq(s, i), order: order++, seg: s });
+      }
+      if (s.kind === 'busReply' && !s.late && s.edits?.length) {
+        for (const ed of s.edits) {
+          steps.push({ seq: ed.seq, order: order++, editTarget: s, editPhase: ed.phase });
+        }
+      }
+    }
+    steps.sort((a, b) => a.seq - b.seq || a.order - b.order);
+    for (const step of steps) {
+      if (step.editTarget) {
+        const target = step.editTarget;
+        if (finalSay?.kind === 'busReply' && finalSay.eventId === target.eventId) {
+          finalSay = target;
+        } else if (step.editPhase === 'final_answer') {
+          finalSay = target;
+        }
+        if (!say || (say.kind === 'busReply' && say.eventId === target.eventId)) {
+          say = target;
+          prose = undefined;
+        }
+        if (fallback?.kind === 'busReply' && fallback.eventId === target.eventId) {
+          fallback = target;
+        }
+        continue;
+      }
+      const matched = visitSegment(step.seg);
+      if (matched) return matched;
     }
   }
   if (replyEventId && !matchedSilentAnchor) return undefined;
@@ -337,10 +418,25 @@ export function projectTurnMessages(
     };
   };
 
+  const nextInputSeq = (fromIndex: number): number => {
+    for (let i = fromIndex; i < segs.length; i++) {
+      const seg = segs[i];
+      if (seg.kind === 'input') return seg.input.seq;
+    }
+    return Infinity;
+  };
+  const hasEditInEpoch = (startSeq: number, endSeq: number): boolean =>
+    segs.some(
+      (seg) =>
+        seg.kind === 'busReply' &&
+        !seg.late &&
+        Boolean(seg.edits?.some((ed) => ed.seq > startSeq && ed.seq < endSeq)),
+    );
+
   let epochHasSay = false;
-  return segs.map((s) => {
+  return segs.map((s, idx) => {
     if (s.kind === 'input') {
-      epochHasSay = false;
+      epochHasSay = hasEditInEpoch(s.input.seq, nextInputSeq(idx + 1));
       return s;
     }
     if (s.kind === 'busReply' && !s.late) {

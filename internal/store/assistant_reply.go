@@ -30,6 +30,7 @@ type assistantChunk struct {
 	Phase       protocol.AssistantPhase `json:"phase"`
 	Source      string                  `json:"source"`
 	EditOf      string                  `json:"editOf"`
+	Interrupted bool                    `json:"interrupted"`
 	Unsolicited bool                    `json:"unsolicited"`
 }
 
@@ -104,11 +105,12 @@ func (p *replyProjection) append(id string, m assistantChunk) {
 		}
 		if targetID := strings.TrimSpace(m.EditOf); targetID != "" {
 			edited := assistantReply{eventID: targetID, text: text, isBusSay: true}
-			if p.finalSay.eventID == targetID || m.Phase == protocol.PhaseFinalAnswer {
+			if p.finalSay.eventID == targetID || (!m.Interrupted && m.Phase == protocol.PhaseFinalAnswer) {
 				p.finalSay = edited
 			}
-			if p.say.eventID == targetID {
+			if p.say.eventID == targetID || (!m.Interrupted && p.say.eventID == "") {
 				p.say = edited
+				p.prose = assistantReply{}
 			}
 			if p.fallback.eventID == targetID {
 				p.fallback = edited
@@ -223,21 +225,25 @@ func loadAttemptAssistantReplyTx(ctx context.Context, tx *sql.Tx, attemptID stri
 
 func replyAnchorsTx(ctx context.Context, tx *sql.Tx, taskID string) (map[string]string, error) {
 	rows, err := tx.QueryContext(ctx, `
-  SELECT attempt_id, COALESCE(json_extract(payload_json,'$.replyEventId'),'') FROM events
+  SELECT attempt_id, seq, COALESCE(json_extract(payload_json,'$.replyEventId'),'') FROM events
   WHERE task_id=? AND kind='attempt.finished'
+  ORDER BY seq
  `, taskID)
 	if err != nil {
 		return nil, err
 	}
 	ids := make(map[string]string)
+	finishSeqs := make(map[string]int64)
 	for rows.Next() {
 		var attemptID, eventID string
-		if err := rows.Scan(&attemptID, &eventID); err != nil {
+		var seq int64
+		if err := rows.Scan(&attemptID, &seq, &eventID); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		if eventID != "" {
 			ids[attemptID] = eventID
+			finishSeqs[attemptID] = seq
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -249,14 +255,18 @@ func replyAnchorsTx(ctx context.Context, tx *sql.Tx, taskID string) (map[string]
 		return ids, nil
 	}
 
-	// Re-project attempts that originally settled with a formal replyEventId and subsequently received
-	// bus_say editOf revisions (e.g. cross-attempt end=true edits), preserving immutable historical events
-	// without promoting partial drafts on failed, cancelled, or silent attempts.
+	// Re-project ONLY attempts that originally settled with a formal replyEventId and subsequently
+	// received a post-finish explicit final (end=true) non-interrupted bus_say editOf revision
+	// (e.g. cross-attempt final edit), preserving immutable historical events and pre-unification
+	// non-sentinel prose anchors when only pre-finish or non-final edits exist.
 	editRows, err := tx.QueryContext(ctx, `
-  SELECT DISTINCT attempt_id FROM events
+  SELECT attempt_id, MAX(seq) FROM events
   WHERE task_id=? AND kind='acp.message_batch'
     AND json_extract(payload_json,'$.source')='bus_say'
     AND COALESCE(json_extract(payload_json,'$.editOf'),'') != ''
+    AND json_extract(payload_json,'$.phase')='final_answer'
+    AND COALESCE(json_extract(payload_json,'$.interrupted'),0)=0
+  GROUP BY attempt_id
  `, taskID)
 	if err != nil {
 		return nil, err
@@ -264,11 +274,12 @@ func replyAnchorsTx(ctx context.Context, tx *sql.Tx, taskID string) (map[string]
 	var editedAttemptIDs []string
 	for editRows.Next() {
 		var attemptID string
-		if err := editRows.Scan(&attemptID); err != nil {
+		var maxEditSeq int64
+		if err := editRows.Scan(&attemptID, &maxEditSeq); err != nil {
 			editRows.Close()
 			return nil, err
 		}
-		if ids[attemptID] != "" {
+		if finSeq, ok := finishSeqs[attemptID]; ok && maxEditSeq > finSeq {
 			editedAttemptIDs = append(editedAttemptIDs, attemptID)
 		}
 	}
