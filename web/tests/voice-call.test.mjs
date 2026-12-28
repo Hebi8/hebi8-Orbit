@@ -93,17 +93,17 @@ test('voiceCall pure helpers strip markdown/code, split sentences, classify VAD/
   expect(canUseExternalTts({ provider: 'native', hubNativeAvailable: true, hasApiKey: false, polishEnabled: false, ttsEnabled: false, ttsEndpointUrl: 'http://127.0.0.1:8766' })).toBe(false);
 });
 
-test('VoiceVadEngine preserves 240ms pre-roll, commits after ~820ms silence, and triggers >=240ms barge-in', () => {
+test('VoiceVadEngine preserves 240ms pre-roll, commits after ~820ms silence, and triggers >=40ms barge-in', () => {
   const vad = new VoiceVadEngine();
   for (let i = 0; i < 4; i++) {
-    expect(vad.pushFrame({ samples16k: QUIET_FRAME, isSpeaking: false, mode: 'vad', pttPressed: false }).utterance).toBeNull();
+    expect(vad.pushFrame({ samples: QUIET_FRAME, isSpeaking: false, mode: 'vad', pttPressed: false }).utterance).toBeNull();
   }
   for (let i = 0; i < 4; i++) {
-    vad.pushFrame({ samples16k: VOICE_FRAME, isSpeaking: false, mode: 'vad', pttPressed: false });
+    vad.pushFrame({ samples: VOICE_FRAME, isSpeaking: false, mode: 'vad', pttPressed: false });
   }
   let committed = null;
   for (let i = 0; i < 12; i++) {
-    const r = vad.pushFrame({ samples16k: QUIET_FRAME, isSpeaking: false, mode: 'vad', pttPressed: false });
+    const r = vad.pushFrame({ samples: QUIET_FRAME, isSpeaking: false, mode: 'vad', pttPressed: false });
     if (r.utterance) { committed = r.utterance; break; }
   }
   expect(committed).not.toBeNull();
@@ -111,7 +111,7 @@ test('VoiceVadEngine preserves 240ms pre-roll, commits after ~820ms silence, and
 
   let barged = false;
   for (let i = 0; i < 5; i++) {
-    if (vad.pushFrame({ samples16k: VOICE_FRAME, isSpeaking: true, mode: 'vad', pttPressed: false }).bargeIn) {
+    if (vad.pushFrame({ samples: VOICE_FRAME, isSpeaking: true, mode: 'vad', pttPressed: false }).bargeIn) {
       barged = true;
       break;
     }
@@ -634,6 +634,7 @@ test('VoiceCallController review regressions: recording/ASR playback lock, captu
   await voiceCallController.start('call:r2-1', [], baselineSeq);
 
   nextAsrText = '嗯';
+  feedFrames(QUIET_FRAME, 4);
   await feedUtterance(6, 12, LOUD_FRAME, 15);
   const controlWavSize = wavSizes[0];
   expect(controlWavSize).toBeGreaterThan(0);
@@ -646,6 +647,7 @@ test('VoiceCallController review regressions: recording/ASR playback lock, captu
 
   releaseAsr = 'hold';
   nextAsrText = '直接继续改接口';
+  feedFrames(QUIET_FRAME, 4);
   feedFrames(LOUD_FRAME, 4);
   expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
 
@@ -1031,3 +1033,98 @@ test('VoiceCallController stop() fires releaseStandby voice-interrupt on hangup 
   unregPrev();
   apiSpy.mockRestore();
 });
+
+test('VoiceCallController keeps deferred TTS locked when a single PCM block commits Utterance 1 and starts Utterance 2', async () => {
+  voiceCallController.resetForTests();
+  setVoiceSettings();
+  createVoiceCallHarness({
+    transcribeAudio: async () => ({ text: '嗯' }),
+  });
+
+  const unreg = voiceCallController.registerTarget({
+    scopeKey: 'call:same-block-handoff',
+    taskId: 't_handoff',
+    isBusy: () => true,
+    getBaselineSeq: () => 10,
+    onSubmitUtterance: () => {},
+  });
+  await voiceCallController.start('call:same-block-handoff', [], 10);
+
+  // Start Utterance 1 with quiet pre-roll + loud speech
+  feedFrames(QUIET_FRAME, 4);
+  feedFrames(LOUD_FRAME, 4);
+  expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
+
+  // Defer a bus_say reply while Utterance 1 is capturing
+  voiceCallController.observeBusReplies('t_handoff', [
+    { eventId: 'say_handoff', seq: 11, phase: 'final_answer', text: '等到第二段说完再播放。' },
+  ]);
+  await Promise.resolve();
+  expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
+
+  // Build ONE combined 16 kHz PCM block containing enough silence to commit Utterance 1 (12 * 2048)
+  // followed immediately by enough voiced speech to trigger Utterance 2 (6 * 2048)
+  const silenceLen = QUIET_FRAME.length * 12;
+  const voiceLen = LOUD_FRAME.length * 6;
+  const combined = new Float32Array(silenceLen + voiceLen);
+  for (let i = 0; i < 12; i++) combined.set(QUIET_FRAME, i * QUIET_FRAME.length);
+  for (let i = 0; i < 6; i++) combined.set(LOUD_FRAME, silenceLen + i * LOUD_FRAME.length);
+
+  voiceCallController.feedTestPcmFrame(combined, 16000);
+  await new Promise((r) => setTimeout(r, 15));
+  // Playback MUST stay locked while Utterance 2 is still capturing
+  expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
+
+  // Finish Utterance 2 -> deferred reply now plays
+  feedFrames(QUIET_FRAME, 12);
+  await new Promise((r) => setTimeout(r, 15));
+  expect(voiceCallController.getSnapshot().speakingEventId).toBe('say_handoff');
+
+  voiceCallController.stop();
+  unreg();
+});
+
+test('VoiceCallController does not abort TTS on silent 44.1kHz blocks after 56ms pre-TTS 48kHz sub-onset', async () => {
+  voiceCallController.resetForTests();
+  setVoiceSettings();
+  createVoiceCallHarness();
+  const unreg = voiceCallController.registerTarget({
+    scopeKey: 'call:pre-tts-subonset',
+    taskId: 't_subonset',
+    isBusy: () => true,
+    getBaselineSeq: () => 1,
+    onSubmitUtterance: () => {},
+  });
+  await voiceCallController.start('call:pre-tts-subonset', [], 1);
+
+  const quiet48 = new Float32Array(Math.round(48000 * 0.4));
+  for (let i = 0; i < quiet48.length; i++) quiet48[i] = 0.0003 * Math.sin(i * 0.17);
+  for (let off = 0; off < quiet48.length; off += 128) {
+    voiceCallController.feedTestPcmFrame(quiet48.subarray(off, off + 128), 48000);
+  }
+  const voiced56ms = new Float32Array(Math.round(48000 * 0.056));
+  for (let i = 0; i < voiced56ms.length; i++) {
+    const t = i / 48000;
+    voiced56ms[i] = 0.3 * (0.5 * Math.sin(2 * Math.PI * 190 * t) + 0.3 * Math.sin(2 * Math.PI * 570 * t) + 0.2 * Math.sin(2 * Math.PI * 1330 * t));
+  }
+  for (let off = 0; off < voiced56ms.length; off += 128) {
+    voiceCallController.feedTestPcmFrame(voiced56ms.subarray(off, off + 128), 48000);
+  }
+
+  voiceCallController.observeBusReplies('t_subonset', [
+    { eventId: 'say_keep', seq: 2, phase: 'final_answer', text: '这条播报在静音切换采样率时不应该被误打断。' },
+  ]);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(voiceCallController.getSnapshot().speakingEventId).toBe('say_keep');
+
+  const silent44 = new Float32Array(128);
+  for (let i = 0; i < 3; i++) {
+    voiceCallController.feedTestPcmFrame(silent44, 44100);
+  }
+  expect(voiceCallController.getSnapshot().speakingEventId).toBe('say_keep');
+
+  voiceCallController.stop();
+  unreg();
+});
+

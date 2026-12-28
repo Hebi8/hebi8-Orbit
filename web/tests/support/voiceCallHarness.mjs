@@ -5,7 +5,21 @@ import { useWorkbenchStore as store } from '../../src/store/useWorkbenchStore';
 export function makeTone(amp, ms = 80) {
   const n = Math.round((16000 * ms) / 1000);
   const buf = new Float32Array(n);
-  for (let i = 0; i < n; i++) buf[i] = amp * Math.sin((2 * Math.PI * 300 * i) / 16000);
+  for (let i = 0; i < n; i++) {
+    const t = i / 16000;
+    const raw =
+      0.5 * Math.sin(2 * Math.PI * 200 * t) +
+      0.3 * Math.sin(2 * Math.PI * 600 * t) +
+      0.15 * Math.sin(2 * Math.PI * 1400 * t) +
+      0.05 * Math.sin(2 * Math.PI * 2400 * t);
+    buf[i] = amp * raw;
+  }
+  let peak = 0;
+  for (let i = 0; i < n; i++) peak = Math.max(peak, Math.abs(buf[i]));
+  if (peak > 1e-12) {
+    const scale = amp / peak;
+    for (let i = 0; i < n; i++) buf[i] *= scale;
+  }
   return buf;
 }
 

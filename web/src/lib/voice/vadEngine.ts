@@ -1,19 +1,24 @@
 import { concatFloat32 } from '../audioRecorder';
-import { createVoiceDspProcessor, type VoiceDspProcessor } from '../voiceDsp';
+import {
+  PersonalPreVadProcessor,
+  UNIVERSAL_PERSONAL_PRE_VAD_MODEL,
+  type PersonalPreVadModel,
+} from './personalPreVad';
 import type { VoiceCallInputMode } from './speechText';
 
 export const TARGET_SAMPLE_RATE = 16000;
+const HOP_SAMPLES = 128;
 const PRE_ROLL_MS = 240;
-const VAD_ONSET_MS = 120;
-const VAD_BARGE_IN_MS = 240;
 const VAD_SILENCE_COMMIT_MS = 820;
+const SILENCE_COMMIT_HOPS = Math.ceil(VAD_SILENCE_COMMIT_MS / 8); // 103 hops = 824 ms
 const MAX_UTTERANCE_MS = 30_000;
 export const MIN_UTTERANCE_SAMPLES = Math.round(TARGET_SAMPLE_RATE * 0.16);
-const PRE_ROLL_SAMPLES = Math.round((TARGET_SAMPLE_RATE * PRE_ROLL_MS) / 1000);
+const PRE_ROLL_SAMPLES = Math.round((TARGET_SAMPLE_RATE * PRE_ROLL_MS) / 1000); // 3840 = 30 * 128
 const MAX_UTTERANCE_SAMPLES = Math.round((TARGET_SAMPLE_RATE * MAX_UTTERANCE_MS) / 1000);
 
 export interface VoiceVadFrameInput {
-  samples16k: Float32Array;
+  samples: Float32Array;
+  sampleRate?: number;
   isSpeaking: boolean;
   mode: VoiceCallInputMode;
   pttPressed: boolean;
@@ -28,37 +33,35 @@ export interface VoiceVadFrameOutput {
 }
 
 /**
- * Pure local 16 kHz VAD + 240 ms pre-roll ring buffer + >=240 ms barge-in + ~820 ms silence endpointing.
- * Reuses VoiceDspProcessor for HPF / dynamic noise floor / AGC metering.
+ * Streaming local VAD + 240 ms pre-roll ring buffer + >=40 ms barge-in + ~824 ms silence endpointing.
+ * Backed by zero-allocation multi-rate PersonalPreVadProcessor (orbit-personal-vad-v2, 200 Bytes).
  */
 export class VoiceVadEngine {
-  private readonly dsp: VoiceDspProcessor;
+  private readonly preVad: PersonalPreVadProcessor;
   private readonly preRoll = new Float32Array(PRE_ROLL_SAMPLES);
   private preRollLen = 0;
   private preRollPos = 0;
 
-  private noiseFloorDb = -56;
-  private speechCandidateMs = 0;
-  private bargeInMs = 0;
-  private silenceMs = 0;
+  private silenceHops = 0;
+  private bargeInConfirmHops = 0;
+  private lastLevel = 0;
   private inSpeech = false;
   private pttWasPressed = false;
   private utteranceChunks: Float32Array[] = [];
   private utteranceSamples = 0;
 
-  constructor() {
-    this.dsp = createVoiceDspProcessor(TARGET_SAMPLE_RATE);
+  constructor(model: PersonalPreVadModel = UNIVERSAL_PERSONAL_PRE_VAD_MODEL, initialSampleRate = TARGET_SAMPLE_RATE) {
+    this.preVad = new PersonalPreVadProcessor(model, initialSampleRate);
   }
 
   reset(): void {
-    this.dsp.reset();
+    this.preVad.reset();
     this.preRoll.fill(0);
     this.preRollLen = 0;
     this.preRollPos = 0;
-    this.noiseFloorDb = -56;
-    this.speechCandidateMs = 0;
-    this.bargeInMs = 0;
-    this.silenceMs = 0;
+    this.silenceHops = 0;
+    this.bargeInConfirmHops = 0;
+    this.lastLevel = 0;
     this.inSpeech = false;
     this.pttWasPressed = false;
     this.utteranceChunks = [];
@@ -94,123 +97,126 @@ export class VoiceVadEngine {
     this.utteranceChunks = [];
     this.utteranceSamples = 0;
     this.inSpeech = false;
-    this.speechCandidateMs = 0;
-    this.silenceMs = 0;
+    this.silenceHops = 0;
+    this.bargeInConfirmHops = 0;
+    this.preVad.externalSpeechHold = false;
+    this.preVad.resetSpeechState();
     if (merged.length < MIN_UTTERANCE_SAMPLES) return null;
     return merged;
   }
 
+  private computeLevel(samples: Float32Array): number {
+    if (samples.length === 0) return 0;
+    let sumSq = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const v = samples[i];
+      sumSq += v * v;
+    }
+    return Math.min(1, Math.sqrt(sumSq / samples.length) * 9);
+  }
+
   pushFrame(input: VoiceVadFrameInput): VoiceVadFrameOutput {
-    const { samples16k, isSpeaking, mode, pttPressed, muted = false } = input;
-    if (samples16k.length === 0) {
+    const pcm = input.samples;
+    if (!pcm || pcm.length === 0) {
       return { level: 0, speechActive: this.inSpeech, bargeIn: false, utterance: null };
     }
+    const { isSpeaking, mode, pttPressed, muted = false } = input;
     if (muted) {
       this.inSpeech = false;
-      this.speechCandidateMs = 0;
-      this.bargeInMs = 0;
-      this.silenceMs = 0;
+      this.silenceHops = 0;
+      this.bargeInConfirmHops = 0;
       this.utteranceChunks = [];
       this.utteranceSamples = 0;
       this.pttWasPressed = false;
+      this.lastLevel = 0;
+      this.preVad.externalSpeechHold = false;
+      this.preVad.resetSpeechState();
       return { level: 0, speechActive: false, bargeIn: false, utterance: null };
     }
 
-    const frameMs = (samples16k.length / TARGET_SAMPLE_RATE) * 1000;
-    const dspRes = this.dsp.process(samples16k);
-    const frameCopy = new Float32Array(samples16k.length);
-    frameCopy.set(samples16k);
+    const requestedSr = input.sampleRate ?? TARGET_SAMPLE_RATE;
+    if (!Number.isFinite(requestedSr) || requestedSr < 8000 || requestedSr > 192000) {
+      return { level: this.lastLevel, speechActive: this.inSpeech, bargeIn: false, utterance: null };
+    }
+
+    const preVad = this.preVad;
+    preVad.setHardwareSampleRate(requestedSr);
 
     if (mode === 'ptt') {
-      if (pttPressed) {
-        if (!this.pttWasPressed) {
-          this.pttWasPressed = true;
-          this.inSpeech = true;
-          this.utteranceChunks = [];
-          this.utteranceSamples = 0;
-          const pre = this.readPreRoll();
-          if (pre.length > 0) {
-            this.utteranceChunks.push(pre);
-            this.utteranceSamples += pre.length;
-          }
+      if (pttPressed && !this.pttWasPressed) {
+        this.pttWasPressed = true;
+        this.inSpeech = true;
+        preVad.externalSpeechHold = true;
+        this.utteranceChunks = [];
+        this.utteranceSamples = 0;
+        const preTail = preVad.flushPartialHop16k();
+        if (preTail.length > 0) this.pushPreRoll(preTail);
+        const pre = this.readPreRoll();
+        if (pre.length > 0) {
+          this.utteranceChunks.push(pre);
+          this.utteranceSamples += pre.length;
         }
-        if (this.utteranceSamples < MAX_UTTERANCE_SAMPLES) {
-          this.utteranceChunks.push(frameCopy);
-          this.utteranceSamples += frameCopy.length;
-        }
-        return {
-          level: dspRes.level,
-          speechActive: true,
-          bargeIn: isSpeaking,
-          utterance: null,
-        };
+        this.preRollLen = 0;
+        this.preRollPos = 0;
       }
-      this.pushPreRoll(frameCopy);
-      if (this.pttWasPressed) {
+
+      if (!pttPressed && this.pttWasPressed) {
         this.pttWasPressed = false;
-        const utterance = this.flushUtterance();
-        return { level: dspRes.level, speechActive: false, bargeIn: false, utterance };
-      }
-      return { level: dspRes.level, speechActive: false, bargeIn: false, utterance: null };
-    }
-
-    // Hands-free VAD mode
-    this.pttWasPressed = false;
-    const frameSec = frameMs / 1000;
-    if (!this.inSpeech && !isSpeaking) {
-      const alphaDown = Math.min(1, frameSec / 0.25);
-      const alphaUp = Math.min(1, frameSec / 3.5);
-      if (dspRes.rmsDb < this.noiseFloorDb) {
-        this.noiseFloorDb += (dspRes.rmsDb - this.noiseFloorDb) * alphaDown;
-      } else if (dspRes.rmsDb < this.noiseFloorDb + 5) {
-        this.noiseFloorDb += (dspRes.rmsDb - this.noiseFloorDb) * alphaUp;
-      }
-      this.noiseFloorDb = Math.max(-72, Math.min(-34, this.noiseFloorDb));
-    }
-
-    const speechThresholdDb = isSpeaking
-      ? Math.max(-34, this.noiseFloorDb + 14)
-      : Math.max(-42, this.noiseFloorDb + 10);
-    const voiced = dspRes.rmsDb >= speechThresholdDb;
-
-    let bargeIn = false;
-    if (isSpeaking) {
-      this.pushPreRoll(frameCopy);
-      if (voiced) {
-        this.bargeInMs += frameMs;
-        if (this.bargeInMs >= VAD_BARGE_IN_MS) {
-          bargeIn = true;
-          this.bargeInMs = 0;
-          this.inSpeech = true;
-          this.silenceMs = 0;
-          this.utteranceChunks = [];
-          this.utteranceSamples = 0;
-          const pre = this.readPreRoll();
-          if (pre.length > 0) {
-            this.utteranceChunks.push(pre);
-            this.utteranceSamples += pre.length;
-          }
+        const tail = preVad.flushPartialHop16k();
+        if (tail.length > 0 && this.utteranceSamples < MAX_UTTERANCE_SAMPLES) {
+          this.utteranceChunks.push(tail);
+          this.utteranceSamples += tail.length;
         }
-      } else {
-        this.bargeInMs = Math.max(0, this.bargeInMs - frameMs * 0.5);
+        const utterance = this.flushUtterance();
+        preVad.processAudioBlock(pcm, isSpeaking, (hop16k) => {
+          this.lastLevel = this.computeLevel(hop16k);
+          this.pushPreRoll(hop16k);
+        });
+        return { level: this.lastLevel, speechActive: false, bargeIn: false, utterance };
       }
+
+      preVad.processAudioBlock(pcm, isSpeaking, (hop16k) => {
+        this.lastLevel = this.computeLevel(hop16k);
+        if (pttPressed) {
+          if (this.utteranceSamples < MAX_UTTERANCE_SAMPLES) {
+            this.utteranceChunks.push(new Float32Array(hop16k));
+            this.utteranceSamples += hop16k.length;
+          }
+        } else {
+          this.pushPreRoll(hop16k);
+        }
+      });
+
       return {
-        level: dspRes.level,
-        speechActive: this.inSpeech,
-        bargeIn,
+        level: this.lastLevel,
+        speechActive: pttPressed,
+        bargeIn: pttPressed && isSpeaking,
         utterance: null,
       };
     }
 
-    this.bargeInMs = 0;
+    // Hands-free VAD mode
+    this.pttWasPressed = false;
+    let bargeIn = false;
+    let committed: Float32Array | null = null;
 
-    if (!this.inSpeech) {
-      this.pushPreRoll(frameCopy);
-      if (voiced) {
-        this.speechCandidateMs += frameMs;
-        if (this.speechCandidateMs >= VAD_ONSET_MS) {
+    preVad.processAudioBlock(pcm, isSpeaking, (hop16k, triggered, voiceActive, qualifying) => {
+      this.lastLevel = this.computeLevel(hop16k);
+
+      if (!isSpeaking) {
+        this.bargeInConfirmHops = 0;
+      } else if (qualifying) {
+        this.bargeInConfirmHops = Math.min(5, this.bargeInConfirmHops + 1);
+      } else {
+        this.bargeInConfirmHops = Math.max(0, this.bargeInConfirmHops - 2);
+      }
+
+      if (!this.inSpeech) {
+        this.pushPreRoll(hop16k);
+        if (triggered) {
           this.inSpeech = true;
-          this.silenceMs = 0;
+          preVad.externalSpeechHold = true;
+          this.silenceHops = 0;
           this.utteranceChunks = [];
           this.utteranceSamples = 0;
           const pre = this.readPreRoll();
@@ -218,27 +224,39 @@ export class VoiceVadEngine {
             this.utteranceChunks.push(pre);
             this.utteranceSamples += pre.length;
           }
+          this.preRollLen = 0;
+          this.preRollPos = 0;
+          if (isSpeaking && this.bargeInConfirmHops >= 5) {
+            bargeIn = true;
+          }
         }
-      } else {
-        this.speechCandidateMs = 0;
+        return;
       }
-      return { level: dspRes.level, speechActive: this.inSpeech, bargeIn: false, utterance: null };
-    }
 
-    // Active speech buffering
-    this.utteranceChunks.push(frameCopy);
-    this.utteranceSamples += frameCopy.length;
-    if (voiced) {
-      this.silenceMs = 0;
-    } else {
-      this.silenceMs += frameMs;
-    }
+      this.utteranceChunks.push(new Float32Array(hop16k));
+      this.utteranceSamples += hop16k.length || HOP_SAMPLES;
+      if (isSpeaking && this.bargeInConfirmHops >= 5) {
+        bargeIn = true;
+      }
+      if (voiceActive) {
+        this.silenceHops = 0;
+      } else {
+        this.silenceHops += 1;
+      }
 
-    if (this.silenceMs >= VAD_SILENCE_COMMIT_MS || this.utteranceSamples >= MAX_UTTERANCE_SAMPLES) {
-      const utterance = this.flushUtterance();
-      return { level: dspRes.level, speechActive: false, bargeIn: false, utterance };
-    }
+      if (this.silenceHops >= SILENCE_COMMIT_HOPS || this.utteranceSamples >= MAX_UTTERANCE_SAMPLES) {
+        const utterance = this.flushUtterance();
+        if (utterance) {
+          committed = utterance;
+        }
+      }
+    });
 
-    return { level: dspRes.level, speechActive: true, bargeIn: false, utterance: null };
+    return {
+      level: this.lastLevel,
+      speechActive: this.inSpeech,
+      bargeIn,
+      utterance: committed,
+    };
   }
 }

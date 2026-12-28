@@ -13,7 +13,7 @@ import { api, ApiError } from './api';
 import { hasAudioRecorderSupport, startPcmCaptureStream, type PcmCaptureHandle } from './audioRecorder';
 import { buildDictationContext, localeToIso639, type DictationContextInput } from './dictationContext';
 import { voiceDictationController } from './voiceDictation';
-import { encodeWav16kMonoBlob, resampleTo16kHz } from './voiceDsp';
+import { encodeWav16kMonoBlob } from './voiceDsp';
 import {
   canUseExternalTts,
   classifyVoiceUtterance,
@@ -29,6 +29,7 @@ import {
 } from './voice/speechText';
 import {
   MIN_UTTERANCE_SAMPLES,
+  TARGET_SAMPLE_RATE,
   VoiceVadEngine,
   type VoiceVadFrameInput,
   type VoiceVadFrameOutput,
@@ -636,8 +637,10 @@ class VoiceCallController {
         {
           onFrame: (samples, sampleRate) => {
             if (this.callGen !== myGen || !this.snapshot.active) return;
-            const resampled = resampleTo16kHz(samples, sampleRate);
-            this.handleResampled16kFrame(myGen, resampled);
+            this.handleAudioFrame(myGen, samples, sampleRate);
+          },
+          onReset: () => {
+            if (this.callGen === myGen) this.vad.reset();
           },
           onError: (_code, msg) => {
             if (this.callGen !== myGen) return;
@@ -934,10 +937,10 @@ class VoiceCallController {
     schedule(initialMs);
   }
 
-  /** Feeds a synthetic 16 kHz PCM frame into the active Voice Call VAD pipeline (for tests or preview). */
-  feedTestPcmFrame(samples16k: Float32Array): void {
+  /** Feeds a synthetic PCM frame into the active Voice Call VAD pipeline (for tests or preview). */
+  feedTestPcmFrame(samples: Float32Array, sampleRate = TARGET_SAMPLE_RATE): void {
     if (!this.snapshot.active) return;
-    this.handleResampled16kFrame(this.callGen, samples16k);
+    this.handleAudioFrame(this.callGen, samples, sampleRate);
   }
 
   private teardownMicPipeline(): void {
@@ -953,17 +956,57 @@ class VoiceCallController {
     }
   }
 
-  private handleResampled16kFrame(myGen: number, samples16k: Float32Array): void {
+  private handleAudioFrame(myGen: number, samples: Float32Array, sampleRate: number): void {
     if (this.callGen !== myGen || !this.snapshot.active) return;
     const wasUserSpeaking = this.userSpeaking;
-    const isSpeaking = !wasUserSpeaking && this.snapshot.speakingEventId !== null;
+    const priorInterrupt = this.activeCaptureInterrupt;
+    const priorMode = this.activeCaptureMode;
+    const isSpeaking = this.snapshot.speakingEventId !== null;
     const res = this.vad.pushFrame({
-      samples16k,
+      samples,
+      sampleRate,
       isSpeaking,
       mode: this.snapshot.inputMode,
       pttPressed: this.snapshot.pttPressed,
       muted: this.snapshot.muted,
     });
+
+    if (Math.abs(res.level - this.snapshot.level) >= 0.025) {
+      this.setSnapshot({ level: res.level });
+    }
+
+    if (res.utterance) {
+      const interrupt = wasUserSpeaking
+        ? (priorInterrupt ?? (!res.speechActive && res.bargeIn ? this.captureInterruptSnapshot() : null))
+        : (res.bargeIn || this.activePlayback !== null ? this.captureInterruptSnapshot() : null);
+      const inputMode = priorMode ?? this.snapshot.inputMode;
+      if (res.speechActive) {
+        this.clearThinkingPulseTimer();
+        this.userSpeaking = true;
+        this.activeCaptureMode = this.snapshot.inputMode;
+        if (res.bargeIn || this.activePlayback !== null) {
+          this.activeCaptureInterrupt = this.captureInterruptSnapshot();
+          this.stopPlayback();
+        } else {
+          this.activeCaptureInterrupt = null;
+          if (this.snapshot.phase === 'thinking' && !this.processingUtterance) {
+            this.setSnapshot({ phase: 'listening' });
+          }
+        }
+      } else {
+        if (res.bargeIn) this.stopPlayback();
+        this.userSpeaking = false;
+        this.activeCaptureInterrupt = null;
+        this.activeCaptureMode = null;
+      }
+      if (res.utterance.length >= MIN_UTTERANCE_SAMPLES) {
+        this.utteranceQueue.push({ pcm16k: res.utterance, inputMode, interrupt });
+        void this.drainUtteranceQueue(myGen);
+      } else if (!res.speechActive) {
+        this.flushDeferredReplies();
+      }
+      return;
+    }
 
     if (res.bargeIn) {
       this.clearThinkingPulseTimer();
@@ -971,40 +1014,24 @@ class VoiceCallController {
       this.activeCaptureMode = this.snapshot.inputMode;
       this.userSpeaking = true;
       this.stopPlayback();
-    } else {
-      if (!wasUserSpeaking && res.speechActive) {
-        this.clearThinkingPulseTimer();
-        this.activeCaptureMode = this.snapshot.inputMode;
-        if (this.activePlayback !== null) {
-          this.activeCaptureInterrupt = this.captureInterruptSnapshot();
-          this.stopPlayback();
-        } else {
-          this.activeCaptureInterrupt = null;
-          if (this.snapshot.phase === 'thinking') {
-            this.setSnapshot({ phase: 'listening' });
-          }
+    } else if (!wasUserSpeaking && res.speechActive) {
+      this.clearThinkingPulseTimer();
+      this.activeCaptureMode = this.snapshot.inputMode;
+      if (this.activePlayback !== null) {
+        this.activeCaptureInterrupt = this.captureInterruptSnapshot();
+        this.stopPlayback();
+      } else {
+        this.activeCaptureInterrupt = null;
+        if (this.snapshot.phase === 'thinking') {
+          this.setSnapshot({ phase: 'listening' });
         }
       }
+      this.userSpeaking = true;
+    } else {
       this.userSpeaking = res.speechActive;
     }
 
-    if (Math.abs(res.level - this.snapshot.level) >= 0.025) {
-      this.setSnapshot({ level: res.level });
-    }
-
-    if (res.utterance) {
-      const interrupt = this.activeCaptureInterrupt;
-      const inputMode = this.activeCaptureMode ?? this.snapshot.inputMode;
-      this.activeCaptureInterrupt = null;
-      this.activeCaptureMode = null;
-      this.userSpeaking = false;
-      if (res.utterance.length >= MIN_UTTERANCE_SAMPLES) {
-        this.utteranceQueue.push({ pcm16k: res.utterance, inputMode, interrupt });
-        void this.drainUtteranceQueue(myGen);
-      } else {
-        this.flushDeferredReplies();
-      }
-    } else if (wasUserSpeaking && !res.speechActive) {
+    if (wasUserSpeaking && !res.speechActive) {
       this.activeCaptureInterrupt = null;
       this.activeCaptureMode = null;
       this.userSpeaking = false;
