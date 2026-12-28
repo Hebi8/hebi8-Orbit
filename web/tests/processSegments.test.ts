@@ -295,6 +295,38 @@ test('mid-turn human input starts a fresh reply epoch and falls back only when n
     projectTurnMessages(interruptedCrossInput, selectTurnReply(interruptedCrossInput, false), false, { isPA: false }).map((s) => s.kind),
     ['busReply', 'input', 'msg'],
   );
+
+  // Cross-attempt non-final edit (editedByAttemptId set) updates bubble text in place without hijacking
+  // Attempt A's settled post-input prose answer, while an explicit cross-attempt final_answer edit promotes it.
+  const crossAttemptNonFinal = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Attempt A initial note' }),
+      ev(4, 'acp.message_batch', { text: 'Attempt A post-input prose answer.' }),
+      ev(8, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', editedByAttemptId: 'att_b', text: 'Attempt B silent note revision' }),
+    ],
+    [input],
+  );
+  assert.equal(crossAttemptNonFinal[0].kind === 'busReply' && crossAttemptNonFinal[0].text, 'Attempt B silent note revision');
+  assert.equal(selectTurnReply(crossAttemptNonFinal, false), crossAttemptNonFinal[2]);
+  assert.deepEqual(
+    projectTurnMessages(crossAttemptNonFinal, selectTurnReply(crossAttemptNonFinal, false), false, { isPA: false }).map((s) => s.kind),
+    ['busReply', 'input', 'msg'],
+  );
+  const crossAttemptFinal = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Attempt A initial note' }),
+      ev(4, 'acp.message_batch', { text: 'Attempt A post-input prose answer.' }),
+      ev(8, 'acp.message_batch', {
+        source: 'bus_say',
+        editOf: 'e1',
+        editedByAttemptId: 'att_b',
+        phase: 'final_answer',
+        text: 'Attempt B explicit final replacement',
+      }),
+    ],
+    [input],
+  );
+  assert.equal(selectTurnReply(crossAttemptFinal, false), crossAttemptFinal[0]);
 });
 
 test('Hebi8 projection keeps Say-only flow, folds silent wakeup epilogues, and retains human fallback prose', () => {

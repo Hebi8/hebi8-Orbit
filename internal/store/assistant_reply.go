@@ -24,14 +24,15 @@ type attemptReplyDetail struct {
 }
 
 type assistantChunk struct {
-	Text        string                  `json:"text"`
-	Detail      string                  `json:"detail"`
-	MessageID   string                  `json:"messageId"`
-	Phase       protocol.AssistantPhase `json:"phase"`
-	Source      string                  `json:"source"`
-	EditOf      string                  `json:"editOf"`
-	Interrupted bool                    `json:"interrupted"`
-	Unsolicited bool                    `json:"unsolicited"`
+	Text              string                  `json:"text"`
+	Detail            string                  `json:"detail"`
+	MessageID         string                  `json:"messageId"`
+	Phase             protocol.AssistantPhase `json:"phase"`
+	Source            string                  `json:"source"`
+	EditOf            string                  `json:"editOf"`
+	EditedByAttemptID string                  `json:"editedByAttemptId"`
+	Interrupted       bool                    `json:"interrupted"`
+	Unsolicited       bool                    `json:"unsolicited"`
 }
 
 func busSayCombinedText(text, detail string) string {
@@ -104,11 +105,12 @@ func (p *replyProjection) append(id string, m assistantChunk) {
 			return
 		}
 		if targetID := strings.TrimSpace(m.EditOf); targetID != "" {
+			crossAttempt := strings.TrimSpace(m.EditedByAttemptID) != ""
 			edited := assistantReply{eventID: targetID, text: text, isBusSay: true}
 			if p.finalSay.eventID == targetID || (!m.Interrupted && m.Phase == protocol.PhaseFinalAnswer) {
 				p.finalSay = edited
 			}
-			if p.say.eventID == targetID || (!m.Interrupted && p.say.eventID == "") {
+			if p.say.eventID == targetID || (!m.Interrupted && !crossAttempt && p.say.eventID == "") {
 				p.say = edited
 				p.prose = assistantReply{}
 			}

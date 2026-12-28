@@ -19,6 +19,7 @@ export type WorkItem =
 export interface BusReplyEditMark {
   seq: number;
   phase?: AssistantPhase;
+  crossAttempt?: boolean;
 }
 
 export type Segment =
@@ -154,13 +155,18 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
               existing.interrupted = interrupted;
               if (spoken) existing.spoken = spoken;
               if (replyTo) existing.replyTo = replyTo;
-              if (phase && !late) {
+              const crossAttempt = Boolean(str(p.editedByAttemptId).trim());
+              if (phase && !late && (!crossAttempt || phase === 'final_answer')) {
                 if (existing.initialPhase === undefined) existing.initialPhase = existing.phase ?? null;
                 existing.phase = phase;
               }
-              if (!late && !interrupted) {
-                (existing.edits ??= []).push({ seq: ev.seq, ...(phase ? { phase } : {}) });
-                msgBreak = true;
+              if (!late && !interrupted && (!crossAttempt || phase === 'final_answer')) {
+                (existing.edits ??= []).push({
+                  seq: ev.seq,
+                  ...(phase ? { phase } : {}),
+                  ...(crossAttempt ? { crossAttempt: true } : {}),
+                });
+                if (!crossAttempt) msgBreak = true;
               }
             } else {
               msgBreak = false;
@@ -354,8 +360,8 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
     }
   } else {
     type TimelineStep =
-      | { seq: number; order: number; seg: Segment; editTarget?: undefined; editPhase?: undefined }
-      | { seq: number; order: number; seg?: undefined; editTarget: Extract<Segment, { kind: 'busReply' }>; editPhase?: AssistantPhase };
+      | { seq: number; order: number; seg: Segment; editTarget?: undefined; editPhase?: undefined; crossAttempt?: undefined }
+      | { seq: number; order: number; seg?: undefined; editTarget: Extract<Segment, { kind: 'busReply' }>; editPhase?: AssistantPhase; crossAttempt?: boolean };
     const steps: TimelineStep[] = [];
     let order = 0;
     for (let i = 0; i < segs.length; i++) {
@@ -365,7 +371,7 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
       }
       if (s.kind === 'busReply' && !s.late && s.edits?.length) {
         for (const ed of s.edits) {
-          steps.push({ seq: ed.seq, order: order++, editTarget: s, editPhase: ed.phase });
+          steps.push({ seq: ed.seq, order: order++, editTarget: s, editPhase: ed.phase, crossAttempt: ed.crossAttempt });
         }
       }
     }
@@ -378,7 +384,7 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
         } else if (step.editPhase === 'final_answer') {
           finalSay = target;
         }
-        if (!say || (say.kind === 'busReply' && say.eventId === target.eventId)) {
+        if ((!say && !step.crossAttempt) || (say?.kind === 'busReply' && say.eventId === target.eventId)) {
           say = target;
           prose = undefined;
         }
@@ -430,7 +436,7 @@ export function projectTurnMessages(
       (seg) =>
         seg.kind === 'busReply' &&
         !seg.late &&
-        Boolean(seg.edits?.some((ed) => ed.seq > startSeq && ed.seq < endSeq)),
+        Boolean(seg.edits?.some((ed) => !ed.crossAttempt && ed.seq > startSeq && ed.seq < endSeq)),
     );
 
   let epochHasSay = false;

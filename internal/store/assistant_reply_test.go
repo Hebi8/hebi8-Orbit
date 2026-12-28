@@ -435,9 +435,25 @@ func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("orig non-final bus_say: %v", err)
 	}
-	// Pre-finish non-final edit on Attempt A BEFORE it settled with historical non-sentinel prose evt_prose_a.
+	// Pre-finish non-final edit on Attempt A BEFORE a human mid-turn input opened a second epoch
+	// that settled with historical non-sentinel prose evt_prose_a.
 	if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, resCross.Task.TaskID, attA, "agent:hub", origNonFinal.EventID, "Pre-finish non-final progress edit", "", "cross-prefin-edit", false); err != nil {
 		t.Fatalf("pre-finish non-final edit: %v", err)
+	}
+	crossInTurnPI, _, err := st.EnqueuePendingInput(
+		ctx,
+		resCross.Task.TaskID,
+		protocol.PendingInputFollowup,
+		protocol.PendingSourceHuman,
+		"Please answer directly below",
+		map[string]any{"mode": string(protocol.FollowupModeInject)},
+		"owner",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if drained, _, _, err := st.DrainInTurnHumanInputs(ctx, resCross.Task.TaskID, attA, "agy_hook", 0); err != nil || len(drained) != 1 || drained[0].InputID != crossInTurnPI.InputID {
+		t.Fatalf("expected human mid-turn input drained on attA, got drained=%+v err=%v", drained, err)
 	}
 	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		if _, err := insertEventTx(ctx, tx, eventInsert{
@@ -506,6 +522,10 @@ func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
 	}
 	if tlAfterNonFinal.ReplyEventIDs[attA] != "evt_prose_a" {
 		t.Fatalf("post-finish non-final edit must preserve historical non-sentinel prose anchor, got %+v", tlAfterNonFinal.ReplyEventIDs)
+	}
+	trAfterNonFinal, err := st.GetTaskTranscript(ctx, resCross.Task.TaskID, 5)
+	if err != nil || len(trAfterNonFinal.Turns) == 0 || trAfterNonFinal.Turns[0].Reply != "Old formal prose answer" {
+		t.Fatalf("cross-attempt non-final edit must not overwrite Attempt A transcript prose reply, got %+v err=%v", trAfterNonFinal.Turns, err)
 	}
 	// Post-finish EXPLICIT final (end=true) cross-attempt edit promotes ReplyEventIDs[A] to origNonFinal.EventID.
 	if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, resCross.Task.TaskID, attB.AttemptID, "agent:hub", origNonFinal.EventID, "Final revised bubble", "", "cross-edit-final", true); err != nil {
