@@ -44,6 +44,11 @@ func busSayCombinedText(text, detail string) string {
 	return strings.Join(parts, "\n\n")
 }
 
+func isSilentTurnCloseToken(text string) bool {
+	t := strings.TrimSpace(text)
+	return strings.EqualFold(t, "done") || strings.EqualFold(t, "done.")
+}
+
 type replyProjection struct {
 	finalSay, finalText, prose, say assistantReply
 	fallback                        assistantReply
@@ -57,7 +62,7 @@ func (p *replyProjection) flush() {
 		return
 	}
 	reply := assistantReply{eventID: p.startID, text: strings.TrimSpace(p.text.String())}
-	if reply.text != "" {
+	if reply.text != "" && !isSilentTurnCloseToken(reply.text) {
 		if p.phase == protocol.PhaseFinalAnswer {
 			p.finalText = reply
 		} else {
@@ -69,7 +74,7 @@ func (p *replyProjection) flush() {
 }
 
 func (p *replyProjection) currentAnswer() assistantReply {
-	for _, candidate := range []assistantReply{p.finalSay, p.finalText, p.prose, p.say} {
+	for _, candidate := range []assistantReply{p.finalSay, p.say, p.finalText, p.prose} {
 		if candidate.eventID != "" {
 			return candidate
 		}

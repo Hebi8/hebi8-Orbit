@@ -181,7 +181,7 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
     { sourceId: 'transcript', projectId: 'orbit', taskId: mainId, kind: 'h8c', label: '双栏对齐讨论', uriOrRef: 'h8c://mac-node/agent:orbit:layout#id42', createdAt: now - 390_000 },
     { sourceId: 'legacy', projectId: 'orbit', taskId: mainId, kind: 'nmem', label: '早期设计笔记', uriOrRef: 'nmem://mem/design', createdAt: now - 360_000 },
   ];
-  // 1. Human-present turn: mid-turn Say + collapsed process + injected human input + Say + complementary structured Response card
+  // 1. Human-present turn: mid-turn Say + collapsed process + injected human input + unified Say carrying body + attached full-width Detail + folded Done.
   const first = customTurn(
     parent,
     parent.task.goal,
@@ -207,12 +207,9 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
           body: '请把插图也留在正文里。',
         },
       ];
-      event('acp.message_batch', {
+      const sayWithDetailEv = event('acp.message_batch', {
         text: '收到，插图和阅读笔记都会留在正文流里；切换前后的表现整理在下方的对照卡片中。',
-        source: 'bus_say',
-      });
-      const responseEv = event('acp.message_batch', {
-        text:
+        detail:
           '### 网络切换与已读媒体对照\n\n' +
           '| 场景 | 连接轨道 | 正文与插图 | 草稿与批注 |\n' +
           '| --- | --- | --- | --- |\n' +
@@ -220,9 +217,10 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
           '| 弱网漫游 | 虚线过渡态 | 保留已读正文与原图地址 | 暂存待恢复 |\n' +
           '| 夜间休眠 | 静止表盘 | 保持完整阅读与跳转 | 锁定写入 |\n\n' +
           '连接状态移到了右侧轨道环，切网时不会重置阅读位置。',
-        phase: 'final_answer',
+        source: 'bus_say',
       });
-      return responseEv.eventId;
+      event('acp.message_batch', { text: 'Done.' });
+      return sayWithDetailEv.eventId;
     },
   );
   const cache = addTask('cache', 'orbit', 'Blob 不可变本地缓存', '验证媒体在弱网下的表现。', 'done', 5);

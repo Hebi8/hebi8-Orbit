@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import type { EventRecord } from '../src/generated/protocol.ts';
-import { buildSegments, groupReadSteps, mergeTurnSegmentEvents, projectTurnMessages, selectTurnReply } from '../src/lib/segments.ts';
+import { buildSegments, groupReadSteps, isSilentTurnCloseText, mergeTurnSegmentEvents, projectTurnMessages, selectTurnReply } from '../src/lib/segments.ts';
 import { cleanWakeupPrompt } from '../src/lib/wakeup.ts';
 import { latestThoughtParagraph, thoughtExcerpt, thoughtParagraphs, validThoughtParagraph } from '../src/lib/thoughtPreview.ts';
 
@@ -131,7 +131,15 @@ test('continuations inherit the phase of a progress message and never become the
   assert.equal(selectTurnReply(segs, false, 'e1'), segs[0]);
 });
 
-test('bus_say clears prior unclassified prose, allows post-Say Response, and final bus_say folds trailing epilogue', () => {
+test('unified Say ownership folds trailing raw ACP prose and Done. identically across normal and Hebi8, while preserving historical non-sentinel anchors', () => {
+  // 0. Strict silent-close sentinel bounds: only trimmed case-insensitive "done" / "done.".
+  for (const s of ['Done.', 'done', '  DONE. \n']) {
+    assert.equal(isSilentTurnCloseText(s), true, `expected sentinel: ${s}`);
+  }
+  for (const s of ['OK', 'Yes', '0', 'Done with phase 1.']) {
+    assert.equal(isSilentTurnCloseText(s), false, `must not swallow short real reply: ${s}`);
+  }
+
   // 1. Pre-Say unclassified prose must NOT preempt a subsequent bus_say.
   const onlySay = buildSegments([
     ev(1, 'acp.message_batch', { text: 'Let me inspect the files.' }),
@@ -139,21 +147,56 @@ test('bus_say clears prior unclassified prose, allows post-Say Response, and fin
   ]);
   const r1 = selectTurnReply(onlySay, false);
   assert.equal(r1, onlySay[1]);
-  const v1 = projectTurnMessages(onlySay, r1, false, { isPA: false });
-  assert.deepEqual(v1.map((s) => s.kind), ['work', 'busReply']);
+  for (const isPA of [false, true]) {
+    const v1 = projectTurnMessages(onlySay, r1, false, { isPA });
+    assert.deepEqual(v1.map((s) => s.kind), ['work', 'busReply']);
+  }
 
-  // 2. Post-Say prose (when bus_say omits end=true) becomes the complementary formal Response.
-  const sayAndDoc = buildSegments([
+  // 2. Non-end=true bus_say AND editOf without end=true beat & fold trailing raw ACP prose and Done.
+  //    identically for isPA=false and isPA=true, in both live=true and live=false.
+  const nonFinalSayWithTrailing = buildSegments([
     ev(1, 'acp.message_batch', { text: 'Checking logs.' }),
-    ev(2, 'acp.message_batch', { source: 'bus_say', text: 'Comparison table is below.' }),
-    ev(3, 'acp.message_batch', { text: '| A | B |\n| - | - |' }),
+    ev(2, 'acp.message_batch', { source: 'bus_say', text: 'Working on it...', detail: '| A | B |\n| - | - |' }),
+    ev(3, 'acp.message_batch', { source: 'bus_say', editOf: 'e2', text: 'Comparison table updated.', detail: '| A | B |\n| - | - |\n| 1 | 2 |' }),
+    ev(4, 'acp.message_batch', { messageId: 'tail-prose', text: 'Trailing epilogue prose.', phase: 'final_answer' }),
+    ev(5, 'acp.message_batch', { messageId: 'tail-done', text: 'Done.' }),
   ]);
-  const r2 = selectTurnReply(sayAndDoc, false);
-  assert.equal(r2, sayAndDoc[2]);
-  const v2 = projectTurnMessages(sayAndDoc, r2, false, { isPA: false });
-  assert.deepEqual(v2.map((s) => s.kind), ['work', 'busReply', 'msg']);
+  for (const isPA of [false, true]) {
+    for (const live of [true, false]) {
+      const r = selectTurnReply(nonFinalSayWithTrailing, live);
+      assert.equal(r, nonFinalSayWithTrailing[1]);
+      const v = projectTurnMessages(nonFinalSayWithTrailing, r, live, { isPA });
+      assert.deepEqual(v.map((s) => s.kind), ['work', 'busReply', 'work', 'work']);
+    }
+  }
 
-  // 3. bus_say(end=true) beats trailing model epilogue in both live and terminal modes.
+  // 3. Historical Done. leak turn (persisted replyEventId pointing to "Done.") recovers bus_say anchor and folds Done.
+  const leakedDone = buildSegments([
+    ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Silent edit completed.' }),
+    ev(2, 'acp.message_batch', { text: 'Done.', phase: 'final_answer' }),
+  ]);
+  const recovered = selectTurnReply(leakedDone, false, 'e2');
+  assert.equal(recovered, leakedDone[0]);
+  assert.deepEqual(projectTurnMessages(leakedDone, recovered, false, { isPA: false }).map((s) => s.kind), ['busReply', 'work']);
+
+  // Done.-only turn (zero bus_say) produces undefined reply and folds Done. even with replyEventId.
+  const doneOnly = buildSegments([ev(1, 'acp.message_batch', { text: 'Done.' })]);
+  assert.equal(selectTurnReply(doneOnly, false), undefined);
+  assert.equal(selectTurnReply(doneOnly, false, 'e1'), undefined);
+  for (const live of [true, false]) {
+    assert.deepEqual(projectTurnMessages(doneOnly, undefined, live, { isPA: false }).map((s) => s.kind), ['work']);
+  }
+
+  // 4. Legacy pre-unification turn with explicit persisted non-sentinel replyEventId remains intact.
+  const legacyProseAnchor = buildSegments([
+    ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Comparison table is below.' }),
+    ev(2, 'acp.message_batch', { text: '| A | B |\n| - | - |', phase: 'final_answer' }),
+  ]);
+  const rLegacy = selectTurnReply(legacyProseAnchor, false, 'e2');
+  assert.equal(rLegacy, legacyProseAnchor[1]);
+  assert.deepEqual(projectTurnMessages(legacyProseAnchor, rLegacy, false, { isPA: false }).map((s) => s.kind), ['busReply', 'msg']);
+
+  // 5. bus_say(end=true) beats trailing model epilogue in both live and terminal modes.
   const finalSay = buildSegments([
     ev(1, 'acp.message_batch', { source: 'bus_say', phase: 'final_answer', text: 'All green.' }),
     ev(2, 'acp.message_batch', { text: 'I have notified the user.' }),

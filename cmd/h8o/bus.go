@@ -167,7 +167,7 @@ func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	from := fs.String("from", "", "optional sender mailbox (Hub REST mode only)")
 	body := fs.String("body", "", "message body (or pass as positional args)")
 	detail := fs.String("detail", "", "optional full-width Detail block (to=user in live session only)")
-	end := fs.Bool("end", false, "mark the final reply to the user inside a session")
+	end := fs.Bool("end", false, "optional concluding-reply hint for --to user inside a session (not required for edit-of or folding trailing output)")
 	editOf := fs.String("edit-of", "", "optional event_id (evt_...) of an earlier to=user bus_say bubble in this session to edit in place")
 	replyTo := fs.String("reply-to", "", "optional msg_id being replied to")
 	priority := fs.String("priority", "", "normal|urgent")

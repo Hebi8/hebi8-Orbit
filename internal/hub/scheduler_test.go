@@ -35,7 +35,30 @@ func TestPerAttemptPresencePromptContract(t *testing.T) {
 		t.Fatalf("expected distinct SystemPromptAppend contract for PA vs non-PA modes")
 	}
 
-	// Verify per-turn interactive surface cue seam and reserve budget across voice / non-voice modes.
+	// Verify per-turn interactive surface cue seam, unified inner directives, zero Done. in <turn_presence>,
+	// and reserve budget across voice / non-voice modes.
+	extractTurnPresenceInner := func(dir string) string {
+		gt := strings.IndexByte(dir, '>')
+		if gt < 0 || !strings.HasSuffix(dir, "</turn_presence>") {
+			return ""
+		}
+		return dir[gt+1 : len(dir)-len("</turn_presence>")]
+	}
+	for _, voice := range []bool{false, true} {
+		for _, lang := range []string{"", "ja-JP"} {
+			hp := buildTurnPresenceDirectiveForVoiceMode(protocol.TurnPresenceHumanPresent, voice, lang)
+			hh := buildTurnPresenceDirectiveForVoiceMode(protocol.TurnPresenceHebi8Human, voice, lang)
+			if extractTurnPresenceInner(hp) != extractTurnPresenceInner(hh) {
+				t.Fatalf("human_present and hebi8_human must share exact inner body (voice=%v lang=%q):\nhp=%s\nhh=%s", voice, lang, hp, hh)
+			}
+		}
+	}
+	sw := buildTurnPresenceDirectiveForMode(protocol.TurnPresenceSubscribedWakeup)
+	pat := buildTurnPresenceDirectiveForMode(protocol.TurnPresenceHebi8Patrol)
+	if extractTurnPresenceInner(sw) != extractTurnPresenceInner(pat) {
+		t.Fatalf("subscribed_wakeup and hebi8_patrol must share exact inner body:\nsw=%s\npat=%s", sw, pat)
+	}
+
 	reserve := maxTurnPresenceReserveUnits()
 	if reserve >= WorkingViewMaxTotalUnits/5 {
 		t.Fatalf("maxTurnPresenceReserveUnits()=%d too large relative to WorkingViewMaxTotalUnits=%d", reserve, WorkingViewMaxTotalUnits)
@@ -61,6 +84,9 @@ func TestPerAttemptPresencePromptContract(t *testing.T) {
 		if !strings.HasPrefix(dir, "<turn_presence ") || !strings.HasSuffix(dir, "</turn_presence>") {
 			t.Fatalf("unbalanced <turn_presence> for mode=%q voice=%v: %s", tc.mode, tc.voiceMode, dir)
 		}
+		if strings.Contains(dir, "Done.") {
+			t.Fatalf("<turn_presence> for mode=%q voice=%v must not contain Done.: %s", tc.mode, tc.voiceMode, dir)
+		}
 		if need := EstimateContextUnits(dir+"\n\n") + 1; reserve < need {
 			t.Fatalf("maxTurnPresenceReserveUnits()=%d < mode=%q voice=%v need=%d", reserve, tc.mode, tc.voiceMode, need)
 		}
@@ -74,6 +100,26 @@ func TestPerAttemptPresencePromptContract(t *testing.T) {
 			}
 		} else if strings.Contains(dir, "wait_ms=") {
 			t.Fatalf("non-interactive mode %q directive must not advertise wait_ms: %s", tc.mode, dir)
+		}
+	}
+
+	// Verify agy-only runtime Done. guard in buildOrbitSystemPromptAppendForAdapter (never leaked to claude/codex/empty/children).
+	for _, projID := range []string{protocol.PAProjectID, protocol.ScratchProjectID, "demo-app"} {
+		agyTop := buildOrbitSystemPromptAppendForAdapter("tsk_agy", projID, false, "", "", "", protocol.AdapterAgy)
+		if !strings.Contains(agyTop, "Done.") {
+			t.Fatalf("expected agy top-level prompt (%s) to carry minimal agy runtime note:\n%s", projID, agyTop)
+		}
+		for _, nonAgy := range []protocol.Adapter{"", protocol.AdapterClaude, protocol.AdapterCodex} {
+			got := buildOrbitSystemPromptAppendForAdapter("tsk_other", projID, false, "", "", "", nonAgy)
+			if strings.Contains(got, "Done.") {
+				t.Fatalf("non-agy prompt (%s, adapter=%q) must not mention Done.:\n%s", projID, nonAgy, got)
+			}
+		}
+	}
+	for _, role := range []string{"worker", "reviewer", "arbiter", "researcher"} {
+		childAgy := buildOrbitSystemPromptAppendForAdapter("tsk_child_agy", "demo-app", false, "", "tsk_parent", role, protocol.AdapterAgy)
+		if strings.Contains(childAgy, "Done.") {
+			t.Fatalf("delegated child (%s) must not carry agy top-level Done. note:\n%s", role, childAgy)
 		}
 	}
 

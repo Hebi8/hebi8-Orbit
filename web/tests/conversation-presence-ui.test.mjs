@@ -50,7 +50,7 @@ function makeBaseTl(overrides = {}) {
   };
 }
 
-it('renders dual-mode normal session: Say+Response, WakeupRail without .u, and Say(end=true) without duplicate Response', async () => {
+it('renders unified Say+Detail, WakeupRail without .u, and folded trailing epilogue/Done.', async () => {
   const now = Date.UTC(2026, 11, 15, 2, 48);
   const mock = createPreviewApi(now);
   const boot = await mock.bootstrap();
@@ -67,12 +67,16 @@ it('renders dual-mode normal session: Say+Response, WakeupRail without .u, and S
     qc,
   );
   try {
-    // Turn 1 (human initial): human .u + Say + .u-injected + Say + complementary formal Response card
+    // Turn 1 (human initial): human .u + Say + .u-injected + Say carrying attached full-width Detail + folded Done.
     const t1 = view.container.querySelector('#turn-lunar-a1');
     expect(t1?.querySelectorAll('.it.u:not(.u-injected)')).toHaveLength(1);
     expect(t1?.querySelectorAll('.it.u.u-injected')).toHaveLength(1);
     expect(t1?.querySelectorAll('.say-msg.bus-reply-seg')).toHaveLength(2);
-    expect(t1?.querySelectorAll('.turn-response-card.turn-answer')).toHaveLength(1);
+    const attachedDetail = t1?.querySelectorAll('.turn-detail-card.is-attached[data-detail-surface="true"]');
+    expect(attachedDetail).toHaveLength(1);
+    expect(attachedDetail?.[0]?.textContent).toContain('网络切换与已读媒体对照');
+    expect(t1?.querySelector('.proc-details')).toBeTruthy();
+    expect(t1?.textContent).not.toContain('Done.');
     expect(t1?.textContent).not.toContain('实时');
 
     // Turn 3 (unattended timer wakeup): WakeupRail + formal Response card, ZERO human .u bubble
@@ -663,6 +667,7 @@ it('renders de-labeled Say flow, merged chunk data-event-ids, and reply anchor i
       segs,
       live: false,
       taskId: 'tsk_1',
+      replyEventId: 'evt_final_prose',
       onJumpToAnchor: onJump,
       jumpFallbackByEventId: { evt_bus_mid: 'human:owner: 原始跨目录提问摘要' },
     }),

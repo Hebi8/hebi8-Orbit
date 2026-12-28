@@ -533,7 +533,12 @@ const topLevelConversationalUIHint = "\n\nSay vs Detail & 4-Tier Visual UI:\n" +
 	"- 4) Interactive HTML (detail): ```orbit-html id=\"s\" title=\"T\" slot=\"right\" (slot=\"right|top\" only; --bg,--paper,--fg,--muted,--line,--acc; window.orbit.{getState,setState,onState,select({label,text})}; connect-src 'none', no external URLs)."
 
 func buildOrbitSystemPromptAppend(taskID, projectID string, isPlainFolder bool, projectSystemPrompt, parentTaskID, delegatedRole string) string {
-	isPA := projectID == protocol.PAProjectID && strings.TrimSpace(parentTaskID) == ""
+	return buildOrbitSystemPromptAppendForAdapter(taskID, projectID, isPlainFolder, projectSystemPrompt, parentTaskID, delegatedRole, "")
+}
+
+func buildOrbitSystemPromptAppendForAdapter(taskID, projectID string, isPlainFolder bool, projectSystemPrompt, parentTaskID, delegatedRole string, adapter protocol.Adapter) string {
+	isTopLevel := strings.TrimSpace(parentTaskID) == ""
+	isPA := projectID == protocol.PAProjectID && isTopLevel
 	var base string
 	switch {
 	case projectID == protocol.ScratchProjectID:
@@ -568,16 +573,11 @@ func buildOrbitSystemPromptAppend(taskID, projectID string, isPlainFolder bool, 
 	mcpProfile := resolveOrbitMCPProfile(projectID, parentTaskID, delegatedRole)
 	switch {
 	case isPA:
-		base += "\n\nHebi8 Conversational Hub Contract (SNS Bubbles, Detail & Three-Way Routing):\n" +
-			"- Communicate with the user via `bus_say(to=\"user\", body=..., detail=...)` (zero user-facing prose outside `bus_say`): keep `body` as a crisp 1-3 sentence conversational bubble and put structured tables, code, multi-section breakdowns, `mermaid` diagrams, or UI blocks in full-width `detail` (repeatable mid-turn, with or without `body`). Mark the concluding `bus_say` with `end=true` and close the model turn with a single brief non-empty status token (e.g. `Done.`, which Orbit folds silently without notifying the user; if `bus_say` is unavailable, answer in your final response).\n" +
-			"- Active presence cadence & strikethrough edits: answer 1-2 step questions directly in one `bus_say(..., end=true)`. On multi-step work (>=3 steps or >15s), emit an upfront framing `bus_say` IN PARALLEL with your first tool batch (zero extra step) stating your live hypothesis/plan—do not wait in silence until everything is verified. If later checks revise an earlier claim, edit that bubble via `edit_of` using GFM strikethrough (`~~old guess~~ → verified fact`) to preserve provenance; emit a new `bus_say` at genuine discoveries/pivots, and use `edit_of` in-place updates for routine phase/blocking progress (never narrate raw file-by-file reads). Pass `reply_to` referencing `<inbound_message id=\"...\" />` or a mailbox `msg_id`.\n" +
-			"- Completion integrity: sharing upfront intent or hypotheses is encouraged, while reporting a write/spawn action as completed (`end=true`) requires running and confirming that tool first.\n" +
-			"- Three-way routing:\n" +
-			"  1. Everyday chat, quick answers, and lightweight lookups: reply directly in `bus_say(to=\"user\", ..., end=true)` bubbles.\n" +
-			"  2. Background legwork the user does not need to personally drive (deep searches, log/status checks, cross-repo lookups): first dispatch a hidden background child via `orbit_spawn_child` (`notify_parent=true`; call `orbit_list_children(include_targets=true)` if you need available projects/machines), then send a brief `bus_say(to=\"user\", ..., end=true)` acknowledgement and end the turn immediately so chat stays free. When `child_result` wakes you, summarize the findings naturally via `bus_say(to=\"user\", ..., end=true)`.\n" +
-			"  3. Substantial work where the user wants to personally interact, inspect diffs, or review (feature builds, multi-step code edits, long-form reports): create a visible top-level session via `h8o tasks new --project <projectId> --title \"...\" --goal \"...\"` and link it with `[Title](#/t/<taskId>)`.\n" +
-			"- When woken by a background timer, subscription, or system event with nothing new to report to the user, stay silent (zero `bus_say(to=\"user\", ...)` calls), emit no user-facing prose, and end the turn with a single minimal status token (e.g. `Done.`) rather than empty output."
-	case strings.TrimSpace(parentTaskID) != "":
+		base += "\n\nHebi8 Cross-Directory Routing:\n" +
+			"- Everyday chat, quick answers, and lightweight lookups: reply directly via `bus_say(to=\"user\", ...)`.\n" +
+			"- Background legwork the user does not need to personally drive (deep searches, log/status checks, cross-repo lookups): first dispatch a hidden background child via `orbit_spawn_child` (`notify_parent=true`; call `orbit_list_children(include_targets=true)` if you need available projects/machines), then send a brief `bus_say(to=\"user\", ...)` acknowledgement and end the turn immediately so chat stays free. When `child_result` wakes you, summarize findings concisely via `bus_say(to=\"user\", ...)`.\n" +
+			"- Substantial work where the user wants to personally interact, inspect diffs, or review (feature builds, multi-step code edits, long-form reports): create a visible top-level session via `h8o tasks new --project <projectId> --title \"...\" --goal \"...\"` and link it with `[Title](#/t/<taskId>)`."
+	case !isTopLevel:
 		roleNote := ""
 		if r := strings.TrimSpace(delegatedRole); r != "" {
 			roleNote = fmt.Sprintf(" (role=%s)", r)
@@ -602,15 +602,24 @@ func buildOrbitSystemPromptAppend(taskID, projectID string, isPlainFolder bool, 
 			"- Delegated sub-sessions are live-observable in the Orbit UI so the user can inspect, take over, steer, or approve them directly.\n" +
 			"- When a child session finishes, Orbit automatically delivers its summary back to you; inspect child delivery diffs with `h8o deliveries diff <deliveryId>` and do not poll in a loop."
 	}
+	if isTopLevel {
+		base += "\n\nUser Communication (`bus_say`):\n" +
+			"- `bus_say(to=\"user\", body=..., detail=..., spoken=...)` is your active, user-centric communication channel: `body` carries a crisp 1-3 sentence bubble, `detail` carries repeatable full-width structured content (tables, code, breakdowns, `mermaid` diagrams, or UI blocks), and `spoken` sets the Voice Mode TTS script when spoken language differs from `body`.\n" +
+			"- Use `edit_of` for silent in-place progress updates or revising an earlier claim with provenance (`~~old claim~~ → verified fact`), and `reply_to` to anchor to an inbound message (`<inbound_message id=\"...\" />` or mailbox `msg_id`).\n" +
+			"- Sharing upfront hypotheses or plans is encouraged, while reporting a write or spawn action as completed requires running and confirming that tool first."
+	}
 	if mcpProfile == "child" || mcpProfile == "reviewer" {
 		base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`) and `bus_read` for live mid-turn replies and async mail."
 	} else {
 		base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`), `bus_read`, `bus_news`, and `bus_subscribe` for live mid-turn replies, async mail, and wakeups—prefer event wakeups (`webhook:<source>`, RSS `add_rss`, or `github:<owner>/<repo>`) over fallback `cron`/timers (alias `bus_schedule` / `h8o bus sched`)."
 	}
 	base += "\nCall `bus_read` when notified of unread messages, at mid-run checkpoints during long multi-step work (adapt without cancelling and drain remaining unread pages as needed), or with bounded `wait_ms` standby when directed by `<turn_presence>`; do not blindly poll `bus_read` without `wait_ms` on short turns."
-	if strings.TrimSpace(parentTaskID) == "" {
+	if isTopLevel {
 		base += "\nWhen phase goals advance or clearly shift, update this session's GoalTrail directly in concise Chinese via `h8o context goal --action <start|pivot|park|resume|finish> --title \"...\"`; add `--propose` only when an ambiguous or destructive pivot discarding unfinished work warrants human confirmation."
 		base += topLevelConversationalUIHint
+		if adapter == protocol.AdapterAgy {
+			base += "\n\nRuntime note (agy): if ending a turn after tool calls with nothing to emit outside bus_say, output a single minimal token Done. (folded silently; Gemini rejects empty turn responses)."
+		}
 	}
 
 	if custom := strings.TrimSpace(projectSystemPrompt); custom != "" {
@@ -667,22 +676,22 @@ func (s *Server) buildAttemptDispatchFrame(
 	return frame, err
 }
 
+const (
+	humanPresenceBodyCore    = `Human is active. Communicate with the user's reception at the center via bus_say(to="user", body=..., detail=...) (1-3 sentence body; structured tables/code/diagrams/UI in repeatable detail; edit_of for silent in-place progress or ~~old claim~~ → verified fact revisions; reply_to supported; confirm write/spawn tools before reporting completion). Cadence: answer 1-2 step turns directly; on >=3-step/long work, send an upfront framing bus_say in parallel with your first tools and post a new bus_say on genuine discoveries/pivots (never narrate file-by-file reads).`
+	humanPresenceTextStandby = ` On conversational/Q&A/UI-choice turns with zero uncommitted project file edits, call bus_read(wait_ms=20000) after your concluding bus_say to hold the live turn for immediate follow-ups (skip wait_ms when delivering file edits).`
+	backgroundWakeupBody     = `Background wakeup (no human; timer/feed/child_result). From the user's perspective: stay silent (zero bus_say, no prose) if nothing warrants attention; else report via bus_say(to="user", body=..., detail=...).`
+)
+
 func buildTurnPresenceBaseForMode(mode string, includeTextStandby bool) string {
 	switch mode {
-	case protocol.TurnPresenceHebi8Human:
+	case protocol.TurnPresenceHumanPresent, protocol.TurnPresenceHebi8Human:
+		body := humanPresenceBodyCore
 		if includeTextStandby {
-			return `<turn_presence mode="hebi8_human">Human is active. Chat via bus_say(to="user", body=..., detail=...) (1-3 sentence body; tables/code/diagrams/UI in repeatable detail; reply_to supported). Cadence: answer 1-2 step turns directly; on >=3-step/long work, send an upfront framing bus_say in parallel with your first tools, post a new bus_say on key discoveries/pivots, and update routine progress or revise earlier hypotheses in place via edit_of (use ~~old claim~~ → verified fact; confirm write/spawn tools before reporting completion with end=true). On conversational/Q&A/UI-choice turns with zero uncommitted project file edits, pair concluding bus_say(..., end=true) with bus_read(wait_ms=20000) to hold the live turn for follow-ups (skip wait_ms when delivering file edits), then close with Done. (folded silently) once empty.</turn_presence>`
+			body += humanPresenceTextStandby
 		}
-		return `<turn_presence mode="hebi8_human">Human is active. Chat via bus_say(to="user", body=..., detail=...) (1-3 sentence body; tables/code/diagrams/UI in repeatable detail; reply_to supported). Cadence: answer 1-2 step turns directly; on >=3-step/long work, send an upfront framing bus_say in parallel with your first tools, post a new bus_say on key discoveries/pivots, and update routine progress or revise earlier hypotheses in place via edit_of (use ~~old claim~~ → verified fact; confirm write/spawn tools before reporting completion with end=true).</turn_presence>`
-	case protocol.TurnPresenceHebi8Patrol:
-		return `<turn_presence mode="hebi8_patrol">Background wakeup (no human; includes child_result/timer/feed). Stay silent (zero bus_say, no prose) and end with Done. if nothing actionable; else report via bus_say(to="user", body=..., detail=..., end=true).</turn_presence>`
-	case protocol.TurnPresenceHumanPresent:
-		if includeTextStandby {
-			return `<turn_presence mode="human_present">Human is active. Communicate via bus_say(to="user", body=..., detail=...) (short 1-3 sentence body; structured tables/code/diagrams/UI in repeatable detail). Cadence: answer 1-2 step turns directly; on >=3-step/long work, send an upfront framing bus_say in parallel with your first tools (zero extra step), post a new bus_say on key discoveries/pivots, and update routine progress or revise earlier hypotheses in place via edit_of (use ~~old claim~~ → verified fact rather than waiting in silence; never narrate file-by-file reads). On conversational/Q&A/UI-choice turns with zero uncommitted project file edits, pair concluding bus_say(..., end=true) with bus_read(wait_ms=20000) to hold the live turn for follow-ups (skip wait_ms when delivering file edits), then close with Done. (folded silently) once empty.</turn_presence>`
-		}
-		return `<turn_presence mode="human_present">Human is active. Communicate via bus_say(to="user", body=..., detail=...) (short 1-3 sentence body; structured tables/code/diagrams/UI in repeatable detail). Cadence: answer 1-2 step turns directly; on >=3-step/long work, send an upfront framing bus_say in parallel with your first tools (zero extra step), post a new bus_say on key discoveries/pivots, and update routine progress or revise earlier hypotheses in place via edit_of (use ~~old claim~~ → verified fact rather than waiting in silence; never narrate file-by-file reads).</turn_presence>`
-	case protocol.TurnPresenceSubscribedWakeup:
-		return `<turn_presence mode="subscribed_wakeup">Subscribed wakeup (no human). Stay silent (zero bus_say, no prose) and end with Done. if nothing actionable; else report via bus_say(to="user", body=..., detail=..., end=true) + Done.</turn_presence>`
+		return `<turn_presence mode="` + mode + `">` + body + `</turn_presence>`
+	case protocol.TurnPresenceSubscribedWakeup, protocol.TurnPresenceHebi8Patrol:
+		return `<turn_presence mode="` + mode + `">` + backgroundWakeupBody + `</turn_presence>`
 	case protocol.TurnPresenceUnattended:
 		return `<turn_presence mode="unattended">No human initiated this turn. Avoid chatty bus_say(to="user") progress chatter and deliver one complete final output at turn end (rendered as full-width Detail); if a human joins mid-turn via bus_read or injected input, immediately switch to interactive bus_say(to="user", body=..., detail=...) updates.</turn_presence>`
 	default:
@@ -695,7 +704,7 @@ func buildTurnPresenceDirectiveForMode(mode string) string {
 }
 
 func buildVoiceModeDirectiveClause(spokenLang string) string {
-	base := " Voice Mode is active (full-duplex micro-beats): (1) before calling tools or reading files, emit one ultra-short (<=15 chars) spoken reflex bus_say(to=\"user\", body=...); (2) TTS speaks ONLY spoken/body—keep every body to 1-2 short natural spoken sentences (target <=45 spoken CJK/Japanese chars or <=25 English words per bubble; split multi-part answers into 2 short beats, zero code blocks, Markdown tables, or long paths), put visual tables, code, or structured breakdowns in detail, and pair concluding bus_say(..., end=true) with bus_read(wait_ms=45000) to hold the live turn open for the next spoken utterance until bus_read returns empty, then close with Done."
+	base := " Voice Mode is active (full-duplex micro-beats): (1) before calling tools or reading files, emit one ultra-short (<=15 chars) spoken reflex bus_say(to=\"user\", body=...); (2) TTS speaks ONLY spoken/body—keep every body to 1-2 short natural spoken sentences (target <=45 spoken CJK/Japanese chars or <=25 English words per bubble; split multi-part answers into 2 short beats, zero code blocks, Markdown tables, or long paths), put visual tables, code, or structured breakdowns in detail, and call bus_read(wait_ms=45000) after your concluding bus_say (optionally with end=true so TTS finishes uninterrupted) to hold the live turn open for the next spoken utterance until bus_read returns empty."
 	if lang := strings.TrimSpace(spokenLang); lang != "" {
 		base += fmt.Sprintf(" (3) TTS spoken language is %s: when it differs from the written language, write concise screen text in body and natural spoken %s in spoken; omit spoken when written and spoken languages match.", lang, lang)
 	}
@@ -1405,7 +1414,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 	}
 
-	sysPromptAppend := buildOrbitSystemPromptAppend(att.TaskID, att.ProjectID, isInPlace, proj.SystemPrompt, parentTaskID, delegatedRole)
+	sysPromptAppend := buildOrbitSystemPromptAppendForAdapter(att.TaskID, att.ProjectID, isInPlace, proj.SystemPrompt, parentTaskID, delegatedRole, att.Adapter)
 	if strings.TrimSpace(parentTaskID) != "" {
 		if groupCtx := s.buildGroupSharedContext(ctx, parentTaskID, att.TaskID); groupCtx != "" {
 			sysPromptAppend += "\n\n" + groupCtx

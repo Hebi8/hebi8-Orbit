@@ -17,13 +17,27 @@ func TestSubscribedWakeupSelectionExclusionsAndBudgetCap(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	// 1. Subscribed wakeup directive MUST stay concise (<= 280 chars).
+	// 1. Subscribed wakeup & hebi8_patrol directives MUST stay concise (<= 280 chars), share identical inner body, and omit Done.
 	swDir := buildTurnPresenceDirectiveForMode(protocol.TurnPresenceSubscribedWakeup)
-	if len(swDir) == 0 || len(swDir) > 280 {
-		t.Fatalf("subscribed_wakeup directive length = %d (want 1..280): %s", len(swDir), swDir)
+	patDir := buildTurnPresenceDirectiveForMode(protocol.TurnPresenceHebi8Patrol)
+	for _, d := range []struct {
+		mode string
+		dir  string
+	}{
+		{protocol.TurnPresenceSubscribedWakeup, swDir},
+		{protocol.TurnPresenceHebi8Patrol, patDir},
+	} {
+		if len(d.dir) == 0 || len(d.dir) > 280 {
+			t.Fatalf("%s directive length = %d (want 1..280): %s", d.mode, len(d.dir), d.dir)
+		}
+		if !strings.Contains(d.dir, `<turn_presence mode="`+d.mode+`">`) || strings.Contains(d.dir, "Done.") {
+			t.Fatalf("unexpected %s directive: %s", d.mode, d.dir)
+		}
 	}
-	if !strings.Contains(swDir, `<turn_presence mode="subscribed_wakeup">`) {
-		t.Fatalf("unexpected directive: %s", swDir)
+	swInner := strings.TrimSuffix(strings.TrimPrefix(swDir, `<turn_presence mode="subscribed_wakeup">`), `</turn_presence>`)
+	patInner := strings.TrimSuffix(strings.TrimPrefix(patDir, `<turn_presence mode="hebi8_patrol">`), `</turn_presence>`)
+	if swInner != patInner {
+		t.Fatalf("subscribed_wakeup and hebi8_patrol inner directive diverged:\nsw=%s\npat=%s", swInner, patInner)
 	}
 
 	// 2. maxTurnPresenceReserveUnits MUST cover every single turn presence mode.

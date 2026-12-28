@@ -124,8 +124,8 @@
 ### 5. 单轮在场自适应 `Say` + `Detail` 统一双原语、唤醒轨与单块过程折叠
 - **统一两层视觉原语（退休独立第三概念 `Response`）**：
   - 全站会话与 `Hebi8 (_pa)` 统一收口为两层视觉原语：**`Say`（`.say-msg-body`）**承载 1–3 句自然口语对话气泡（语音模式下由 TTS 播报），**`Detail`（`TurnDetailBlock` / `.turn-response-card.turn-detail-card`）**承载全宽默认 100% 展开的结构化长内容（表格、代码块、分段拆解、`mermaid`、`orbit-ui`、`orbit-html`，无折叠状态机）。
-  - **普通会话与 Hebi8 · 真人在场轮次 / 可行动订阅唤醒**：Agent 通过 `bus_say(to="user", body=..., detail=...)` 同步沟通（简短结论/进展放 `body`，长表格/代码/图表/控件放可同轮多次发送的 `detail`，支持纯 `detail` 不产生空气泡且不触发 TTS；`end=true` 收口并折叠 `Done.`，且绝不折叠同轮先前的 `detail` 块）。
-  - **普通会话 · 订阅态后台唤醒（`subscribed_wakeup`）**：当用户已订阅该会话（`humanSubscribed = true`）且由定时/订阅/回执/总线触发后台唤醒时（排除子会话首轮、Review Gate 系统驱动轮次与显式委派任务轮次），Agent 在例行巡检无新动态时保持零发言静默，且 `AttemptSucceeded` 不推进 `"completed"` 人类通知水线与 Hebi8 未读收件箱；有可汇报进展、异常或需拍板事项时通过 `bus_say(to="user", body=..., detail=..., end=true)` 按需精准通知；前端自动将不被分割线打断的连续静默检查折合为单行 `后台检查 · N 次无新动态`。每轮的 `turnPresenceMode` 在派发时持久化锁死于 `attempts` 表，事后开关订阅铃铛绝不改变历史轮次渲染。
+  - **普通会话与 Hebi8 · 真人在场轮次 / 可行动订阅唤醒**：`human_present` 与 `hebi8_human`（以及 `subscribed_wakeup` 与 `hebi8_patrol`）共用完全一致的 `<turn_presence>` 核心指令正文（仅保留持久化 `mode="..."` 标识），统一通过 `bus_say(to="user", body=..., detail=..., spoken=...)` 同步沟通（简短结论/进展放 `body`，长表格/代码/图表/控件放可同轮多次发送的 `detail`，支持纯 `detail` 不产生空气泡且不触发 TTS；`end=true` 仅作为可选收尾提示，静默 `edit_of` 更新或折叠尾部原始模型输出均无需显式 `end=true`，亦不在 `<turn_presence>` 中强制输出 `Done.`；绝不折叠同轮先前的 `detail` 块）。
+  - **普通会话 · 订阅态后台唤醒（`subscribed_wakeup`）**：当用户已订阅该会话（`humanSubscribed = true`）且由定时/订阅/回执/总线触发后台唤醒时（排除子会话首轮、Review Gate 系统驱动轮次与显式委派任务轮次），Agent 从用户接收视角判断：无值得打扰的进展时保持零发言静默，且 `AttemptSucceeded` 不推进 `"completed"` 人类通知水线与 Hebi8 未读收件箱；有可汇报进展、异常或需拍板事项时通过 `bus_say(to="user", body=..., detail=...)` 按需精准通知；前端自动将不被分割线打断的连续静默检查折合为单行 `后台检查 · N 次无新动态`。每轮的 `turnPresenceMode` 在派发时持久化锁死于 `attempts` 表，事后开关订阅铃铛绝不改变历史轮次渲染。
   - **全站系统通知收敛与去页内浮层**：彻底移除后台/其他会话新消息的页内顶部 Toast 浮层（页内 `<Toast />` 仅服务于复制、保存、请求报错等主动操作反馈），统一走系统原生通知（桌面端 `h8o-client` 优先走 `OrbitDesktop.ShowNotification` 原生 OS 通知并支持点击聚焦直达目标会话，普通浏览器走 Web `Notification`）。订阅通知水线严格收敛为仅用户点进会话页可直接看到或需处理的三类事件：非空可见 `Say` / `Detail`（`reply`）、独立于 `bus_say` 的非空标准回复（`completed`，以 `bus_say` 收口或无面向用户正文的轮次不重复/空弹）、以及真实阻塞中的审批/提问卡（`action_required`）；后台失败/租约过期保留 `StatusMark` 与 `task_blocked` 收件箱但不弹系统通知。
   - **普通会话 · 无人值守轮次（`unattended`）**（子会话首轮、Review Gate 驱动、显式委派及未订阅会话后台唤醒且无中途人类插话）：不发碎碎念 `Say`，保持 `[单行唤醒/入站轨] -> [单块折叠过程] -> [共享 TurnDetailBlock 全宽展示]`；若运行中途收到人类消息插话进场，立即动态升级为 `bus_say(to="user", body=..., detail=...)` 对话同步模式。
 - **时间线子会话历史锚定与右侧时间轴统一**：
@@ -138,7 +138,7 @@
 - **唤醒彻底退出真人 `.u` 气泡（全站统一）**：`.u` / `.u-injected` 严格只渲染真人原话；一切总线/系统唤醒（`timer`、`direct_message`、`feed_alert`、`wake_gate` 等）统一渲染为低刺激单行可展开 **`WakeupRail`**（`1.5px` 细左轨 `<details>`，按类型显示 `定时唤醒` / `消息唤醒` / `订阅唤醒` / `门闩唤醒` / `事件唤醒` + 清洗掉样板头后的单行摘要与时间）；子会话及非人类创建的委派首轮渲染为委派入站轨。
 - **单块过程折叠与回复选择一致性**：
   - 每回合只保留一个过程入口（遇到回合中途人类 `.u-injected` 插话则分段）。思考、工具、过程文字和收尾短句按时间顺序合并，回合结束自动收起，重开后刷新保持选择。历史正式答复永久可见。
-  - 前后端严格保持同一回复选择契约：出现 `bus_say` 时清空其前方的未分类普通正文（仅其后的正式正文或无 `finalSay` 时显式 `phase="final_answer"` 正文可成为 `Response`）；出现回合中途人类输入时开启新候选纪元，仅在输入后无任何新回复时回退到输入前候选；存在 `replyEventIds[attemptId]` 时严格按锚点匹配，不提前把分页前缀标成结果。
+  - 前后端严格保持同一回复选择契约（不再为普通会话与 `Hebi8` 维护分支折叠逻辑）：在同一人类输入纪元内，回复优先级为 `finalSay > say > finalText > prose`——任何 `bus_say` 或 `edit_of`（无论是否携带 `end=true`）均接管本纪元并将尾部原始 ACP 正文折入过程块；仅匹配大小写无关的独立 `Done` / `Done.` 静默收尾词一律静默折叠（不吞 `"OK"` / `"Yes"` / 数字等真实短答复）；出现回合中途人类输入时开启新候选纪元，仅在输入后无任何新回复时回退到输入前候选；存在 `replyEventIds[attemptId]` 时严格按锚点匹配（若历史持久化锚点误指 `Done.` 则自动跳过并回退恢复本纪元 `bus_say` 锚点，真实非 `Done.` 历史锚点继续完整保留），不提前把分页前缀标成结果。
   - **流式过程组与降噪**：末尾活动组保持固定首排状态、工具计数和耗时，第二排展示最新完整有效思考段落（跳过 agy 占位句与未闭合标题）；连续已完成读取合并为一行；`acp.compact_done` and historical completed `session.rollover` (`status === "done"`) events show quiet chronological markers; 工具失败不显示红色错误标记；已处理审批不附在回答末尾。
 
 ---
@@ -320,11 +320,11 @@ Settings accepts `section=general|network|machines|updates` in the hash. A nativ
 
 ### Local-first presence adaptation, OS notifications & local IDE handoff (v0.3.21–v0.3.22+)
 
-- **Per-attempt presence adaptation (`Say` bubbles vs `Response` cards)**:
-  - Human-participated turns (`<turn_presence mode="human_present">`) render conversational `bus_say(to="user")` messages as left-aligned Lunar Umbra chat bubbles (`.say-msg-body`: max-width `68%` desktop main, `82%` split drawer, `92%` mobile) and optionally follow with a complementary full-width `.turn-response-card` (aligned on the unified timestamp axis) when `Say` omits `end=true`; `Say(..., end=true)` closes the turn without a duplicate Response card.
-  - Unattended turns render quiet `WakeupRail` / `InboundCommRail` + folded `ProcessGroup` + `.turn-response-card`.
-  - Non-human wakeups (`timer`, `direct_message`, `feed_alert`, `wake_gate`, delegated initial) MUST NEVER render inside human `.u` speech bubbles; silent `subscribed_wakeup` turns collapse into quiet process disclosures.
-  - `Hebi8` (`_pa`) remains a pure C2C `Say` bubble stream (never rendering `.turn-response-card` or inline `ProcessGroup`/`.running` rows, supporting `bus_say` `edit_of`/`editOf` in-place bubble updates, on-demand `查看运行` inspection of steps and hidden background children, and direct `Enter` busy send) and auto-folds consecutive silent background patrol / `child_result` turns.
+- **Per-attempt presence adaptation (unified `Say` + `Detail`)**:
+  - Human-participated turns (`<turn_presence mode="human_present">` and `hebi8_human`, sharing the exact same inner directive) render `bus_say(to="user", body=..., detail=..., spoken=...)` as left-aligned Lunar Umbra `Say` bubbles (`.say-msg-body`: max-width `68%` desktop main, `82%` split drawer, `92%` mobile) paired with repeatable full-width `Detail` (`TurnDetailBlock`). Within any human-input epoch, any `bus_say` or `edit_of` (with or without `end=true`) owns the reply and folds trailing raw ACP prose and `Done.` silently across both normal sessions and `Hebi8`.
+  - Unattended turns render quiet `WakeupRail` / `InboundCommRail` + folded `ProcessGroup` + full-width `TurnDetailBlock`.
+  - Non-human wakeups (`timer`, `direct_message`, `feed_alert`, `wake_gate`, delegated initial) MUST NEVER render inside human `.u` speech bubbles; silent `subscribed_wakeup` / `hebi8_patrol` turns (sharing the exact same inner directive) collapse into quiet process disclosures.
+  - `Hebi8` (`_pa`) renders a C2C `Say` + full-width `Detail` stream (zero inline `ProcessGroup`/`.running` rows, supporting `bus_say` `edit_of`/`editOf` in-place updates, on-demand `查看运行` inspection of steps and hidden background children, and direct `Enter` busy send) and auto-folds consecutive silent background patrol / `child_result` turns.
 - **OS-native-only notifications & zero zombie approval marks**:
   - Orbit uses OS system notifications exclusively (`mygo.NewNotification` in `h8o-client` and Web `Notification` in browsers) with zero in-page Toast / note panel overlays.
   - Notifications fire strictly for subscribed (`humanSubscribed=true`) sessions when a page-visible `Say`, visible non-Say `Response`, or live blocking pending `Approval`/`Elicitation` arrives.

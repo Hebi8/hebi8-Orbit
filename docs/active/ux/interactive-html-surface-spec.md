@@ -36,12 +36,12 @@ They **never** activate in:
 
 ### 1.3 Top-Level Runtime Prompt Injection (`internal/hub/scheduler.go`)
 
-`buildOrbitSystemPromptAppendForMode` appends a compact `Say vs Detail & 4-Tier Visual UI:` block (`topLevelConversationalUIHint`, strictly `<= 1,100` bytes) under these exact invariants:
+`buildOrbitSystemPromptAppend` / `buildOrbitSystemPromptAppendForAdapter` appends a shared `User Communication (bus_say)` contract plus a compact `Say vs Detail & 4-Tier Visual UI:` block (`topLevelConversationalUIHint`, strictly `<= 1,100` bytes) under these exact invariants:
 
 - **Included ONLY for top-level sessions** (`strings.TrimSpace(parentTaskID) == ""`): covers Hebi8 (`_pa`), Scratch (`_scratch`), and top-level project sessions (both worktree and plain-folder), across both human-present and unattended turns.
 - **Strictly excluded from all delegated child sessions** (`strings.TrimSpace(parentTaskID) != ""`), regardless of delegated role (`worker`, `reviewer`, `arbiter`, `researcher`) or human takeover.
 - **4 exposure invariants**: separates concise `bus_say.body` from repeatable full-width `bus_say.detail`, specifies `orbit-ui` required fields (`seg`/`checks` `options`) and pure-arithmetic `$id` expression limits (no `&& || !`), exposes Tier 3 ```` ```mermaid ```` diagrams, and constrains `orbit-html` fence syntax strictly to `slot="right|top"` (never exposing an invalid pop-out fence slot).
-- **Ordering & reserve budget**: Inserted before `Project Instructions:` and before the trailing `\n\nattempt=<attemptID>`. Interactive `<turn_presence>` directives (`human_present`, `hebi8_human`, `subscribed_wakeup`, Voice Mode) route structured long-form output through `bus_say.detail` + `end=true` + `Done.` while staying well within `WorkingViewMaxTotalUnits <= 5,000`.
+- **Ordering, adapter scope & reserve budget**: Inserted before `Project Instructions:` (with a 1-line static `Done.` non-empty turn note appended ONLY when `adapter == protocol.AdapterAgy` on top-level sessions). Interactive `<turn_presence>` directives (`human_present`/`hebi8_human` and `subscribed_wakeup`/`hebi8_patrol`, sharing unified inner bodies with zero `Done.` boilerplate) route structured long-form output through `bus_say.detail` while staying well within `WorkingViewMaxTotalUnits <= 5,000`.
 
 ---
 
@@ -211,7 +211,7 @@ Never reparent `iframe` DOM nodes (`moveBefore` / `appendChild`); slot transitio
 | | `web/src/pages/{PAPage,SurfaceWindowPage}.tsx` | Hebi8 `RightDock` `'surface'` mode & standalone `#/surface/<taskId>/<ref>` pop-out window hydration |
 | | `web/src/hooks/useRealtimeSync.ts` | Non-replaying live event stamping (`stampLiveHtmlSurfaceEvent`) |
 | **Desktop & Hub Runtime** | `desktop/webview_helpers.go` | `resolveDesktopSurfaceWindowOptions` same-origin `#/surface/...` native `mygo` window allowlist |
-| | `internal/hub/scheduler.go` | `topLevelConversationalUIHint` injection in `buildOrbitSystemPromptAppendForMode` (top-level sessions only, `<= 650` bytes) |
+| | `internal/hub/scheduler.go` | Shared top-level `bus_say` contract, unified `<turn_presence>`, `agy`-only runtime guard, and `topLevelConversationalUIHint` in `buildOrbitSystemPromptAppend` / `buildOrbitSystemPromptAppendForAdapter` (`<= 1,100` bytes) |
 
 ---
 
@@ -230,7 +230,7 @@ The table below maps core behavioral contracts to existing deterministic automat
 | **`orbit-html` streaming, CSP & live theme** | Unclosed fence holds placeholder while ordinary `html` stays `<pre>`; `srcdoc` prepends `SURFACE_CSP_CONTENT`, `sandbox="allow-scripts"`, and updates theme via `postMessage` without reload | `web/tests/orbit-ui.test.mjs` — streaming closure guard & `srcdoc` CSP/theme tests |
 | **`orbit-html` identity, LRU & cross-window** | Unnamed blocks isolate state; named `id` carries state & advances right stage; `BroadcastChannel` syncs state, selections & slot transfers; LRU stays `<= 64` across 70+ tasks with active pinning | `web/tests/orbit-ui.test.mjs` — revision continuity, `BroadcastChannel` sync, and LRU eviction tests |
 | **6-gate auto-open & pop-out hydration** | Blocks replay, occupied right dock, busy composer, mid-stream navigation away, `bus_say` `editOf`, and dismissed surfaces; opens eligible live arrivals once at desktop width (`1280px`); `SurfaceWindowPage` enforces `> 500`-event guard, hides folded commentary, and watches live attempts | `web/tests/orbit-ui.test.mjs` — 6-gate auto-open, selection handoff, route/info parser, and `SurfaceWindowPage` tests |
-| **Top-level runtime GenUI prompt hint** | `<= 1,100`-byte budget; injected exactly once with `detail`, `{{ui:`, ```` ```orbit-ui ````, ```` ```mermaid ````, ```` ```orbit-html ````, `slot="right|top"` (without invalid pop-out slot), and `window.orbit` on `_pa`, `_scratch`, and top-level project prompts (human & unattended) before `Project Instructions:` and `attempt=`; strictly zero GenUI tokens on delegated children (`worker`, `reviewer`, `arbiter`, `researcher`, `_pa` child) | `internal/hub/scheduler_test.go` — `TestConversationalUISystemPromptContract` |
+| **Top-level runtime GenUI & presence prompt contract** | `<= 1,100`-byte GenUI hint cap; shared inner `<turn_presence>` bodies for `human_present`/`hebi8_human` and `subscribed_wakeup`/`hebi8_patrol`; zero `Done.` in `<turn_presence>` and non-`agy` prompts; `agy`-only static guard on top-level sessions; zero GenUI tokens on delegated children (`worker`, `reviewer`, `arbiter`, `researcher`) | `internal/hub/scheduler_test.go` — `TestPerAttemptPresencePromptContract` |
 
 **Code-enforced invariants pending dedicated unit coverage** (enforced at runtime, not yet asserted directly in `web/tests/orbit-ui.test.mjs`):
 - `evaluateOrbitUiExpr` hard safety ceilings in `web/src/lib/orbitUi/exprEval.ts`: expression length `> 512` chars, token count `> 128`, recursion depth `> 32`, and `> 16` function arguments.

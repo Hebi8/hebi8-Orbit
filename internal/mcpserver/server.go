@@ -319,7 +319,7 @@ func allToolDefinitions(profile string) []mcpToolDef {
 			"type": "object",
 			"properties": map[string]any{
 				"to":              map[string]any{"type": "string", "description": "Target: user, @parent, @root, taskId, or fanout selector"},
-				"end":             map[string]any{"type": "boolean", "description": "Mark to=user message as final answer (omit for progress)"},
+				"end":             map[string]any{"type": "boolean", "description": "Optional concluding-reply hint for to=user (e.g. prevents Voice Mode TTS self-preemption on concluding beats); not required for silent edit_of updates or folding trailing model output"},
 				"body":            map[string]any{"type": "string", "description": "Short conversational chat bubble (1-3 natural sentences for upfront framing in parallel with first tools, key discoveries, conclusions, or questions; spoken by TTS in Voice Mode). Optional when detail is set for to=user."},
 				"detail":          map[string]any{"type": "string", "description": "Optional full-width Detail block (to=\"user\" only; repeatable mid-turn) for structured long-form content: multi-section breakdowns, Markdown tables, code blocks, mermaid diagrams, orbit-ui controls, or orbit-html surfaces. Keep long content here instead of bloating body."},
 				"edit_of":         map[string]any{"type": "string", "description": "Optional event_id (evt_...) of an earlier to=\"user\" bus_say message in this session to edit in place (for live phase progress or revising an earlier hypothesis with ~~strikethrough~~ → verified fact)"},

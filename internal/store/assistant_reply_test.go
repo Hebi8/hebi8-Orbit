@@ -43,32 +43,73 @@ func TestAnswerSelectionPreservesChunksAndExcludesCommentary(t *testing.T) {
 	}
 }
 
-func TestBusSayClearsPriorUnclassifiedProseAndAllowsPostSayResponse(t *testing.T) {
+func TestBusSayOwnsEpochAndFoldsSilentCloseToken(t *testing.T) {
 	t.Parallel()
 
-	// Pre-Say unclassified prose must NOT preempt a subsequent bus_say.
+	// 1. Pre-Say unclassified prose must NOT preempt a subsequent bus_say.
 	var onlySay replyProjection
 	onlySay.append("pre_prose", assistantChunk{Text: "Let me check the files first."})
 	onlySay.append("say_1", assistantChunk{Text: "All checks passed.", Source: "bus_say"})
-	if got := onlySay.answer(); got.eventID != "say_1" || got.text != "All checks passed." {
+	if got := onlySay.answer(); got.eventID != "say_1" || got.text != "All checks passed." || !got.isBusSay {
 		t.Fatalf("expected bus_say to beat pre-say prose, got %+v", got)
 	}
 
-	// Post-Say prose (when bus_say did not pass end=true) becomes the complementary formal Response.
-	var sayPlusResponse replyProjection
-	sayPlusResponse.append("pre_prose", assistantChunk{Text: "Checking logs..."})
-	sayPlusResponse.append("say_lead", assistantChunk{Text: "Comparison table below:", Source: "bus_say"})
-	sayPlusResponse.append("post_response", assistantChunk{Text: "| A | B |\n| - | - |"})
-	if got := sayPlusResponse.answer(); got.eventID != "post_response" {
-		t.Fatalf("expected post-say response to win when bus_say is not final, got %+v", got)
+	// 2. Same-epoch bus_say (even WITHOUT end=true) beats trailing raw ACP prose, PhaseFinalAnswer, and Done.
+	var nonFinalSayWins replyProjection
+	nonFinalSayWins.append("pre_prose", assistantChunk{Text: "Checking logs..."})
+	nonFinalSayWins.append("say_lead", assistantChunk{Text: "Summary attached.", Detail: "| A | B |\n| - | - |", Source: "bus_say"})
+	nonFinalSayWins.append("post_prose", assistantChunk{Text: "Trailing raw ACP epilogue."})
+	nonFinalSayWins.append("post_final", assistantChunk{Text: "Trailing final text.", Phase: protocol.PhaseFinalAnswer})
+	nonFinalSayWins.append("post_done", assistantChunk{Text: "Done."})
+	if got := nonFinalSayWins.answer(); got.eventID != "say_lead" || !got.isBusSay || !strings.Contains(got.text, "| A | B |") {
+		t.Fatalf("expected non-final bus_say to beat trailing raw ACP prose/final/Done., got %+v", got)
 	}
 
-	// Explicit bus_say(end=true) beats trailing model epilogue prose.
+	// 3. Silent edit_of without end=true beats trailing Done. and epilogue, preserving root eventID.
+	var editWithoutEnd replyProjection
+	editWithoutEnd.append("say_root", assistantChunk{Text: "Running checks...", Source: "bus_say"})
+	editWithoutEnd.append("say_rev", assistantChunk{Text: "All checks green.", Source: "bus_say", EditOf: "say_root"})
+	editWithoutEnd.append("tail_done", assistantChunk{Text: "Done."})
+	editWithoutEnd.append("tail_epilogue", assistantChunk{Text: "Updated silently."})
+	if got := editWithoutEnd.answer(); got.eventID != "say_root" || got.text != "All checks green." || !got.isBusSay {
+		t.Fatalf("expected edit_of without end=true to beat trailing Done./epilogue, got %+v", got)
+	}
+
+	// 4. Explicit bus_say(end=true) beats trailing model epilogue prose.
 	var finalSayWins replyProjection
 	finalSayWins.append("say_end", assistantChunk{Text: "Fixed and verified.", Source: "bus_say", Phase: protocol.PhaseFinalAnswer})
 	finalSayWins.append("epilogue", assistantChunk{Text: "I have informed the user."})
-	if got := finalSayWins.answer(); got.eventID != "say_end" {
+	if got := finalSayWins.answer(); got.eventID != "say_end" || !got.isBusSay {
 		t.Fatalf("expected final bus_say to beat trailing epilogue, got %+v", got)
+	}
+
+	// 5. Silent Done./done-only turns yield empty reply; real short answers are never swallowed.
+	for _, sentinel := range []string{"Done.", "done", "  DONE. \n"} {
+		var silentOnly replyProjection
+		silentOnly.append("evt_done", assistantChunk{Text: sentinel, Phase: protocol.PhaseFinalAnswer})
+		if got := silentOnly.answer(); got.eventID != "" || got.text != "" {
+			t.Fatalf("expected silent token %q to produce empty reply, got %+v", sentinel, got)
+		}
+	}
+	for _, realShort := range []string{"OK", "Yes", "0", "Done with phase 1."} {
+		var shortReply replyProjection
+		shortReply.append("evt_short", assistantChunk{Text: realShort})
+		if got := shortReply.answer(); got.eventID != "evt_short" || got.text != realShort {
+			t.Fatalf("short real answer %q must not be swallowed, got %+v", realShort, got)
+		}
+	}
+
+	// 6. Post-human-input fresh epoch: Done.-only falls back to pre-input say, while real prose wins.
+	var postInput replyProjection
+	postInput.append("pre_say", assistantChunk{Text: "Initial answer", Source: "bus_say"})
+	postInput.resetForHumanInput()
+	postInput.append("post_done", assistantChunk{Text: "Done."})
+	if got := postInput.answer(); got.eventID != "pre_say" || got.text != "Initial answer" {
+		t.Fatalf("expected post-input Done. to fall back to pre-input say, got %+v", got)
+	}
+	postInput.append("post_real", assistantChunk{Text: "OK"})
+	if got := postInput.answer(); got.eventID != "post_real" || got.text != "OK" {
+		t.Fatalf("expected post-input real fallback prose to win fresh epoch, got %+v", got)
 	}
 }
 

@@ -919,8 +919,8 @@ func TestVoiceModePersistenceBusSaySpokenAndTurnPresenceBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(df.Prompt, `<turn_presence mode="human_present">`) || !strings.Contains(df.Prompt, "ja-JP") || !strings.Contains(df.Prompt, "spoken") || !strings.HasSuffix(df.Prompt, "</turn_presence>") {
-		t.Fatalf("expected trailing voice-mode <turn_presence> with ja-JP and spoken in dispatch Prompt, got:\n%s", df.Prompt)
+	if !strings.Contains(df.Prompt, `<turn_presence mode="human_present">`) || !strings.Contains(df.Prompt, "ja-JP") || !strings.Contains(df.Prompt, "spoken") || !strings.Contains(df.Prompt, "wait_ms=45000") || strings.Contains(df.Prompt, "Done.") || !strings.HasSuffix(df.Prompt, "</turn_presence>") {
+		t.Fatalf("expected trailing voice-mode <turn_presence> with ja-JP, spoken, wait_ms=45000 and zero Done. in dispatch Prompt, got:\n%s", df.Prompt)
 	}
 	if strings.Contains(df.SystemPromptAppend, "ja-JP") {
 		t.Fatalf("expected SystemPromptAppend to stay session-stable without per-turn voice guidance, got:\n%s", df.SystemPromptAppend)
@@ -1209,8 +1209,8 @@ func TestVoiceInterruptEndpointBundledFollowupAndEffortClamp(t *testing.T) {
 		t.Fatal(err)
 	}
 	df2Body, df2TP, hasDF2TP := splitTrailingTurnPresence(df2.Prompt)
-	if !hasDF2TP || !strings.Contains(df2TP, "detail") || !strings.Contains(df2.Prompt, "[Voice barge-in:") || !strings.Contains(df2.Prompt, "我已经看完…") || !strings.HasSuffix(df2Body, "改用方案 B 试试") {
-		t.Fatalf("expected barge-in note before user body + trailing voice <turn_presence>, got:\n%s", df2.Prompt)
+	if !hasDF2TP || !strings.Contains(df2TP, "detail") || strings.Contains(df2TP, "Done.") || !strings.Contains(df2.Prompt, "[Voice barge-in:") || !strings.Contains(df2.Prompt, "我已经看完…") || !strings.HasSuffix(df2Body, "改用方案 B 试试") {
+		t.Fatalf("expected barge-in note before user body + trailing voice <turn_presence> without Done., got:\n%s", df2.Prompt)
 	}
 
 	// Best-effort: followup with unknown voiceInterrupt.eventId MUST still succeed cleanly.

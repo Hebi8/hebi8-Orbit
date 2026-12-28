@@ -265,6 +265,11 @@ export interface ProjectTurnMessagesOptions {
   isSubscribedWakeup?: boolean;
 }
 
+export function isSilentTurnCloseText(text: string): boolean {
+  const t = text.trim().toLowerCase();
+  return t === 'done' || t === 'done.';
+}
+
 /** The Hub records the result anchor at completion. Older history and in-flight
  * replies use the same order as the Store. Don't promote a partially loaded
  * prefix if the known answer has not been hydrated yet. */
@@ -274,10 +279,11 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
   let prose: Reply | undefined;
   let say: Reply | undefined;
   let fallback: Reply | undefined;
+  let matchedSilentAnchor = false;
 
   for (const s of segs) {
     if (s.kind === 'input') {
-      const prev = finalSay ?? finalText ?? prose ?? say;
+      const prev = finalSay ?? say ?? finalText ?? prose;
       if (prev) fallback = prev;
       finalSay = undefined;
       finalText = undefined;
@@ -291,13 +297,21 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
       if (s.phase === 'final_answer') finalSay = s;
       say = s;
     } else if (s.kind === 'msg' && !s.late && !s.unsolicited && s.phase !== 'commentary') {
-      if (replyEventId && (s.targetId === replyEventId || s.eventIds?.includes(replyEventId))) return s;
+      const isSilentClose = isSilentTurnCloseText(s.text);
+      if (replyEventId && (s.targetId === replyEventId || s.eventIds?.includes(replyEventId))) {
+        if (isSilentClose) {
+          matchedSilentAnchor = true;
+          continue;
+        }
+        return s;
+      }
+      if (isSilentClose) continue;
       if (s.phase === 'final_answer') finalText = s;
       else prose = s;
     }
   }
-  if (replyEventId) return undefined;
-  return finalSay ?? finalText ?? (live ? undefined : prose ?? say ?? fallback);
+  if (replyEventId && !matchedSilentAnchor) return undefined;
+  return finalSay ?? say ?? finalText ?? (live ? undefined : prose ?? fallback);
 }
 
 /** Keep human inputs, intentional Say bubbles and the answer in the transcript.
@@ -323,14 +337,20 @@ export function projectTurnMessages(
     };
   };
 
+  let epochHasSay = false;
   return segs.map((s) => {
+    if (s.kind === 'input') {
+      epochHasSay = false;
+      return s;
+    }
+    if (s.kind === 'busReply' && !s.late) {
+      epochHasSay = true;
+      return s;
+    }
     if (s.kind !== 'msg' || s.late) return s;
-    if (silentBackgroundWakeup) return foldMsg(s);
-    if (isPA) {
-      if (hasSay) return foldMsg(s);
-      if (s === reply) return s;
-      if (live && !reply && s === segs.at(-1) && s.phase !== 'commentary' && !s.unsolicited) return s;
-      return foldMsg(s);
+    if (silentBackgroundWakeup || isSilentTurnCloseText(s.text)) return foldMsg(s);
+    if (epochHasSay) {
+      return s === reply ? s : foldMsg(s);
     }
     if (s === reply) return s;
     if (live && !reply && s === segs.at(-1) && s.phase !== 'commentary' && !s.unsolicited) return s;

@@ -440,7 +440,7 @@ test('Pipelines Attention shows active standby wakeups even with 0 issues, and S
   })).toBe('304 · 内容未变化（0 配额）');
 });
 
-test('Say bubble coexists with full-width Response card in same turn, end=true folds trailing filler, and CSS tokens match Lunar Umbra', async () => {
+test('Say+Detail renders attached full-width Detail without end=true, folds trailing filler/Done., and CSS tokens match Lunar Umbra', async () => {
   const t1Start = Date.UTC(2026, 11, 25, 11, 0);
   const t1Finish = Date.UTC(2026, 11, 25, 11, 2);
   const t2Start = Date.UTC(2026, 11, 25, 11, 5);
@@ -450,7 +450,7 @@ test('Say bubble coexists with full-width Response card in same turn, end=true f
     task: {
       taskId: 'tsk_coexist',
       projectId: 'orbit',
-      title: 'Say + Response Coexistence',
+      title: 'Say + Detail Unification',
       goal: 'Investigate latency',
       requiredCapability: 'code',
       preferredAdapter: 'agy',
@@ -504,31 +504,40 @@ test('Say bubble coexists with full-width Response card in same turn, end=true f
     boardMembers: [],
     events: [],
     replyEventIds: {
-      'att-coexist-1': 'ev-formal-doc',
-      'att-coexist-2': 'ev-say-end',
+      'att-coexist-1': 'ev-say-detail',
+      'att-coexist-2': 'ev-say-nonfinal',
     },
   };
   qc.setQueryData(['task-goals', 'tsk_coexist'], { goalTrail: [] });
   qc.setQueryData(['attempt-raw', 'att-coexist-1'], [
     {
-      seq: 1, eventId: 'ev-say-mid', streamId: 'att-coexist-1', taskId: 'tsk_coexist', attemptId: 'att-coexist-1',
+      seq: 1, eventId: 'ev-say-detail', streamId: 'att-coexist-1', taskId: 'tsk_coexist', attemptId: 'att-coexist-1',
       projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch',
-      visibility: 'raw_acp', payload: { source: 'bus_say', text: 'Found the slow query, preparing full breakdown.' }, createdAt: t1Start + 1000,
+      visibility: 'raw_acp', payload: {
+        source: 'bus_say',
+        text: 'Found the slow query, full breakdown attached below.',
+        detail: '## Latency Report\n\nP99 dropped from 420ms to 18ms.',
+      }, createdAt: t1Start + 1000,
     },
     {
-      seq: 2, eventId: 'ev-formal-doc', streamId: 'att-coexist-1', taskId: 'tsk_coexist', attemptId: 'att-coexist-1',
+      seq: 2, eventId: 'ev-done-1', streamId: 'att-coexist-1', taskId: 'tsk_coexist', attemptId: 'att-coexist-1',
       projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch',
-      visibility: 'raw_acp', payload: { text: '## Latency Report\n\nP99 dropped from 420ms to 18ms.', phase: 'final_answer' }, createdAt: t1Start + 5000,
+      visibility: 'raw_acp', payload: { text: 'Done.', phase: 'final_answer' }, createdAt: t1Start + 5000,
     },
   ]);
   qc.setQueryData(['attempt-raw', 'att-coexist-2'], [
     {
-      seq: 3, eventId: 'ev-say-end', streamId: 'att-coexist-2', taskId: 'tsk_coexist', attemptId: 'att-coexist-2',
+      seq: 3, eventId: 'ev-say-nonfinal', streamId: 'att-coexist-2', taskId: 'tsk_coexist', attemptId: 'att-coexist-2',
       projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch',
-      visibility: 'raw_acp', payload: { source: 'bus_say', text: 'Fix verified and live.', phase: 'final_answer' }, createdAt: t2Start + 1000,
+      visibility: 'raw_acp', payload: { source: 'bus_say', text: 'Checking deployment...' }, createdAt: t2Start + 1000,
     },
     {
-      seq: 4, eventId: 'ev-filler', streamId: 'att-coexist-2', taskId: 'tsk_coexist', attemptId: 'att-coexist-2',
+      seq: 4, eventId: 'ev-say-edit', streamId: 'att-coexist-2', taskId: 'tsk_coexist', attemptId: 'att-coexist-2',
+      projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch',
+      visibility: 'raw_acp', payload: { source: 'bus_say', editOf: 'ev-say-nonfinal', text: 'Fix verified and live.' }, createdAt: t2Start + 1500,
+    },
+    {
+      seq: 5, eventId: 'ev-filler', streamId: 'att-coexist-2', taskId: 'tsk_coexist', attemptId: 'att-coexist-2',
       projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch',
       visibility: 'raw_acp', payload: { text: 'Done closing turn.' }, createdAt: t2Start + 2000,
     },
@@ -536,19 +545,22 @@ test('Say bubble coexists with full-width Response card in same turn, end=true f
 
   await render(h(SessionConversation, { taskId: 'tsk_coexist', tl, boot, displayOnly: true }));
 
-  // Turn 1: non-final Say bubble coexists with full-width Response card underneath.
+  // Turn 1: bus_say with body + detail (without end=true) renders Say bubble + attached TurnDetailBlock; trailing Done. folds into .proc-details.
   const turn1 = get('#turn-att-coexist-1');
   expect(all('.say-msg.bus-reply-seg .say-msg-body', turn1)).toHaveLength(1);
   expect(get('.say-msg.bus-reply-seg .say-msg-body', turn1)?.textContent).toContain('Found the slow query');
-  expect(all('.turn-response-card.turn-answer', turn1)).toHaveLength(1);
-  expect(get('.turn-response-card.turn-answer', turn1)?.textContent).toContain('Latency Report');
+  expect(all('.turn-detail-card.is-attached[data-detail-surface="true"]', turn1)).toHaveLength(1);
+  expect(get('.turn-detail-card.is-attached[data-detail-surface="true"]', turn1)?.textContent).toContain('Latency Report');
+  expect(get('.proc-details', turn1)).toBeTruthy();
+  expect(turn1.textContent).not.toContain('Done.');
 
-  // Turn 2: bus_say(end=true) renders ONLY Say bubble; trailing filler folds into process block.
+  // Turn 2: bus_say + silent editOf (without end=true) renders ONLY revised Say bubble; trailing epilogue folds into .proc-details.
   const turn2 = get('#turn-att-coexist-2');
   expect(all('.say-msg.bus-reply-seg .say-msg-body', turn2)).toHaveLength(1);
   expect(get('.say-msg.bus-reply-seg .say-msg-body', turn2)?.textContent).toContain('Fix verified and live.');
   expect(all('.turn-response-card', turn2)).toHaveLength(0);
   expect(get('.proc-details', turn2)).toBeTruthy();
+  expect(turn2.textContent).not.toContain('Done closing turn.');
 
   // Verify real computed Say bubble max-widths across mobile and desktop viewports.
   const measureWidthsAt = (width) => {

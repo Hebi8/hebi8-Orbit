@@ -13,13 +13,19 @@ import (
 func TestInboxAndTranscriptUseSameAnswerAsTimeline(t *testing.T) {
 	t.Parallel()
 	env := setupLightHubEnv(t)
-	for _, explicit := range []bool{false, true} {
-		title := "Plain answer"
-		if explicit {
-			title = "Final Say"
-		}
-		t.Run(title, func(t *testing.T) {
-			code, b := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{Title: title, Goal: "Inspect files"}, nil)
+	cases := []struct {
+		title       string
+		useSay      bool
+		finalEnd    bool
+		trailingRaw string
+	}{
+		{title: "Plain answer", useSay: false, trailingRaw: "Two files changed. Tests passed."},
+		{title: "Non-final Say", useSay: true, finalEnd: false, trailingRaw: "Done."},
+		{title: "Final Say", useSay: true, finalEnd: true, trailingRaw: "Redundant provider epilogue"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.title, func(t *testing.T) {
+			code, b := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{Title: tc.title, Goal: "Inspect files"}, nil)
 			var task protocol.CreateTaskResponse
 			if code != 201 || json.Unmarshal(b, &task) != nil {
 				t.Fatal(code, string(b))
@@ -37,15 +43,13 @@ func TestInboxAndTranscriptUseSameAnswerAsTimeline(t *testing.T) {
 				}
 				return r.ID
 			}
-			say(strings.Repeat("Checking files. ", 30), false)
 			const result = "Two files changed. Tests passed."
-			raw := result
 			wantID := "evt_raw_" + df.AttemptID
-			if explicit {
-				wantID = say(result, true)
-				raw = "Redundant provider epilogue"
+			if tc.useSay {
+				say(strings.Repeat("Checking files. ", 30), false)
+				wantID = say(result, tc.finalEnd)
 			}
-			finishChildWithSummary(t, env, df, raw, protocol.AttemptSucceeded)
+			finishChildWithSummary(t, env, df, tc.trailingRaw, protocol.AttemptSucceeded)
 			item, ok, err := env.st.GetHumanParticipatedTask(t.Context(), id)
 			if err != nil || !ok || item.LastSummary != result {
 				t.Fatalf("summary: %q, %v", item.LastSummary, err)
@@ -58,9 +62,11 @@ func TestInboxAndTranscriptUseSameAnswerAsTimeline(t *testing.T) {
 			if err != nil || len(tr.Turns) != 1 || tr.Turns[0].Reply != result {
 				t.Fatalf("transcript %+v %v", tr.Turns, err)
 			}
-			events := fetchAttemptRawEvents(t, env, df.AttemptID)
-			if len(events) < 2 || !strings.Contains(events[0].Payload["text"].(string), "Checking files.") {
-				t.Fatal("lost original progress")
+			if tc.useSay {
+				events := fetchAttemptRawEvents(t, env, df.AttemptID)
+				if len(events) < 2 || !strings.Contains(events[0].Payload["text"].(string), "Checking files.") {
+					t.Fatal("lost original progress")
+				}
 			}
 		})
 	}
