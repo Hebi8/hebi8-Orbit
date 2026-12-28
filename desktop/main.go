@@ -231,18 +231,7 @@ func main() {
 			}
 			return
 		}
-		w := mygo.NewWindow(mygo.WindowOptions{
-			Title: "hebi8/orbit",
-			URL:   targetURL,
-			// The active Hub can change without recreating the window. Each binding checks the live origin.
-			Page:            mygo.PageOptions{TrustedOrigins: []string{"*"}},
-			Width:           1360,
-			Height:          860,
-			MinWidth:        960,
-			MinHeight:       620,
-			TitleBarStyle:   mygo.TitleBarHiddenInset,
-			BackgroundColor: "light-dark(#f6f8fb, #10141c)",
-		})
+		w := mygo.NewWindow(resolveDesktopMainWindowOptions(targetURL))
 		_ = w.SetIcon(appIconPNG)
 		mainWin = w
 

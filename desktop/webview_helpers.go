@@ -25,6 +25,28 @@ func allowDesktopPagePermission(req mygo.PermissionRequest, allowedOrigin string
 	return true
 }
 
+// resolveDesktopMainWindowOptions returns the primary workbench mygo.WindowOptions.
+// BackgroundThrottling is disabled so SSE event streams and subscribed OS notifications
+// stay responsive when the main window is minimized, occluded, or closed to the Dock,
+// while PageOptions.ZoomControl remains off to prevent accidental trackpad/wheel page scaling.
+func resolveDesktopMainWindowOptions(targetURL string) mygo.WindowOptions {
+	return mygo.WindowOptions{
+		Title: "hebi8/orbit",
+		URL:   targetURL,
+		// The active Hub can change without recreating the window. Each binding checks the live origin.
+		Page: mygo.PageOptions{
+			TrustedOrigins:       []string{"*"},
+			BackgroundThrottling: mygo.ThrottlingOff,
+		},
+		Width:           1360,
+		Height:          860,
+		MinWidth:        960,
+		MinHeight:       620,
+		TitleBarStyle:   mygo.TitleBarHiddenInset,
+		BackgroundColor: "light-dark(#f6f8fb, #10141c)",
+	}
+}
+
 // resolveDesktopSurfaceWindowOptions returns native mygo.WindowOptions strictly for
 // user-initiated same-origin pop-out requests targeting the SPA `#/surface/<taskId>/<ref>` route.
 // Non-surface, cross-origin, or script-initiated requests return nil so existing behavior is preserved.

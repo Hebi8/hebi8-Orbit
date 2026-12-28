@@ -348,9 +348,27 @@ func TestResolveDesktopSurfaceWindowOptions(t *testing.T) {
 				got.MinWidth != 420 || got.MinHeight != 320 ||
 				got.TitleBarStyle != mygo.TitleBarHiddenInset ||
 				got.BackgroundColor != "light-dark(#f6f8fb, #10141c)" ||
-				len(got.Page.TrustedOrigins) != 1 || got.Page.TrustedOrigins[0] != "*" {
+				len(got.Page.TrustedOrigins) != 1 || got.Page.TrustedOrigins[0] != "*" ||
+				got.Page.BackgroundThrottling != mygo.ThrottlingOn ||
+				got.Page.ZoomControl {
 				t.Fatalf("unexpected WindowOptions: %+v", got)
 			}
 		})
+	}
+}
+
+func TestResolveDesktopMainWindowOptions(t *testing.T) {
+	const target = "http://127.0.0.1:54321/?orbitDesktop=1"
+	got := resolveDesktopMainWindowOptions(target)
+	if got.Title != "hebi8/orbit" ||
+		got.URL != target ||
+		got.Width != 1360 || got.Height != 860 ||
+		got.MinWidth != 960 || got.MinHeight != 620 ||
+		got.TitleBarStyle != mygo.TitleBarHiddenInset ||
+		got.BackgroundColor != "light-dark(#f6f8fb, #10141c)" ||
+		len(got.Page.TrustedOrigins) != 1 || got.Page.TrustedOrigins[0] != "*" ||
+		got.Page.BackgroundThrottling != mygo.ThrottlingOff ||
+		got.Page.ZoomControl {
+		t.Fatalf("unexpected main WindowOptions: %+v", got)
 	}
 }
