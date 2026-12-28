@@ -2,7 +2,17 @@
 
 本章给出 **SQLite Schema（WAL 模式，由 `ncruces/go-sqlite3` 纯 Go 驱动）**、**静态/动态注册表 YAML Schema**，以及 **Client ↔ Hub / Hub ↔ Runner 通信契约**。核心约束：**三类生命周期严格拆表**（统一事件流 / 任务与执行尝试 / 不可变交付与批注审批），并在数据库层通过复合外键、三条部分唯一索引与 `BEGIN IMMEDIATE` 事务物理堵死并发双领取、断线重发重复、陈旧审批误放行。
 
-> 注：本规范为 V1 基础契约；后续演进中新增的动态配对与每机 Agent 管理表见 [onboarding-and-machine-setup.md](./onboarding-and-machine-setup.md)，已落地的 3 层 Project 模型（`Project → Part → Location`）与暂缓储备的对等网签名账本设计见 [peer-mesh-and-v3-spec.md](../../parked/peer-mesh-and-v3-spec.md)，一等子会话扩展见 [subsession-ux-v4-spec.md](../ux/subsession-ux-v4-spec.md)。实际落地表结构以 `internal/store/schema.go` 与 `internal/protocol/enums.go` 为准。
+> **Authoritative DDL & Current Table Map (`internal/store/schema.go`)**: Always treat `internal/store/schema.go` (plus `internal/protocol/enums.go` and `busd/internal/store/`) as the single executable DDL source of truth rather than copying raw SQL from prose. Current Hub SQLite tables group into seven domains:
+> 1. **Workspace & Machine Registry**: `projects`, `project_parts`, `project_locations`, `location_runtime_state`, `project_dismissed_suggestions`, `machines`, `registry_machines`, `machine_credentials`, `machine_agent_settings`, `hub_settings`.
+> 2. **Auth & Client Access**: `client_tokens`, `pairing_codes`, `passkey_credential`, `passkey_setup_tokens`, `workspace_presence`, `human_participated_tasks`.
+> 3. **Tasks, Attempts & Live Sessions**: `tasks` (incl. `parent_task_id` depth-1 sub-sessions and `review_checkpoint_*` dual-SHA live worktree review anchors), `attempts`, `agent_sessions`, `task_pending_inputs`.
+> 4. **Deliveries, Annotations & Approvals**: `deliveries` (`refs/orbit/deliveries/<id>`), `delivery_blobs`, `pending_delivery_cleanups`, `annotations`, `approvals`, optional `ryugi_bindings`.
+> 5. **Sub-Session Gates & Event Wakeups**: `task_review_gates` (`Worker ⇄ Reviewer ⇄ Arbiter`), `child_parent_notifications`, `wakeup_edges`, `wake_gates`, `webhook_sources`, `github_sources`.
+> 6. **Context Continuity**: `task_continuity_state` (`hebi8` / `interactive` / `worker` tiers & atomic promotion), `task_context_inputs` (byte-range provenance slices); `context.goal` events drive GoalTrail (`context.decision` and global linear rollover are retired).
+> 7. **Unified Event Stream, Inbox & Assistant State**: `events`, `stream_cursors`, `inbox_items`, `pa_state`, `pa_threads`, `pa_messages`, `pa_action_receipts` (plus legacy `board_*` tables retained for schema compatibility).
+>
+> Related active specs: [onboarding-and-machine-setup.md](./onboarding-and-machine-setup.md), [context-continuity.md](./context-continuity.md), [session-bus-daemon.md](./session-bus-daemon.md), and [subsession-ux-v4-spec.md](../ux/subsession-ux-v4-spec.md).
+> **Live Worktree Source Review Note**: Project code review now anchors directly against the live task worktree using dual-SHA baselines (`POST /api/tasks/:taskId/review/checkpoint` and `/uncheckpoint`; see §5.1), while immutable `deliveries` + `refs/orbit/deliveries/<id>` preserve per-attempt history, `h8o deliveries diff`, and optional external artifact bindings.
 
 ---
 
@@ -487,11 +497,11 @@ machines:
     exclusiveResources: {}
 
   mac-node:
-    displayName: "mac-node (macOS / Xcode / 登录态浏览器)"
+    displayName: "mac-node (Auxiliary macOS Runner)"
     transport: remote_ws
     tailscaleHost: "mac-node.example.ts.net"
     tokenHash: "sha256:replace-with-sha256-of-runner-token"
-    capabilities: [macos-env, xcode, ios-sim, logged-in-browser]
+    capabilities: [macos-env, macos-build, gui-session]
     adapters:
       agy:
         bin: "/Users/orbit/.local/bin/agy"
@@ -509,13 +519,10 @@ machines:
     exclusiveResources:
       macos_gui:
         probe: "macos_screen_unlocked"
-        description: "macOS 桌面已解锁"
-      chrome_logged_in:
-        probe: "opencli_chrome_ready"
-        description: "已登录 Chrome 浏览器就绪"
-      xcode_sim:
-        probe: "xcode_sim_available"
-        description: "Xcode iOS 模拟器独占槽位"
+        description: "Interactive desktop session unlocked"
+      simulator_slot:
+        probe: "sim_slot_available"
+        description: "Exclusive local device/simulator test slot"
 
   aux-node:
     displayName: "aux-node (Auxiliary Linux)"
