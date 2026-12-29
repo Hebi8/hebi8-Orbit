@@ -1116,6 +1116,14 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 	if err == nil && len(pass.resp.Messages) == 0 && effectiveWaitMs > 0 && !pass.skipStandby {
 		waiter, unregister = s.registerBusReadStandby(req.CallerTaskID, req.CallerAttemptID)
 		defer unregister()
+		// Re-check attempt state AFTER publishing waiter into standbyWaiters so a concurrent
+		// CancelTask / DeleteTask / AttemptComplete (which runs outside lockTaskMailbox and may
+		// have called closeBusReadStandby while readBusMessagesOnce was in flight) can never leave
+		// bus_read sleeping on a cancelled or terminal attempt.
+		if att, aErr := s.store.GetAttemptRecord(r.Context(), req.CallerAttemptID); aErr != nil || !protocol.IsActiveAttemptState(att.State) || att.CancelRequested || att.SteerInputID != "" {
+			unregister()
+			waiter = nil
+		}
 	}
 	unlockMailbox()
 	if err != nil {

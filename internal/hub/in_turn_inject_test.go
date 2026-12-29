@@ -540,12 +540,13 @@ type fakeStandbyBusMsg struct {
 }
 
 type fakeStandbyBusd struct {
-	mu        sync.Mutex
-	seq       int64
-	readCount map[string]int
-	byBox     map[string][]*fakeStandbyBusMsg
-	readHit   chan string
-	srv       *httptest.Server
+	mu          sync.Mutex
+	seq         int64
+	readCount   map[string]int
+	byBox       map[string][]*fakeStandbyBusMsg
+	readHit     chan string
+	onEmptyRead func(mailboxID string)
+	srv         *httptest.Server
 }
 
 func newFakeStandbyBusd(t *testing.T) *fakeStandbyBusd {
@@ -643,11 +644,18 @@ func newFakeStandbyBusd(t *testing.T) *fakeStandbyBusd {
 				}
 			}
 			fb.mu.Unlock()
+			var emptyHook func(string)
 			if len(out) == 0 && !req.Peek && req.MsgID == "" && !req.IncludeRead {
+				fb.mu.Lock()
+				emptyHook = fb.onEmptyRead
+				fb.mu.Unlock()
 				select {
 				case fb.readHit <- req.MailboxID:
 				default:
 				}
+			}
+			if emptyHook != nil {
+				emptyHook(req.MailboxID)
 			}
 			if out == nil {
 				out = []fakeStandbyBusMsg{}
@@ -1288,4 +1296,40 @@ func TestBusReadStandbyWakeSingleDeliveryCancelAndGuards(t *testing.T) {
 			}
 		}
 	}
+
+	// CancelTask arriving while readBusMessagesOnce is still in-flight (before registerBusReadStandby)
+	// must NOT leave bus_read sleeping for wait_ms on an already-cancelled attempt.
+	cancelMidReadTask, dfCancelMidRead := createTask("Cancel Mid Read TOCTOU", protocol.AdapterCodex)
+	midReadEntered := make(chan struct{})
+	releaseMidRead := make(chan struct{})
+	fb.mu.Lock()
+	fb.onEmptyRead = func(mailboxID string) {
+		if mailboxID == "task:"+cancelMidReadTask.Task.TaskID {
+			close(midReadEntered)
+			<-releaseMidRead
+		}
+	}
+	fb.mu.Unlock()
+	midReadDone := make(chan readResult, 1)
+	go func() {
+		t0 := time.Now()
+		c, b := doRunnerDelegate("bus-read", map[string]any{
+			"callerTaskId":    cancelMidReadTask.Task.TaskID,
+			"callerAttemptId": dfCancelMidRead.AttemptID,
+			"defer_ack":       true,
+			"wait_ms":         10000,
+		})
+		midReadDone <- readResult{code: c, raw: b, dur: time.Since(t0)}
+	}()
+	<-midReadEntered
+	if c, b := doAPI(http.MethodPost, "/api/tasks/"+cancelMidReadTask.Task.TaskID+"/cancel", protocol.CancelTaskRequest{Reason: "stop mid-read"}, nil); c != http.StatusOK {
+		close(releaseMidRead)
+		t.Fatalf("mid-read cancel = %d %s", c, b)
+	}
+	fb.mu.Lock()
+	fb.onEmptyRead = nil
+	fb.mu.Unlock()
+	releasedAt := time.Now()
+	close(releaseMidRead)
+	assertEmptyWithin("cancel_mid_read_toctou", midReadDone, releasedAt)
 }

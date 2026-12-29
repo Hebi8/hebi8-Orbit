@@ -841,7 +841,12 @@ func (b *BusBridge) Say(ctx context.Context, req busSayRequest) (busSayResponse,
 	err := b.doJSON(ctx, nil, http.MethodPost, "/v1/messages/say", req, &resp)
 	if err == nil && !req.NoWake && !resp.Deduplicated && b.server != nil {
 		if targetTaskID, ok := parseTaskMailboxID(req.ToMailboxID); ok {
+			// Acquire lockTaskMailbox after /v1/messages/say commits so if an in-flight
+			// bus_read(wait_ms>0) just read an empty mailbox and is mid-registration, we
+			// wait for registerBusReadStandby before waking it.
+			unlock := b.lockTaskMailbox(targetTaskID)
 			b.server.wakeBusReadStandbyForMsg(targetTaskID, resp.Message.MsgID)
+			unlock()
 		}
 	}
 	return resp, err
