@@ -33,7 +33,7 @@ import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore
 import { Composer, type SessionComposerProps } from './Composer';
 import { Minimap } from './Minimap';
 import { QueueBubbles } from './QueueBubbles';
-import { ChildReceiptCommRail, InboundCommRail, Turn, WakeupRail } from './Turn';
+import { ChildReceiptCommRail, HiddenVoicePrewarmRawLoader, InboundCommRail, Turn, WakeupRail, hasVoicePrewarmVisibleEvidence, isEmptyVoicePrewarmAttempt } from './Turn';
 import { WorkerStream } from './WorkerStream';
 import { ScrollToBottomPill } from './ScrollToBottomPill';
 import { useSessionScrollMemory } from './useSessionScrollMemory';
@@ -923,7 +923,11 @@ export function SessionConversation({
 
   const isPA = task.projectId === PA_PROJECT_ID;
   const hasFoldableWakeups = useMemo(
-    () => isPA || tl.attempts.some((a) => a.turnPresenceMode === 'subscribed_wakeup'),
+    () =>
+      isPA ||
+      tl.attempts.some(
+        (a) => a.turnPresenceMode === 'subscribed_wakeup' || a.triggerKind === 'voice_prewarm',
+      ),
     [isPA, tl.attempts],
   );
   const [paRawCacheRev, setPaRawCacheRev] = useState(0);
@@ -960,7 +964,7 @@ export function SessionConversation({
     };
   }, [hasFoldableWakeups, qc, attemptIdsForPA, tl.attempts.length]);
 
-  const { timelineEntries, patrolGroupByAttemptId } = useMemo(() => {
+  const { timelineEntries, patrolGroupByAttemptId, hiddenAttemptIds, hiddenVoicePrewarmProbes, extraTailReceipts } = useMemo(() => {
     type ReceiptItem = {
       key: string;
       createdAt: number;
@@ -1003,6 +1007,9 @@ export function SessionConversation({
 
     const entries: Entry[] = [];
     const groupByAttempt = new Map<string, string>();
+    const hiddenIds = new Set<string>();
+    const rawProbes: AttemptView[] = [];
+    let carriedBeforeReceipts: ReceiptItem[] = [];
     let currentPatrol: Extract<Entry, { kind: 'silentPatrol' }> | null = null;
     const flushPatrol = () => {
       if (currentPatrol) {
@@ -1016,13 +1023,42 @@ export function SessionConversation({
 
     for (let i = 0; i < tl.attempts.length; i++) {
       const a = tl.attempts[i];
-      const beforeReceipts = standaloneReceiptsBeforeAttemptId.get(a.attemptId) ?? [];
+      const ownBeforeReceipts = standaloneReceiptsBeforeAttemptId.get(a.attemptId) ?? [];
+      const beforeReceipts = carriedBeforeReceipts.length > 0
+        ? [...carriedBeforeReceipts, ...ownBeforeReceipts]
+        : ownBeforeReceipts;
       const afterDividers = foldDividersByAttemptId.get(a.attemptId) ?? [];
+
+      const cachedRawForAttempt =
+        a.triggerKind === 'voice_prewarm' || isPA || a.turnPresenceMode === 'subscribed_wakeup'
+          ? qc.getQueryData<EventRecord[]>(['attempt-raw', a.attemptId]) ?? tl.recentAttemptRaw?.[a.attemptId]
+          : undefined;
+      if (a.triggerKind === 'voice_prewarm') {
+        const prewarmLive = isAttemptLive(a.state);
+        const prewarmRawComplete = !prewarmLive && isAttemptRawComplete(a.attemptId);
+        const confirmedEmpty = isEmptyVoicePrewarmAttempt(a, tl, cachedRawForAttempt, prewarmRawComplete);
+        const pendingRawHydration =
+          !prewarmLive && !prewarmRawComplete && !hasVoicePrewarmVisibleEvidence(a, tl, cachedRawForAttempt);
+        if (confirmedEmpty || pendingRawHydration) {
+          hiddenIds.add(a.attemptId);
+          if (prewarmLive || pendingRawHydration) {
+            rawProbes.push(a);
+          }
+          carriedBeforeReceipts = beforeReceipts;
+          if (afterDividers.length > 0 && entries.length > 0) {
+            entries[entries.length - 1].afterDividers = [
+              ...entries[entries.length - 1].afterDividers,
+              ...afterDividers,
+            ];
+          }
+          continue;
+        }
+      }
+      carriedBeforeReceipts = [];
+
       const hasBeforeBarrier = beforeReceipts.length > 0;
       const canFoldSilent = isPA || a.turnPresenceMode === 'subscribed_wakeup';
-      const cachedRaw = canFoldSilent
-        ? qc.getQueryData<EventRecord[]>(['attempt-raw', a.attemptId]) ?? tl.recentAttemptRaw?.[a.attemptId]
-        : undefined;
+      const cachedRaw = canFoldSilent ? cachedRawForAttempt : undefined;
       const rawComplete = canFoldSilent ? isAttemptRawComplete(a.attemptId) : false;
       const isSilent = canFoldSilent && isSilentBackgroundWakeupTurn(a, tl, cachedRaw, rawComplete);
 
@@ -1059,7 +1095,13 @@ export function SessionConversation({
       });
     }
     flushPatrol();
-    return { timelineEntries: entries, patrolGroupByAttemptId: groupByAttempt };
+    return {
+      timelineEntries: entries,
+      patrolGroupByAttemptId: groupByAttempt,
+      hiddenAttemptIds: hiddenIds,
+      hiddenVoicePrewarmProbes: rawProbes,
+      extraTailReceipts: carriedBeforeReceipts,
+    };
   }, [
     isPA,
     paRawCacheRev,
@@ -1154,6 +1196,14 @@ export function SessionConversation({
     />
   );
 
+  const tlForMinimap = useMemo(
+    () =>
+      hiddenAttemptIds.size > 0
+        ? { ...tl, attempts: tl.attempts.filter((a) => !hiddenAttemptIds.has(a.attemptId)) }
+        : tl,
+    [tl, hiddenAttemptIds],
+  );
+
   const emptyGoalIsBusWake = Boolean(task.goal && parseBusWakePrompt(task.goal).matched);
   const emptyGoalIsDelegated = Boolean(
     task.goal &&
@@ -1201,14 +1251,17 @@ export function SessionConversation({
           </div>
         ) : (
           <>
-            {!compact && !inDrawer && tl.attempts.length > 0 && (
+            {!compact && !inDrawer && tlForMinimap.attempts.length > 0 && (
               <Minimap
-                tl={tl}
+                tl={tlForMinimap}
                 stageRef={stageRef}
                 patrolGroupByAttemptId={collapsedPatrolGroupByAttemptId}
                 onJumpToAttempt={handleMinimapJump}
               />
             )}
+            {hiddenVoicePrewarmProbes.map((a) => (
+              <HiddenVoicePrewarmRawLoader key={`vp-raw-${a.attemptId}`} attemptId={a.attemptId} enabled={!enabledRawIds || enabledRawIds.has(a.attemptId)} live={isAttemptLive(a.state)} />
+            ))}
             <div className="tl" ref={tlRef}>
               {tl.attempts.length === 0 && (
                 emptySlot ? (
@@ -1275,7 +1328,7 @@ export function SessionConversation({
               {orphanFoldDividers.map((div) => (
                 <FoldDividerBar key={div.eventId} info={div} onOpenFoldNode={onOpenFoldNode} />
               ))}
-              {tailStandaloneReceipts.map((rc) => (
+              {[...extraTailReceipts, ...tailStandaloneReceipts].map((rc) => (
                 <ChildReceiptCommRail
                   key={rc.key}
                   cr={rc.meta}

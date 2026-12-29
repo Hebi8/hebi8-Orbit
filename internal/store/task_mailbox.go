@@ -38,6 +38,7 @@ func (s *Store) GetTaskMailboxState(ctx context.Context, taskID string) (TaskMai
 			SELECT r.started_at FROM attempts r
 			WHERE r.task_id = t.task_id AND r.attempt_no > a.attempt_no
 			  AND r.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+			  AND COALESCE(r.cancel_reason_kind, '') != 'prewarm_release'
 			ORDER BY r.attempt_no LIMIT 1
 		)
 		FROM tasks t

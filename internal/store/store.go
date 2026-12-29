@@ -1344,10 +1344,7 @@ func backupBeforeV7Migration(ctx context.Context, db *sql.DB, absPath string) er
 	}
 	var attSQL sql.NullString
 	_ = db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='table' AND name='attempts'`).Scan(&attSQL)
-	needsAttemptsRebuild := attSQL.Valid &&
-		(!strings.Contains(attSQL.String, "'"+string(protocol.TriggerChildResult)+"'") ||
-			!strings.Contains(attSQL.String, "'"+string(protocol.TriggerRolloverSeal)+"'") ||
-			!strings.Contains(attSQL.String, "'"+string(protocol.TriggerRolloverRenew)+"'"))
+	needsAttemptsRebuild := attemptsTableNeedsTriggerRebuild(attSQL)
 	if hasV7 > 0 && !needsAttemptsRebuild {
 		return nil
 	}

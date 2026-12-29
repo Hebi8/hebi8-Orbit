@@ -1229,25 +1229,34 @@ func TestVoiceInterruptEndpointBundledFollowupAndEffortClamp(t *testing.T) {
 		t.Fatalf("expected followup with missing voiceInterrupt target to succeed, got %d %s", fBestEffort.Code, fBestEffort.Body.String())
 	}
 
-	// 5. Downward-only TemporaryThoughtLevel = "medium" clamp on voiceMode=true human turns.
+	// 5. AdapterAgy NEVER overrides TemporaryThoughtLevel in Voice Mode (preserves Gemini Prefix KV Cache),
+	// while non-agy adapters (e.g. AdapterCodex) retain the downward-only "medium" clamp.
 	for _, tc := range []struct {
 		name      string
+		adapter   protocol.Adapter
 		voiceMode bool
 		cfg       map[string]string
 		wantTemp  string
 	}{
-		{"voice_default_empty", true, map[string]string{}, "medium"},
-		{"voice_high", true, map[string]string{"effort": "high"}, "medium"},
-		{"voice_xhigh", true, map[string]string{"thought_level": "xhigh"}, "medium"},
-		{"voice_max", true, map[string]string{"reasoning_effort": "max"}, "medium"},
-		{"voice_medium_unchanged", true, map[string]string{"effort": "medium"}, ""},
-		{"voice_low_not_raised", true, map[string]string{"effort": "low"}, ""},
-		{"voice_minimal_not_raised", true, map[string]string{"thought_level": "minimal"}, ""},
-		{"voice_none_not_raised", true, map[string]string{"effort": "none"}, ""},
-		{"voice_fast_not_raised", true, map[string]string{"effort": "fast"}, ""},
-		{"text_high_untouched", false, map[string]string{"effort": "high"}, ""},
+		{"agy_voice_default_empty", protocol.AdapterAgy, true, map[string]string{}, ""},
+		{"agy_voice_high_untouched", protocol.AdapterAgy, true, map[string]string{"effort": "high"}, ""},
+		{"agy_voice_xhigh_untouched", protocol.AdapterAgy, true, map[string]string{"thought_level": "xhigh"}, ""},
+		{"agy_voice_max_untouched", protocol.AdapterAgy, true, map[string]string{"reasoning_effort": "max"}, ""},
+		{"agy_voice_medium_untouched", protocol.AdapterAgy, true, map[string]string{"effort": "medium"}, ""},
+		{"agy_voice_low_untouched", protocol.AdapterAgy, true, map[string]string{"effort": "low"}, ""},
+		{"codex_voice_default_empty", protocol.AdapterCodex, true, map[string]string{}, "medium"},
+		{"codex_voice_high", protocol.AdapterCodex, true, map[string]string{"effort": "high"}, "medium"},
+		{"codex_voice_xhigh", protocol.AdapterCodex, true, map[string]string{"thought_level": "xhigh"}, "medium"},
+		{"codex_voice_max", protocol.AdapterCodex, true, map[string]string{"reasoning_effort": "max"}, "medium"},
+		{"codex_voice_medium_unchanged", protocol.AdapterCodex, true, map[string]string{"effort": "medium"}, ""},
+		{"codex_voice_low_not_raised", protocol.AdapterCodex, true, map[string]string{"effort": "low"}, ""},
+		{"codex_voice_minimal_not_raised", protocol.AdapterCodex, true, map[string]string{"thought_level": "minimal"}, ""},
+		{"codex_voice_none_not_raised", protocol.AdapterCodex, true, map[string]string{"effort": "none"}, ""},
+		{"codex_voice_fast_not_raised", protocol.AdapterCodex, true, map[string]string{"effort": "fast"}, ""},
+		{"codex_text_high_untouched", protocol.AdapterCodex, false, map[string]string{"effort": "high"}, ""},
 	} {
 		rec := att2
+		rec.Adapter = tc.adapter
 		rec.AttemptView.VoiceMode = tc.voiceMode
 		rec.DesiredConfig = map[string]string{}
 		for k, v := range tc.cfg {

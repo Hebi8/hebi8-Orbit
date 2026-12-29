@@ -811,7 +811,8 @@ func (p attemptTriggerPayload) applyInitiator(a *protocol.AttemptView) {
 		a.TriggerKind == protocol.TriggerRetry ||
 		a.TriggerKind == protocol.TriggerInitial ||
 		a.TriggerKind == protocol.TriggerWorkspaceImport ||
-		a.TriggerKind == protocol.TriggerDeploy:
+		a.TriggerKind == protocol.TriggerDeploy ||
+		a.TriggerKind == protocol.TriggerVoicePrewarm:
 		a.InitiatorActorKind = protocol.ActorHuman
 	}
 }
@@ -871,7 +872,7 @@ func resolveTurnPresenceModeParsed(
 		tp.applyInitiator(&view)
 		refineAttemptInitiatorFromTask(&view, parentTaskID, "", "", "")
 	}
-	isChildInitial := strings.TrimSpace(parentTaskID) != "" && (view.AttemptNo <= 1 || view.TriggerKind == protocol.TriggerInitial)
+	isChildInitial := strings.TrimSpace(parentTaskID) != "" && (view.AttemptNo <= 1 || view.TriggerKind == protocol.TriggerInitial) && view.TriggerKind != protocol.TriggerVoicePrewarm
 	isHumanTurn := view.TriggerKind != protocol.TriggerChildResult &&
 		strings.TrimSpace(view.BusWakeReason) == "" &&
 		strings.TrimSpace(view.BusWakeTicketID) == "" &&
@@ -911,7 +912,7 @@ func refineAttemptInitiatorFromTask(
 	createdBy protocol.TaskCreatedBy,
 	goal string,
 ) {
-	if a.TriggerKind == protocol.TriggerInitial || (a.AttemptNo == 1 && a.TriggerKind != protocol.TriggerManualImport) {
+	if a.TriggerKind == protocol.TriggerInitial || (a.AttemptNo == 1 && a.TriggerKind != protocol.TriggerManualImport && a.TriggerKind != protocol.TriggerVoicePrewarm) {
 		promptToCheck := strings.TrimSpace(a.PromptText)
 		if promptToCheck == "" {
 			promptToCheck = strings.TrimSpace(goal)

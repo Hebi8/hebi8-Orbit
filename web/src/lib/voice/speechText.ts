@@ -14,7 +14,7 @@ export interface InterruptedSayPrefix {
   wasTruncated: boolean;
 }
 
-const LEAD_IN_MAX_CHUNK_LEN = 36;
+const LEAD_IN_MAX_CHUNK_LEN = 22;
 const LEAD_IN_CLAUSE_MIN_LEN = 10;
 const DEFAULT_MAX_CHUNK_LEN = 64;
 
@@ -97,7 +97,7 @@ function findLeadInClauseCut(piece: string): number {
 /**
  * Splits clean spoken text into natural TTS chunks for low-latency prefetching.
  * When maxChunkLen is omitted (default Voice Mode), applies asymmetric clause-first chunking:
- * Chunk 0 breaks at the first sentence end or natural clause boundary (>=10 chars) capped at 36 chars
+ * Chunk 0 breaks at the first sentence end or natural clause boundary (>=10 chars) capped at 22 chars
  * for fast opening synthesis, and subsequent chunks cap at 64 chars.
  */
 export function splitSpokenSentences(raw: string, maxChunkLen?: number): string[] {

@@ -814,7 +814,7 @@ function SessionComposer({
         toast('上一轮中途断了，请先手动查看工作区后再继续发送', 'err');
         return;
       }
-      const mode: FollowupMode = busy ? (canInjectInTurn ? 'inject' : 'steer') : 'queue';
+      const mode: FollowupMode = canInjectInTurn ? 'inject' : (busy ? 'steer' : 'queue');
       const runtime = buildRuntimePayload();
       followup.mutate({
         submittedTaskId: task.taskId,

@@ -78,7 +78,6 @@ LEGACY_PROD_FILE_CEILINGS: dict[str, int] = {
     "internal/store/tasks.go": 1400,
     "web/src/hooks/queries.ts": 1300,
     "web/src/lib/api.ts": 1800,
-    "web/src/lib/voiceCall.ts": 1600,
     "web/src/lib/voiceDictation.ts": 1350,
     "web/src/preview/api.ts": 1450,
     "web/src/session/SessionConversation.tsx": 1450,

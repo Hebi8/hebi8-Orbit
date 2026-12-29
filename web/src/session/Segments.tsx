@@ -652,6 +652,7 @@ export function Segments({
   voiceMode = false,
   isNonHumanWakeup = false,
   isSubscribedWakeup = false,
+  promoteFirstInput = false,
   attemptFinishedAt,
   replyEventId,
   taskId,
@@ -668,6 +669,7 @@ export function Segments({
   voiceMode?: boolean;
   isNonHumanWakeup?: boolean;
   isSubscribedWakeup?: boolean;
+  promoteFirstInput?: boolean;
   attemptFinishedAt?: number | null;
   replyEventId?: string;
   compact?: boolean;
@@ -720,6 +722,11 @@ export function Segments({
     }
     return { workByKey: byKey, lastWorkKey: lastKey };
   }, [visible]);
+  const promotedInputKey = useMemo(() => {
+    if (!promoteFirstInput) return '';
+    const first = visible.find((s) => s.kind === 'input');
+    return first ? first.key : '';
+  }, [promoteFirstInput, visible]);
   const hasProcess = useMemo(
     () => Array.from(workByKey.values()).some((g) => g.items.length > 0) || (workByKey.size > 0 && live),
     [workByKey, live],
@@ -755,7 +762,28 @@ export function Segments({
               />
             );
           }
-          case 'input':
+          case 'input': {
+            const isPromotedPrimary = Boolean(promotedInputKey && s.key === promotedInputKey);
+            if (isPromotedPrimary) {
+              return (
+                <div
+                  className="it u"
+                  key={s.key}
+                  data-input-id={s.input.inputId}
+                  data-voice-origin={s.input.voiceMode ? 'true' : undefined}
+                >
+                  <div className="ub">
+                    {s.input.voiceMode && (
+                      <span className="voice-origin-ico" title="语音输入" aria-label="语音输入">
+                        <AudioLines size={12.5} strokeWidth={1.85} aria-hidden="true" />
+                      </span>
+                    )}
+                    {s.input.body}
+                  </div>
+                  <div className="umeta hover-meta">{hhmm(s.input.createdAt)}</div>
+                </div>
+              );
+            }
             return (
               <div
                 className="it u u-injected"
@@ -780,6 +808,7 @@ export function Segments({
                 </div>
               </div>
             );
+          }
           case 'msg':
             return (
               <MsgSegmentRow

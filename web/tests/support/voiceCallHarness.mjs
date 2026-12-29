@@ -95,6 +95,7 @@ export function createVoiceCallHarness(hooks = {}) {
   const browserCalls = [];
   const earcons = [];
   const interruptCalls = [];
+  const prewarmCalls = [];
   const state = { abortedPlayback: false, releasePlayback: null };
 
   voiceCallController.setTestHooks({
@@ -125,6 +126,10 @@ export function createVoiceCallHarness(hooks = {}) {
       interruptCalls.push({ taskId, req });
       return { ok: true, eventId: req.eventId, revisionEventId: 'evt_rev_1', seq: 99 };
     },
+    prewarmVoiceTask: async (taskId) => {
+      prewarmCalls.push(taskId);
+      return { ok: true, prewarmed: true, attemptId: 'att_prewarm_1', dispatched: true };
+    },
     ...hooks,
   });
 
@@ -133,6 +138,7 @@ export function createVoiceCallHarness(hooks = {}) {
     browserCalls,
     earcons,
     interruptCalls,
+    prewarmCalls,
     get abortedPlayback() {
       return state.abortedPlayback;
     },

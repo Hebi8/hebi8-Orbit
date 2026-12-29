@@ -100,6 +100,7 @@ func checkNeedsVerificationTx(ctx context.Context, tx *sql.Tx, taskID string, ve
 	err := tx.QueryRowContext(ctx, `
 		SELECT attempt_id FROM attempts
 		WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+		  AND COALESCE(cancel_reason_kind, '') != 'prewarm_release'
 		ORDER BY attempt_no DESC LIMIT 1
 	`, taskID).Scan(&lastAttemptID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -143,13 +144,13 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		var projectID, taskGoal, taskStateStr string
-		var activeAttID, latestDlvID, desiredCfgJSON, reqResJSON sql.NullString
+		var activeAttID, latestDlvID, desiredCfgJSON, reqResJSON, waitingReason sql.NullString
 		var archivedAt sql.NullInt64
 		var prefAdapter string
 		err := tx.QueryRowContext(ctx, `
-			SELECT project_id, state, goal, active_attempt_id, latest_delivery_id, preferred_adapter, desired_config_json, required_resources, archived_at
+			SELECT project_id, state, waiting_reason, goal, active_attempt_id, latest_delivery_id, preferred_adapter, desired_config_json, required_resources, archived_at
 			FROM tasks WHERE task_id = ?
-		`, p.TaskID).Scan(&projectID, &taskStateStr, &taskGoal, &activeAttID, &latestDlvID, &prefAdapter, &desiredCfgJSON, &reqResJSON, &archivedAt)
+		`, p.TaskID).Scan(&projectID, &taskStateStr, &waitingReason, &taskGoal, &activeAttID, &latestDlvID, &prefAdapter, &desiredCfgJSON, &reqResJSON, &archivedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: task %s", ErrNotFound, p.TaskID)
 		}
@@ -167,6 +168,18 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 				return wErr
 			} else if waitingPipe {
 				return fmt.Errorf("%w: task %s is waiting on an active predecessor pipeline task", ErrConflict, p.TaskID)
+			}
+		}
+		if p.TriggerKind == protocol.TriggerVoicePrewarm {
+			var queuedCount int
+			if err := tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM task_pending_inputs
+				WHERE task_id = ? AND state = 'queued'
+			`, p.TaskID).Scan(&queuedCount); err != nil {
+				return err
+			}
+			if queuedCount > 0 {
+				return fmt.Errorf("%w: task %s has queued pending inputs", ErrConflict, p.TaskID)
 			}
 		}
 
@@ -212,6 +225,15 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 
 		prompt := p.Prompt
 		triggerPayload := cloneMap(p.TriggerPayload)
+		if p.TriggerKind == protocol.TriggerVoicePrewarm {
+			if triggerPayload == nil {
+				triggerPayload = map[string]any{}
+			}
+			triggerPayload["prewarmPrevTaskState"] = taskStateStr
+			if waitingReason.Valid && strings.TrimSpace(waitingReason.String) != "" {
+				triggerPayload["prewarmPrevWaitingReason"] = strings.TrimSpace(waitingReason.String)
+			}
+		}
 		if protocol.IsAgyYoloMode(adapter, desiredCfg["mode"]) {
 			triggerPayload["explicitFullPermission"] = true
 		}
@@ -253,7 +275,7 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 		}
 
 		// Resolve any previous blocked inbox card for the last attempt when retrying/continuing
-		if lastAtt != nil {
+		if lastAtt != nil && p.TriggerKind != protocol.TriggerVoicePrewarm {
 			_, _ = tx.ExecContext(ctx, `
 				UPDATE inbox_items SET state = 'resolved', resolved_at = ?, updated_at = ?
 				WHERE inbox_id = ? AND state = 'open'
@@ -484,7 +506,7 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 	// Leading '/' slash commands (e.g. /compact) MUST NOT trigger or consume the pending fold opening.
 	// Explicit resets (fork_new_session) clear any pending fold opening rather than injecting pre-reset history.
 	isSlashPrompt := strings.HasPrefix(strings.TrimSpace(p.Prompt), "/")
-	if p.ProjectID == protocol.PAProjectID && (wasExplicitReset || !isSlashPrompt) {
+	if p.ProjectID == protocol.PAProjectID && p.TriggerKind != protocol.TriggerVoicePrewarm && (wasExplicitReset || !isSlashPrompt) {
 		if isMain, mErr := isHebi8MainTaskTx(ctx, tx, p.TaskID); mErr != nil {
 			return AttemptRecord{}, protocol.EventRecord{}, mErr
 		} else if isMain {
@@ -521,7 +543,7 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 						break
 					}
 					if _, hasGen := tp["hebi8OpeningGeneration"]; !hasGen {
-						if pr := strings.TrimSpace(extractFullPromptText(tpJSON)); !strings.HasPrefix(pr, "/") {
+						if pr := strings.TrimSpace(extractFullPromptText(tpJSON)); pr != "" && !strings.HasPrefix(pr, "/") {
 							openingDelivered = true
 							break
 						}
@@ -731,6 +753,7 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 					SELECT state, COALESCE(execution_disposition, '')
 					FROM attempts
 					WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+					  AND COALESCE(cancel_reason_kind, '') != 'prewarm_release'
 					ORDER BY attempt_no DESC LIMIT 1
 				`, p.TaskID).Scan(&lastState, &lastDisp); qErr == nil &&
 					(protocol.AttemptState(lastState) == protocol.AttemptExpired || protocol.AttemptState(lastState) == protocol.AttemptNeedsVerification) &&
@@ -1396,6 +1419,7 @@ func (s *Store) GetLatestAttemptIDForTask(ctx context.Context, taskID string) (s
 		SELECT attempt_id
 		FROM attempts
 		WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+		  AND COALESCE(cancel_reason_kind, '') != 'prewarm_release'
 		ORDER BY attempt_no DESC
 		LIMIT 1
 	`, strings.TrimSpace(taskID)).Scan(&attID)

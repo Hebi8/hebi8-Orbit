@@ -1260,6 +1260,16 @@ func (s *Server) followupTaskInternal(
 	}
 	defer releaseFollowupMailbox()
 
+	if req.VoiceMode && mode == protocol.FollowupModeQueue && busMirrorEligible {
+		if curTask, tErr := s.store.GetTask(ctx, taskID); tErr == nil && strings.TrimSpace(curTask.ActiveAttemptID) != "" {
+			if curAtt, aErr := s.store.GetAttemptRecord(ctx, curTask.ActiveAttemptID); aErr == nil &&
+				curAtt.TriggerKind == protocol.TriggerVoicePrewarm && !curAtt.CancelRequested {
+				mode = protocol.FollowupModeInject
+				submitParams.Mode = protocol.FollowupModeInject
+			}
+		}
+	}
+
 	subRes, err := s.store.SubmitFollowupAtomic(ctx, submitParams)
 	if errors.Is(err, store.ErrForbidden) {
 		return resp, nil, http.StatusForbidden, "ERR_FORBIDDEN", err
@@ -1327,6 +1337,13 @@ func (s *Server) followupTaskInternal(
 
 	if subRes.PendingInput != nil {
 		if busMirrorEligible && subRes.InjectEligible {
+			if req.VoiceMode &&
+				mode == protocol.FollowupModeQueue &&
+				subRes.ActiveAttempt != nil &&
+				subRes.ActiveAttempt.TriggerKind == protocol.TriggerVoicePrewarm &&
+				!subRes.ActiveAttempt.CancelRequested {
+				mode = protocol.FollowupModeInject
+			}
 			inStandby := subRes.ActiveAttempt != nil && s.hasBusReadStandby(taskID, subRes.ActiveAttempt.AttemptID)
 			handled := false
 			if mode == protocol.FollowupModeInject && subRes.ActiveAttempt != nil && !inStandby {

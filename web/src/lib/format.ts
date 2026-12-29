@@ -622,6 +622,7 @@ export function triggerLabel(k: TriggerKind): string {
     child_result: '子会话回传',
     rollover_seal: '会话交接整理',
     rollover_renew: '会话节点切换',
+    voice_prewarm: '语音预热',
   };
   return m[k] ?? k;
 }

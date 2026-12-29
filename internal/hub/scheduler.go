@@ -704,7 +704,15 @@ func buildTurnPresenceDirectiveForMode(mode string) string {
 }
 
 func buildVoiceModeDirectiveClause(spokenLang string) string {
-	base := " Voice Mode is active (full-duplex micro-beats): (1) before calling tools or reading files, emit one ultra-short (<=15 chars) spoken reflex bus_say(to=\"user\", body=...); (2) TTS speaks ONLY spoken/body—keep every body to 1-2 short natural spoken sentences (target <=45 spoken CJK/Japanese chars or <=25 English words per bubble; split multi-part answers into 2 short beats, zero code blocks, Markdown tables, or long paths), put visual tables, code, or structured breakdowns in detail, and call bus_read(wait_ms=45000) after your concluding bus_say (optionally with end=true so TTS finishes uninterrupted) to hold the live turn open for the next spoken utterance until bus_read returns empty."
+	return buildVoiceModeDirectiveClauseForAttempt(spokenLang, false)
+}
+
+func buildVoiceModeDirectiveClauseForAttempt(spokenLang string, voicePrewarm bool) string {
+	step1 := "(1) before calling tools or reading files, emit one ultra-short (<=15 chars) spoken reflex bus_say(to=\"user\", body=...);"
+	if voicePrewarm {
+		step1 = "(1) ONLY AFTER receiving a real human utterance from your initial standby bus_read(wait_ms=45000) (NEVER before that initial standby bus_read), before calling subsequent tools or reading files, emit one ultra-short (<=15 chars) spoken reflex bus_say(to=\"user\", body=...);"
+	}
+	base := " Voice Mode is active (full-duplex micro-beats): " + step1 + " (2) TTS speaks ONLY spoken/body—keep every body to 1-2 short natural spoken sentences (target <=45 spoken CJK/Japanese chars or <=25 English words per bubble; split multi-part answers into 2 short beats, zero code blocks, Markdown tables, or long paths), put visual tables, code, or structured breakdowns in detail, and call bus_read(wait_ms=45000) after your concluding bus_say (optionally with end=true so TTS finishes uninterrupted) to hold the live turn open for the next spoken utterance until bus_read returns empty."
 	if lang := strings.TrimSpace(spokenLang); lang != "" {
 		base += fmt.Sprintf(" (3) TTS spoken language is %s: when it differs from the written language, write concise screen text in body and natural spoken %s in spoken; omit spoken when written and spoken languages match.", lang, lang)
 	}
@@ -719,6 +727,10 @@ func buildTurnInteractiveSurfaceCue(mode string, voiceMode bool) string {
 }
 
 func buildTurnPresenceDirectiveForVoiceMode(mode string, voiceMode bool, spokenLang string) string {
+	return buildTurnPresenceDirectiveForVoiceModeWithPrewarm(mode, voiceMode, spokenLang, false)
+}
+
+func buildTurnPresenceDirectiveForVoiceModeWithPrewarm(mode string, voiceMode bool, spokenLang string, voicePrewarm bool) string {
 	isVoiceHuman := voiceMode && (mode == protocol.TurnPresenceHumanPresent || mode == protocol.TurnPresenceHebi8Human)
 	dir := buildTurnPresenceBaseForMode(mode, !isVoiceHuman)
 	if dir == "" {
@@ -730,7 +742,7 @@ func buildTurnPresenceDirectiveForVoiceMode(mode string, voiceMode bool, spokenL
 	}
 	var clause string
 	if isVoiceHuman {
-		clause = buildVoiceModeDirectiveClause(spokenLang)
+		clause = buildVoiceModeDirectiveClauseForAttempt(spokenLang, voicePrewarm)
 	} else {
 		clause = buildTurnInteractiveSurfaceCue(mode, voiceMode)
 	}
@@ -774,6 +786,9 @@ func maxTurnPresenceReserveUnits() int {
 			maxUnits = u
 		}
 		if u := EstimateContextUnits(buildTurnPresenceDirectiveForVoiceMode(mode, true, "ja-JP") + "\n\n"); u > maxUnits {
+			maxUnits = u
+		}
+		if u := EstimateContextUnits(buildTurnPresenceDirectiveForVoiceModeWithPrewarm(mode, true, "ja-JP", true) + "\n\n"); u > maxUnits {
 			maxUnits = u
 		}
 	}
@@ -1139,7 +1154,8 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 		return nil, false
 	}
-	allowGoalFallback := !(len(att.Attachments) > 0 && (att.TriggerKind == protocol.TriggerFollowup || (hasExplicitPromptKey && att.AttemptNo > 1)))
+	allowGoalFallback := att.TriggerKind != protocol.TriggerVoicePrewarm &&
+		!(len(att.Attachments) > 0 && (att.TriggerKind == protocol.TriggerFollowup || (hasExplicitPromptKey && att.AttemptNo > 1)))
 	if allowGoalFallback && (prompt == "" || (undecoratedPrompt == "" && (meta.promptPreDecorated || usedOverride))) {
 		if task, ok := getTask(); ok {
 			if prompt == "" {
@@ -1148,6 +1164,12 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 			if undecoratedPrompt == "" {
 				undecoratedPrompt = strings.TrimSpace(task.Goal)
 			}
+		}
+	}
+	if att.TriggerKind == protocol.TriggerVoicePrewarm && prompt == "" {
+		prompt = voicePrewarmStandbyPrompt
+		if undecoratedPrompt == "" {
+			undecoratedPrompt = voicePrewarmStandbyPrompt
 		}
 	}
 	promptBody, _, _ := splitTrailingTurnPresence(prompt)
@@ -1161,7 +1183,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 	}
 	isSlashPrompt := strings.HasPrefix(strings.TrimSpace(rawUserPrompt), "/")
-	if !meta.promptPreDecorated && !usedOverride {
+	if !meta.promptPreDecorated && !usedOverride && att.TriggerKind != protocol.TriggerVoicePrewarm {
 		dec, decErr := s.decorateAttemptPromptWithMeta(ctx, att, prompt, att.RefTasks)
 		if decErr != nil {
 			return protocol.AttemptDispatchFrame{}, 0, nil, "", decErr
@@ -1206,9 +1228,11 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		if vs, vsErr := s.store.GetVoiceSettings(ctx); vsErr == nil {
 			voiceSpokenLang = vs.TTSSpokenLang
 		}
-		// Downward-only temporary medium effort clamp for voice turns to cut first-sound TTFT
+		// Downward-only temporary medium effort clamp for non-AGY voice turns to cut first-sound TTFT
 		// without ever raising an explicit low/minimal effort or mutating DesiredConfig.
-		if temporaryThoughtLevel == "" {
+		// Never toggle thought_level on AdapterAgy: changing it rewrites Gemini's system-line model ID
+		// and busts Prefix KV Cache.
+		if att.Adapter != protocol.AdapterAgy && temporaryThoughtLevel == "" {
 			eff := strings.ToLower(strings.TrimSpace(att.DesiredConfig["effort"]))
 			if eff == "" {
 				eff = strings.ToLower(strings.TrimSpace(att.DesiredConfig["thought_level"]))
@@ -1242,7 +1266,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 				}
 			}
 		}
-		turnPresence = buildTurnPresenceDirectiveForVoiceMode(turnMode, voiceHumanTurn, voiceSpokenLang)
+		turnPresence = buildTurnPresenceDirectiveForVoiceModeWithPrewarm(turnMode, voiceHumanTurn, voiceSpokenLang, att.TriggerKind == protocol.TriggerVoicePrewarm)
 		if turnPresence != "" && !hasTurnPresenceDirective(prompt) {
 			if strings.TrimSpace(prompt) == "" {
 				prompt = turnPresence

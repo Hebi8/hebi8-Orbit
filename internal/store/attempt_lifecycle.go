@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
@@ -10,14 +11,49 @@ import (
 	"time"
 )
 
+// CancelReasonPrewarmRelease identifies an internal empty voice_prewarm standby shell release
+// that cancels only the unused attempt without marking the parent task or its mailbox cancelled.
+const CancelReasonPrewarmRelease = "prewarm_release"
+
+func isNonTaskCancelReason(kind string) bool {
+	return kind == "steer" || kind == CancelReasonPrewarmRelease
+}
+
+func restoredTaskStateAfterPrewarmRelease(att AttemptRecord) (protocol.TaskState, any) {
+	if att.TriggerPayloadJSON != "" {
+		var tp map[string]any
+		if json.Unmarshal([]byte(att.TriggerPayloadJSON), &tp) == nil {
+			st := protocol.TaskState(strings.TrimSpace(stringField(tp, "prewarmPrevTaskState")))
+			switch st {
+			case protocol.TaskStateInReview, protocol.TaskStateDone, protocol.TaskStateFailed, protocol.TaskStateCancelled:
+				var waitVal any
+				if wr := strings.TrimSpace(stringField(tp, "prewarmPrevWaitingReason")); wr != "" {
+					waitVal = wr
+				}
+				return st, waitVal
+			}
+		}
+	}
+	return protocol.TaskStateInReview, nil
+}
+
+func hasQueuedPendingInputsTx(ctx context.Context, tx *sql.Tx, taskID string) (bool, error) {
+	var exists int
+	err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM task_pending_inputs WHERE task_id = ? AND state = 'queued')
+	`, taskID).Scan(&exists)
+	return exists != 0, err
+}
+
 // CancelTaskResult reports how a cancel request was handled.
 type CancelTaskResult struct {
-	Attempt         AttemptRecord
-	CancelledNow    bool
-	NeedsRunnerSend bool
-	AffectedTaskIDs []string
-	ReplayedReceipt *protocol.PAActionResult
-	Events          []protocol.EventRecord
+	Attempt          AttemptRecord
+	CancelledNow     bool
+	NeedsRunnerSend  bool
+	AutoConsumeQueue bool
+	AffectedTaskIDs  []string
+	ReplayedReceipt  *protocol.PAActionResult
+	Events           []protocol.EventRecord
 }
 
 // CancelTaskActiveAttempt either immediately cancels a never-dispatched leased attempt
@@ -320,8 +356,9 @@ func cancelAttemptTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID
 }
 
 func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID, reason string, now int64, events *[]protocol.EventRecord) ([]string, []string, error) {
+	isNonTaskCancel := isNonTaskCancelReason(att.CancelReasonKind)
 	settledValue := 0
-	if att.CancelReasonKind == "steer" {
+	if isNonTaskCancel {
 		settledValue = 1
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -342,19 +379,33 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 	}
 
 	isSteer := att.CancelReasonKind == "steer"
+	isPrewarmRelease := att.CancelReasonKind == CancelReasonPrewarmRelease
+	targetTaskState := protocol.TaskStateCancelled
+	var targetWaitReason any
 	drainFlag := 0
 	var steerVal any
 	if isSteer && att.SteerInputID != "" {
 		drainFlag = 1
 		steerVal = att.SteerInputID
+	} else if isPrewarmRelease {
+		targetTaskState, targetWaitReason = restoredTaskStateAfterPrewarmRelease(att)
+		if targetTaskState != protocol.TaskStateCancelled && targetTaskState != protocol.TaskStateFailed {
+			hasQueued, qErr := hasQueuedPendingInputsTx(ctx, tx, att.TaskID)
+			if qErr != nil {
+				return nil, nil, qErr
+			}
+			if hasQueued {
+				drainFlag = 1
+			}
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE tasks
-		SET state = 'cancelled', active_attempt_id = NULL, waiting_reason = NULL,
+		SET state = ?, active_attempt_id = NULL, waiting_reason = ?,
 		    pending_queue_drain = ?, pending_steer_input_id = ?,
 		    version = version + 1, updated_at = ?
 		WHERE task_id = ? AND active_attempt_id = ?
-	`, drainFlag, steerVal, now, att.TaskID, att.AttemptID); err != nil {
+	`, string(targetTaskState), targetWaitReason, drainFlag, steerVal, now, att.TaskID, att.AttemptID); err != nil {
 		return nil, nil, err
 	}
 	// Release any queued annotations tied to this attempt back to 'open' and report affected deliveries (S6)
@@ -375,8 +426,8 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 		"state":  protocol.AttemptCancelled,
 		"reason": reason,
 	}
-	if isSteer {
-		ev1Payload["cancelReasonKind"] = "steer"
+	if isNonTaskCancel {
+		ev1Payload["cancelReasonKind"] = att.CancelReasonKind
 	}
 	if len(revertedDeliveryIDs) > 0 {
 		ev1Payload["revertedDeliveryIds"] = revertedDeliveryIDs
@@ -399,7 +450,7 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 	}
 	*events = append(*events, ev1)
 
-	if isSteer {
+	if isNonTaskCancel {
 		return []string{att.TaskID}, nil, nil
 	}
 
@@ -840,4 +891,150 @@ func upsertBlockedInboxTx(ctx context.Context, tx *sql.Tx, projectID, taskID, at
 			resolved_at = NULL
 	`, inboxID, projectID, taskID, attemptID, title, summary, priority, now, now)
 	return err
+}
+
+func isEmptyVoicePrewarmAttemptTx(ctx context.Context, tx *sql.Tx, taskID, attemptID string) (bool, error) {
+	var triggerKind, state string
+	var outDlv, folderJSON sql.NullString
+	qErr := tx.QueryRowContext(ctx, `
+		SELECT trigger_kind, state, output_delivery_id, folder_changes_json
+		FROM attempts WHERE task_id = ? AND attempt_id = ?
+	`, taskID, attemptID).Scan(&triggerKind, &state, &outDlv, &folderJSON)
+	if errors.Is(qErr, sql.ErrNoRows) {
+		return false, nil
+	}
+	if qErr != nil {
+		return false, qErr
+	}
+	if protocol.TriggerKind(triggerKind) != protocol.TriggerVoicePrewarm || !protocol.IsActiveAttemptState(protocol.AttemptState(state)) {
+		return false, nil
+	}
+	if outDlv.Valid && strings.TrimSpace(outDlv.String) != "" {
+		return false, nil
+	}
+	if folderJSON.Valid && strings.TrimSpace(folderJSON.String) != "" && strings.TrimSpace(folderJSON.String) != "{}" {
+		var fc protocol.FolderChangesSummary
+		if json.Unmarshal([]byte(folderJSON.String), &fc) == nil && len(fc.Files) > 0 {
+			return false, nil
+		}
+	}
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`SELECT COUNT(*) FROM task_pending_inputs WHERE task_id = ? AND (state = 'queued' OR dispatched_attempt_id = ?)`, []any{taskID, attemptID}},
+		{`SELECT COUNT(*) FROM events WHERE task_id = ? AND attempt_id = ? AND kind = ?`, []any{taskID, attemptID, string(protocol.EventAttemptInputInjected)}},
+		{`SELECT COUNT(*) FROM events WHERE task_id = ? AND attempt_id = ? AND kind = ? AND json_extract(payload_json, '$.source') = 'bus_say'`, []any{taskID, attemptID, string(protocol.EventACPMessageBatch)}},
+		{`SELECT COUNT(*) FROM deliveries WHERE task_id = ? AND attempt_id = ?`, []any{taskID, attemptID}},
+		{`SELECT COUNT(*) FROM approvals WHERE task_id = ? AND attempt_id = ?`, []any{taskID, attemptID}},
+	} {
+		var n int
+		if err := tx.QueryRowContext(ctx, q.sql, q.args...).Scan(&n); err != nil {
+			return false, err
+		}
+		if n > 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// IsEmptyVoicePrewarmAttempt reports whether attemptID on taskID is an active voice_prewarm shell
+// with zero consumed/queued inputs, zero bus_say events, and zero deliveries, folder changes, or approvals.
+func (s *Store) IsEmptyVoicePrewarmAttempt(ctx context.Context, taskID, attemptID string) (bool, error) {
+	taskID, attemptID = strings.TrimSpace(taskID), strings.TrimSpace(attemptID)
+	if taskID == "" || attemptID == "" {
+		return false, nil
+	}
+	var isEmpty bool
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		var txErr error
+		isEmpty, txErr = isEmptyVoicePrewarmAttemptTx(ctx, tx, taskID, attemptID)
+		return txErr
+	})
+	return isEmpty, err
+}
+
+// ReleaseEmptyVoicePrewarmAttempt atomically verifies inside a single write transaction that
+// taskID's active attempt is still an empty voice_prewarm shell and marks it cancel_reason_kind='prewarm_release'
+// (cancelling immediately if undispatched, or returning NeedsRunnerSend=true if dispatched), restoring
+// the task's prior idle state without marking the task or its mailbox cancelled.
+func (s *Store) ReleaseEmptyVoicePrewarmAttempt(ctx context.Context, taskID, actorID, reason string) (CancelTaskResult, bool, error) {
+	var res CancelTaskResult
+	var released bool
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return res, false, nil
+	}
+	if strings.TrimSpace(actorID) == "" {
+		actorID = "human"
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "voice_prewarm_standby_released"
+	}
+	now := time.Now().UnixMilli()
+
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var activeAttID sql.NullString
+		var archivedAt sql.NullInt64
+		if qErr := tx.QueryRowContext(ctx, `
+			SELECT active_attempt_id, archived_at FROM tasks WHERE task_id = ?
+		`, taskID).Scan(&activeAttID, &archivedAt); qErr != nil {
+			if errors.Is(qErr, sql.ErrNoRows) {
+				return nil
+			}
+			return qErr
+		}
+		if archivedAt.Valid || !activeAttID.Valid || strings.TrimSpace(activeAttID.String) == "" {
+			return nil
+		}
+		empty, eErr := isEmptyVoicePrewarmAttemptTx(ctx, tx, taskID, activeAttID.String)
+		if eErr != nil || !empty {
+			return eErr
+		}
+		att, lErr := loadAttemptRecordTx(ctx, tx, activeAttID.String)
+		if lErr != nil {
+			return lErr
+		}
+		if att.CancelRequested {
+			if att.CancelReasonKind == CancelReasonPrewarmRelease {
+				res.Attempt = att
+				res.NeedsRunnerSend = !(att.State == protocol.AttemptLeased && att.RunnerInstanceID == "")
+				released = true
+			}
+			return nil
+		}
+		if _, uErr := tx.ExecContext(ctx, `
+			UPDATE attempts
+			SET cancel_requested = 1,
+			    cancel_reason_kind = ?,
+			    steer_input_id = NULL
+			WHERE attempt_id = ?
+		`, CancelReasonPrewarmRelease, att.AttemptID); uErr != nil {
+			return uErr
+		}
+		att.CancelRequested = true
+		att.CancelReasonKind = CancelReasonPrewarmRelease
+		att.SteerInputID = ""
+		res.Attempt = att
+		released = true
+
+		neverDispatched := att.State == protocol.AttemptLeased && att.RunnerInstanceID == ""
+		if !neverDispatched {
+			res.NeedsRunnerSend = true
+			return nil
+		}
+		affected, _, cErr := cancelAttemptWithAffectedTx(ctx, tx, att, actorID, reason, now, &res.Events)
+		if cErr != nil {
+			return cErr
+		}
+		res.AffectedTaskIDs = affected
+		res.CancelledNow = true
+		res.NeedsRunnerSend = false
+		if hasQueued, qErr := hasQueuedPendingInputsTx(ctx, tx, att.TaskID); qErr == nil && hasQueued {
+			res.AutoConsumeQueue = true
+		}
+		return nil
+	})
+	return res, released, err
 }

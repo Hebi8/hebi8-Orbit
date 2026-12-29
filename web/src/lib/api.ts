@@ -25,6 +25,8 @@ import type {
   UpdateVoiceSettingsRequest,
   VoiceInterruptRequest,
   VoiceInterruptResponse,
+  VoicePrewarmRequest,
+  VoicePrewarmResponse,
   VoiceProviderMode,
   VoiceSettingsView,
   BusBackplaneResponse,
@@ -776,6 +778,13 @@ export const api = {
     });
   },
 
+  prewarmVoiceTask(taskId: string, req: VoicePrewarmRequest = {}): Promise<VoicePrewarmResponse> {
+    return apiFetch<VoicePrewarmResponse>(`/api/tasks/${enc(taskId)}/voice-prewarm`, {
+      method: 'POST',
+      json: req,
+    });
+  },
+
   updateTaskMCPs(taskId: string, req: UpdateTaskMCPsRequest): Promise<UpdateTaskMCPsResponse> {
     return apiFetch<UpdateTaskMCPsResponse>(`/api/tasks/${enc(taskId)}/mcps`, {
       method: 'PUT',
@@ -1442,7 +1451,7 @@ export const api = {
 
   async transcribeAudio(
     audioBlob: Blob,
-    opts?: { language?: string; prompt?: string; provider?: VoiceProviderMode },
+    opts?: { language?: string; prompt?: string; provider?: VoiceProviderMode; signal?: AbortSignal },
   ): Promise<AudioTranscribeResponse> {
     const form = new FormData();
     form.append('file', audioBlob, 'dictation.wav');
@@ -1455,6 +1464,7 @@ export const api = {
       headers: authedHeaders(undefined, { csrf: true }),
       body: form,
       credentials: apiCredentials(),
+      signal: opts?.signal,
     });
     if (!resp.ok) {
       throw await readApiError(resp, `语音转写失败 (HTTP ${resp.status})`);

@@ -362,6 +362,7 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 				_ = tx.QueryRowContext(ctx, `
 					SELECT attempt_id, state FROM attempts
 					WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+					  AND COALESCE(cancel_reason_kind, '') != 'prewarm_release'
 					ORDER BY attempt_no DESC LIMIT 1
 				`, afterTaskID).Scan(&predLastAttID, &predLastAttState)
 				var predGateState string

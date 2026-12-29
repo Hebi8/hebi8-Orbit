@@ -897,7 +897,7 @@ func applyStateFrameTx(
 	resetSettlement := 0
 	if isTerminal {
 		finishedAtVal = ts
-		if !(newState == protocol.AttemptCancelled && att.CancelReasonKind == "steer") {
+		if !(newState == protocol.AttemptCancelled && isNonTaskCancelReason(att.CancelReasonKind)) {
 			resetSettlement = 1
 		}
 	}
@@ -982,9 +982,15 @@ func applyStateFrameTx(
 			return err
 		}
 		res.TerminalAttemptID = att.AttemptID
-		if att.State == protocol.AttemptCancelled && att.CancelReasonKind == "steer" {
-			res.AutoConsumeQueue = true
-			res.SteerInputID = att.SteerInputID
+		if att.State == protocol.AttemptCancelled {
+			if att.CancelReasonKind == "steer" {
+				res.AutoConsumeQueue = true
+				res.SteerInputID = att.SteerInputID
+			} else if att.CancelReasonKind == CancelReasonPrewarmRelease {
+				if hasQueued, qErr := hasQueuedPendingInputsTx(ctx, tx, att.TaskID); qErr == nil && hasQueued {
+					res.AutoConsumeQueue = true
+				}
+			}
 		}
 		return nil
 	}
@@ -1176,7 +1182,10 @@ func applyStateFrameTx(
 		case protocol.AttemptCancelled:
 			drainFlag := 0
 			var steerVal any
+			targetTaskState := protocol.TaskStateCancelled
+			var targetWaitReason any
 			isSteer := att.CancelReasonKind == "steer"
+			isPrewarmRelease := att.CancelReasonKind == CancelReasonPrewarmRelease
 			if isSteer {
 				res.AutoConsumeQueue = true
 				res.SteerInputID = att.SteerInputID
@@ -1184,14 +1193,26 @@ func applyStateFrameTx(
 				if att.SteerInputID != "" {
 					steerVal = att.SteerInputID
 				}
+			} else if isPrewarmRelease {
+				targetTaskState, targetWaitReason = restoredTaskStateAfterPrewarmRelease(*att)
+				if targetTaskState != protocol.TaskStateCancelled && targetTaskState != protocol.TaskStateFailed {
+					hasQueued, qErr := hasQueuedPendingInputsTx(ctx, tx, att.TaskID)
+					if qErr != nil {
+						return qErr
+					}
+					if hasQueued {
+						drainFlag = 1
+						res.AutoConsumeQueue = true
+					}
+				}
 			}
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE tasks
-				SET state = 'cancelled', active_attempt_id = NULL, waiting_reason = NULL,
+				SET state = ?, active_attempt_id = NULL, waiting_reason = ?,
 				    pending_queue_drain = ?, pending_steer_input_id = ?,
 				    version = version + 1, updated_at = ?
 				WHERE task_id = ? AND active_attempt_id = ?
-			`, drainFlag, steerVal, ts, att.TaskID, att.AttemptID); err != nil {
+			`, string(targetTaskState), targetWaitReason, drainFlag, steerVal, ts, att.TaskID, att.AttemptID); err != nil {
 				return err
 			}
 			if ids, err := lookupQueuedAnnotationDeliveryIDsTx(ctx, tx, att.AttemptID); err == nil && len(ids) > 0 {
@@ -1207,7 +1228,7 @@ func applyStateFrameTx(
 				UPDATE inbox_items SET state = 'resolved', resolved_at = ?, updated_at = ?
 				WHERE inbox_id = ? AND state = 'open'
 			`, ts, ts, "inb:blk:"+att.AttemptID)
-			if !isSteer {
+			if !isNonTaskCancelReason(att.CancelReasonKind) {
 				cancelReason := strings.TrimSpace(errDetail)
 				if cancelReason == "" {
 					cancelReason = "attempt cancelled"
@@ -1239,7 +1260,7 @@ func applyStateFrameTx(
 		if newState == protocol.AttemptNeedsVerification || newState == protocol.AttemptFailed || newState == protocol.AttemptExpired {
 			evVis = protocol.VisibilityInbox
 		}
-		if !(newState == protocol.AttemptCancelled && att.CancelReasonKind == "steer") {
+		if !(newState == protocol.AttemptCancelled && isNonTaskCancelReason(att.CancelReasonKind)) {
 			// Compare receipt time to the parent resume time on the same Hub clock.
 			if err := enqueueChildParentNotificationTx(ctx, tx, att.TaskID, att.AttemptID, newState, time.Now().UnixMilli()); err != nil {
 				return err
@@ -1259,14 +1280,20 @@ func applyStateFrameTx(
 			return err
 		}
 		replyDetail = detail
-		isSilentBackgroundCheck = isSilentCheckMode && !replyDetail.hasBusSay && !replyDetail.hasHumanInTurnInput
+		tReply := strings.TrimSpace(replyDetail.reply.text)
+		isSilentPrewarmTimeout := att.TriggerKind == protocol.TriggerVoicePrewarm &&
+			!replyDetail.hasBusSay && !replyDetail.hasHumanInTurnInput &&
+			(tReply == "" || tReply == "Done." || tReply == "Done") &&
+			att.OutputDeliveryID == ""
+		isSilentBackgroundCheck = (isSilentCheckMode && !replyDetail.hasBusSay && !replyDetail.hasHumanInTurnInput) ||
+			isSilentPrewarmTimeout
 		if !isSilentBackgroundCheck && replyDetail.reply.eventID != "" {
 			evPayload["replyEventId"] = replyDetail.reply.eventID
 		}
 	}
 	reply := replyDetail.reply
-	if newState == protocol.AttemptCancelled && att.CancelReasonKind == "steer" {
-		evPayload["cancelReasonKind"] = "steer"
+	if newState == protocol.AttemptCancelled && isNonTaskCancelReason(att.CancelReasonKind) {
+		evPayload["cancelReasonKind"] = att.CancelReasonKind
 	}
 	if errCode != "" {
 		evPayload["errorCode"] = errCode
@@ -1296,7 +1323,7 @@ func applyStateFrameTx(
 	}
 	if inserted {
 		res.Events = append(res.Events, ev)
-		if isTerminal && !(newState == protocol.AttemptCancelled && att.CancelReasonKind == "steer") {
+		if isTerminal && !(newState == protocol.AttemptCancelled && isNonTaskCancelReason(att.CancelReasonKind)) {
 			if !isSilentBackgroundCheck {
 				detail := errDetail
 				if detail == "" {

@@ -106,7 +106,7 @@ func (s *Store) IsAttemptCancelledForContinuation(ctx context.Context, taskID, a
 			}
 			return err
 		}
-		if cancelKind.Valid && strings.TrimSpace(cancelKind.String) == "steer" {
+		if cancelKind.Valid && isNonTaskCancelReason(strings.TrimSpace(cancelKind.String)) {
 			isCont = true
 			return nil
 		}
@@ -493,6 +493,7 @@ func (s *Store) FireActiveDelegationEdgesIfQuiet(ctx context.Context, taskID str
 		qErr := tx.QueryRowContext(ctx, `
 			SELECT attempt_id, state FROM attempts
 			WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+			  AND COALESCE(cancel_reason_kind, '') != 'prewarm_release'
 			ORDER BY attempt_no DESC LIMIT 1
 		`, taskID).Scan(&lastAttID, &lastAttState)
 		if errors.Is(qErr, sql.ErrNoRows) {
@@ -612,12 +613,14 @@ func (s *Store) EvaluateChildBarrierGroup(ctx context.Context, parentTaskID, bar
 			           SELECT a.attempt_id FROM attempts a
 			           WHERE a.task_id = t.task_id
 			             AND a.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+			             AND COALESCE(a.cancel_reason_kind, '') != 'prewarm_release'
 			           ORDER BY a.attempt_no DESC LIMIT 1
 			       ), '') AS last_att_id,
 			       COALESCE((
 			           SELECT a.state FROM attempts a
 			           WHERE a.task_id = t.task_id
 			             AND a.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+			             AND COALESCE(a.cancel_reason_kind, '') != 'prewarm_release'
 			           ORDER BY a.attempt_no DESC LIMIT 1
 			       ), '') AS last_att_state,
 			       COALESCE((

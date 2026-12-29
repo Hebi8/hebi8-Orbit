@@ -1622,3 +1622,71 @@ func TestSubsession_V7NotificationUpgradePreservesHubEventOrderOverClockSkew(t *
 		}
 	})
 }
+
+func TestV7LegacyAttemptsUpgradeAddsVoicePrewarmTrigger(t *testing.T) {
+	t.Parallel()
+	ctx, tmp := context.Background(), t.TempDir()
+	dbPath := filepath.Join(tmp, "v7-legacy-prewarm.sqlite")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st1, err := store.Open(ctx, dbPath)
+	must(err)
+	must(st1.SyncRegistry(ctx, tmp,
+		protocol.ProjectsConfig{SchemaVersion: 1, Projects: map[string]protocol.ProjectConfig{
+			"demo": {DisplayName: "Demo", RepoIdentity: "demo", DefaultBranch: "main", DefaultCapability: "primary-dev", DefaultAdapter: protocol.AdapterAgy},
+		}},
+		protocol.MachinesConfig{SchemaVersion: 1, Machines: map[string]protocol.MachineConfig{
+			"hub-node": {DisplayName: "hub-node", Transport: protocol.TransportLocalWS, Capabilities: []string{"primary-dev"}},
+		}},
+	))
+	created, err := st1.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID: "demo", Title: "Upgrade Prewarm", Goal: "initial goal", MachineID: "hub-node", CreateAttempt: true,
+	})
+	must(err)
+	_, err = st1.WriteDB().ExecContext(ctx, `UPDATE attempts SET state = 'succeeded', finished_at = 1 WHERE attempt_id = ?`, created.Attempt.AttemptID)
+	must(err)
+	_, err = st1.WriteDB().ExecContext(ctx, `UPDATE tasks SET state = 'in_review', active_attempt_id = NULL WHERE task_id = ?`, created.Task.TaskID)
+	must(err)
+
+	// Strip 'voice_prewarm' from attempts CHECK to simulate an existing pre-prewarm v7 DB.
+	var curDDL string
+	must(st1.ReadDB().QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'attempts'`).Scan(&curDDL))
+	legacyDDL := strings.Replace(curDDL, ", 'voice_prewarm'", "", 1)
+	if strings.Contains(legacyDDL, "'voice_prewarm'") {
+		t.Fatalf("failed to strip voice_prewarm from DDL: %s", legacyDDL)
+	}
+	conn, err := st1.WriteDB().Conn(ctx)
+	must(err)
+	_, err = conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON; `+
+		strings.Replace(legacyDDL, "CREATE TABLE attempts", "CREATE TABLE attempts_legacy_pre_prewarm", 1)+`;
+		INSERT INTO attempts_legacy_pre_prewarm SELECT * FROM attempts; DROP TABLE attempts;
+		ALTER TABLE attempts_legacy_pre_prewarm RENAME TO attempts;
+		PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;`)
+	must(err)
+	_ = conn.Close()
+	_ = st1.Close()
+
+	// Re-open -> atomically rebuilds attempts CHECK with 'voice_prewarm' and preserves existing rows.
+	st2, err := store.Open(ctx, dbPath)
+	must(err)
+	defer st2.Close()
+
+	var upgradedDDL string
+	if err := st2.ReadDB().QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'attempts'`).Scan(&upgradedDDL); err != nil || !strings.Contains(upgradedDDL, "'voice_prewarm'") {
+		t.Fatalf("expected upgraded attempts CHECK to include 'voice_prewarm', err=%v ddl=%s", err, upgradedDDL)
+	}
+	_, _, _, err = st2.CreateNextAttempt(ctx, store.CreateNextAttemptParams{
+		TaskID: created.Task.TaskID, MachineID: "hub-node", Adapter: protocol.AdapterAgy,
+		TriggerKind: protocol.TriggerVoicePrewarm, TriggerPayload: map[string]any{"voiceMode": true, "voicePrewarm": true},
+		ActorKind: protocol.ActorHuman, ActorID: "human",
+	})
+	must(err)
+	if tl, err := st2.GetTaskTimeline(ctx, created.Task.TaskID, 0, false); err != nil || len(tl.Attempts) != 2 || tl.Attempts[0].AttemptID != created.Attempt.AttemptID || tl.Attempts[1].TriggerKind != protocol.TriggerVoicePrewarm {
+		t.Fatalf("expected original attempt preserved + voice_prewarm inserted, got len=%d err=%v", len(tl.Attempts), err)
+	}
+}

@@ -182,6 +182,7 @@ func (s *Store) ListPendingPipelineEdgesForRecovery(ctx context.Context) ([]Pipe
 			_ = tx.QueryRowContext(ctx, `
 				SELECT attempt_id, state, COALESCE(cancel_reason_kind, '') FROM attempts
 				WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+				  AND COALESCE(cancel_reason_kind, '') != 'prewarm_release'
 				ORDER BY attempt_no DESC LIMIT 1
 			`, e.FromTaskID).Scan(&lastAttID, &lastAttState, &lastAttCancelKind)
 

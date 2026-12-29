@@ -217,6 +217,10 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 							TaskID:       att.TaskID,
 							SteerInputID: att.SteerInputID,
 						})
+					} else if att.CancelReasonKind == CancelReasonPrewarmRelease {
+						if hasQueued, qErr := hasQueuedPendingInputsTx(ctx, tx, att.TaskID); qErr == nil && hasQueued {
+							res.SteerTasksToConsume = append(res.SteerTasksToConsume, SteerConsumeNotice{TaskID: att.TaskID})
+						}
 					}
 					continue
 				}
@@ -440,6 +444,10 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 						TaskID:       att.TaskID,
 						SteerInputID: att.SteerInputID,
 					})
+				} else if att.CancelReasonKind == CancelReasonPrewarmRelease {
+					if hasQueued, qErr := hasQueuedPendingInputsTx(ctx, tx, att.TaskID); qErr == nil && hasQueued {
+						res.SteerTasksToConsume = append(res.SteerTasksToConsume, SteerConsumeNotice{TaskID: att.TaskID})
+					}
 				}
 				continue
 			}

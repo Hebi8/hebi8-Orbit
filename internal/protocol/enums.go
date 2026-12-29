@@ -172,6 +172,7 @@ const (
 	TriggerChildResult     TriggerKind = "child_result"
 	TriggerRolloverSeal    TriggerKind = "rollover_seal"
 	TriggerRolloverRenew   TriggerKind = "rollover_renew"
+	TriggerVoicePrewarm    TriggerKind = "voice_prewarm"
 )
 
 var AllTriggerKinds = []TriggerKind{
@@ -185,6 +186,7 @@ var AllTriggerKinds = []TriggerKind{
 	TriggerChildResult,
 	TriggerRolloverSeal,
 	TriggerRolloverRenew,
+	TriggerVoicePrewarm,
 }
 
 func (v TriggerKind) IsValid() bool { return slices.Contains(AllTriggerKinds, v) }

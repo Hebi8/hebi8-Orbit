@@ -2366,4 +2366,15 @@ type VoiceInterruptResponse struct {
 	Seq             int64  `json:"seq"`
 }
 
+// VoicePrewarmRequest carries optional parameters for POST /api/tasks/{taskId}/voice-prewarm.
+type VoicePrewarmRequest struct{}
+
+// VoicePrewarmResponse reports the idempotent outcome of a voice prewarm standby request.
+type VoicePrewarmResponse struct {
+	OK         bool   `json:"ok"`
+	Prewarmed  bool   `json:"prewarmed"`
+	AttemptID  string `json:"attemptId,omitempty"`
+	Dispatched bool   `json:"dispatched,omitempty"`
+}
+
 

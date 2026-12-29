@@ -1033,7 +1033,9 @@ func (s *Server) handleVoiceInterruptTask(w http.ResponseWriter, r *http.Request
 			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "taskId is required")
 			return
 		}
-		s.closeBusReadStandby(taskID)
+		if !s.maybeCancelEmptyVoicePrewarm(r.Context(), taskID, actorFromContext(r.Context())) {
+			s.closeBusReadStandby(taskID)
+		}
 		writeJSON(w, http.StatusOK, protocol.VoiceInterruptResponse{OK: true})
 		return
 	}

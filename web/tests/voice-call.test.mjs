@@ -16,6 +16,8 @@ import {
 } from '../src/lib/voiceCall';
 import { buildSegments } from '../src/lib/segments';
 import { Segments } from '../src/session/Segments';
+import { SessionConversation } from '../src/session/SessionConversation';
+import { Turn, isEmptyVoicePrewarmAttempt } from '../src/session/Turn';
 import {
   VoiceCallBar,
   VoiceCallButton,
@@ -93,7 +95,7 @@ test('voiceCall pure helpers strip markdown/code, split sentences, classify VAD/
   expect(canUseExternalTts({ provider: 'native', hubNativeAvailable: true, hasApiKey: false, polishEnabled: false, ttsEnabled: false, ttsEndpointUrl: 'http://127.0.0.1:8766' })).toBe(false);
 });
 
-test('VoiceVadEngine preserves 240ms pre-roll, commits after ~820ms silence, and triggers >=40ms barge-in', () => {
+test('VoiceVadEngine preserves 240ms pre-roll, commits after ~540ms silence, and triggers >=40ms barge-in', () => {
   const vad = new VoiceVadEngine();
   for (let i = 0; i < 4; i++) {
     expect(vad.pushFrame({ samples: QUIET_FRAME, isSpeaking: false, mode: 'vad', pttPressed: false }).utterance).toBeNull();
@@ -102,11 +104,13 @@ test('VoiceVadEngine preserves 240ms pre-roll, commits after ~820ms silence, and
     vad.pushFrame({ samples: VOICE_FRAME, isSpeaking: false, mode: 'vad', pttPressed: false });
   }
   let committed = null;
-  for (let i = 0; i < 12; i++) {
+  let commitFrameIdx = -1;
+  for (let i = 0; i < 10; i++) {
     const r = vad.pushFrame({ samples: QUIET_FRAME, isSpeaking: false, mode: 'vad', pttPressed: false });
-    if (r.utterance) { committed = r.utterance; break; }
+    if (r.utterance) { committed = r.utterance; commitFrameIdx = i; break; }
   }
   expect(committed).not.toBeNull();
+  expect(commitFrameIdx).toBeLessThanOrEqual(7); // 68 hops = 544ms <= 8 * 80ms
   expect(committed.length).toBeGreaterThan(16000 * 0.5);
 
   let barged = false;
@@ -405,12 +409,12 @@ test('full-duplex v2 pure helpers and Segments interrupted bus_say editOf render
   const chunks = splitSpokenSentences(longSpeech);
   expect(chunks.length).toBeGreaterThanOrEqual(3);
   expect(chunks[0]).toBe('我已经帮你核对完音频流和队列的源码，');
-  expect(chunks[0].length).toBeLessThanOrEqual(36);
+  expect(chunks[0].length).toBeLessThanOrEqual(22);
   for (let i = 1; i < chunks.length; i++) expect(chunks[i].length).toBeLessThanOrEqual(64);
 
-  const noPunct = '这是一段完全没有标点符号的连续中文口语播报内容需要保证首句不超过三十六个字并且后续分段都不超过六十四个字避免本地语音合成编译卡顿造成额外延迟';
+  const noPunct = '这是一段完全没有标点符号的连续中文口语播报内容需要保证首句不超过二十二个字并且后续分段都不超过六十四个字避免本地语音合成编译卡顿造成额外延迟';
   const hardChunks = splitSpokenSentences(noPunct);
-  expect(hardChunks[0].length).toBeLessThanOrEqual(36);
+  expect(hardChunks[0].length).toBeLessThanOrEqual(22);
   for (let i = 1; i < hardChunks.length; i++) expect(hardChunks[i].length).toBeLessThanOrEqual(64);
   expect(splitSpokenSentences(longSpeech, 220)).toEqual([longSpeech]);
 
@@ -1125,6 +1129,349 @@ test('VoiceCallController does not abort TTS on silent 44.1kHz blocks after 56ms
   expect(voiceCallController.getSnapshot().speakingEventId).toBe('say_keep');
 
   voiceCallController.stop();
+  unreg();
+});
+
+test('VoiceCallController fires fire-and-forget endpoint warmup on start, skips preview, ignores errors silently, and aborts on stop', async () => {
+  setVoiceSettings({
+    provider: 'external',
+    endpointUrl: 'http://127.0.0.1:8765',
+    ttsEnabled: true,
+    ttsEndpointUrl: 'http://127.0.0.1:8766',
+    ttsModel: 'tts-1',
+    ttsVoice: 'shinku',
+  });
+
+  const signals = [];
+  const ttsSpy = vi.spyOn(api, 'synthesizeSpeech').mockImplementation((_req, sig) => {
+    signals.push(sig);
+    return new Promise((_res, rej) => {
+      sig?.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')), { once: true });
+    });
+  });
+  const asrSpy = vi.spyOn(api, 'transcribeAudio').mockImplementation((_blob, opts) => {
+    signals.push(opts?.signal);
+    return new Promise((_res, rej) => {
+      opts?.signal?.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')), { once: true });
+    });
+  });
+
+  createVoiceCallHarness({ synthesizeSpeech: null, transcribeAudio: null });
+  const unreg = voiceCallController.registerTarget({
+    scopeKey: 'call:warmup-1', taskId: 'tsk_warm', isBusy: () => false, onSubmitUtterance: () => {},
+  });
+  await voiceCallController.start('call:warmup-1');
+  expect(ttsSpy).toHaveBeenCalledTimes(1);
+  expect(ttsSpy.mock.calls[0][0]).toMatchObject({ input: 'はい。', model: 'tts-1', voice: 'shinku' });
+  expect(asrSpy).toHaveBeenCalledTimes(1);
+  expect(asrSpy.mock.calls[0][0]).toBeInstanceOf(Blob);
+  expect(asrSpy.mock.calls[0][0].size).toBeGreaterThan(44);
+  expect(signals).toHaveLength(2);
+  expect(signals.every((s) => s && !s.aborted)).toBe(true);
+
+  voiceCallController.stop(false);
+  expect(signals.every((s) => s?.aborted === true)).toBe(true);
+  await Promise.resolve();
+  expect(store.getState().toast).toBeNull();
+
+  // Failing warmup endpoints must NEVER pop an error toast.
+  ttsSpy.mockRejectedValueOnce(new Error('cold page 502'));
+  asrSpy.mockRejectedValueOnce(new Error('asr down'));
+  await voiceCallController.start('call:warmup-1');
+  await new Promise((r) => setTimeout(r, 10));
+  expect(store.getState().toast).toBeNull();
+  voiceCallController.stop(false);
+
+  // Preview mode skips warmup completely.
+  ttsSpy.mockClear();
+  asrSpy.mockClear();
+  voiceCallController.setTestHooks({ previewMode: true });
+  await voiceCallController.start('call:warmup-1');
+  expect(ttsSpy).not.toHaveBeenCalled();
+  expect(asrSpy).not.toHaveBeenCalled();
+  voiceCallController.stop(false);
+  unreg();
+});
+
+test('VoiceCallController 150ms prewarm, <4-char ignore standby reuse, mute releaseStandby, and idle Composer inject mode', async () => {
+  let transcriptQueue = ['嗯', '帮我查一下部署状态'];
+  let busyFlag = false;
+  const submitted = [];
+  const h = createVoiceCallHarness({
+    pttPrewarmMs: 25,
+    transcribeAudio: async () => ({ text: transcriptQueue.shift() ?? '' }),
+  });
+
+  const unreg = voiceCallController.registerTarget({
+    scopeKey: 'call:pw-1',
+    taskId: 'tsk_pw',
+    isBusy: () => busyFlag,
+    onSubmitUtterance: (text) => {
+      submitted.push(text);
+    },
+  });
+  await voiceCallController.start('call:pw-1');
+
+  // Warm quiet pre-roll + short 80ms burst (< 150ms) must NOT trigger prewarm.
+  feedFrames(QUIET_FRAME, 4);
+  feedFrames(VOICE_FRAME, 1);
+  expect(h.prewarmCalls).toEqual([]);
+
+  // Continuing to >= 150ms active speech triggers prewarm ONCE (idempotent across extra frames).
+  feedFrames(VOICE_FRAME, 2);
+  expect(h.prewarmCalls).toEqual(['tsk_pw']);
+  feedFrames(VOICE_FRAME, 2);
+  expect(h.prewarmCalls).toEqual(['tsk_pw']);
+
+  // Commit utterance -> ASR returns '嗯' (<4 chars ignore): MUST preserve standby (0 releaseStandby) and reuse without duplicate prewarm!
+  feedFrames(QUIET_FRAME, 8);
+  await new Promise((r) => setTimeout(r, 15));
+  expect(submitted).toEqual([]);
+  expect(h.interruptCalls).toEqual([]);
+
+  feedFrames(VOICE_FRAME, 3);
+  expect(h.prewarmCalls).toEqual(['tsk_pw']);
+  feedFrames(QUIET_FRAME, 8);
+  await new Promise((r) => setTimeout(r, 15));
+  expect(submitted).toEqual(['帮我查一下部署状态']);
+
+  // Muting sends releaseStandby immediately and re-arms prewarm after unmuting.
+  voiceCallController.toggleMute();
+  expect(h.interruptCalls).toHaveLength(1);
+  expect(h.interruptCalls[0]).toEqual({
+    taskId: 'tsk_pw',
+    req: { eventId: '', heardBody: '', releaseStandby: true },
+  });
+  voiceCallController.toggleMute();
+
+  // PTT hold >= 150ms triggers prewarm once; releasing early cancels PTT prewarm.
+  voiceCallController.setInputMode('ptt');
+  voiceCallController.setPttPressed(true);
+  voiceCallController.setPttPressed(false);
+  await new Promise((r) => setTimeout(r, 40));
+  expect(h.prewarmCalls).toEqual(['tsk_pw']);
+
+  voiceCallController.setPttPressed(true);
+  await new Promise((r) => setTimeout(r, 40));
+  expect(h.prewarmCalls).toEqual(['tsk_pw', 'tsk_pw']);
+  voiceCallController.setPttPressed(false);
+
+  // Busy target never triggers prewarm.
+  busyFlag = true;
+  voiceCallController.notifyTaskIdle('tsk_pw');
+  voiceCallController.setPttPressed(true);
+  await new Promise((r) => setTimeout(r, 40));
+  expect(h.prewarmCalls).toEqual(['tsk_pw', 'tsk_pw']);
+  voiceCallController.setPttPressed(false);
+  voiceCallController.stop(false);
+  unreg();
+
+  // Idle Composer with canInjectInTurn=true sends mode='inject' so prewarmed standby is woken instead of killed.
+  voiceCallController.resetForTests();
+  const followupSpy = vi.spyOn(api, 'followup').mockResolvedValue({ mode: 'inject', task: { taskId: 'idle-pw-1' }, dispatched: true });
+  voiceCallController.setTestHooks({ previewMode: true, transcribeAudio: async () => ({ text: '直接开始分析测试结果' }) });
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const idleTask = {
+    taskId: 'idle-pw-1', projectId: 'orbit', title: 'Idle voice task', goal: 'Test idle inject',
+    requiredCapability: 'code', preferredAdapter: 'agy', state: 'in_review',
+    openAnnotationCount: 0, deliveryCount: 0, queuedInputCount: 0, workerCount: 0,
+    version: 1, readyVersion: 1, createdAt: Date.now(), updatedAt: Date.now(),
+  };
+  await act(async () => {
+    root.render(createElement(QueryClientProvider, { client: qc }, createElement(Composer, {
+      task: idleTask, members: [], editing: null, busy: false, onEditDone: () => {}, machines: [], projects: [],
+    })));
+  });
+  await act(async () => host.querySelector('button.voice-call-btn').click());
+  await act(async () => { await feedUtterance(4, 8, VOICE_FRAME, 15); });
+  expect(followupSpy).toHaveBeenCalledTimes(1);
+  expect(followupSpy.mock.calls[0][1]).toMatchObject({
+    message: '直接开始分析测试结果',
+    mode: 'inject',
+    voiceMode: true,
+  });
+  followupSpy.mockRestore();
+
+  // Preview API exposes pure in-memory prewarmVoiceTask.
+  const preview = createPreviewApi(Date.now());
+  const boot = await preview.bootstrap();
+  const pwRes = await preview.prewarmVoiceTask(boot.activeTasks[0].taskId);
+  expect(pwRes).toMatchObject({ ok: true, prewarmed: false });
+});
+
+test('voice_prewarm anti-ghost rendering: empty shells stay hidden and first inTurnInput promotes to primary user bubble', async () => {
+  const now = 1700000000000;
+  const baseTask = {
+    taskId: 'tsk_ghost', projectId: 'orbit', title: 'Voice Prewarm Timeline', goal: 'Initial goal',
+    requiredCapability: 'code', preferredAdapter: 'agy', state: 'in_review',
+    openAnnotationCount: 0, deliveryCount: 0, queuedInputCount: 0, workerCount: 0,
+    version: 1, readyVersion: 1, createdAt: now, updatedAt: now,
+  };
+  const makePrewarmAttempt = (attemptId, attemptNo, state) => ({
+    attemptId, taskId: 'tsk_ghost', projectId: 'orbit', attemptNo, machineId: 'hub-node', adapter: 'agy',
+    triggerKind: 'voice_prewarm', voiceMode: true, initiatorActorKind: 'human', turnPresenceMode: 'human_present',
+    state, startedAt: now + attemptNo * 1000, ...(state !== 'running' ? { finishedAt: now + attemptNo * 1000 + 500 } : {}),
+  });
+
+  const emptyRunning = makePrewarmAttempt('att_pw_run', 1, 'running');
+  const emptyCancelled = makePrewarmAttempt('att_pw_cancel', 2, 'cancelled');
+  const emptyDone = makePrewarmAttempt('att_pw_done', 3, 'succeeded');
+  const activeWithInputs = makePrewarmAttempt('att_pw_used', 4, 'succeeded');
+
+  const doneRaw = [
+    { seq: 30, eventId: 'evt_tc_bus_read', streamId: 'task:tsk_ghost', taskId: 'tsk_ghost', attemptId: 'att_pw_done', projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.tool_call', visibility: 'raw_acp', createdAt: now + 3100, payload: { toolCallId: 'tc_1', name: 'bus_read', title: 'bus_read', status: 'completed' } },
+    { seq: 31, eventId: 'evt_done_1', streamId: 'task:tsk_ghost', taskId: 'tsk_ghost', attemptId: 'att_pw_done', projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch', visibility: 'raw_acp', createdAt: now + 3200, payload: { text: 'Done.' } },
+  ];
+  const usedRaw = [
+    { seq: 42, eventId: 'evt_say_used', streamId: 'task:tsk_ghost', taskId: 'tsk_ghost', attemptId: 'att_pw_used', projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch', visibility: 'raw_acp', createdAt: now + 4200, payload: { source: 'bus_say', phase: 'final_answer', text: '已经帮你查完日志了。' } },
+  ];
+  const tl = {
+    snapshotSeq: 50, task: baseTask, attempts: [emptyRunning, emptyCancelled, emptyDone, activeWithInputs],
+    deliveries: [], annotations: [], pendingInputs: [], approvals: [], sources: [], boardMembers: [], events: [],
+    inTurnInputs: [
+      { inputId: 'inp_first', attemptId: 'att_pw_used', body: '第一句真正说出的问题', seq: 40, createdAt: now + 4000, voiceMode: true },
+      { inputId: 'inp_second', attemptId: 'att_pw_used', body: '第二句中途补充', seq: 45, createdAt: now + 4500, voiceMode: true },
+    ],
+    recentAttemptRaw: { att_pw_run: [], att_pw_cancel: [], att_pw_done: doneRaw, att_pw_used: usedRaw },
+    attemptRawComplete: { att_pw_run: false, att_pw_cancel: true, att_pw_done: true, att_pw_used: true },
+  };
+  expect(isEmptyVoicePrewarmAttempt(emptyRunning, tl, [])).toBe(true);
+  expect(isEmptyVoicePrewarmAttempt(emptyCancelled, tl, [])).toBe(true);
+  expect(isEmptyVoicePrewarmAttempt(emptyDone, tl, doneRaw)).toBe(true);
+  expect(isEmptyVoicePrewarmAttempt(activeWithInputs, tl, usedRaw)).toBe(false);
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  for (const [id, raw] of [['att_pw_run', []], ['att_pw_cancel', []], ['att_pw_done', doneRaw], ['att_pw_used', usedRaw]]) {
+    qc.setQueryData(['attempt-raw', id], raw);
+  }
+  await act(async () => {
+    root.render(createElement(QueryClientProvider, { client: qc }, createElement(SessionConversation, { taskId: 'tsk_ghost', tl, displayOnly: true })));
+  });
+
+  // Only the non-empty voice_prewarm turn renders; all 3 empty shells are completely hidden.
+  const turns = host.querySelectorAll('.turn');
+  expect(turns).toHaveLength(1);
+  expect(turns[0].getAttribute('data-attempt-id')).toBe('att_pw_used');
+  expect(host.textContent).not.toContain('追问');
+  expect(host.textContent).not.toContain('语音预热');
+  expect(host.textContent).not.toContain('Done.');
+  expect(host.textContent).not.toContain('已停止');
+
+  const userBubbles = turns[0].querySelectorAll('.it.u');
+  expect(userBubbles).toHaveLength(2);
+  expect(userBubbles[0].classList.contains('u-injected')).toBe(false);
+  expect(userBubbles[0].getAttribute('data-input-id')).toBe('inp_first');
+  expect(userBubbles[0].getAttribute('data-voice-origin')).toBe('true');
+  expect(userBubbles[0].textContent).toContain('第一句真正说出的问题');
+  expect(userBubbles[0].textContent).not.toContain('已并入');
+  expect(userBubbles[1].classList.contains('u-injected')).toBe(true);
+  expect(userBubbles[1].getAttribute('data-input-id')).toBe('inp_second');
+  expect(userBubbles[1].textContent).toContain('第二句中途补充');
+  expect(userBubbles[1].textContent).toContain('已并入');
+  expect(turns[0].textContent).toContain('已经帮你查完日志了。');
+
+  // Direct Turn fallback also hides an empty voice_prewarm shell.
+  await act(async () => {
+    root.render(createElement(QueryClientProvider, { client: qc }, createElement(Turn, { attempt: emptyDone, index: 0, isLast: true, tl, displayOnly: true, rawEnabled: false })));
+  });
+  expect(host.querySelector('.turn')).toBeNull();
+
+  // Cold-cache >6-turn timeline: historical voice_prewarm attempts without preloaded raw hydrate via invisible loaders,
+  // never starve historical raw slots, reveal real bus_say after settlement, and keep confirmed empty shells hidden.
+  expect(isEmptyVoicePrewarmAttempt(emptyDone, tl, undefined, false)).toBe(false);
+  const longAttempts = [
+    makePrewarmAttempt('att_cold_vp_say', 1, 'succeeded'),
+    makePrewarmAttempt('att_cold_vp_empty', 2, 'succeeded'),
+    { ...makePrewarmAttempt('att_cold_hist_3', 3, 'succeeded'), triggerKind: 'followup', promptText: '历史常规问题' },
+    ...Array.from({ length: 6 }, (_, idx) => ({ ...makePrewarmAttempt(`att_recent_${idx + 4}`, idx + 4, 'succeeded'), triggerKind: 'followup', promptText: `近期问题 ${idx + 4}` })),
+  ];
+  const coldTl = {
+    ...tl, attempts: longAttempts, inTurnInputs: [],
+    recentAttemptRaw: Object.fromEntries(longAttempts.slice(-6).map((a) => [a.attemptId, []])),
+    attemptRawComplete: Object.fromEntries(longAttempts.slice(-6).map((a) => [a.attemptId, true])),
+  };
+  const rawDeferred = new Map();
+  const rawSpy = vi.spyOn(api, 'getAttemptRaw').mockImplementation((aid) => {
+    if (aid === 'att_cold_vp_say' || aid === 'att_cold_vp_empty' || aid === 'att_cold_hist_3') {
+      return new Promise((resolve) => { rawDeferred.set(aid, resolve); });
+    }
+    return Promise.resolve({ events: [], nextCursor: 0, hasMore: false });
+  });
+  const coldQc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  await act(async () => {
+    root.render(createElement(QueryClientProvider, { client: coldQc }, createElement(SessionConversation, { taskId: 'tsk_ghost', tl: coldTl, displayOnly: true })));
+    await new Promise((r) => setTimeout(r, 15));
+  });
+  expect(host.querySelector('[data-attempt-id="att_cold_vp_say"]')).toBeNull();
+  expect(host.querySelector('[data-attempt-id="att_cold_vp_empty"]')).toBeNull();
+  expect(rawDeferred.has('att_cold_vp_empty') || rawDeferred.has('att_cold_hist_3')).toBe(true);
+  await act(async () => {
+    rawDeferred.get('att_cold_hist_3')?.({ events: [{ seq: 300, eventId: 'ev_h3', streamId: 'task:tsk_ghost', taskId: 'tsk_ghost', attemptId: 'att_cold_hist_3', projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch', visibility: 'raw_acp', createdAt: now + 3000, payload: { source: 'bus_say', phase: 'final_answer', text: '历史第三轮回答' } }], nextCursor: 300, hasMore: false });
+    rawDeferred.get('att_cold_vp_empty')?.({ events: [{ seq: 200, eventId: 'ev_vpe', streamId: 'task:tsk_ghost', taskId: 'tsk_ghost', attemptId: 'att_cold_vp_empty', projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch', visibility: 'raw_acp', createdAt: now + 2000, payload: { text: 'Done.' } }], nextCursor: 200, hasMore: false });
+    await new Promise((r) => setTimeout(r, 25));
+  });
+  expect(rawDeferred.has('att_cold_vp_say')).toBe(true);
+  await act(async () => {
+    rawDeferred.get('att_cold_vp_say')?.({ events: [{ seq: 100, eventId: 'ev_vps', streamId: 'task:tsk_ghost', taskId: 'tsk_ghost', attemptId: 'att_cold_vp_say', projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch', visibility: 'raw_acp', createdAt: now + 1000, payload: { source: 'bus_say', phase: 'final_answer', text: '冷缓存历史预热真实回复' } }], nextCursor: 100, hasMore: false });
+    await new Promise((r) => setTimeout(r, 25));
+  });
+  expect(host.querySelector('[data-attempt-id="att_cold_vp_say"]')?.textContent).toContain('冷缓存历史预热真实回复');
+  expect(host.querySelector('[data-attempt-id="att_cold_vp_empty"]')).toBeNull();
+  expect(host.querySelector('[data-attempt-id="att_cold_hist_3"]')?.textContent).toContain('历史第三轮回答');
+  rawSpy.mockRestore();
+});
+
+test('in-flight prewarm serializes releaseStandby on hangup/mute and never injures unmuted redial', async () => {
+  voiceCallController.resetForTests();
+  const resolvers = [];
+  const h = createVoiceCallHarness({
+    prewarmVoiceTask: () => new Promise((resolve) => { resolvers.push(() => resolve({ ok: true, prewarmed: true, attemptId: 'att_pw_race' })); }),
+    transcribeAudio: async () => ({ text: '测试' }),
+  });
+  const unreg = voiceCallController.registerTarget({ scopeKey: 'call:pw-race', taskId: 'tsk_pw_race', isBusy: () => false, onSubmitUtterance: async () => {} });
+
+  // 1. Hangup while prewarm is in-flight waits for prewarm before releasing standby.
+  await voiceCallController.start('call:pw-race', [], 0);
+  feedFrames(QUIET_FRAME, 2);
+  feedFrames(VOICE_FRAME, 3);
+  expect(resolvers).toHaveLength(1);
+  voiceCallController.stop(true);
+  expect(h.interruptCalls).toHaveLength(0);
+  resolvers[0]();
+  await new Promise((r) => setTimeout(r, 15));
+  expect(h.interruptCalls).toHaveLength(1);
+  expect(h.interruptCalls[0]).toMatchObject({ taskId: 'tsk_pw_race', req: { releaseStandby: true } });
+
+  // 2. Mute while in-flight defers release until settle (staying muted sends once; unmuting before settle suppresses stale release).
+  await voiceCallController.start('call:pw-race', [], 0);
+  feedFrames(QUIET_FRAME, 2);
+  feedFrames(VOICE_FRAME, 3);
+  expect(resolvers).toHaveLength(2);
+  voiceCallController.toggleMute();
+  expect(h.interruptCalls).toHaveLength(1);
+  resolvers[1]();
+  await new Promise((r) => setTimeout(r, 15));
+  expect(h.interruptCalls).toHaveLength(2);
+  voiceCallController.toggleMute(); // unmute
+  feedFrames(VOICE_FRAME, 3);
+  expect(resolvers).toHaveLength(3);
+  voiceCallController.toggleMute();
+  voiceCallController.toggleMute(); // unmute before settle
+  resolvers[2]();
+  await new Promise((r) => setTimeout(r, 15));
+  expect(h.interruptCalls).toHaveLength(2);
+
+  // 3. Hangup + immediate redial on same task while old prewarm is still in-flight never cancels the new call.
+  voiceCallController.notifyTaskIdle('tsk_pw_race');
+  feedFrames(VOICE_FRAME, 3);
+  expect(resolvers).toHaveLength(4);
+  voiceCallController.stop(true);
+  await voiceCallController.start('call:pw-race', [], 0);
+  resolvers[3]();
+  await new Promise((r) => setTimeout(r, 15));
+  expect(h.interruptCalls).toHaveLength(2);
+
+  voiceCallController.stop(false);
   unreg();
 });
 

@@ -591,6 +591,16 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     async interruptVoiceSay(taskId, req) {
       return structuredClone(applyPreviewVoiceInterrupt(taskId, req));
     },
+    async prewarmVoiceTask(taskId) {
+      const tl = timelines.get(taskId);
+      if (!tl) throw new ApiError(404, 'ERR_TASK_NOT_FOUND', '会话不存在');
+      if (tl.task.archivedAt) throw new ApiError(409, 'ERR_TASK_ARCHIVED', '该会话已归档，请先恢复后再继续执行');
+      return {
+        ok: true,
+        prewarmed: false,
+        ...(tl.task.activeAttemptId ? { attemptId: tl.task.activeAttemptId } : {}),
+      };
+    },
     async updateTaskMCPs(taskId, req) {
       assertWorkWrite(false);
       const tl = timelines.get(taskId);

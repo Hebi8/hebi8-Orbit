@@ -55,6 +55,18 @@ func restoreConnPragmasStrict(conn *sql.Conn) error {
 	return nil
 }
 
+func attemptsTableNeedsTriggerRebuild(createSQL sql.NullString) bool {
+	if !createSQL.Valid {
+		return false
+	}
+	for _, kind := range protocol.AllTriggerKinds {
+		if !strings.Contains(createSQL.String, "'"+string(kind)+"'") {
+			return true
+		}
+	}
+	return false
+}
+
 // applyMigrationV7Atomic runs schema v7 (columns, recursive delegation_depth backfill, and optional
 // legacy attempts CHECK rebuild preserving ALL indexes/triggers) inside ONE atomic transaction on a
 // dedicated *sql.Conn, validating PRAGMA foreign_key_check BEFORE writing schema_migrations(7) and COMMIT.
@@ -67,10 +79,7 @@ func applyMigrationV7Atomic(ctx context.Context, db *sql.DB) (retErr error) {
 	if err := db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'attempts'`).Scan(&createSQL); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	needsAttemptsRebuild := createSQL.Valid &&
-		(!strings.Contains(createSQL.String, "'"+string(protocol.TriggerChildResult)+"'") ||
-			!strings.Contains(createSQL.String, "'"+string(protocol.TriggerRolloverSeal)+"'") ||
-			!strings.Contains(createSQL.String, "'"+string(protocol.TriggerRolloverRenew)+"'"))
+	needsAttemptsRebuild := attemptsTableNeedsTriggerRebuild(createSQL)
 
 	// Check whether child_parent_notifications exists and whether it needs schema upgrade to notif_seq/next_retry_at.
 	var notifDDL sql.NullString

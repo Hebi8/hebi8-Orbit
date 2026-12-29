@@ -251,6 +251,7 @@ func listChildTasksTx(ctx context.Context, tx *sql.Tx, parentTaskID string, incl
 			SELECT attempt_id, machine_id, desired_config_json, error_detail, folder_changes_json
 			FROM attempts
 			WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+			  AND COALESCE(cancel_reason_kind, '') != 'prewarm_release'
 			ORDER BY attempt_no DESC
 			LIMIT 1
 		`, c.TaskID).Scan(&latestAttID, &machID, &attCfgJSON, &errDetail, &folderChangesJSON)
@@ -417,6 +418,7 @@ func (s *Store) GetTaskTranscript(ctx context.Context, taskID string, limit int)
 			       error_detail, output_delivery_id, folder_changes_json, started_at, finished_at
 			FROM attempts
 			WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+			  AND COALESCE(cancel_reason_kind, '') != 'prewarm_release'
 			ORDER BY attempt_no DESC
 			LIMIT ?
 		`, taskID, limit)

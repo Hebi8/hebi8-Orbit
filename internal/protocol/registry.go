@@ -382,5 +382,7 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(VoiceInterruptNote{}),
 		reflect.TypeOf(VoiceInterruptRequest{}),
 		reflect.TypeOf(VoiceInterruptResponse{}),
+		reflect.TypeOf(VoicePrewarmRequest{}),
+		reflect.TypeOf(VoicePrewarmResponse{}),
 	}
 }

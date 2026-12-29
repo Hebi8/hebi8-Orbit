@@ -30,7 +30,7 @@ export type TaskCreatedBy = (typeof TaskCreatedByValues)[number];
 export const SessionRuntimeStateValues = ["starting", "live", "closing", "idle_closed", "dead"] as const;
 export type SessionRuntimeState = (typeof SessionRuntimeStateValues)[number];
 
-export const TriggerKindValues = ["initial", "followup", "annotation_batch", "retry", "deploy", "workspace_import", "manual_import", "child_result", "rollover_seal", "rollover_renew"] as const;
+export const TriggerKindValues = ["initial", "followup", "annotation_batch", "retry", "deploy", "workspace_import", "manual_import", "child_result", "rollover_seal", "rollover_renew", "voice_prewarm"] as const;
 export type TriggerKind = (typeof TriggerKindValues)[number];
 
 export const DeployPhaseValues = ["awaiting_approval", "pushing", "switching", "verifying", "done"] as const;
@@ -3004,5 +3004,15 @@ export interface VoiceInterruptResponse {
   eventId: string;
   revisionEventId: string;
   seq: number;
+}
+
+export interface VoicePrewarmRequest {
+}
+
+export interface VoicePrewarmResponse {
+  ok: boolean;
+  prewarmed: boolean;
+  attemptId?: string;
+  dispatched?: boolean;
 }
 

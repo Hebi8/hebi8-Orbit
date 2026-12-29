@@ -79,6 +79,85 @@ import { Segments } from './Segments';
 
 export { ChildReceiptCommRail, InboundCommRail, WakeupRail };
 
+function isSilentPrewarmReplyText(text: string): boolean {
+  const t = text.trim();
+  return t === '' || t === 'Done.' || t === 'Done';
+}
+
+function eventTextNonSilent(ev: EventRecord): boolean {
+  const p = ev.payload ?? {};
+  const source = typeof p.source === 'string' ? p.source : '';
+  if (source === 'bus_say') {
+    const body = typeof p.body === 'string' ? p.body : typeof p.text === 'string' ? p.text : '';
+    const detail = typeof p.detail === 'string' ? p.detail : '';
+    const spoken = typeof p.spoken === 'string' ? p.spoken : '';
+    return Boolean(body.trim() || detail.trim() || spoken.trim());
+  }
+  const messages = Array.isArray(p.messages) ? p.messages : [];
+  for (const m of messages) {
+    if (!m || typeof m !== 'object') continue;
+    const rec = m as Record<string, unknown>;
+    if (rec.kind === 'thought' || rec.kind === 'tool_call' || rec.kind === 'tool_result') continue;
+    const txt = typeof rec.text === 'string' ? rec.text : typeof rec.body === 'string' ? rec.body : '';
+    if (!isSilentPrewarmReplyText(txt)) return true;
+  }
+  const direct = typeof p.text === 'string' ? p.text : typeof p.body === 'string' ? p.body : '';
+  return !isSilentPrewarmReplyText(direct);
+}
+
+/**
+ * Reports whether a `voice_prewarm` attempt already has any user-visible evidence
+ * (prompt, injected human input, bus_say / non-"Done." prose, delivery, folder changes, or approval).
+ */
+export function hasVoicePrewarmVisibleEvidence(
+  attempt: AttemptView,
+  tl: TaskTimelineResponse,
+  rawEvents?: readonly EventRecord[],
+): boolean {
+  if ((attempt.promptText ?? '').trim() !== '') return true;
+  if (attempt.outputDeliveryId) return true;
+  if ((attempt.folderChanges?.files?.length ?? 0) > 0) return true;
+  if (tl.inTurnInputs?.some((inp) => inp.attemptId === attempt.attemptId)) return true;
+  if (tl.approvals.some((ap) => ap.attemptId === attempt.attemptId)) return true;
+  if (tl.deliveries.some((d) => d.attemptId === attempt.attemptId)) return true;
+  for (const ev of tl.events) {
+    if (ev.attemptId !== attempt.attemptId) continue;
+    if (ev.kind === 'attempt.input_injected' || ev.kind === 'delivery.published') return true;
+    if (ev.kind === 'acp.message_batch' && eventTextNonSilent(ev)) return true;
+  }
+  if (rawEvents) {
+    for (const ev of rawEvents) {
+      if (ev.attemptId && ev.attemptId !== attempt.attemptId) continue;
+      if (ev.kind === 'attempt.input_injected') return true;
+      if (ev.kind === 'acp.message_batch' && eventTextNonSilent(ev)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Reports whether a `voice_prewarm` attempt is a confirmed empty standby shell that must be hidden.
+ * For terminal historical attempts whose raw stream has not finished loading (`rawComplete === false`),
+ * returns `false` until raw hydration completes so real historical `bus_say` replies are never masked.
+ */
+export function isEmptyVoicePrewarmAttempt(
+  attempt: AttemptView,
+  tl: TaskTimelineResponse,
+  rawEvents?: readonly EventRecord[],
+  rawComplete = true,
+): boolean {
+  if (attempt.triggerKind !== 'voice_prewarm') return false;
+  if (hasVoicePrewarmVisibleEvidence(attempt, tl, rawEvents)) return false;
+  if (!isAttemptLive(attempt.state) && !rawComplete) return false;
+  return true;
+}
+
+/** Invisible raw loader for hidden `voice_prewarm` shells so cold historical raw still hydrates without rendering a card. */
+export function HiddenVoicePrewarmRawLoader({ attemptId, enabled, live }: { attemptId: string; enabled: boolean; live: boolean }) {
+  useAttemptRaw(attemptId, { enabled, live, immutable: !live });
+  return null;
+}
+
 /**
  * Resolves the stable historical parent attempt anchor for a child session:
  * 1. Exact `delegatedByAttemptId` match in `attempts`.
@@ -256,6 +335,8 @@ function usePromptFor(attempt: AttemptView, tl: TaskTimelineResponse): { text: s
         const d = tl.deliveries.find((x) => x.deliveryId === attempt.outputDeliveryId);
         return { text: `导入交付${d?.summary ? ` · ${d.summary}` : ''}`, placeholder: true, detail: [] };
       }
+      case 'voice_prewarm':
+        return { text: serverPrompt, placeholder: false, detail: [] };
       default:
         return { text: triggerLabel(attempt.triggerKind), placeholder: true, detail: [] };
     }
@@ -457,7 +538,13 @@ export const Turn = memo(function Turn({
   }, [attempt.childResults, attempt.childResult]);
   const turnChildResults = isPA ? [] : attemptChildResults;
   const hasChildResults = turnChildResults.length > 0;
-  const showNonReceiptPrompt = isPA || !isPureChildResultTurn;
+  const isVoicePrewarm = attempt.triggerKind === 'voice_prewarm';
+  const hideEmptyVoicePrewarmPrompt =
+    isVoicePrewarm &&
+    !prompt.text &&
+    !(attempt.attachments && attempt.attachments.length > 0) &&
+    !(attempt.refTasks && attempt.refTasks.length > 0);
+  const showNonReceiptPrompt = !hideEmptyVoicePrewarmPrompt && (isPA || !isPureChildResultTurn);
   const effectivePromptText =
     !isPA && hasChildResults && !isPureChildResultTurn
       ? stripChildReceiptLinesFromMixedWakeup(prompt.text)
@@ -843,6 +930,7 @@ export const Turn = memo(function Turn({
             voiceMode={attempt.voiceMode}
             isNonHumanWakeup={isNonHumanWakeup}
             isSubscribedWakeup={attempt.turnPresenceMode === 'subscribed_wakeup'}
+            promoteFirstInput={isVoicePrewarm}
             attemptFinishedAt={attempt.finishedAt}
             replyEventId={replyEventId}
             compact={compact}
@@ -1073,6 +1161,11 @@ export const Turn = memo(function Turn({
     [turnProject, turnMachineId],
   );
   const turnWorkspaceRoot = turnWorktreePath || turnProjectRoots[0] || (turnMachineDiffers ? undefined : parentLinkCtx.workspaceRoot);
+
+  const rawComplete = !live && !raw.isLoading && raw.data !== undefined;
+  if (isEmptyVoicePrewarmAttempt(attempt, tl, raw.data ?? savedProse, rawComplete)) {
+    return null;
+  }
 
   if (turnMachineDiffers || turnWorktreePath !== parentLinkCtx.worktreePath || attempt.attemptId !== parentLinkCtx.attemptId) {
     return (

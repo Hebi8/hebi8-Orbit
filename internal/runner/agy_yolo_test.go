@@ -555,7 +555,7 @@ func TestRunnerTemporaryMediumThoughtLevelClampAndFallback(t *testing.T) {
 	catMode := acp.SessionConfigOptionCategoryMode
 	catEffort := acp.SessionConfigOptionCategoryThoughtLevel
 
-	// Case 1: Adapter advertises [low, medium, high] with current=high -> clamps to medium and restores high.
+	// Case 1: Non-AGY adapter advertises [low, medium, high] with current=high -> clamps to medium and restores high.
 	drvMed := &agyYoloStubDriver{
 		stubAdapterDriver: &stubAdapterDriver{
 			sessionOpts: []acp.SessionConfigOption{
@@ -567,7 +567,7 @@ func TestRunnerTemporaryMediumThoughtLevelClampAndFallback(t *testing.T) {
 		MachineID:  "hub-node",
 		DataDir:    t.TempDir(),
 		SocketPath: "none",
-		Drivers:    map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: drvMed},
+		Drivers:    map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterCodex: drvMed},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -584,7 +584,7 @@ func TestRunnerTemporaryMediumThoughtLevelClampAndFallback(t *testing.T) {
 		ProjectID:             protocol.ScratchProjectID,
 		WBSessionID:           "ses_voice_med",
 		LeaseToken:            "tok_med",
-		Adapter:               protocol.AdapterAgy,
+		Adapter:               protocol.AdapterCodex,
 		Prompt:                "voice turn",
 		DesiredConfig:         desired,
 		TemporaryThoughtLevel: "medium",
@@ -619,7 +619,7 @@ func TestRunnerTemporaryMediumThoughtLevelClampAndFallback(t *testing.T) {
 		MachineID:  "hub-node",
 		DataDir:    t.TempDir(),
 		SocketPath: "none",
-		Drivers:    map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: drvLow},
+		Drivers:    map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterCodex: drvLow},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -635,7 +635,7 @@ func TestRunnerTemporaryMediumThoughtLevelClampAndFallback(t *testing.T) {
 		ProjectID:             protocol.ScratchProjectID,
 		WBSessionID:           "ses_voice_low_stay",
 		LeaseToken:            "tok_low",
-		Adapter:               protocol.AdapterAgy,
+		Adapter:               protocol.AdapterCodex,
 		Prompt:                "voice turn on low default",
 		TemporaryThoughtLevel: "medium",
 	})
@@ -659,7 +659,7 @@ func TestRunnerTemporaryMediumThoughtLevelClampAndFallback(t *testing.T) {
 		MachineID:  "hub-node",
 		DataDir:    t.TempDir(),
 		SocketPath: "none",
-		Drivers:    map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: drvHighOnly},
+		Drivers:    map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterCodex: drvHighOnly},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -675,7 +675,7 @@ func TestRunnerTemporaryMediumThoughtLevelClampAndFallback(t *testing.T) {
 		ProjectID:             protocol.ScratchProjectID,
 		WBSessionID:           "ses_voice_high_only",
 		LeaseToken:            "tok_high_only",
-		Adapter:               protocol.AdapterAgy,
+		Adapter:               protocol.AdapterCodex,
 		Prompt:                "voice turn on high-only adapter",
 		TemporaryThoughtLevel: "medium",
 	})
@@ -698,7 +698,7 @@ func TestRunnerTemporaryMediumThoughtLevelClampAndFallback(t *testing.T) {
 		MachineID:  "hub-node",
 		DataDir:    t.TempDir(),
 		SocketPath: "none",
-		Drivers:    map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: drvNoEffort},
+		Drivers:    map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterCodex: drvNoEffort},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -714,7 +714,7 @@ func TestRunnerTemporaryMediumThoughtLevelClampAndFallback(t *testing.T) {
 		ProjectID:             protocol.ScratchProjectID,
 		WBSessionID:           "ses_voice_no_effort",
 		LeaseToken:            "tok_no_effort",
-		Adapter:               protocol.AdapterAgy,
+		Adapter:               protocol.AdapterCodex,
 		Prompt:                "voice turn on adapter without effort option",
 		DesiredConfig:         map[string]string{"mode": "default"},
 		TemporaryThoughtLevel: "medium",
