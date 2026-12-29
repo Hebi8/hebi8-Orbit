@@ -1041,3 +1041,58 @@ func TestRunner_BusReadWaitMsForwardingAndDeadline(t *testing.T) {
 		t.Fatalf("expected ack request to omit wait_ms, got %+v", capturedBodies[4])
 	}
 }
+
+func TestRunner_BusSayEditOfOptionalDetailWireEncoding(t *testing.T) {
+	t.Parallel()
+	var (
+		mu             sync.Mutex
+		capturedBodies []map[string]any
+	)
+	h := startBusDelegateHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		capturedBodies = append(capturedBodies, body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"delivered": "user"})
+	}, protocol.AttemptDispatchFrame{
+		AttemptID:     "att_det_wire_1",
+		TaskID:        "tsk_det_wire_1",
+		ProjectID:     protocol.ScratchProjectID,
+		LeaseToken:    "lease_det_wire_1",
+		Adapter:       protocol.AdapterAgy,
+		WBSessionID:   "ses_det_wire_1",
+		DesiredConfig: map[string]string{"mode": "auto"},
+		Prompt:        "test optional detail wire",
+	})
+
+	for _, payload := range []string{
+		`{"to":"user","edit_of":"evt_1","body":"preserve detail"}`,
+		`{"to":"user","edit_of":"evt_1","body":"clear detail","detail":""}`,
+		`{"to":"user","edit_of":"evt_1","body":"update detail","detail":"  | A | B |  "}`,
+		`{"to":"user","body":"non-edit empty detail","detail":""}`,
+	} {
+		if st, _ := h.post("bus-say", payload); st != http.StatusOK {
+			t.Fatalf("bus-say %s status=%d", payload, st)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(capturedBodies) != 4 {
+		t.Fatalf("expected 4 forwarded calls, got %d", len(capturedBodies))
+	}
+	if _, has := capturedBodies[0]["detail"]; has {
+		t.Fatalf("omitted detail on edit_of must stay omitted, got %+v", capturedBodies[0])
+	}
+	if v, has := capturedBodies[1]["detail"]; !has || v != "" {
+		t.Fatalf("explicit detail=\"\" on edit_of must serialize as \"\", got %+v", capturedBodies[1])
+	}
+	if v, has := capturedBodies[2]["detail"]; !has || v != "| A | B |" {
+		t.Fatalf("non-empty detail on edit_of must trim and serialize, got %+v", capturedBodies[2])
+	}
+	if _, has := capturedBodies[3]["detail"]; has {
+		t.Fatalf("empty detail on non-edit must omit detail key, got %+v", capturedBodies[3])
+	}
+}

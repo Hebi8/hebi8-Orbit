@@ -153,8 +153,10 @@ func TestMCPStrictFiveToolsAndBothFramings(t *testing.T) {
 			t.Fatalf("decode raw tools/list: %v", err)
 		}
 		wantAlwaysLoad := map[string]bool{
-			"bus_say":  true,
-			"bus_read": true,
+			"bus_say":       true,
+			"bus_read":      true,
+			"bus_news":      true,
+			"bus_subscribe": true,
 		}
 		for i, want := range wantNames {
 			if listRes.Tools[i].Name != want {

@@ -5,6 +5,8 @@ import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { DeviceRoleIcon } from '../src/components/DeviceRoleIcon';
 import { Md } from '../src/components/Md';
+import { OrbitUiFlow } from '../src/components/OrbitUi';
+import { renderOrbitUiInfoRichText } from '../src/components/OrbitUiInfo';
 import { TrymentClock } from '../src/components/TrymentClock';
 import { WorkbenchIcon } from '../src/components/WorkbenchIcon';
 import { useCurfew } from '../src/hooks/useCurfew';
@@ -15,10 +17,12 @@ import {
   ORBIT_UI_CONTINUOUS_DEBOUNCE_MS,
   ORBIT_UI_MAX_BYTES,
   ORBIT_UI_MAX_ENTRIES,
+  ORBIT_UI_MAX_INFO_BYTES,
   ORBIT_UI_STORAGE_KEY_BASE,
   evaluateOrbitUiExpr,
   orbitUiStore,
   parseOrbitUiFlowBody,
+  parseOrbitUiInlineTag,
   remarkOrbitUiInline,
   stripStreamingIncompleteOrbitUiTail,
 } from '../src/lib/orbitUi';
@@ -967,4 +971,299 @@ test('orbit-ui inline tags survive Markdown delimiter characters without splitti
     .filter((n) => n.type === 'orbitUiInline')
     .map((n) => JSON.parse(n.data.hProperties['data-orbit-ui-inline']));
   expect(directSpecs.map((s) => s.id)).toEqual(['inl-0', 'inl-1']);
+});
+
+test('orbit-ui info popovers render safe strikethrough diffs with zero nested buttons and isolated click/hover events', async () => {
+  const followupSpy = vi.spyOn(api, 'followup').mockResolvedValue({ task: makeTask({ taskId: 'tsk-info' }), dispatched: true });
+
+  // 1. UTF-8 byte clamping on inline & flow info fields (<= ORBIT_UI_MAX_INFO_BYTES).
+  const hugeInfo = '改'.repeat(600);
+  const parsedHugeInline = parseOrbitUiInlineTag(`{{ui:toggle id="big" label="Big" info="${hugeInfo}"}}`, 0);
+  expect(new TextEncoder().encode(parsedHugeInline.info).byteLength).toBeLessThanOrEqual(ORBIT_UI_MAX_INFO_BYTES);
+  const parsedHugeFlow = parseOrbitUiFlowBody(
+    JSON.stringify({ type: 'switch', id: 'bigf', label: 'BigF', description: hugeInfo }),
+    'async',
+    false,
+  );
+  expect(new TextEncoder().encode(parsedHugeFlow.items[0].info).byteLength).toBeLessThanOrEqual(ORBIT_UI_MAX_INFO_BYTES);
+
+  // 2. Pure rich-text renderer handles <del>, <strong>, <code>, <br>, nested inline code, and escapes raw HTML literally.
+  await act(async () => root.render(createElement(
+    'div',
+    { id: 'rich-probe' },
+    renderOrbitUiInfoRichText('~~旧规则 `a~~b`~~ → **新规则**\n保留 `bus_say` & <script>alert(1)</script> ~~unclosed'),
+  )));
+  expect(host.querySelectorAll('#rich-probe script')).toHaveLength(0);
+  expect(host.querySelector('#rich-probe del')?.textContent).toBe('旧规则 a~~b');
+  expect(host.querySelector('#rich-probe del code')?.textContent).toBe('a~~b');
+  expect(host.querySelector('#rich-probe strong')?.textContent).toBe('新规则');
+  expect(host.querySelectorAll('#rich-probe br')).toHaveLength(1);
+  expect(host.querySelector('#rich-probe')?.textContent).toContain('<script>alert(1)</script> ~~unclosed');
+
+  // 3. Full Markdown rendering with inline info (including ~~del~~, **bold**, `code`, \n) and flow item + option info.
+  const md = [
+    '切换 {{ui:seg id="inl_seg" label="模式" options="旧*|新" info="~~旧模式~~ → **新模式** (`fast`)\\n第二行说明"}} 与 {{ui:toggle id="inl_tog" label="自动" value=false mode="sync" tooltip="仅在 `idle` 触发"}}。',
+    '',
+    '```orbit-ui id="info-demo" mode="sync"',
+    JSON.stringify({
+      type: 'seg',
+      id: 'pill_seg',
+      label: '策略',
+      value: 'a',
+      description: '控制整体调度方式',
+      options: [
+        { value: 'a', label: '稳健', info: '~~旧超时 30s~~ → **新超时 60s**\n字段 `timeout_sec`' },
+        { value: 'b', label: '激进', tooltip: '跳过 `retry` 等待' },
+      ],
+    }),
+    JSON.stringify({
+      type: 'seg',
+      id: 'row_seg',
+      label: '方案',
+      variant: 'rows',
+      value: 'r1',
+      options: [
+        { value: 'r1', label: '方案一', sub: '默认路径', info: '~~旧分支~~ → **主干直通**' },
+        { value: 'r2', label: '方案二', sub: '实验路径' },
+      ],
+    }),
+    JSON.stringify({
+      type: 'checks',
+      id: 'chk',
+      label: '守卫',
+      value: ['c1'],
+      options: [
+        { value: 'c1', label: '隐私检查', info: '运行 `make check-privacy`' },
+        { value: 'c2', label: '类型检查' },
+      ],
+    }),
+    JSON.stringify({
+      type: 'action',
+      id: 'apply_now',
+      label: '立即应用',
+      mode: 'sync',
+      info: '提交全部已选参数',
+    }),
+    '```',
+  ].join('\n');
+
+  await act(async () => root.render(createElement(Segments, {
+    segs: [{ kind: 'msg', key: 'm-info', targetId: 'evt-info-1', text: md }],
+    taskId: 'tsk-info',
+  })));
+
+  // Critical HTML validity invariant: ZERO <button> nested inside <button>!
+  expect(host.querySelectorAll('button button')).toHaveLength(0);
+
+  // Clicking ? beside a sync option pill ("激进") opens popover with rich content and NEVER selects "激进" or fires sync followup.
+  const aggressiveBtn = [...host.querySelectorAll('[data-orbit-ui-id="pill_seg"] button.orbit-ui-pill')].find((b) => b.textContent === '激进');
+  const aggressiveInfoBtn = host.querySelector('button[aria-label="查看「激进」详情"]');
+  expect(aggressiveBtn?.getAttribute('aria-pressed')).toBe('false');
+  expect(aggressiveInfoBtn).not.toBeNull();
+
+  await act(async () => aggressiveInfoBtn.click());
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+  expect(aggressiveBtn?.getAttribute('aria-pressed')).toBe('false');
+  expect(followupSpy).not.toHaveBeenCalled();
+
+  const pop = document.body.querySelector('[data-orbit-ui-info-popover="true"]');
+  expect(pop).not.toBeNull();
+  expect(pop.querySelector('code')?.textContent).toBe('retry');
+
+  // Escape dismisses the popover cleanly.
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  });
+  expect(document.body.querySelector('[data-orbit-ui-info-popover="true"]')).toBeNull();
+
+  // Clicking ? beside sync option "稳健" shows <del>, <strong>, <code>, <br>, and outside click dismisses it.
+  const steadyInfoBtn = host.querySelector('button[aria-label="查看「稳健」详情"]');
+  await act(async () => steadyInfoBtn.click());
+  const steadyPop = document.body.querySelector('[data-orbit-ui-info-popover="true"]');
+  expect(steadyPop?.querySelector('del')?.textContent).toBe('旧超时 30s');
+  expect(steadyPop?.querySelector('strong')?.textContent).toBe('新超时 60s');
+  expect(steadyPop?.querySelector('code')?.textContent).toBe('timeout_sec');
+  expect(steadyPop?.querySelectorAll('br')).toHaveLength(1);
+  await act(async () => {
+    document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+  });
+  expect(document.body.querySelector('[data-orbit-ui-info-popover="true"]')).toBeNull();
+
+  // Inline tag info survives ~~del~~ / **bold** / `code` Markdown delimiters and opens on keyboard focus and pointer hover (with hover-bridge).
+  const inlineInfoBtn = host.querySelector('.orbit-ui-inline[data-orbit-ui-id="inl_seg"] [data-orbit-ui-info-trigger="true"]');
+  expect(inlineInfoBtn).not.toBeNull();
+  await act(async () => { inlineInfoBtn.focus(); });
+  const inlPop = document.body.querySelector('[data-orbit-ui-info-popover="true"]');
+  expect(inlPop).not.toBeNull();
+  expect(inlPop.querySelector('del')?.textContent).toBe('旧模式');
+  expect(inlPop.querySelector('strong')?.textContent).toBe('新模式');
+  expect(inlPop.querySelector('code')?.textContent).toBe('fast');
+  expect(inlPop.querySelectorAll('br')).toHaveLength(1);
+  await act(async () => { inlineInfoBtn.blur(); });
+  expect(document.body.querySelector('[data-orbit-ui-info-popover="true"]')).toBeNull();
+
+  // Pointer hover opens immediately, stays open across the 140ms hover-bridge onto the popover, and closes after leaving popover.
+  await act(async () => { inlineInfoBtn.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); });
+  const hoverPop = document.body.querySelector('[data-orbit-ui-info-popover="true"]');
+  expect(hoverPop).not.toBeNull();
+  await act(async () => { inlineInfoBtn.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: hoverPop })); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(60); });
+  expect(document.body.querySelector('[data-orbit-ui-info-popover="true"]')).not.toBeNull();
+  await act(async () => { hoverPop.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+  expect(document.body.querySelector('[data-orbit-ui-info-popover="true"]')).not.toBeNull();
+  await act(async () => { hoverPop.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body })); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(160); });
+  expect(document.body.querySelector('[data-orbit-ui-info-popover="true"]')).toBeNull();
+
+  // Clicking ? on a sync action NEVER fires triggerAction/followup.
+  const actionInfoBtn = host.querySelector('button[aria-label="查看「立即应用」详情"]');
+  await act(async () => actionInfoBtn.click());
+  expect(followupSpy).not.toHaveBeenCalled();
+  expect(document.body.querySelector('[data-orbit-ui-info-popover="true"]')?.textContent).toContain('提交全部已选参数');
+
+  // Adjacent info triggers MUST stay strictly single-active (zero overlap across hover/pin/focus) and close in a single Escape press.
+  const getPopovers = () => [...document.body.querySelectorAll('[data-orbit-ui-info-popover="true"]')];
+  const pressEscape = () => act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  });
+  await pressEscape();
+  expect(getPopovers()).toHaveLength(0);
+
+  // Case 1: Hover A then immediately hover adjacent B within the 140ms hover-bridge -> only B open, 1 Escape closes all.
+  await act(async () => { steadyInfoBtn.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); });
+  expect(getPopovers()).toHaveLength(1);
+  await act(async () => { steadyInfoBtn.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: aggressiveInfoBtn })); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(40); });
+  await act(async () => { aggressiveInfoBtn.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); });
+  expect(getPopovers()).toHaveLength(1);
+  expect(getPopovers()[0].textContent).toContain('retry');
+  await pressEscape();
+  expect(getPopovers()).toHaveLength(0);
+
+  // Case 2: Pin A then hover B -> A closes immediately (only B open), 1 Escape closes all.
+  await act(async () => steadyInfoBtn.click());
+  expect(getPopovers()).toHaveLength(1);
+  await act(async () => { aggressiveInfoBtn.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); });
+  expect(getPopovers()).toHaveLength(1);
+  expect(getPopovers()[0].textContent).toContain('retry');
+  await pressEscape();
+  expect(getPopovers()).toHaveLength(0);
+
+  // Case 3: Pin A then keyboard focus B -> A closes immediately (only B open), 1 Escape closes all.
+  await act(async () => steadyInfoBtn.click());
+  expect(getPopovers()).toHaveLength(1);
+  await act(async () => { aggressiveInfoBtn.focus(); });
+  expect(getPopovers()).toHaveLength(1);
+  expect(getPopovers()[0].textContent).toContain('retry');
+  await pressEscape();
+  expect(getPopovers()).toHaveLength(0);
+  await act(async () => { aggressiveInfoBtn.blur(); });
+
+  // Case 4: Pin A then click/pin B -> only B open, 1 Escape closes all.
+  await act(async () => steadyInfoBtn.click());
+  await act(async () => aggressiveInfoBtn.click());
+  expect(getPopovers()).toHaveLength(1);
+  expect(getPopovers()[0].textContent).toContain('retry');
+  await pressEscape();
+  expect(getPopovers()).toHaveLength(0);
+
+  // Case 5: Hover A -> mouseleave (arming 140ms close timer) -> Tab focus A within 140ms -> Tab blur after 140ms closes cleanly.
+  await act(async () => { steadyInfoBtn.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); });
+  await act(async () => { steadyInfoBtn.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body })); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(40); });
+  await act(async () => { steadyInfoBtn.focus(); });
+  expect(getPopovers()).toHaveLength(1);
+  await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+  expect(getPopovers()).toHaveLength(1);
+  await act(async () => { steadyInfoBtn.blur(); });
+  expect(getPopovers()).toHaveLength(0);
+});
+
+test('orbit-ui flowParser normalizes model-prior form wrappers and type/field synonyms, and falls back to <pre> on malformed closed blocks', async () => {
+  // 1. Table-driven model-prior synonym & wrapper flattening cases.
+  const formBody = JSON.stringify({
+    type: 'form',
+    mode: 'async',
+    submitLabel: '确认变更',
+    fields: [
+      { type: 'radiogroup', name: 'route_mode', title: '路由模式', defaultValue: 'b', options: [{ value: 'a', label: '直连' }, { value: 'b', label: '网关' }] },
+      { type: 'select', name: 'tier', title: '档位', default: 'pro', options: ['lite', 'pro'] },
+      { type: 'checkboxes', name: 'guards', title: '守卫项', defaultValue: ['lint'], options: ['lint', 'test', 'privacy'] },
+      { type: 'number', name: 'workers', title: '并发数', min: 1, max: 8, step: 1, defaultValue: 4 },
+      { type: 'text', name: 'note', title: '说明', defaultValue: 'ready' },
+    ],
+  });
+  const parsedForm = parseOrbitUiFlowBody(formBody, 'sync', false);
+  expect(parsedForm.items.map((it) => [it.type, it.id, it.label, it.mode])).toEqual([
+    ['seg', 'route_mode', '路由模式', 'async'],
+    ['seg', 'tier', '档位', 'async'],
+    ['checks', 'guards', '守卫项', 'async'],
+    ['slider', 'workers', '并发数', 'async'],
+    ['input', 'note', '说明', 'async'],
+    ['action', 'row-5', '确认变更', 'async'],
+  ]);
+  expect(parsedForm.items[0].defaultValue).toBe('b');
+  expect(parsedForm.items[1].defaultValue).toBe('pro');
+  expect(parsedForm.items[2].defaultValue).toEqual(['lint']);
+  expect(parsedForm.items[3].defaultValue).toBe(4);
+  expect(parsedForm.items[4].defaultValue).toBe('ready');
+
+  // Wrapper with existing inner submit/button MUST NOT append a duplicate submitLabel action; panel/group aliases also flatten.
+  const panelBody = JSON.stringify({
+    type: 'panel',
+    submitLabel: '不应重复',
+    controls: [
+      { type: 'radio', name: 'env', title: '环境', options: ['dev', 'prod'] },
+      { type: 'multiselect', name: 'tags', title: '标签', options: ['ui', 'bus'], defaultValue: ['ui'] },
+      { type: 'range', name: 'budget', title: '预算', min: 10, max: 50, defaultValue: 30 },
+      { type: 'submit', name: 'go', title: '立即执行' },
+    ],
+  });
+  const parsedPanel = parseOrbitUiFlowBody(panelBody, 'async', false);
+  expect(parsedPanel.items.map((it) => [it.type, it.id, it.label])).toEqual([
+    ['seg', 'env', '环境'],
+    ['checks', 'tags', '标签'],
+    ['slider', 'budget', '预算'],
+    ['action', 'go', '立即执行'],
+  ]);
+
+  // 2. Non-blank <pre> fallback on malformed closed block (both via <Md> and direct <OrbitUiFlow rawBody=... />).
+  const malformedYaml = 'mode: balanced\nretries: 3\n# human-readable yaml';
+  await act(async () => root.render(createElement(Md, {
+    text: `\`\`\`orbit-ui\n${malformedYaml}\n\`\`\``,
+    surfaceContext: { taskId: 'tsk-fb', rootMessageId: 'msg-fb', isBubble: false, streaming: false },
+  })));
+  const mdPre = host.querySelector('pre code');
+  expect(mdPre).not.toBeNull();
+  expect(mdPre.textContent).toContain('mode: balanced');
+  expect(mdPre.textContent).toContain('retries: 3');
+
+  await act(async () => root.render(createElement(OrbitUiFlow, {
+    taskId: 'tsk-fb',
+    rootMessageId: 'msg-fb-direct',
+    blockId: 'ui-0',
+    defaultMode: 'async',
+    items: [],
+    streaming: false,
+    hasPendingTail: false,
+    rawBody: malformedYaml,
+  })));
+  const directFallback = host.querySelector('pre.orbit-ui-fallback code');
+  expect(directFallback).not.toBeNull();
+  expect(directFallback.textContent).toBe(malformedYaml);
+
+  // While streaming === true with 0 items, keep calm streaming placeholder rather than flashing raw fallback.
+  await act(async () => root.render(createElement(OrbitUiFlow, {
+    taskId: 'tsk-fb',
+    rootMessageId: 'msg-fb-stream',
+    blockId: 'ui-0',
+    defaultMode: 'async',
+    items: [],
+    streaming: true,
+    hasPendingTail: true,
+    rawBody: '{"type":"seg"',
+  })));
+  expect(host.querySelector('.orbit-ui-flow.is-streaming-empty')).not.toBeNull();
+  expect(host.querySelector('pre.orbit-ui-fallback')).toBeNull();
 });

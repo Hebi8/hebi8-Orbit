@@ -143,54 +143,288 @@ func (s *Store) RecordBusSayToUserDetailAndNotify(
 	return ev, notifyEv, err
 }
 
-func resolveBusSayTargetTx(ctx context.Context, tx *sql.Tx, taskID, targetID string) (attID, nestedEditOf string, err error) {
+func resolveBusSayTargetTx(ctx context.Context, tx *sql.Tx, taskID, targetID string) (seq int64, attID, nestedEditOf string, err error) {
 	var evTaskID, evAttemptID sql.NullString
 	var evKind, payloadJSON string
 	qErr := tx.QueryRowContext(ctx, `
-		SELECT task_id, attempt_id, kind, payload_json
+		SELECT seq, task_id, attempt_id, kind, payload_json
 		FROM events WHERE event_id = ?
-	`, targetID).Scan(&evTaskID, &evAttemptID, &evKind, &payloadJSON)
+	`, targetID).Scan(&seq, &evTaskID, &evAttemptID, &evKind, &payloadJSON)
 	if errors.Is(qErr, sql.ErrNoRows) {
-		return "", "", fmt.Errorf("%w: target event %s not found", ErrNotFound, targetID)
+		return 0, "", "", fmt.Errorf("%w: target event %s not found", ErrNotFound, targetID)
 	}
 	if qErr != nil {
-		return "", "", qErr
+		return 0, "", "", qErr
 	}
 	if !evTaskID.Valid || strings.TrimSpace(evTaskID.String) != taskID {
-		return "", "", fmt.Errorf("%w: target event %s does not belong to task %s", ErrInvalidInput, targetID, taskID)
+		return 0, "", "", fmt.Errorf("%w: target event %s does not belong to task %s", ErrInvalidInput, targetID, taskID)
 	}
 	if evKind != string(protocol.EventACPMessageBatch) {
-		return "", "", fmt.Errorf("%w: target event %s is not a bus_say bubble", ErrInvalidInput, targetID)
+		return 0, "", "", fmt.Errorf("%w: target event %s is not a bus_say bubble", ErrInvalidInput, targetID)
 	}
 	var parsed struct {
 		Source string `json:"source"`
 		EditOf string `json:"editOf"`
 	}
 	if json.Unmarshal([]byte(payloadJSON), &parsed) != nil || strings.TrimSpace(parsed.Source) != "bus_say" {
-		return "", "", fmt.Errorf("%w: target event %s is not a bus_say bubble", ErrInvalidInput, targetID)
+		return 0, "", "", fmt.Errorf("%w: target event %s is not a bus_say bubble", ErrInvalidInput, targetID)
 	}
-	return strings.TrimSpace(evAttemptID.String), strings.TrimSpace(parsed.EditOf), nil
+	return seq, strings.TrimSpace(evAttemptID.String), strings.TrimSpace(parsed.EditOf), nil
 }
 
-func resolveRootBusSayTargetTx(ctx context.Context, tx *sql.Tx, taskID, editOf string) (origEventID, targetAttemptID string, err error) {
+func resolveRootBusSayTargetTx(ctx context.Context, tx *sql.Tx, taskID, editOf string) (origEventID string, origSeq int64, targetAttemptID string, err error) {
 	// Every persisted edit normalizes editOf to the root bus_say event, so at most one hop resolves the root.
-	tAttID, nestedEditOf, tErr := resolveBusSayTargetTx(ctx, tx, taskID, editOf)
+	tSeq, tAttID, nestedEditOf, tErr := resolveBusSayTargetTx(ctx, tx, taskID, editOf)
 	if tErr != nil {
-		return "", "", tErr
+		return "", 0, "", tErr
 	}
 	origEventID = editOf
+	origSeq = tSeq
 	targetAttemptID = tAttID
 	if nestedEditOf != "" {
-		rootAttID, _, rErr := resolveBusSayTargetTx(ctx, tx, taskID, nestedEditOf)
+		rootSeq, rootAttID, _, rErr := resolveBusSayTargetTx(ctx, tx, taskID, nestedEditOf)
 		if rErr != nil {
-			return "", "", rErr
+			return "", 0, "", rErr
 		}
 		origEventID = nestedEditOf
+		origSeq = rootSeq
 		if rootAttID != "" {
 			targetAttemptID = rootAttID
 		}
 	}
-	return origEventID, targetAttemptID, nil
+	return origEventID, origSeq, targetAttemptID, nil
+}
+
+func isASCIIPunct(b byte) bool {
+	return (b >= '!' && b <= '/') || (b >= ':' && b <= '@') || (b >= '[' && b <= '`') || (b >= '{' && b <= '~')
+}
+
+func matchFenceOpen(line string) (char byte, count int, ok bool) {
+	i := 0
+	for i < len(line) && i < 3 && line[i] == ' ' {
+		i++
+	}
+	if i >= len(line) || (line[i] != '`' && line[i] != '~') {
+		return 0, 0, false
+	}
+	ch := line[i]
+	j := i
+	for j < len(line) && line[j] == ch {
+		j++
+	}
+	if j-i < 3 {
+		return 0, 0, false
+	}
+	if ch == '`' && strings.IndexByte(line[j:], '`') >= 0 {
+		return 0, 0, false
+	}
+	return ch, j - i, true
+}
+
+func matchFenceClose(line string, ch byte, minCount int) bool {
+	i := 0
+	for i < len(line) && i < 3 && line[i] == ' ' {
+		i++
+	}
+	j := i
+	for j < len(line) && line[j] == ch {
+		j++
+	}
+	if j-i < minCount {
+		return false
+	}
+	return strings.TrimSpace(line[j:]) == ""
+}
+
+// hasGFMStrikethrough reports whether s contains at least one rendered GFM strikethrough span
+// (`~~...~~`) enclosing non-whitespace content without crossing a blank line, excluding fenced
+// code blocks, inline backtick code spans, backslash-escaped tildes, single `~`, and `~~~+`.
+func hasGFMStrikethrough(s string) bool {
+	var cleaned strings.Builder
+	cleaned.Grow(len(s) + 1)
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+	for pos := 0; pos < len(s); {
+		nl := strings.IndexByte(s[pos:], '\n')
+		var line string
+		if nl < 0 {
+			line = s[pos:]
+			pos = len(s)
+		} else {
+			line = s[pos : pos+nl]
+			pos += nl + 1
+		}
+		lineNoCR := strings.TrimSuffix(line, "\r")
+		if inFence {
+			if matchFenceClose(lineNoCR, fenceChar, fenceLen) {
+				inFence = false
+			}
+			continue
+		}
+		if ch, n, ok := matchFenceOpen(lineNoCR); ok {
+			inFence = true
+			fenceChar, fenceLen = ch, n
+			cleaned.WriteString("\n\n")
+			continue
+		}
+		cleaned.WriteString(lineNoCR)
+		cleaned.WriteByte('\n')
+	}
+
+	text := cleaned.String()
+	openEnd := -1
+	for i := 0; i < len(text); {
+		if text[i] == '\n' {
+			j := i + 1
+			for j < len(text) && (text[j] == ' ' || text[j] == '\t') {
+				j++
+			}
+			if j < len(text) && text[j] == '\n' {
+				openEnd = -1
+			}
+			i++
+			continue
+		}
+		if text[i] == '\\' && i+1 < len(text) && isASCIIPunct(text[i+1]) {
+			i += 2
+			continue
+		}
+		if text[i] == '`' {
+			j := i
+			for j < len(text) && text[j] == '`' {
+				j++
+			}
+			ticks := j - i
+			closeEnd := -1
+			for k := j; k < len(text); {
+				if text[k] == '\n' {
+					m := k + 1
+					for m < len(text) && (text[m] == ' ' || text[m] == '\t') {
+						m++
+					}
+					if m < len(text) && text[m] == '\n' {
+						break
+					}
+					k++
+					continue
+				}
+				if text[k] == '`' {
+					end := k
+					for end < len(text) && text[end] == '`' {
+						end++
+					}
+					if end-k == ticks {
+						closeEnd = end
+						break
+					}
+					k = end
+					continue
+				}
+				k++
+			}
+			if closeEnd >= 0 {
+				i = closeEnd
+			} else {
+				i = j
+			}
+			continue
+		}
+		if text[i] != '~' {
+			i++
+			continue
+		}
+		j := i
+		for j < len(text) && text[j] == '~' {
+			j++
+		}
+		if j-i == 2 {
+			if openEnd < 0 {
+				openEnd = j
+			} else {
+				if strings.TrimSpace(text[openEnd:i]) != "" {
+					return true
+				}
+				openEnd = j
+			}
+		}
+		i = j
+	}
+	return false
+}
+
+// hasNewerHumanInputAfterSeqTx reports whether taskID has any human input newer than origSeq:
+// either a consumed/injected in-turn human input event (matching selectAttemptReplyDetailTx)
+// or a newer human-initiated attempt (e.g. TriggerFollowup with ActorHuman / human_present).
+func hasNewerHumanInputAfterSeqTx(ctx context.Context, tx *sql.Tx, taskID, targetAttemptID string, origSeq int64) (bool, error) {
+	var hit int
+	err := tx.QueryRowContext(ctx, `
+		SELECT 1
+		FROM events e
+		WHERE e.task_id = ? AND e.seq > ?
+		  AND (
+		    e.kind = 'attempt.input_injected'
+		    OR (e.kind = 'queue.updated' AND e.actor_id = 'bus_read' AND json_extract(e.payload_json, '$.consumedInTurn') = 1)
+		  )
+		  AND COALESCE(json_extract(e.payload_json, '$.late_arrival'), 0) = 0
+		  AND EXISTS (
+		    SELECT 1 FROM task_pending_inputs i
+		    WHERE i.input_id = json_extract(e.payload_json, '$.inputId')
+		      AND i.task_id = e.task_id
+		      AND i.dispatched_attempt_id = e.attempt_id
+		      AND i.source = 'human'
+		      AND i.state = 'dispatched'
+		  )
+		LIMIT 1
+	`, taskID, origSeq).Scan(&hit)
+	if err == nil {
+		return true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+
+	var targetAttemptNo int
+	if targetAttemptID != "" {
+		if qErr := tx.QueryRowContext(ctx, `SELECT attempt_no FROM attempts WHERE attempt_id = ?`, targetAttemptID).Scan(&targetAttemptNo); qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+			return false, qErr
+		}
+	}
+
+	err = tx.QueryRowContext(ctx, `
+		SELECT 1
+		FROM attempts a
+		WHERE a.task_id = ?
+		  AND a.trigger_kind NOT IN ('child_result', 'voice_prewarm', 'rollover_seal', 'rollover_renew', 'manual_import')
+		  AND (
+		    a.turn_presence_mode IN ('human_present', 'hebi8_human')
+		    OR (
+		      a.turn_presence_mode = ''
+		      AND a.trigger_kind IN ('initial', 'followup')
+		      AND COALESCE(json_extract(a.trigger_payload_json, '$.busWakeReason'), '') = ''
+		      AND COALESCE(json_extract(a.trigger_payload_json, '$.busWakeTicketId'), '') = ''
+		      AND COALESCE(json_extract(a.trigger_payload_json, '$.initiatorActorKind'), 'human') = 'human'
+		    )
+		  )
+		  AND (
+		    EXISTS (
+		      SELECT 1 FROM events e
+		      WHERE e.task_id = a.task_id
+		        AND e.attempt_id = a.attempt_id
+		        AND e.kind = 'attempt.started'
+		        AND e.seq > ?
+		    )
+		    OR (? > 0 AND a.attempt_no > ?)
+		  )
+		LIMIT 1
+	`, taskID, origSeq, targetAttemptNo, targetAttemptNo).Scan(&hit)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return false, err
 }
 
 func capVoiceInterruptRunes(s string, maxRunes int) string {
@@ -207,19 +441,32 @@ func capVoiceInterruptRunes(s string, maxRunes int) string {
 
 // RecordBusSayToUserEditAndNotify appends an append-only EventACPMessageBatch edit revision onto
 // the target bus_say event's attempt_id, normalizing chained edit_of targets to the root origEventId.
+// Omitting detail preserves any existing detail block on the target bubble.
 func (s *Store) RecordBusSayToUserEditAndNotify(
 	ctx context.Context,
 	taskID, callerAttemptID, actorID, editOf, body, replyTo, idempotencyKey string, end bool, spoken ...string,
 ) (protocol.EventRecord, string, string, *protocol.EventRecord, error) {
-	return s.RecordBusSayToUserEditDetailAndNotify(ctx, taskID, callerAttemptID, actorID, editOf, body, "", replyTo, idempotencyKey, end, spoken...)
+	return s.RecordBusSayToUserEditOptionalDetailAndNotify(ctx, taskID, callerAttemptID, actorID, editOf, body, nil, replyTo, idempotencyKey, end, spoken...)
 }
 
 // RecordBusSayToUserEditDetailAndNotify appends an append-only EventACPMessageBatch edit revision
-// carrying updated body and/or detail onto the target bus_say event's attempt_id, normalizing
-// chained edit_of targets to the root origEventId.
+// carrying updated body and explicit detail (empty detail clears prior detail) onto the target
+// bus_say event's attempt_id, normalizing chained edit_of targets to the root origEventId.
 func (s *Store) RecordBusSayToUserEditDetailAndNotify(
 	ctx context.Context,
 	taskID, callerAttemptID, actorID, editOf, body, detail, replyTo, idempotencyKey string, end bool, spoken ...string,
+) (protocol.EventRecord, string, string, *protocol.EventRecord, error) {
+	return s.RecordBusSayToUserEditOptionalDetailAndNotify(ctx, taskID, callerAttemptID, actorID, editOf, body, &detail, replyTo, idempotencyKey, end, spoken...)
+}
+
+// RecordBusSayToUserEditOptionalDetailAndNotify appends an append-only EventACPMessageBatch edit
+// revision onto the target bus_say event's attempt_id, normalizing chained edit_of targets to the
+// root origEventId. When detail is nil, the "detail" key is omitted from the revision payload so
+// existing detail is preserved; when detail points to "", payload["detail"] = "" clears it.
+// Edits crossing a newer human input on the task require GFM ~~strikethrough~~ provenance.
+func (s *Store) RecordBusSayToUserEditOptionalDetailAndNotify(
+	ctx context.Context,
+	taskID, callerAttemptID, actorID, editOf, body string, detail *string, replyTo, idempotencyKey string, end bool, spoken ...string,
 ) (protocol.EventRecord, string, string, *protocol.EventRecord, error) {
 	var ev protocol.EventRecord
 	var origEventID string
@@ -227,7 +474,10 @@ func (s *Store) RecordBusSayToUserEditDetailAndNotify(
 	var notifyEv *protocol.EventRecord
 
 	trimmedBody := strings.TrimSpace(body)
-	trimmedDetail := strings.TrimSpace(detail)
+	trimmedDetail := ""
+	if detail != nil {
+		trimmedDetail = strings.TrimSpace(*detail)
+	}
 	if trimmedBody == "" && trimmedDetail == "" {
 		return ev, "", "", nil, fmt.Errorf("%w: body or detail is required", ErrInvalidInput)
 	}
@@ -307,16 +557,30 @@ func (s *Store) RecordBusSayToUserEditDetailAndNotify(
 			}
 		}
 
+		var origSeq int64
 		var tErr error
-		origEventID, targetAttemptID, tErr = resolveRootBusSayTargetTx(ctx, tx, taskID, editOf)
+		origEventID, origSeq, targetAttemptID, tErr = resolveRootBusSayTargetTx(ctx, tx, taskID, editOf)
 		if tErr != nil {
 			return tErr
+		}
+		hasNewerHuman, hErr := hasNewerHumanInputAfterSeqTx(ctx, tx, taskID, targetAttemptID, origSeq)
+		if hErr != nil {
+			return hErr
+		}
+		if hasNewerHuman {
+			hasStrike := hasGFMStrikethrough(trimmedBody) || (detail != nil && hasGFMStrikethrough(trimmedDetail))
+			if !hasStrike {
+				return fmt.Errorf("%w: cannot overwrite earlier bus_say (%s) across a newer human message without ~~strikethrough~~ provenance; omit edit_of to post a new reply below the user's message", ErrInvalidInput, origEventID)
+			}
 		}
 		if targetAttemptID == "" {
 			targetAttemptID = callerAttemptID
 		}
 
-		payload := protocol.SayPayloadWithDetail(trimmedBody, trimmedDetail, replyTo, end, spoken...)
+		payload := protocol.SayPayloadWithDetail(trimmedBody, "", replyTo, end, spoken...)
+		if detail != nil {
+			payload["detail"] = trimmedDetail
+		}
 		payload["editOf"] = origEventID
 		if callerAttemptID != "" && callerAttemptID != targetAttemptID {
 			payload["editedByAttemptId"] = callerAttemptID
@@ -417,36 +681,48 @@ func (s *Store) RecordBusSayToUserInterrupt(
 		}
 
 		var tErr error
-		origEventID, targetAttemptID, tErr = resolveRootBusSayTargetTx(ctx, tx, taskID, editOf)
+		origEventID, _, targetAttemptID, tErr = resolveRootBusSayTargetTx(ctx, tx, taskID, editOf)
 		if tErr != nil {
 			return tErr
 		}
 
-		var latestPayloadJSON string
 		preserveEnd := false
 		preservedReplyTo := ""
 		preservedDetail := ""
-		if lErr := tx.QueryRowContext(ctx, `
+		revRows, lErr := tx.QueryContext(ctx, `
 			SELECT payload_json
 			FROM events
 			WHERE task_id = ? AND kind = 'acp.message_batch'
 			  AND (event_id = ? OR json_extract(payload_json, '$.editOf') = ?)
-			ORDER BY seq DESC
-			LIMIT 1
-		`, taskID, origEventID, origEventID).Scan(&latestPayloadJSON); lErr == nil {
-			var latest struct {
-				Phase   string `json:"phase"`
-				ReplyTo string `json:"replyTo"`
-				Detail  string `json:"detail"`
-			}
-			if json.Unmarshal([]byte(latestPayloadJSON), &latest) == nil {
-				preserveEnd = strings.TrimSpace(latest.Phase) == string(protocol.PhaseFinalAnswer)
-				preservedReplyTo = strings.TrimSpace(latest.ReplyTo)
-				preservedDetail = strings.TrimSpace(latest.Detail)
-			}
-		} else if !errors.Is(lErr, sql.ErrNoRows) {
+			ORDER BY seq ASC
+		`, taskID, origEventID, origEventID)
+		if lErr != nil {
 			return lErr
 		}
+		for revRows.Next() {
+			var revPayloadJSON string
+			if sErr := revRows.Scan(&revPayloadJSON); sErr != nil {
+				revRows.Close()
+				return sErr
+			}
+			var rev struct {
+				Phase   string  `json:"phase"`
+				ReplyTo string  `json:"replyTo"`
+				Detail  *string `json:"detail"`
+			}
+			if json.Unmarshal([]byte(revPayloadJSON), &rev) == nil {
+				preserveEnd = strings.TrimSpace(rev.Phase) == string(protocol.PhaseFinalAnswer)
+				preservedReplyTo = strings.TrimSpace(rev.ReplyTo)
+				if rev.Detail != nil {
+					preservedDetail = strings.TrimSpace(*rev.Detail)
+				}
+			}
+		}
+		if rErr := revRows.Err(); rErr != nil {
+			revRows.Close()
+			return rErr
+		}
+		revRows.Close()
 
 		var payload map[string]any
 		if trimmedSpoken != "" {

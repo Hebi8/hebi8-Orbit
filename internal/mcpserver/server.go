@@ -319,10 +319,10 @@ func allToolDefinitions(profile string) []mcpToolDef {
 			"type": "object",
 			"properties": map[string]any{
 				"to":              map[string]any{"type": "string", "description": "Target: user, @parent, @root, taskId, or fanout selector"},
-				"end":             map[string]any{"type": "boolean", "description": "Optional concluding-reply hint for to=user (e.g. prevents Voice Mode TTS self-preemption on concluding beats); not required for silent edit_of updates or folding trailing model output"},
+				"end":             map[string]any{"type": "boolean", "description": "Optional concluding-reply hint for to=user (e.g. prevents Voice Mode TTS self-preemption on concluding beats); not required to fold trailing model output"},
 				"body":            map[string]any{"type": "string", "description": "Short conversational chat bubble (1-3 natural sentences for upfront framing in parallel with first tools, key discoveries, conclusions, or questions; spoken by TTS in Voice Mode). Optional when detail is set for to=user."},
-				"detail":          map[string]any{"type": "string", "description": "Optional full-width Detail block (to=\"user\" only; repeatable mid-turn) for structured long-form content: multi-section breakdowns, Markdown tables, code blocks, mermaid diagrams, orbit-ui controls, or orbit-html surfaces. Keep long content here instead of bloating body."},
-				"edit_of":         map[string]any{"type": "string", "description": "Optional event_id (evt_...) of an earlier to=\"user\" bus_say message in this session to edit in place (for live phase progress or revising an earlier hypothesis with ~~strikethrough~~ → verified fact)"},
+				"detail":          map[string]any{"type": "string", "description": "Optional full-width Detail block (to=\"user\" only; repeatable mid-turn) for structured long-form content: multi-section breakdowns, Markdown tables, code blocks, mermaid diagrams, orbit-ui controls (valid NDJSON types: seg|switch|checks|slider|input|metric|action; optional hover info supporting ~~old~~ → new; default multi-choice/commentable panels to mode=\"async\" + trailing {\"type\":\"action\",\"label\":\"...\",\"mode\":\"sync\"} instead of host blocking ask_question dialogs), or orbit-html surfaces. Keep long content here instead of bloating body."},
+				"edit_of":         map[string]any{"type": "string", "description": "Optional event_id (evt_...) of an earlier to=\"user\" bus_say message in this session, reserved strictly for factual corrections preserving ~~strikethrough~~ → verified fact (post a new bus_say for progress or replies after a new user message; omit detail to keep prior detail, pass \"\" to clear)"},
 				"spoken":          map[string]any{"type": "string", "description": "Optional TTS spoken script (to=user only; set in Voice Mode when spoken language differs from written body, e.g. Japanese spoken line with Chinese body)"},
 				"reply_to":        map[string]any{"type": "string", "description": "Optional msg_id being replied to"},
 				"priority":        map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Priority (default normal)"},
@@ -476,7 +476,7 @@ func allToolDefinitions(profile string) []mcpToolDef {
 					"limit":        map[string]any{"type": "integer", "description": "Max messages (default 20, max 100)"},
 					"include_read": map[string]any{"type": "boolean", "description": "Include read messages (default false)"},
 					"msg_id":       map[string]any{"type": "string", "description": "Fetch exact message ID full body"},
-					"wait_ms":      map[string]any{"type": "integer", "description": "Optional bounded standby wait in ms (0..60000) when mailbox is currently empty; e.g. 45000 in Voice Mode or 20000 on conversational turns without pending file-edit delivery"},
+					"wait_ms":      map[string]any{"type": "integer", "description": "Optional bounded standby wait in ms (0..60000) when mailbox is currently empty; e.g. 45000 in Voice Mode or 20000 on brief conversational/Q&A turns (skip when delivering file edits, long detail reports, or orbit-ui panels)"},
 				},
 			},
 		},
@@ -484,6 +484,7 @@ func allToolDefinitions(profile string) []mcpToolDef {
 			Name:        "bus_news",
 			Description: "Pull incremental subscribed feed items newer than this session's cursor.",
 			Annotations: readOnly(),
+			Meta:        topOrPAAlwaysLoad(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -497,6 +498,7 @@ func allToolDefinitions(profile string) []mcpToolDef {
 			Name:        "bus_subscribe",
 			Description: "Subscribe to wakeup events, inspect available sources, or set fallback cron/timers in priority order: (1) Webhook topics (topic_id=\"webhook:<source>\"), (2) RSS/Atom feeds (action=\"add_rss\" or topic_id=\"rss:<id>\"), (3) GitHub repo ETag events (action=\"add_github\" or topic_id=\"github:<owner>/<repo>\" for CI/PR/release), or (4) fallback wall-clock schedules (action=\"cron\", alias \"schedule\" / tool bus_schedule, only when no event stream applies). Set wake_mode=\"match\" or \"always\" to wake this session.",
 			Annotations: coord(),
+			Meta:        topOrPAAlwaysLoad(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -506,8 +508,8 @@ func allToolDefinitions(profile string) []mcpToolDef {
 					"repo":              map[string]any{"type": "string", "description": "GitHub owner/repo (for add_github)"},
 					"events":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "GitHub events: workflow_runs, pulls, releases (for add_github)"},
 					"poll_interval_sec": map[string]any{"type": "integer", "description": "RSS poll interval in seconds (>=60, default 900)"},
-					"wake_mode":         map[string]any{"type": "string", "enum": []string{"never", "match", "always"}, "description": "Wake behavior (default never; add_github defaults to always)"},
-					"wake_filter":       map[string]any{"type": "string", "description": "Keyword or severity:urgent|important (for wake_mode=match)"},
+					"wake_mode":         map[string]any{"type": "string", "enum": []string{"never", "match", "always"}, "description": "Wake behavior (default never; add_github defaults to always—use match with wake_filter for multi-workflow CI/releases)"},
+					"wake_filter":       map[string]any{"type": "string", "description": "Keyword or severity:urgent|important,release (for wake_mode=match)"},
 					"title":             map[string]any{"type": "string", "description": "Item, source, or reminder title"},
 					"summary":           map[string]any{"type": "string", "description": "Item summary (for post_topic)"},
 					"dedup_key":         map[string]any{"type": "string", "description": "Deduplication key (for post_topic)"},
@@ -926,9 +928,19 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 	case "bus_say":
 		to, _ := protocol.CanonicalBusSayReservedTarget(strArg(args, "to"))
 		body := strArg(args, "body")
-		detail := strArg(args, "detail")
+		editOf := strArg(args, "edit_of", "editOf")
+		rawDetail, hasDetailKey := args["detail"]
+		detailStr, detailIsStr := rawDetail.(string)
+		hasExplicitDetail := hasDetailKey && rawDetail != nil && detailIsStr
+		detail := ""
+		if hasExplicitDetail {
+			detail = strings.TrimSpace(detailStr)
+		}
 		if to == "" {
 			return "to is required", true
+		}
+		if editOf != "" && to != "user" {
+			return "edit_of requires to=user", true
 		}
 		if detail != "" && to != "user" {
 			return "detail requires to=user", true
@@ -949,6 +961,8 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		}
 		if detail != "" {
 			payload["detail"] = detail
+		} else if editOf != "" && hasExplicitDetail {
+			payload["detail"] = ""
 		}
 		if end, _ := boolArg(args, "end"); end {
 			if to != "user" {
@@ -956,11 +970,8 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 			}
 			payload["end"] = true
 		}
-		if v := strArg(args, "edit_of", "editOf"); v != "" {
-			if to != "user" {
-				return "edit_of requires to=user", true
-			}
-			payload["edit_of"] = v
+		if editOf != "" {
+			payload["edit_of"] = editOf
 		}
 		if v := strArg(args, "spoken"); v != "" && to == "user" {
 			payload["spoken"] = v

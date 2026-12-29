@@ -120,6 +120,8 @@ export function RightCard({
   const [showAllSubs, setShowAllSubs] = useState(false);
   const [adding, setAdding] = useState(false);
   const [armCancelSchedId, setArmCancelSchedId] = useState<string | null>(null);
+  const [armUnsubTopicId, setArmUnsubTopicId] = useState<string | null>(null);
+  const [armCancelGateId, setArmCancelGateId] = useState<string | null>(null);
   const [kind, setKind] = useState<WritableSourceKind>('link');
   const [label, setLabel] = useState('');
   const [uri, setUri] = useState('');
@@ -130,6 +132,9 @@ export function RightCard({
 
   useEffect(() => {
     setShowAllSubs(false);
+    setArmCancelSchedId(null);
+    setArmUnsubTopicId(null);
+    setArmCancelGateId(null);
   }, [taskId]);
 
   const toggleSec = (key: string) => {
@@ -207,6 +212,25 @@ export function RightCard({
     onSuccess: ({ schedule }) => {
       setArmCancelSchedId(null);
       toast(schedule.state === 'cancelled' ? '定时已取消' : '定时已完成');
+      void refreshBus(qc, boot, { force: true });
+    },
+    onError: (e) => toast(errMsg(e), 'err'),
+  });
+  const unsubTopicMut = useMutation({
+    mutationFn: ({ mailboxId, topicId }: { mailboxId: string; topicId: string }) =>
+      api.unsubscribeBusTopic({ mailbox_id: mailboxId, topic_id: topicId }),
+    onSuccess: () => {
+      setArmUnsubTopicId(null);
+      toast('已取消订阅');
+      void refreshBus(qc, boot, { force: true });
+    },
+    onError: (e) => toast(errMsg(e), 'err'),
+  });
+  const cancelGateMut = useMutation({
+    mutationFn: (gateId: string) => api.deleteBusGate(gateId),
+    onSuccess: (gate) => {
+      setArmCancelGateId(null);
+      toast(gate.state === 'triggered' ? '门闩已触发，无法取消' : '门闩已取消');
       void refreshBus(qc, boot, { force: true });
     },
     onError: (e) => toast(errMsg(e), 'err'),
@@ -474,7 +498,11 @@ export function RightCard({
                       title="取消定时"
                       aria-label={`取消定时 ${name}`}
                       disabled={cancelScheduleMut.isPending}
-                      onClick={() => setArmCancelSchedId(sc.scheduleId)}
+                      onClick={() => {
+                        setArmUnsubTopicId(null);
+                        setArmCancelGateId(null);
+                        setArmCancelSchedId(sc.scheduleId);
+                      }}
                     >
                       <X size={12} strokeWidth={1.6} />
                     </button>
@@ -483,29 +511,96 @@ export function RightCard({
               </div>
             );
           })}
-          {wakeBindings.subscriptions.map((sub) => (
-            <div className="frow is-static frow-wake" key={`sub:${sub.topicId}`} title={`${sub.topicId}${sub.wakeFilter ? ` · ${sub.wakeFilter}` : ''}`}>
-              <Rss size={12} strokeWidth={1.7} className="faint" />
-              <div className="fdir-meta grow">
-                <span className="ell mono">{sub.topicId}</span>
-                <span className="fdir-lbl">
-                  {sub.wakeMode === 'always' ? '每条唤醒' : `匹配唤醒${sub.wakeFilter ? ` · ${sub.wakeFilter}` : ''}`}
-                </span>
+          {wakeBindings.subscriptions.map((sub) => {
+            const isSystemTopic = sub.topicId === 'hebi8:inbox' || sub.topicId === 'workspace:presence';
+            const armed = armUnsubTopicId === sub.topicId;
+            return (
+              <div className="frow is-static frow-wake" key={`sub:${sub.topicId}`} title={`${sub.topicId}${sub.wakeFilter ? ` · ${sub.wakeFilter}` : ''}`}>
+                <Rss size={12} strokeWidth={1.7} className="faint" />
+                <div className="fdir-meta grow">
+                  <span className="ell mono">{sub.topicId}</span>
+                  <span className="fdir-lbl">
+                    {sub.wakeMode === 'always' ? '每条唤醒' : `匹配唤醒${sub.wakeFilter ? ` · ${sub.wakeFilter}` : ''}`}
+                  </span>
+                </div>
+                {!readOnly && !tl.task.archivedAt && !isSystemTopic && (
+                  armed ? (
+                    <button
+                      type="button"
+                      className="btn ghost sm bad-t"
+                      aria-label={`确认退订 ${sub.topicId}`}
+                      disabled={unsubTopicMut.isPending}
+                      onClick={() =>
+                        unsubTopicMut.mutate({
+                          mailboxId: sub.mailboxId || `task:${taskId}`,
+                          topicId: sub.topicId,
+                        })
+                      }
+                    >
+                      确认退订
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="ib hov"
+                      title="取消订阅"
+                      aria-label={`取消订阅 ${sub.topicId}`}
+                      disabled={unsubTopicMut.isPending}
+                      onClick={() => {
+                        setArmCancelSchedId(null);
+                        setArmCancelGateId(null);
+                        setArmUnsubTopicId(sub.topicId);
+                      }}
+                    >
+                      <X size={12} strokeWidth={1.6} />
+                    </button>
+                  )
+                )}
               </div>
-            </div>
-          ))}
+            );
+          })}
           {wakeBindings.wakeGates.map((g) => {
             const done = Object.keys(g.satisfiedFacts ?? {}).length;
             const total = g.requiredFacts?.length ?? 0;
+            const gateName = g.title || g.gateId;
+            const armed = armCancelGateId === g.gateId;
             return (
-              <div className="frow is-static frow-wake" key={`gate:${g.gateId}`} title={g.title || g.gateId}>
+              <div className="frow is-static frow-wake" key={`gate:${g.gateId}`} title={gateName}>
                 <ShieldCheck size={12} strokeWidth={1.7} className="faint" />
                 <div className="fdir-meta grow">
-                  <span className="ell">{g.title || g.gateId}</span>
+                  <span className="ell">{gateName}</span>
                   <span className="fdir-lbl mono">
                     门闩 · {done}/{total}
                   </span>
                 </div>
+                {!readOnly && !tl.task.archivedAt && g.state === 'armed' && (
+                  armed ? (
+                    <button
+                      type="button"
+                      className="btn ghost sm bad-t"
+                      aria-label={`确认取消门闩 ${gateName}`}
+                      disabled={cancelGateMut.isPending}
+                      onClick={() => cancelGateMut.mutate(g.gateId)}
+                    >
+                      确认取消
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="ib hov"
+                      title="取消门闩"
+                      aria-label={`取消门闩 ${gateName}`}
+                      disabled={cancelGateMut.isPending}
+                      onClick={() => {
+                        setArmCancelSchedId(null);
+                        setArmUnsubTopicId(null);
+                        setArmCancelGateId(g.gateId);
+                      }}
+                    >
+                      <X size={12} strokeWidth={1.6} />
+                    </button>
+                  )
+                )}
               </div>
             );
           })}

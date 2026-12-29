@@ -97,6 +97,29 @@ test('persists display prose only and ignores temporary optimistic entries', () 
   qc.clear();
 });
 
+test('timeline snapshot preserves detail (including explicit empty clear), omitted detail key, editedByAttemptId, and interrupted', () => {
+  setStoredClientToken('client-test');
+  const qc = new QueryClient();
+  const tl = { ...timeline(5), events: [], attempts: [{ attemptId: 'att-bus' }] };
+  qc.setQueryData(['attempt-raw', 'att-bus'], [
+    { seq: 1, attemptId: 'att-bus', kind: 'acp.message_batch', payload: { source: 'bus_say', text: 'initial', detail: '| A | B |', extra: 'drop' } },
+    { seq: 2, attemptId: 'att-bus', kind: 'acp.message_batch', payload: { source: 'bus_say', editOf: 'e1', text: 'body only', editedByAttemptId: 'att-2' } },
+    { seq: 3, attemptId: 'att-bus', kind: 'acp.message_batch', payload: { source: 'bus_say', editOf: 'e1', text: 'clear detail', detail: '' } },
+    { seq: 4, attemptId: 'att-bus', kind: 'acp.message_batch', payload: { source: 'bus_say', editOf: 'e1', text: 'cut…', interrupted: true } },
+  ]);
+  saveTimeline(tl, qc);
+  const cached = readTimeline('t-5').events;
+  expect(cached.map((e) => e.payload)).toEqual([
+    { source: 'bus_say', text: 'initial', detail: '| A | B |' },
+    { source: 'bus_say', editOf: 'e1', text: 'body only', editedByAttemptId: 'att-2' },
+    { source: 'bus_say', editOf: 'e1', text: 'clear detail', detail: '' },
+    { source: 'bus_say', editOf: 'e1', text: 'cut…', interrupted: true },
+  ]);
+  expect(Object.prototype.hasOwnProperty.call(cached[1].payload, 'detail')).toBe(false);
+  expect(Object.prototype.hasOwnProperty.call(cached[2].payload, 'detail')).toBe(true);
+  qc.clear();
+});
+
 test('corrupt entries and blocked storage never prevent a live read', () => {
   setStoredDevToken('dev-test');
   localStorage.setItem('orbit.hebi8-main.v1', '{');

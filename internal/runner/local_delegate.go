@@ -103,7 +103,7 @@ type localDelegateBusSayInput struct {
 	End            bool            `json:"end,omitempty"`
 	To             string          `json:"to"`
 	Body           string          `json:"body,omitempty"`
-	Detail         string          `json:"detail,omitempty"`
+	Detail         *string         `json:"detail,omitempty"`
 	EditOf         string          `json:"edit_of,omitempty"`
 	Spoken         string          `json:"spoken,omitempty"`
 	ReplyTo        string          `json:"reply_to,omitempty"`
@@ -509,7 +509,10 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			return http.StatusForbidden, nil, fmt.Errorf("delegate action %q to %q is forbidden in %s mode", action, normalizedTo, effectiveMode)
 		}
 		trimmedEditOf := strings.TrimSpace(in.EditOf)
-		trimmedDetail := strings.TrimSpace(in.Detail)
+		trimmedDetail := ""
+		if in.Detail != nil {
+			trimmedDetail = strings.TrimSpace(*in.Detail)
+		}
 		if in.End && normalizedTo != "user" {
 			return http.StatusBadRequest, nil, errors.New("end requires to=user")
 		}
@@ -546,7 +549,14 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			spoolRowKey = buildBusSpoolDedupKey("bus-say", spoolTarget, snap.TaskID, idemKey)
 		}
 		in.To = normalizedTo
-		in.Detail = trimmedDetail
+		if in.Detail != nil {
+			if trimmedDetail != "" || (trimmedEditOf != "" && normalizedTo == "user") {
+				d := trimmedDetail
+				in.Detail = &d
+			} else {
+				in.Detail = nil
+			}
+		}
 		in.EditOf = trimmedEditOf
 		if normalizedTo == "user" {
 			in.Spoken = strings.TrimSpace(in.Spoken)
@@ -738,6 +748,10 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			sum := sha256.Sum256([]byte(snap.TaskID + "\x00" + snap.AttemptID + "\x00" + busSayUserIdem))
 			eventID := "evt_bussay_" + hex.EncodeToString(sum[:12])
 			say := upstreamPayload.(hubDelegateBusSayPayload)
+			sayDetail := ""
+			if say.Detail != nil {
+				sayDetail = *say.Detail
+			}
 			if _, _, oErr := r.outbox.EnqueueIdempotent(
 				context.Background(),
 				snap.AttemptID,
@@ -750,7 +764,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 					"visibility": string(protocol.VisibilityRawACP),
 					"actorKind":  string(protocol.ActorAgent),
 					"actorId":    "agent:" + r.cfg.MachineID,
-					"payload":    protocol.SayPayloadWithDetail(busSayUserBody, say.Detail, say.ReplyTo, say.End, say.Spoken),
+					"payload":    protocol.SayPayloadWithDetail(busSayUserBody, sayDetail, say.ReplyTo, say.End, say.Spoken),
 				},
 			); oErr == nil {
 				r.wakeOutboxPump()

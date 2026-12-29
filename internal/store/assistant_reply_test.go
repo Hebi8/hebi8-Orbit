@@ -12,6 +12,48 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
 
+func strPtr(s string) *string { return &s }
+
+func TestHasGFMStrikethrough(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{name: "empty", in: "", want: false},
+		{name: "plain", in: "Updated progress", want: false},
+		{name: "single_tilde", in: "~not strike~", want: false},
+		{name: "four_tildes_empty", in: "~~~~", want: false},
+		{name: "whitespace_only_span", in: "~~   \t\n  ~~", want: false},
+		{name: "unclosed", in: "~~old claim", want: false},
+		{name: "tilde_fence", in: "~~~go\nfmt.Println()\n~~~", want: false},
+		{name: "fenced_backtick_block", in: "```\n~~First~~\n```", want: false},
+		{name: "fenced_tilde_block", in: "~~~\n~~First~~\n~~~", want: false},
+		{name: "fenced_bridge_rejected", in: "~~open\n```\ncode\n```\nclose~~", want: false},
+		{name: "inline_code_single_tick", in: "`~~First~~`", want: false},
+		{name: "inline_code_double_tick", in: "`` `~~First~~` ``", want: false},
+		{name: "escaped_both_tildes", in: `\~~First\~~`, want: false},
+		{name: "escaped_closing_tilde", in: `~~First\~~`, want: false},
+		{name: "across_blank_line", in: "para1 ~~stray\n\npara2 ~~end", want: false},
+		{name: "across_spaced_blank_line", in: "para1 ~~stray\n   \npara2 ~~end", want: false},
+		{name: "ascii_valid", in: "~~old claim~~ → verified fact", want: true},
+		{name: "cjk_valid", in: "订正：~~旧结论~~ -> 实测结果", want: true},
+		{name: "single_newline_valid", in: "~~line 1\nline 2~~ fixed", want: true},
+		{name: "empty_then_valid", in: "~~   ~~real~~", want: true},
+		{name: "stray_para_then_valid", in: "para1 ~~stray\n\npara2 ~~real~~", want: true},
+		{name: "escaped_backslash_before_valid", in: `\\~~First~~ → Second`, want: true},
+		{name: "escaped_backtick_before_valid", in: "\\`~~First~~ → Second", want: true},
+		{name: "inline_code_inside_valid", in: "~~`oldFn()`~~ → `newFn()`", want: true},
+		{name: "valid_after_closed_fence", in: "```\n~~not strike~~\n```\n~~old~~ → new", want: true},
+	}
+	for _, tc := range cases {
+		if got := hasGFMStrikethrough(tc.in); got != tc.want {
+			t.Errorf("%s: hasGFMStrikethrough(%q) = %v, want %v", tc.name, tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestCommentaryContinuationCannotReplaceAnswer(t *testing.T) {
 	t.Parallel()
 	var p replyProjection
@@ -57,7 +99,7 @@ func TestBusSayOwnsEpochAndFoldsSilentCloseToken(t *testing.T) {
 	// 2. Same-epoch bus_say (even WITHOUT end=true) beats trailing raw ACP prose, PhaseFinalAnswer, and Done.
 	var nonFinalSayWins replyProjection
 	nonFinalSayWins.append("pre_prose", assistantChunk{Text: "Checking logs..."})
-	nonFinalSayWins.append("say_lead", assistantChunk{Text: "Summary attached.", Detail: "| A | B |\n| - | - |", Source: "bus_say"})
+	nonFinalSayWins.append("say_lead", assistantChunk{Text: "Summary attached.", Detail: strPtr("| A | B |\n| - | - |"), Source: "bus_say"})
 	nonFinalSayWins.append("post_prose", assistantChunk{Text: "Trailing raw ACP epilogue."})
 	nonFinalSayWins.append("post_final", assistantChunk{Text: "Trailing final text.", Phase: protocol.PhaseFinalAnswer})
 	nonFinalSayWins.append("post_done", assistantChunk{Text: "Done."})
@@ -317,8 +359,8 @@ func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
 		t.Fatalf("non-final edit of earlier bubble must not overwrite newer latest say, got %+v", got)
 	}
 
-	// Post-human-input editOf targeting a pre-input bubble claims the new epoch (with or without end=true)
-	// and beats trailing raw ACP prose, while preserving original bubble anchor; voice interrupt does NOT claim the epoch.
+	// Post-human-input editOf targeting a pre-input bubble (older epoch) updates ONLY fallback
+	// (when no post-input reply exists) and MUST NEVER claim the post-input epoch or wipe post-input prose.
 	for _, tc := range []struct {
 		name  string
 		phase protocol.AssistantPhase
@@ -329,10 +371,22 @@ func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
 		var pCross replyProjection
 		pCross.append("evt_pre", assistantChunk{Text: "Draft reply", Source: "bus_say"})
 		pCross.resetForHumanInput()
-		pCross.append("evt_pre_edit", assistantChunk{Text: "Corrected draft reply", Source: "bus_say", EditOf: "evt_pre", Phase: tc.phase})
-		pCross.append("evt_post_raw", assistantChunk{Text: "Trailing raw ACP epilogue.", Phase: protocol.PhaseFinalAnswer})
-		if got := pCross.answer(); got.eventID != "evt_pre" || got.text != "Corrected draft reply" || !got.isBusSay {
-			t.Fatalf("%s: cross-input editOf should claim post-input epoch and beat trailing prose, got %+v", tc.name, got)
+		pCross.append("evt_pre_edit", assistantChunk{Text: "~~Draft reply~~ → Corrected draft", Source: "bus_say", EditOf: "evt_pre", Phase: tc.phase})
+		if got := pCross.answer(); got.eventID != "evt_pre" || got.text != "~~Draft reply~~ → Corrected draft" {
+			t.Fatalf("%s: expected fallback to reflect corrected pre-input bubble when no post-input reply exists, got %+v", tc.name, got)
+		}
+		pCross.append("evt_post_raw", assistantChunk{Text: "New reply below human input.", Phase: protocol.PhaseFinalAnswer})
+		if got := pCross.answer(); got.eventID != "evt_post_raw" || got.text != "New reply below human input." {
+			t.Fatalf("%s: cross-input editOf must NEVER claim post-input epoch over post-input reply, got %+v", tc.name, got)
+		}
+		// Editing the older-epoch bubble AFTER post-input prose arrives must also NOT wipe post-input prose.
+		var pCrossAfterProse replyProjection
+		pCrossAfterProse.append("evt_pre", assistantChunk{Text: "Draft reply", Source: "bus_say"})
+		pCrossAfterProse.resetForHumanInput()
+		pCrossAfterProse.append("evt_post_prose", assistantChunk{Text: "Post-input prose answer."})
+		pCrossAfterProse.append("evt_pre_edit", assistantChunk{Text: "~~Draft reply~~ → Corrected", Source: "bus_say", EditOf: "evt_pre", Phase: tc.phase})
+		if got := pCrossAfterProse.answer(); got.eventID != "evt_post_prose" || got.text != "Post-input prose answer." {
+			t.Fatalf("%s: older-epoch editOf must NEVER wipe post-input prose, got %+v", tc.name, got)
 		}
 	}
 
@@ -418,11 +472,14 @@ func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
 		t.Fatalf("expected projected reply (%s, %q), got %+v", origEv.EventID, "Final polished text", projected)
 	}
 
-	// 3. Cross-attempt end=true edit of a non-final bus_say on finished Attempt A (which originally
-	//    ended with normal prose) updates timeline.ReplyEventIDs[A] on read without mutating attempt.finished.
+	// 3. Cross-human-input edit_of guard & post-input epoch isolation:
+	//    Attempt A emits origNonFinal in epoch 0, receives a human mid-turn input (opening epoch 1),
+	//    and finishes with evt_prose_a. Subsequent human follow-up Attempt B MUST reject unstruck
+	//    overwrites of origNonFinal (and chained edits), allow ~~strikethrough~~ factual corrections,
+	//    and NEVER hijack Attempt A's post-input reply anchor/transcript even with end=true.
 	resCross, err := st.CreateTask(ctx, CreateTaskParams{
 		ProjectID:     protocol.ScratchProjectID,
-		Goal:          "Cross-attempt timeline reply anchor",
+		Goal:          "Cross-human-input edit guard and epoch isolation",
 		Adapter:       protocol.AdapterAgy,
 		ActorKind:     protocol.ActorHuman,
 		CreateAttempt: true,
@@ -435,9 +492,9 @@ func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("orig non-final bus_say: %v", err)
 	}
-	// Pre-finish non-final edit on Attempt A BEFORE a human mid-turn input opened a second epoch
-	// that settled with historical non-sentinel prose evt_prose_a.
-	if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, resCross.Task.TaskID, attA, "agent:hub", origNonFinal.EventID, "Pre-finish non-final progress edit", "", "cross-prefin-edit", false); err != nil {
+	// Pre-input same-epoch edit on Attempt A succeeds without strikethrough.
+	preInputRev, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, resCross.Task.TaskID, attA, "agent:hub", origNonFinal.EventID, "Pre-finish non-final progress edit", "", "cross-prefin-edit", false)
+	if err != nil {
 		t.Fatalf("pre-finish non-final edit: %v", err)
 	}
 	crossInTurnPI, _, err := st.EnqueuePendingInput(
@@ -454,6 +511,27 @@ func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
 	}
 	if drained, _, _, err := st.DrainInTurnHumanInputs(ctx, resCross.Task.TaskID, attA, "agy_hook", 0); err != nil || len(drained) != 1 || drained[0].InputID != crossInTurnPI.InputID {
 		t.Fatalf("expected human mid-turn input drained on attA, got drained=%+v err=%v", drained, err)
+	}
+	// Same-attempt edit AFTER an in-turn human input without real rendered ~~strikethrough~~ MUST fail
+	// (including chained edit_of and Markdown code/escape literal bypasses).
+	for _, tc := range []struct {
+		name     string
+		targetID string
+		body     string
+	}{
+		{"plain_root", origNonFinal.EventID, "Silent overwrite after human input"},
+		{"chained_rev", preInputRev.EventID, "Silent overwrite via chained edit_of"},
+		{"inline_code_literal", origNonFinal.EventID, "`~~Initial~~` updated"},
+		{"escaped_literal", origNonFinal.EventID, `\~~Initial\~~ updated`},
+		{"fenced_code_literal", origNonFinal.EventID, "```\n~~Initial~~\n```\nupdated"},
+	} {
+		if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, resCross.Task.TaskID, attA, "agent:hub", tc.targetID, tc.body, "", "in-turn-bad-"+tc.name, false); !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "~~strikethrough~~") {
+			t.Fatalf("%s: expected ErrInvalidInput with ~~strikethrough~~ hint, got %v", tc.name, err)
+		}
+	}
+	// Strikethrough in detail alone (with empty body) IS accepted across a newer human input.
+	if _, _, _, _, err := st.RecordBusSayToUserEditOptionalDetailAndNotify(ctx, resCross.Task.TaskID, attA, "agent:hub", origNonFinal.EventID, "", strPtr("~~old table~~\n| New |"), "", "in-turn-strike-detail", false); err != nil {
+		t.Fatalf("expected strikethrough in detail to pass cross-human-input guard, got %v", err)
 	}
 	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		if _, err := insertEventTx(ctx, tx, eventInsert{
@@ -493,13 +571,12 @@ func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Historical Attempt A with only a pre-finish non-final edit MUST preserve its persisted non-sentinel prose anchor.
 	tlPreCross, err := st.GetTaskTimeline(ctx, resCross.Task.TaskID, 0, false)
 	if err != nil {
 		t.Fatalf("GetTaskTimeline before cross-attempt edit: %v", err)
 	}
 	if tlPreCross.ReplyEventIDs[attA] != "evt_prose_a" {
-		t.Fatalf("historical non-sentinel prose anchor must be preserved with only pre-finish non-final edit, got %+v", tlPreCross.ReplyEventIDs)
+		t.Fatalf("historical non-sentinel prose anchor must be preserved, got %+v", tlPreCross.ReplyEventIDs)
 	}
 	_, attB, _, err := st.CreateNextAttempt(ctx, CreateNextAttemptParams{
 		TaskID:      resCross.Task.TaskID,
@@ -512,39 +589,69 @@ func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Post-finish NON-final cross-attempt edit MUST still preserve historical non-sentinel prose anchor.
-	if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, resCross.Task.TaskID, attB.AttemptID, "agent:hub", origNonFinal.EventID, "Post-finish non-final revision", "", "cross-edit-nonfinal", false); err != nil {
-		t.Fatalf("cross-attempt non-final edit: %v", err)
+	// Unstruck cross-attempt overwrite after human follow-up MUST be rejected.
+	if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, resCross.Task.TaskID, attB.AttemptID, "agent:hub", origNonFinal.EventID, "Post-finish non-final revision", "", "cross-edit-rejected", false); !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "~~strikethrough~~") {
+		t.Fatalf("expected unstruck cross-attempt edit to fail with ErrInvalidInput, got %v", err)
 	}
-	tlAfterNonFinal, err := st.GetTaskTimeline(ctx, resCross.Task.TaskID, 0, false)
-	if err != nil {
-		t.Fatalf("GetTaskTimeline after non-final edit: %v", err)
-	}
-	if tlAfterNonFinal.ReplyEventIDs[attA] != "evt_prose_a" {
-		t.Fatalf("post-finish non-final edit must preserve historical non-sentinel prose anchor, got %+v", tlAfterNonFinal.ReplyEventIDs)
-	}
-	trAfterNonFinal, err := st.GetTaskTranscript(ctx, resCross.Task.TaskID, 5)
-	if err != nil || len(trAfterNonFinal.Turns) == 0 || trAfterNonFinal.Turns[0].Reply != "Old formal prose answer" {
-		t.Fatalf("cross-attempt non-final edit must not overwrite Attempt A transcript prose reply, got %+v err=%v", trAfterNonFinal.Turns, err)
-	}
-	// Post-finish EXPLICIT final (end=true) cross-attempt edit promotes ReplyEventIDs[A] to origNonFinal.EventID.
-	if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, resCross.Task.TaskID, attB.AttemptID, "agent:hub", origNonFinal.EventID, "Final revised bubble", "", "cross-edit-final", true); err != nil {
-		t.Fatalf("cross-attempt final edit: %v", err)
+	// Struck factual correction with end=true succeeds, stays anchored to attA, and MUST NOT hijack attA's post-input prose anchor/transcript.
+	if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, resCross.Task.TaskID, attB.AttemptID, "agent:hub", origNonFinal.EventID, "~~Initial non-final note~~ → Verified correction", "", "cross-edit-final-strike", true); err != nil {
+		t.Fatalf("cross-attempt strikethrough edit: %v", err)
 	}
 	tlCross, err := st.GetTaskTimeline(ctx, resCross.Task.TaskID, 0, false)
 	if err != nil {
 		t.Fatalf("GetTaskTimeline: %v", err)
 	}
-	if tlCross.ReplyEventIDs[attA] != origNonFinal.EventID {
-		t.Fatalf("expected timeline.ReplyEventIDs[%s]=%s after cross-attempt end=true edit, got %+v", attA, origNonFinal.EventID, tlCross.ReplyEventIDs)
-	}
-	var historicalFinishReplyID string
-	if err := st.ReadDB().QueryRowContext(ctx, `SELECT json_extract(payload_json,'$.replyEventId') FROM events WHERE event_id = 'evt_fin_a'`).Scan(&historicalFinishReplyID); err != nil || historicalFinishReplyID != "evt_prose_a" {
-		t.Fatalf("historical attempt.finished event must remain immutable, got %q err=%v", historicalFinishReplyID, err)
+	if tlCross.ReplyEventIDs[attA] != "evt_prose_a" {
+		t.Fatalf("older-epoch cross-attempt edit must NOT hijack post-input ReplyEventIDs[%s], got %+v", attA, tlCross.ReplyEventIDs)
 	}
 	trCross, err := st.GetTaskTranscript(ctx, resCross.Task.TaskID, 5)
-	if err != nil || len(trCross.Turns) == 0 || trCross.Turns[0].Reply != "Final revised bubble" {
-		t.Fatalf("expected transcript reply for Attempt A to reflect final revised bubble, got %+v err=%v", trCross.Turns, err)
+	if err != nil || len(trCross.Turns) == 0 || trCross.Turns[0].Reply != "Old formal prose answer" {
+		t.Fatalf("older-epoch cross-attempt edit must preserve Attempt A post-input transcript reply, got %+v err=%v", trCross.Turns, err)
+	}
+
+	// 3b. Cross-attempt guard distinguishes human follow-up (blocks unstruck, even without attempt.started)
+	//     from non-human system wakeups (child_result / bus:timer / voice_prewarm stay allowed without strikethrough).
+	resSys, err := st.CreateTask(ctx, CreateTaskParams{
+		ProjectID: protocol.ScratchProjectID, Goal: "System vs human attempt guard",
+		Adapter: protocol.AdapterAgy, ActorKind: protocol.ActorHuman, CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sysSay, _, err := st.RecordBusSayToUserWithReplyAndNotify(ctx, resSys.Task.TaskID, resSys.Attempt.AttemptID, "agent:hub", "Waiting on child", "", "sys-orig", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriteDB().ExecContext(ctx, `UPDATE attempts SET state='succeeded' WHERE attempt_id=?`, resSys.Attempt.AttemptID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriteDB().ExecContext(ctx, `UPDATE tasks SET state='in_review', active_attempt_id=NULL WHERE task_id=?`, resSys.Task.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	// System timer wakeup (TriggerFollowup + ActorSystem + busWakeReason) is NOT a human message -> unstruck edit succeeds.
+	_, attSysWake, _, err := st.CreateNextAttempt(ctx, CreateNextAttemptParams{
+		TaskID: resSys.Task.TaskID, Adapter: protocol.AdapterAgy, TriggerKind: protocol.TriggerFollowup,
+		Prompt: "[Bus Wakeup · timer]\nping", TriggerPayload: map[string]any{"busWakeReason": "timer"},
+		ActorKind: protocol.ActorSystem, ActorID: "bus:timer",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, resSys.Task.TaskID, attSysWake.AttemptID, "agent:hub", sysSay.EventID, "Timer checked: still running", "", "sys-wake-edit", false); err != nil {
+		t.Fatalf("expected system timer wakeup edit without strikethrough to succeed, got %v", err)
+	}
+	// Synthetic human follow-up attempt inserted directly without attempt.started -> blocks unstruck edit.
+	if _, err := st.WriteDB().ExecContext(ctx, `
+		INSERT INTO attempts (attempt_id, task_id, project_id, attempt_no, machine_id, adapter, trigger_kind, trigger_payload_json, state, lease_token, lease_expires_at, started_at, turn_presence_mode)
+		VALUES ('att_synth_human_3', ?, ?, 3, 'hub-node', 'agy', 'followup', '{}', 'succeeded', 'lt', 0, ?, '')
+	`, resSys.Task.TaskID, protocol.ScratchProjectID, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, resSys.Task.TaskID, attSysWake.AttemptID, "agent:hub", sysSay.EventID, "Unstruck overwrite after synthetic human followup", "", "sys-synth-bad", false); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected synthetic human followup attempt to block unstruck edit, got %v", err)
+	}
+	if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, resSys.Task.TaskID, attSysWake.AttemptID, "agent:hub", sysSay.EventID, "~~still running~~ → confirmed done", "", "sys-synth-ok", false); err != nil {
+		t.Fatalf("expected struck edit after synthetic human followup to succeed, got %v", err)
 	}
 
 	// 4. Failed attempt with non-final bus_say, in-turn edit_of, and partial prose (no replyEventId on attempt.finished)
@@ -597,8 +704,8 @@ func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
 	if got := tlAfterFail.ReplyEventIDs[attB.AttemptID]; got != "" {
 		t.Fatalf("failed attempt must not gain ReplyEventIDs anchor from edited bus_say, got %q", got)
 	}
-	if tlAfterFail.ReplyEventIDs[attA] != origNonFinal.EventID {
-		t.Fatalf("succeeded Attempt A anchor must remain %s, got %+v", origNonFinal.EventID, tlAfterFail.ReplyEventIDs)
+	if tlAfterFail.ReplyEventIDs[attA] != "evt_prose_a" {
+		t.Fatalf("succeeded Attempt A anchor must remain evt_prose_a, got %+v", tlAfterFail.ReplyEventIDs)
 	}
 }
 
@@ -644,8 +751,9 @@ func TestBusSayVoiceInterruptPreservesPhaseReplyToAndZeroNotify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RecordBusSayToUserWithReplyAndNotify: %v", err)
 	}
-	// Edit once (attaching a visual detail table) to verify chained 1-hop editOf normalization AND detail preservation on interrupt.
-	editEv, _, _, _, err := st.RecordBusSayToUserEditDetailAndNotify(
+	// Edit once (attaching a visual detail table), then apply a body-only edit (omitting detail)
+	// to verify chained 1-hop editOf normalization AND detail preservation across omitted-detail edits on interrupt.
+	editEv1, _, _, _, err := st.RecordBusSayToUserEditDetailAndNotify(
 		ctx, res1.Task.TaskID, res1.Attempt.AttemptID, "agent:hub",
 		origEv.EventID, "第一句已经播完，第二句修订后正在讲，第三句还没读到。",
 		"| Metric | Value |\n| --- | --- |\n| p95 | 11ms |",
@@ -654,6 +762,15 @@ func TestBusSayVoiceInterruptPreservesPhaseReplyToAndZeroNotify(t *testing.T) {
 	)
 	if err != nil {
 		t.Fatalf("RecordBusSayToUserEditDetailAndNotify: %v", err)
+	}
+	editEv, _, _, _, err := st.RecordBusSayToUserEditAndNotify(
+		ctx, res1.Task.TaskID, res1.Attempt.AttemptID, "agent:hub",
+		editEv1.EventID, "第一句已经播完，第二句再次微调正在讲，第三句还没读到。",
+		"msg_anchor_1", "k_edit_2", true,
+		"最初の文です。修正した二番目の文です。三番目の文です。",
+	)
+	if err != nil {
+		t.Fatalf("RecordBusSayToUserEditAndNotify: %v", err)
 	}
 
 	// Acknowledge current human notifications and snapshot human_notify_seq before interrupting.
@@ -817,20 +934,28 @@ func TestBusSayVoiceInterruptPreservesPhaseReplyToAndZeroNotify(t *testing.T) {
 func TestBusSayDetailProjectionNotifyEditAndOfflineWatermark(t *testing.T) {
 	t.Parallel()
 
-	// 1. Pure projection: body+detail joins cleanly, detail-only projects, edit_of updates/clears detail.
+	// 1. Pure projection: body+detail joins cleanly, detail-only projects, omitted detail preserves prior detail, explicit "" clears it.
 	var p replyProjection
-	p.append("d1", assistantChunk{Source: "bus_say", Text: "Short summary", Detail: "| A | B |\n| - | - |"})
+	p.append("d1", assistantChunk{Source: "bus_say", Text: "Short summary", Detail: strPtr("| A | B |\n| - | - |")})
 	if got := p.answer(); got.eventID != "d1" || got.text != "Short summary\n\n| A | B |\n| - | - |" || !got.isBusSay {
 		t.Fatalf("body+detail projection mismatch: %+v", got)
 	}
-	p.append("d2", assistantChunk{Source: "bus_say", Text: "", Detail: "Detail-only breakdown", Phase: protocol.PhaseFinalAnswer})
+	p.append("d2", assistantChunk{Source: "bus_say", Text: "", Detail: strPtr("Detail-only breakdown"), Phase: protocol.PhaseFinalAnswer})
 	p.append("tail", assistantChunk{Text: "Done."})
 	if got := p.answer(); got.eventID != "d2" || got.text != "Detail-only breakdown" || !got.isBusSay {
 		t.Fatalf("detail-only final bus_say should beat trailing epilogue, got %+v", got)
 	}
-	p.append("d2_edit", assistantChunk{Source: "bus_say", EditOf: "d2", Text: "Edited body", Detail: "Edited detail", Phase: protocol.PhaseFinalAnswer})
+	p.append("d2_edit_preserve", assistantChunk{Source: "bus_say", EditOf: "d2", Text: "Body updated only", Detail: nil, Phase: protocol.PhaseFinalAnswer})
+	if got := p.answer(); got.eventID != "d2" || got.text != "Body updated only\n\nDetail-only breakdown" {
+		t.Fatalf("omitted detail on edit_of must preserve prior detail: %+v", got)
+	}
+	p.append("d2_edit", assistantChunk{Source: "bus_say", EditOf: "d2", Text: "Edited body", Detail: strPtr("Edited detail"), Phase: protocol.PhaseFinalAnswer})
 	if got := p.answer(); got.eventID != "d2" || got.text != "Edited body\n\nEdited detail" {
 		t.Fatalf("edit_of detail update mismatch: %+v", got)
+	}
+	p.append("d2_edit_clear", assistantChunk{Source: "bus_say", EditOf: "d2", Text: "Body without detail", Detail: strPtr(""), Phase: protocol.PhaseFinalAnswer})
+	if got := p.answer(); got.eventID != "d2" || got.text != "Body without detail" {
+		t.Fatalf("explicit empty detail on edit_of must clear prior detail: %+v", got)
 	}
 
 	// 2. Store persistence: detail-only advances human notify, sets hasBusSay, and supports edit_of updates.
@@ -903,8 +1028,58 @@ func TestBusSayDetailProjectionNotifyEditAndOfflineWatermark(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RecordBusSayToUserEditDetailAndNotify: %v", err)
 	}
-	if rootID != detOnlyEv.EventID || editEv.Payload["detail"] != "## Revised Table\n| k | v |\n| - | - |\n| a | 2 |\n\n" {
+	if rootID != detOnlyEv.EventID || editEv.Payload["detail"] != "## Revised Table\n| k | v |\n| - | - |\n| a | 2 |" {
 		t.Fatalf("unexpected edit detail payload: root=%s payload=%+v", rootID, editEv.Payload)
+	}
+	// Body-only edit (detail == nil) MUST omit "detail" key in payload and preserve existing detail in projection & voice interrupt.
+	preserveEv, _, _, _, err := st.RecordBusSayToUserEditOptionalDetailAndNotify(
+		ctx, res.Task.TaskID, res.Attempt.AttemptID, "agent:hub",
+		detOnlyEv.EventID, "仅改正文摘要", nil, "", "k_edit_preserve", true,
+	)
+	if err != nil {
+		t.Fatalf("RecordBusSayToUserEditOptionalDetailAndNotify(nil): %v", err)
+	}
+	if _, hasDetail := preserveEv.Payload["detail"]; hasDetail {
+		t.Fatalf("omitted detail edit must not write detail key in payload: %+v", preserveEv.Payload)
+	}
+	var afterPreserve assistantReply
+	if err := st.WithReadTx(ctx, func(tx *sql.Tx) error {
+		var rErr error
+		afterPreserve, rErr = selectAttemptReplyTx(ctx, tx, res.Attempt.AttemptID)
+		return rErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if afterPreserve.text != "仅改正文摘要\n\n## Revised Table\n| k | v |\n| - | - |\n| a | 2 |" {
+		t.Fatalf("omitted detail edit must preserve prior detail in projection, got %q", afterPreserve.text)
+	}
+	// Explicit detail="" clears existing detail (writes "detail": "" in payload).
+	if _, _, _, _, err := st.RecordBusSayToUserEditOptionalDetailAndNotify(
+		ctx, res.Task.TaskID, res.Attempt.AttemptID, "agent:hub",
+		detOnlyEv.EventID, "   ", strPtr(""), "", "k_edit_empty_both", true,
+	); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when both body and explicit detail are empty, got %v", err)
+	}
+	clearEv, _, _, _, err := st.RecordBusSayToUserEditOptionalDetailAndNotify(
+		ctx, res.Task.TaskID, res.Attempt.AttemptID, "agent:hub",
+		detOnlyEv.EventID, "清空详情后的纯气泡", strPtr(""), "", "k_edit_clear", true,
+	)
+	if err != nil {
+		t.Fatalf("RecordBusSayToUserEditOptionalDetailAndNotify(clear): %v", err)
+	}
+	if rawDet, hasDetail := clearEv.Payload["detail"]; !hasDetail || rawDet != "" {
+		t.Fatalf("explicit empty detail edit must write detail:\"\" in payload, got %+v", clearEv.Payload)
+	}
+	var afterClear assistantReply
+	if err := st.WithReadTx(ctx, func(tx *sql.Tx) error {
+		var rErr error
+		afterClear, rErr = selectAttemptReplyTx(ctx, tx, res.Attempt.AttemptID)
+		return rErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if afterClear.text != "清空详情后的纯气泡" {
+		t.Fatalf("explicit empty detail edit must clear prior detail in projection, got %q", afterClear.text)
 	}
 
 	// 3. Offline outbox replay of detail-only bus_say + subsequent cancelled approval rollback

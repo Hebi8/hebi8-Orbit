@@ -637,7 +637,7 @@ type runnerDelegateBusSayRequest struct {
 	CallerAttemptID string          `json:"callerAttemptId"`
 	To              string          `json:"to"`
 	Body            string          `json:"body,omitempty"`
-	Detail          string          `json:"detail,omitempty"`
+	Detail          *string         `json:"detail,omitempty"`
 	EditOf          string          `json:"edit_of,omitempty"`
 	Spoken          string          `json:"spoken,omitempty"`
 	ReplyTo         string          `json:"reply_to,omitempty"`
@@ -664,7 +664,13 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 	}
 	req.To, _ = protocol.CanonicalBusSayReservedTarget(req.To)
 	req.Body = strings.TrimSpace(req.Body)
-	req.Detail = strings.TrimSpace(req.Detail)
+	trimmedDetail := ""
+	var optDetail *string
+	if req.Detail != nil {
+		trimmedDetail = strings.TrimSpace(*req.Detail)
+		d := trimmedDetail
+		optDetail = &d
+	}
 	req.EditOf = strings.TrimSpace(req.EditOf)
 	if req.To == "" {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "to is required")
@@ -678,12 +684,12 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "edit_of requires to=user")
 		return
 	}
-	if req.Detail != "" && req.To != "user" {
+	if trimmedDetail != "" && req.To != "user" {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "detail requires to=user")
 		return
 	}
 	if req.To == "user" {
-		if req.Body == "" && req.Detail == "" {
+		if req.Body == "" && trimmedDetail == "" {
 			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "body or detail is required")
 			return
 		}
@@ -693,7 +699,7 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 	}
 	// Speculative voice tail-gate check runs OUTSIDE writeGate so parked bus_say calls never block handover.
 	if req.To == "user" && !isSpoolReplay && req.EditOf == "" {
-		res := s.reconcileVoiceSpeculativeBusSay(r.Context(), req.CallerTaskID, req.CallerAttemptID, req.Body, req.Detail)
+		res := s.reconcileVoiceSpeculativeBusSay(r.Context(), req.CallerTaskID, req.CallerAttemptID, req.Body, trimmedDetail)
 		if res.action == "respond" {
 			writeJSON(w, http.StatusOK, res.payload)
 			return
@@ -715,14 +721,14 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 		replyTo := strings.TrimSpace(req.ReplyTo)
 		trimmedSpoken := strings.TrimSpace(req.Spoken)
 		if req.EditOf != "" {
-			ev, origEventID, targetAttemptID, notifyEv, err := s.store.RecordBusSayToUserEditDetailAndNotify(
+			ev, origEventID, targetAttemptID, notifyEv, err := s.store.RecordBusSayToUserEditOptionalDetailAndNotify(
 				r.Context(),
 				req.CallerTaskID,
 				req.CallerAttemptID,
 				"agent:"+runnerMachineID,
 				req.EditOf,
 				req.Body,
-				req.Detail,
+				optDetail,
 				replyTo,
 				req.IdempotencyKey,
 				req.End,
@@ -761,7 +767,7 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 			return
 		}
 
-		ev, notifyEv, err := s.store.RecordBusSayToUserDetailAndNotify(r.Context(), req.CallerTaskID, req.CallerAttemptID, "agent:"+runnerMachineID, req.Body, req.Detail, replyTo, req.IdempotencyKey, req.End, trimmedSpoken)
+		ev, notifyEv, err := s.store.RecordBusSayToUserDetailAndNotify(r.Context(), req.CallerTaskID, req.CallerAttemptID, "agent:"+runnerMachineID, req.Body, trimmedDetail, replyTo, req.IdempotencyKey, req.End, trimmedSpoken)
 		if errors.Is(err, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
 			return

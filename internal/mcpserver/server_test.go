@@ -156,6 +156,8 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 		"orbit_read_child":    true,
 		"bus_say":             true,
 		"bus_read":            true,
+		"bus_news":            true,
+		"bus_subscribe":       true,
 	}
 	for i, w := range wantNames {
 		if listResp.Result.Tools[i].Name != w {
@@ -471,6 +473,8 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 				"orbit_read_child":    true,
 				"bus_say":             true,
 				"bus_read":            true,
+				"bus_news":            true,
+				"bus_subscribe":       true,
 			},
 		},
 		{
@@ -511,6 +515,8 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 				"orbit_read_child":    true,
 				"bus_say":             true,
 				"bus_read":            true,
+				"bus_news":            true,
+				"bus_subscribe":       true,
 			},
 		},
 	}
@@ -650,13 +656,25 @@ func TestMCPServer_BusSayEditOfSchemaAndValidation(t *testing.T) {
 	cb := &captureBackend{}
 	srv := NewWithProfile(cb, ProfilePA, &bytes.Buffer{})
 
-	// Verify bus_say schema exposes edit_of.
+	// Verify bus_say schema exposes edit_of and orbit-ui detail structural contracts.
 	var foundEditOf bool
 	for _, def := range ToolDefinitionsForProfile(ProfilePA) {
 		if def.Name == "bus_say" {
 			props, _ := def.InputSchema["properties"].(map[string]any)
-			if _, ok := props["edit_of"]; ok {
+			if editProp, ok := props["edit_of"].(map[string]any); ok {
 				foundEditOf = true
+				desc, _ := editProp["description"].(string)
+				if !strings.Contains(desc, "~~strikethrough~~") {
+					t.Fatalf("edit_of schema missing strikethrough contract token: %q", desc)
+				}
+			}
+			if detProp, ok := props["detail"].(map[string]any); ok {
+				desc, _ := detProp["description"].(string)
+				for _, tok := range []string{"seg|switch|checks|slider|input|metric|action", "info", `mode="async"`} {
+					if !strings.Contains(desc, tok) {
+						t.Fatalf("detail schema missing orbit-ui contract token %q: %q", tok, desc)
+					}
+				}
 			}
 		}
 	}
@@ -667,17 +685,32 @@ func TestMCPServer_BusSayEditOfSchemaAndValidation(t *testing.T) {
 	reqs := []string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","body":"Updated answer","edit_of":"evt_orig_1","end":true}}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"@parent","body":"Invalid edit","edit_of":"evt_orig_1"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","body":"Clear detail","edit_of":"evt_orig_1","detail":""}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","body":"Null detail preserves","edit_of":"evt_orig_1","detail":null}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","body":"Non-edit empty detail","detail":""}}}`,
 	}
 	var out bytes.Buffer
 	if err := srv.ServeStdio(context.Background(), strings.NewReader(strings.Join(reqs, "\n")+"\n"), &out); err != nil {
 		t.Fatalf("ServeStdio: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("got %d responses, want 2: %s", len(lines), out.String())
+	if len(lines) != 5 {
+		t.Fatalf("got %d responses, want 5: %s", len(lines), out.String())
 	}
-	if len(cb.calls) != 1 || cb.calls[0].Action != "bus-say" || cb.calls[0].Payload["edit_of"] != "evt_orig_1" || cb.calls[0].Payload["end"] != true {
+	if len(cb.calls) != 4 || cb.calls[0].Action != "bus-say" || cb.calls[0].Payload["edit_of"] != "evt_orig_1" || cb.calls[0].Payload["end"] != true {
 		t.Fatalf("unexpected backend calls: %+v", cb.calls)
+	}
+	if _, hasDet := cb.calls[0].Payload["detail"]; hasDet {
+		t.Fatalf("omitted detail on edit_of must omit detail key, got %+v", cb.calls[0].Payload)
+	}
+	if det, hasDet := cb.calls[1].Payload["detail"]; !hasDet || det != "" {
+		t.Fatalf("explicit detail=\"\" on edit_of must forward detail:\"\", got %+v", cb.calls[1].Payload)
+	}
+	if _, hasDet := cb.calls[2].Payload["detail"]; hasDet {
+		t.Fatalf("null detail on edit_of must omit detail key, got %+v", cb.calls[2].Payload)
+	}
+	if _, hasDet := cb.calls[3].Payload["detail"]; hasDet {
+		t.Fatalf("non-edit empty detail must omit detail key, got %+v", cb.calls[3].Payload)
 	}
 	var errResp struct {
 		Result struct {

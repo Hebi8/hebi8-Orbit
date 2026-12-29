@@ -231,8 +231,8 @@ test('mid-turn human input starts a fresh reply epoch and falls back only when n
   const vLive = projectTurnMessages(withPostReply, selectTurnReply(withPostReply, true), true, { isPA: false });
   assert.deepEqual(vLive.map((s) => s.kind), ['busReply', 'input', 'msg']);
 
-  // Cross-human-input editOf targeting pre-input bubble claims the post-input epoch (with or without end=true),
-  // preserves original bubble position & eventId, and folds trailing raw ACP prose in both live and terminal modes.
+  // Cross-human-input editOf targeting a pre-input bubble (target.seq < epochStartSeq, e.g. ~~strikethrough~~ correction)
+  // updates the original bubble in place and refreshes fallback, but MUST NOT claim the post-input epoch or fold post-input replies.
   for (const editPhase of [undefined, 'final_answer'] as const) {
     const crossEdit = buildSegments(
       [
@@ -240,33 +240,97 @@ test('mid-turn human input starts a fresh reply epoch and falls back only when n
         ev(4, 'acp.message_batch', {
           source: 'bus_say',
           editOf: 'e1',
-          text: 'Updated wrap-up including dark mode',
+          text: '~~Initial wrap-up~~ Corrected earlier note',
           ...(editPhase ? { phase: editPhase } : {}),
         }),
-        ev(5, 'acp.message_batch', { text: 'Trailing raw ACP epilogue.', phase: 'final_answer' }),
+        ev(5, 'acp.message_batch', { text: 'Post-input reply for dark mode.', phase: 'final_answer' }),
       ],
       [input],
     );
     assert.deepEqual(crossEdit.map((s) => s.kind), ['busReply', 'input', 'msg']);
     assert.equal(crossEdit[0].kind === 'busReply' && crossEdit[0].eventId, 'e1');
-    assert.equal(crossEdit[0].kind === 'busReply' && crossEdit[0].text, 'Updated wrap-up including dark mode');
+    assert.equal(crossEdit[0].kind === 'busReply' && crossEdit[0].text, '~~Initial wrap-up~~ Corrected earlier note');
     for (const isPA of [false, true]) {
       for (const live of [true, false]) {
         const reply = selectTurnReply(crossEdit, live);
-        assert.equal(reply, crossEdit[0], `phase=${editPhase} isPA=${isPA} live=${live}`);
+        assert.equal(reply, crossEdit[2], `phase=${editPhase} isPA=${isPA} live=${live}`);
         const projected = projectTurnMessages(crossEdit, reply, live, { isPA });
-        assert.deepEqual(projected.map((s) => s.kind), ['busReply', 'input', 'work']);
+        assert.deepEqual(projected.map((s) => s.kind), ['busReply', 'input', 'msg']);
       }
     }
   }
+
+  // Cross-input editOf with plain post-input streaming prose (no phase) also keeps prose visible when live=true and wins when live=false,
+  // while falling back to the edited pre-input bubble ONLY if zero post-input reply exists on terminal completion.
+  const crossEditStreamingProse = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Earlier note' }),
+      ev(4, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', text: '~~Earlier note~~ Fixed note' }),
+      ev(5, 'acp.message_batch', { text: 'Streaming new answer after input' }),
+    ],
+    [input],
+  );
+  assert.equal(selectTurnReply(crossEditStreamingProse, true), undefined);
+  assert.equal(selectTurnReply(crossEditStreamingProse, false), crossEditStreamingProse[2]);
+  assert.deepEqual(
+    projectTurnMessages(crossEditStreamingProse, undefined, true, { isPA: false }).map((s) => s.kind),
+    ['busReply', 'input', 'msg'],
+  );
+
+  const crossEditNoPostProse = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Earlier note' }),
+      ev(4, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', text: '~~Earlier note~~ Fixed note' }),
+    ],
+    [input],
+  );
+  assert.equal(selectTurnReply(crossEditNoPostProse, true), undefined);
+  assert.equal(selectTurnReply(crossEditNoPostProse, false), crossEditNoPostProse[0]);
+
+  // Cross-input editOf arriving BETWEEN consecutive streamed chunks of the same post-input reply MUST NOT
+  // split the reply into separate msg segments (which would fold the first chunk into work).
+  const crossEditMidStream = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Earlier note' }),
+      ev(4, 'acp.message_batch', { messageId: 'post-1', text: 'Part one, ' }),
+      ev(5, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', text: '~~Earlier note~~ Corrected earlier note' }),
+      ev(6, 'acp.message_batch', { messageId: 'post-1', text: 'part two.' }),
+    ],
+    [input],
+  );
+  assert.deepEqual(crossEditMidStream.map((s) => s.kind), ['busReply', 'input', 'msg']);
+  if (crossEditMidStream[2].kind !== 'msg') throw Error('expected merged post-input msg');
+  assert.equal(crossEditMidStream[2].text, 'Part one, part two.');
+  assert.deepEqual(crossEditMidStream[2].eventIds, ['e4', 'e6']);
+  assert.equal(selectTurnReply(crossEditMidStream, false), crossEditMidStream[2]);
+  for (const live of [true, false]) {
+    const projected = projectTurnMessages(crossEditMidStream, selectTurnReply(crossEditMidStream, live), live, { isPA: false });
+    assert.deepEqual(projected.map((s) => s.kind), ['busReply', 'input', 'msg']);
+  }
+
+  // Same-epoch editOf targeting a busReply created AFTER human input (target.seq >= epochStartSeq) DOES claim the epoch and fold trailing prose.
+  const sameEpochPostInputEdit = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Pre-input note' }),
+      ev(4, 'acp.message_batch', { source: 'bus_say', text: 'Post-input draft' }),
+      ev(5, 'acp.message_batch', { source: 'bus_say', editOf: 'e4', text: 'Post-input revised' }),
+      ev(6, 'acp.message_batch', { text: 'Trailing raw ACP epilogue.' }),
+    ],
+    [input],
+  );
+  assert.equal(selectTurnReply(sameEpochPostInputEdit, false), sameEpochPostInputEdit[2]);
+  assert.deepEqual(
+    projectTurnMessages(sameEpochPostInputEdit, selectTurnReply(sameEpochPostInputEdit, false), false, { isPA: false }).map((s) => s.kind),
+    ['busReply', 'input', 'busReply', 'work'],
+  );
 
   // Subsequent second human input without another edit/bus_say opens a fresh epoch where real prose wins again.
   const input2 = { seq: 6, inputId: 'inp-2', attemptId: 'a1', createdAt: 6000, body: 'Also check light mode' };
   const secondEpochAfterEdit = buildSegments(
     [
       ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Initial wrap-up' }),
-      ev(4, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', text: 'Updated for dark mode', phase: 'final_answer' }),
-      ev(5, 'acp.message_batch', { text: 'Folded epilogue after edit.' }),
+      ev(4, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', text: '~~Initial~~ Corrected', phase: 'final_answer' }),
+      ev(5, 'acp.message_batch', { text: 'Intermediate prose before second input.' }),
       ev(7, 'acp.message_batch', { text: 'Light mode verified too.' }),
     ],
     [input, input2],
@@ -296,37 +360,24 @@ test('mid-turn human input starts a fresh reply epoch and falls back only when n
     ['busReply', 'input', 'msg'],
   );
 
-  // Cross-attempt non-final edit (editedByAttemptId set) updates bubble text in place without hijacking
-  // Attempt A's settled post-input prose answer, while an explicit cross-attempt final_answer edit promotes it.
-  const crossAttemptNonFinal = buildSegments(
-    [
-      ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Attempt A initial note' }),
-      ev(4, 'acp.message_batch', { text: 'Attempt A post-input prose answer.' }),
-      ev(8, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', editedByAttemptId: 'att_b', text: 'Attempt B silent note revision' }),
-    ],
-    [input],
-  );
-  assert.equal(crossAttemptNonFinal[0].kind === 'busReply' && crossAttemptNonFinal[0].text, 'Attempt B silent note revision');
-  assert.equal(selectTurnReply(crossAttemptNonFinal, false), crossAttemptNonFinal[2]);
-  assert.deepEqual(
-    projectTurnMessages(crossAttemptNonFinal, selectTurnReply(crossAttemptNonFinal, false), false, { isPA: false }).map((s) => s.kind),
-    ['busReply', 'input', 'msg'],
-  );
-  const crossAttemptFinal = buildSegments(
-    [
-      ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Attempt A initial note' }),
-      ev(4, 'acp.message_batch', { text: 'Attempt A post-input prose answer.' }),
-      ev(8, 'acp.message_batch', {
-        source: 'bus_say',
-        editOf: 'e1',
-        editedByAttemptId: 'att_b',
-        phase: 'final_answer',
-        text: 'Attempt B explicit final replacement',
-      }),
-    ],
-    [input],
-  );
-  assert.equal(selectTurnReply(crossAttemptFinal, false), crossAttemptFinal[0]);
+  // Cross-attempt edits (with or without final_answer) targeting a pre-input bubble update it in place without hijacking
+  // Attempt A's settled post-input prose answer.
+  for (const extra of [{}, { phase: 'final_answer' }]) {
+    const crossAttempt = buildSegments(
+      [
+        ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Attempt A initial note' }),
+        ev(4, 'acp.message_batch', { text: 'Attempt A post-input prose answer.' }),
+        ev(8, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', editedByAttemptId: 'att_b', text: 'Attempt B revision', ...extra }),
+      ],
+      [input],
+    );
+    assert.equal(crossAttempt[0].kind === 'busReply' && crossAttempt[0].text, 'Attempt B revision');
+    assert.equal(selectTurnReply(crossAttempt, false), crossAttempt[2]);
+    assert.deepEqual(
+      projectTurnMessages(crossAttempt, selectTurnReply(crossAttempt, false), false, { isPA: false }).map((s) => s.kind),
+      ['busReply', 'input', 'msg'],
+    );
+  }
 });
 
 test('Hebi8 projection keeps Say-only flow, folds silent wakeup epilogues, and retains human fallback prose', () => {
@@ -453,26 +504,38 @@ test('bus_say detail: multi-detail mid-turn never folds on end=true, detail-only
     assert.equal(last.detail, '## Summary\n- Ready to ship');
   }
 
-  // editOf adds, replaces, and clears detail; voice interrupt without detail preserves existing detail.
-  const editSegs = buildSegments([
+  // editOf preserves existing detail when "detail" key is omitted, replaces when non-empty,
+  // clears ONLY when explicit empty/whitespace "detail" is provided, and voice interrupt always preserves detail.
+  const editInterrupt = buildSegments([
     ev(10, 'acp.message_batch', { source: 'bus_say', text: 'First beat', detail: 'Original table' }),
-    ev(11, 'acp.message_batch', { source: 'bus_say', editOf: 'e10', text: 'First beat…', interrupted: true }),
+    ev(11, 'acp.message_batch', { source: 'bus_say', editOf: 'e10', text: 'First beat…', detail: '', interrupted: true }),
   ]);
-  assert.equal(editSegs.length, 1);
-  if (editSegs[0].kind !== 'busReply') throw Error('expected busReply');
-  assert.equal(editSegs[0].text, 'First beat…');
-  assert.equal(editSegs[0].detail, 'Original table');
-  assert.equal(editSegs[0].interrupted, true);
+  assert.equal(editInterrupt.length, 1);
+  if (editInterrupt[0].kind !== 'busReply') throw Error('expected busReply');
+  assert.equal(editInterrupt[0].text, 'First beat…');
+  assert.equal(editInterrupt[0].detail, 'Original table');
+  assert.equal(editInterrupt[0].interrupted, true);
 
-  const editCleared = buildSegments([
+  const editPreserved = buildSegments([
     ev(20, 'acp.message_batch', { source: 'bus_say', text: 'Draft', detail: 'Draft table' }),
     ev(21, 'acp.message_batch', { source: 'bus_say', editOf: 'e20', text: 'Revised', detail: 'New table' }),
-    ev(22, 'acp.message_batch', { source: 'bus_say', editOf: 'e20', text: 'Plain revised' }),
+    ev(22, 'acp.message_batch', { source: 'bus_say', editOf: 'e20', text: 'Body-only revised' }),
   ]);
-  assert.equal(editCleared.length, 1);
-  if (editCleared[0].kind !== 'busReply') throw Error('expected busReply');
-  assert.equal(editCleared[0].text, 'Plain revised');
-  assert.equal(editCleared[0].detail, undefined);
+  assert.equal(editPreserved.length, 1);
+  if (editPreserved[0].kind !== 'busReply') throw Error('expected busReply');
+  assert.equal(editPreserved[0].text, 'Body-only revised');
+  assert.equal(editPreserved[0].detail, 'New table');
+
+  for (const clearVal of ['', '   \n\t ']) {
+    const editCleared = buildSegments([
+      ev(30, 'acp.message_batch', { source: 'bus_say', text: 'Draft', detail: 'Draft table' }),
+      ev(31, 'acp.message_batch', { source: 'bus_say', editOf: 'e30', text: 'Cleared revised', detail: clearVal }),
+    ]);
+    assert.equal(editCleared.length, 1);
+    if (editCleared[0].kind !== 'busReply') throw Error('expected busReply');
+    assert.equal(editCleared[0].text, 'Cleared revised');
+    assert.equal(editCleared[0].detail, undefined);
+  }
 });
 
 test('buildSegments separates mid-turn bus_say into independent chronological busReply deduplicated by eventId and tracks merged prose chunk eventIds', () => {

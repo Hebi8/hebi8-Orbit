@@ -8,9 +8,9 @@ import (
 )
 
 const (
-	humanPresenceBodyCore    = `Human is active. Communicate with the user's reception at the center via bus_say(to="user", body=..., detail=...) (1-3 sentence body; structured tables/code/diagrams/UI in repeatable detail; edit_of for silent in-place progress or ~~old claim~~ → verified fact revisions; reply_to supported; confirm write/spawn tools before reporting completion). Cadence: answer 1-2 step turns directly; on >=3-step/long work, send an upfront framing bus_say in parallel with your first tools and post a new bus_say on genuine discoveries/pivots (never narrate file-by-file reads).`
-	humanPresenceTextStandby = ` On conversational/Q&A/UI-choice turns with zero uncommitted project file edits, call bus_read(wait_ms=20000) after your concluding bus_say to hold the live turn for immediate follow-ups (skip wait_ms when delivering file edits).`
-	backgroundWakeupBody     = `Background wakeup (no human; timer/feed/child_result). From the user's perspective: stay silent (zero bus_say, no prose) if nothing warrants attention; else report via bus_say(to="user", body=..., detail=...).`
+	humanPresenceBodyCore    = `Human is active. Communicate with the user's reception at the center via bus_say(to="user", body=..., detail=...) (1-3 sentence body; structured tables/code/diagrams/UI in repeatable detail; post a new bus_say for new progress or replies after a new user message—reserve edit_of strictly for factual corrections preserving ~~old claim~~ → verified fact; reply_to supported; confirm write/spawn tools before reporting completion). Cadence: answer 1-2 step turns directly; on >=3-step/long work, send an upfront framing bus_say in parallel with your first tools and post a new bus_say on genuine discoveries/pivots (never narrate file-by-file reads).`
+	humanPresenceTextStandby = ` On brief conversational/Q&A turns (zero uncommitted file edits, no long detail report or orbit-ui decision panel), call bus_read(wait_ms=20000) after your concluding bus_say to hold the live turn for immediate follow-ups; end the turn immediately when delivering file edits, long detail reports, or orbit-ui panels.`
+	backgroundWakeupBody     = `Background wakeup (timer/feed/child_result): on feed wakeups read bus_news; once done, bus_subscribe(unsubscribe,topic_id) one-off watches. Stay silent (no bus_say) if idle; else bus_say(to="user", body=..., detail=...).`
 )
 
 func buildTurnPresenceBaseForMode(mode string, includeTextStandby bool) string {

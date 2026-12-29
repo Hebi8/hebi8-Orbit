@@ -134,7 +134,7 @@ func TestPerAttemptPresencePromptContract(t *testing.T) {
 		}
 	}
 
-	// Verify GenUI hint budget cap and child role exclusion (no prose cement).
+	// Verify GenUI hint budget cap, orbit-ui contract tokens, and child role exclusion (no prose cement).
 	const maxHintBytes = 1100
 	if got := len(topLevelConversationalUIHint); got == 0 || got > maxHintBytes {
 		t.Fatalf("topLevelConversationalUIHint byte budget out of bounds: got %d, want (0, %d]", got, maxHintBytes)
@@ -142,12 +142,29 @@ func TestPerAttemptPresencePromptContract(t *testing.T) {
 	if strings.Contains(strings.ToLower(topLevelConversationalUIHint), "popout") {
 		t.Fatalf("topLevelConversationalUIHint must NOT expose invalid slot=\"popout\"")
 	}
+	for _, tok := range []string{"seg|switch|checks|slider|input|metric|action", `"info":`, `"type":"seg"`, `"type":"action"`} {
+		if !strings.Contains(topLevelConversationalUIHint, tok) {
+			t.Fatalf("topLevelConversationalUIHint missing structural token %q:\n%s", tok, topLevelConversationalUIHint)
+		}
+	}
 	for _, role := range []string{"worker", "reviewer", "arbiter", "researcher"} {
 		childGot := buildOrbitSystemPromptAppend("tsk_child_ui", "demo-app", false, "", "tsk_parent", role)
 		for _, forbidden := range []string{"{{ui:", "```orbit-ui", "```orbit-html"} {
 			if strings.Contains(childGot, forbidden) {
 				t.Fatalf("delegated child role %q must NOT include GenUI token %q", role, forbidden)
 			}
+		}
+	}
+
+	// Verify subscription & wakeup structural tokens are present within budgets.
+	for _, tok := range []string{"bus_news", "unsubscribe", "topic_id"} {
+		if !strings.Contains(sw, tok) {
+			t.Fatalf("background wakeup directive missing structural token %q:\n%s", tok, sw)
+		}
+	}
+	for _, tok := range []string{`wake_mode="match"`, "severity:urgent|important,release", "h8o bus gate"} {
+		if !strings.Contains(topPrompt, tok) || !strings.Contains(paPrompt, tok) {
+			t.Fatalf("top/PA prompts missing GitHub subscription token %q", tok)
 		}
 	}
 }

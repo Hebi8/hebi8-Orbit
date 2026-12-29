@@ -2032,12 +2032,58 @@ func TestBusSayEditOfInboundMessageAndHebi8HiddenChild(t *testing.T) {
 		if ev.EventID == detOnlyEventID && ev.Payload["text"] == "" && ev.Payload["detail"] == "| Col |\n| --- |\n| Val |\n\n" {
 			sawDetOnly = true
 		}
-		if ev.Payload["editOf"] == detOnlyEventID && ev.Payload["text"] == "Updated summary\n\n" && ev.Payload["detail"] == "| Col |\n| --- |\n| Updated |\n\n" {
+		if ev.Payload["editOf"] == detOnlyEventID && ev.Payload["text"] == "Updated summary\n\n" && ev.Payload["detail"] == "| Col |\n| --- |\n| Updated |" {
 			sawDetEdit = true
 		}
 	}
 	if !sawDetOnly || !sawDetEdit {
 		t.Fatalf("expected detail-only and detail-edit events in rawDemo (detOnly=%v detEdit=%v): %+v", sawDetOnly, sawDetEdit, rawDemo)
+	}
+	// Body-only edit omits "detail" key (preserving existing detail); explicit detail="" writes "" to clear it.
+	for _, tc := range []struct {
+		key      string
+		payload  map[string]any
+		wantKey  bool
+		wantVal  string
+	}{
+		{"demo-det-preserve", map[string]any{"callerTaskId": demoTask.Task.TaskID, "callerAttemptId": dfDemo.AttemptID, "to": "user", "edit_of": detOnlyEventID, "body": "Body only", "idempotency_key": "demo-det-preserve"}, false, ""},
+		{"demo-det-clear", map[string]any{"callerTaskId": demoTask.Task.TaskID, "callerAttemptId": dfDemo.AttemptID, "to": "user", "edit_of": detOnlyEventID, "body": "Cleared", "detail": "", "idempotency_key": "demo-det-clear"}, true, ""},
+	} {
+		code, raw = env.doRunnerDelegate(t, "bus-say", tc.payload)
+		if code != http.StatusOK {
+			t.Fatalf("%s failed = %d: %s", tc.key, code, string(raw))
+		}
+		var resp map[string]any
+		_ = json.Unmarshal(raw, &resp)
+		revID, _ := resp["revision_event_id"].(string)
+		matched := false
+		for _, ev := range fetchAttemptRawEvents(t, env, dfDemo.AttemptID) {
+			if ev.EventID == revID {
+				val, has := ev.Payload["detail"]
+				if has != tc.wantKey || (tc.wantKey && val != tc.wantVal) {
+					t.Fatalf("%s unexpected detail payload: has=%v val=%v", tc.key, has, val)
+				}
+				matched = true
+			}
+		}
+		if !matched {
+			t.Fatalf("%s missing revision event %s", tc.key, revID)
+		}
+	}
+	// Cross-human-input edit_of without ~~strikethrough~~ returns 400 ERR_INVALID_INPUT; with ~~strikethrough~~ returns 200.
+	if _, _, err := env.st.EnqueuePendingInput(ctx, demoTask.Task.TaskID, protocol.PendingInputFollowup, protocol.PendingSourceHuman, "Next question", map[string]any{"mode": string(protocol.FollowupModeInject)}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if drained, _, _, err := env.st.DrainInTurnHumanInputs(ctx, demoTask.Task.TaskID, dfDemo.AttemptID, "agy_hook", 0); err != nil || len(drained) != 1 {
+		t.Fatalf("drain in-turn human input: %v len=%d", err, len(drained))
+	}
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{"callerTaskId": demoTask.Task.TaskID, "callerAttemptId": dfDemo.AttemptID, "to": "user", "edit_of": detOnlyEventID, "body": "Unstruck overwrite", "idempotency_key": "demo-cross-bad"})
+	if code != http.StatusBadRequest || !strings.Contains(string(raw), "ERR_INVALID_INPUT") || !strings.Contains(string(raw), "~~strikethrough~~") {
+		t.Fatalf("expected 400 ERR_INVALID_INPUT with strikethrough hint, got %d: %s", code, string(raw))
+	}
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{"callerTaskId": demoTask.Task.TaskID, "callerAttemptId": dfDemo.AttemptID, "to": "user", "edit_of": detOnlyEventID, "body": "~~Cleared~~ → Corrected fact", "idempotency_key": "demo-cross-ok"})
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 for struck cross-human-input edit, got %d: %s", code, string(raw))
 	}
 
 	env.finishAttempt(t, dfPA2, protocol.AttemptSucceeded)

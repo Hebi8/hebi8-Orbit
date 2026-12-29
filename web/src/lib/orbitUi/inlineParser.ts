@@ -1,6 +1,7 @@
 import {
   VALID_ID_RE,
   clampStepNumber,
+  normalizeOrbitUiInfo,
   parseBool,
   parseFiniteNum,
   parseMode,
@@ -28,6 +29,8 @@ export function parseOrbitUiInlineTag(rawTag: string, ordinal: number): OrbitUiI
   const id = rawId && VALID_ID_RE.test(rawId) ? rawId : `inl-${ordinal}`;
   const label = attrs.label?.trim() || undefined;
   const explicitMode = parseMode(attrs.mode);
+  const rawInfo = attrs.info ?? attrs.description ?? attrs.tooltip;
+  const info = rawInfo !== undefined ? normalizeOrbitUiInfo(rawInfo.replace(/\\n/g, '\n')) : undefined;
 
   if (kindRaw === 'seg') {
     const rawOpts = attrs.options?.trim() ?? '';
@@ -47,7 +50,7 @@ export function parseOrbitUiInlineTag(rawTag: string, ordinal: number): OrbitUiI
       options.push({ value: item, label: item });
     }
     if (options.length === 0) return null;
-    const explicitVal = attrs.value?.trim() || attrs.default?.trim();
+    const explicitVal = attrs.value?.trim() || attrs.defaultvalue?.trim() || attrs.default?.trim();
     const defaultValue =
       explicitVal && options.some((o) => o.value === explicitVal)
         ? explicitVal
@@ -58,17 +61,19 @@ export function parseOrbitUiInlineTag(rawTag: string, ordinal: number): OrbitUiI
       ...(label ? { label } : {}),
       options,
       defaultValue,
+      ...(info ? { info } : {}),
       mode: explicitMode ?? 'async',
     };
   }
 
   if (kindRaw === 'toggle' || kindRaw === 'switch') {
-    const rawVal = attrs.value !== undefined ? attrs.value : attrs.default;
+    const rawVal = attrs.value !== undefined ? attrs.value : (attrs.defaultvalue ?? attrs.default);
     return {
       kind: 'toggle',
       id,
       label: label || id,
       defaultValue: parseBool(rawVal, false),
+      ...(info ? { info } : {}),
       mode: explicitMode ?? 'async',
     };
   }
@@ -78,7 +83,7 @@ export function parseOrbitUiInlineTag(rawTag: string, ordinal: number): OrbitUiI
     const max = parseFiniteNum(attrs.max);
     const rawStep = parseFiniteNum(attrs.step);
     const step = rawStep !== undefined && rawStep > 0 ? rawStep : 1;
-    const rawVal = parseFiniteNum(attrs.value !== undefined ? attrs.value : attrs.default);
+    const rawVal = parseFiniteNum(attrs.value !== undefined ? attrs.value : (attrs.defaultvalue ?? attrs.default));
     const defaultValue = clampStepNumber(rawVal ?? min ?? 0, min, max, step);
     const unit = attrs.unit?.trim() || undefined;
     return {
@@ -90,6 +95,7 @@ export function parseOrbitUiInlineTag(rawTag: string, ordinal: number): OrbitUiI
       step,
       defaultValue,
       ...(unit ? { unit } : {}),
+      ...(info ? { info } : {}),
       mode: explicitMode ?? 'async',
     };
   }
@@ -101,6 +107,7 @@ export function parseOrbitUiInlineTag(rawTag: string, ordinal: number): OrbitUiI
       id,
       label: label || id,
       ...(payload ? { payload } : {}),
+      ...(info ? { info } : {}),
       mode: explicitMode ?? 'sync',
     };
   }
@@ -304,10 +311,60 @@ interface MdastNodeLike {
 
 const HARD_BARRIER_TYPES = new Set(['code', 'inlineCode', 'html', 'image', 'break', 'orbitUiInline']);
 
-function containsHardBarrier(node: MdastNodeLike): boolean {
+function isSafeQuotedInlineCode(node: MdastNodeLike, openQuote: '"' | "'"): boolean {
+  if (node.type !== 'inlineCode' || typeof node.value !== 'string') return false;
+  return !node.value.includes(openQuote) && !node.value.includes('{{') && !node.value.includes('}}');
+}
+
+function openQuoteInIncompleteInlineUiTag(text: string): '"' | "'" | null {
+  let cursor = 0;
+  let lastUnclosedIdx = -1;
+  while (cursor < text.length) {
+    const idx = text.indexOf('{{ui:', cursor);
+    if (idx === -1) break;
+    const end = findInlineUiTagClose(text, idx);
+    if (end === -1) {
+      lastUnclosedIdx = idx;
+      break;
+    }
+    cursor = end;
+  }
+  if (lastUnclosedIdx === -1) return null;
+  let quote: '"' | "'" | null = null;
+  let i = lastUnclosedIdx + 5;
+  const n = text.length;
+  while (i < n) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < n) {
+        i += 2;
+        continue;
+      }
+      if (ch === '\n' && isFollowedByBlankLine(text, i)) return null;
+      if (ch === quote) quote = null;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i++;
+      continue;
+    }
+    if ((ch === '`' && !isEscapedAt(text, i)) || (ch === '\n' && isFollowedByBlankLine(text, i))) {
+      return null;
+    }
+    i++;
+  }
+  return quote;
+}
+
+function containsHardBarrier(node: MdastNodeLike, openQuote: '"' | "'" | null): boolean {
+  if (node.type === 'inlineCode') {
+    return !(openQuote && isSafeQuotedInlineCode(node, openQuote));
+  }
   if (HARD_BARRIER_TYPES.has(node.type)) return true;
   if (!Array.isArray(node.children)) return false;
-  return node.children.some(containsHardBarrier);
+  return node.children.some((c) => containsHardBarrier(c, openQuote));
 }
 
 /**
@@ -317,6 +374,14 @@ function containsHardBarrier(node: MdastNodeLike): boolean {
  */
 function reconstructPhrasingNode(node: MdastNodeLike, rawSrc: string): string {
   if (node.type === 'text') return node.value ?? '';
+  if (node.type === 'inlineCode') {
+    const startOff = node.position?.start?.offset;
+    const endOff = node.position?.end?.offset;
+    if (rawSrc.length > 0 && startOff !== undefined && endOff !== undefined) {
+      return rawSrc.slice(startOff, endOff);
+    }
+    return `\`${node.value ?? ''}\``;
+  }
   if (!Array.isArray(node.children)) return node.value ?? '';
   const startOff = node.position?.start?.offset;
   const endOff = node.position?.end?.offset;
@@ -422,7 +487,8 @@ export function remarkOrbitUiInline() {
             let j = i;
             while (j + 1 < children.length && hasUnclosedInlineUiTag(buf)) {
               const next = children[j + 1];
-              if (containsHardBarrier(next)) break;
+              const openQuote = openQuoteInIncompleteInlineUiTag(buf);
+              if (containsHardBarrier(next, openQuote)) break;
               j += 1;
               buf += reconstructPhrasingNode(next, rawSrc);
             }

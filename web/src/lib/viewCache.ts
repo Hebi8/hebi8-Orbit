@@ -286,9 +286,16 @@ function snapshotMessageBatchPayload(payload: EventRecord['payload']): EventReco
   const out: Record<string, unknown> = { text: payload.text };
   if (typeof payload.source === 'string' && payload.source) out.source = payload.source;
   if (typeof payload.editOf === 'string' && payload.editOf) out.editOf = payload.editOf;
+  if (typeof payload.editedByAttemptId === 'string' && payload.editedByAttemptId) {
+    out.editedByAttemptId = payload.editedByAttemptId;
+  }
   if (typeof payload.replyTo === 'string' && payload.replyTo) out.replyTo = payload.replyTo;
   if (typeof payload.phase === 'string' && payload.phase) out.phase = payload.phase;
   if (typeof payload.messageId === 'string' && payload.messageId) out.messageId = payload.messageId;
+  if (Object.prototype.hasOwnProperty.call(payload, 'detail') && typeof payload.detail === 'string') {
+    out.detail = payload.detail;
+  }
+  if (payload.interrupted === true) out.interrupted = true;
   if (payload.late_arrival === true) out.late_arrival = true;
   if (payload.unsolicited === true) out.unsolicited = true;
   return out;

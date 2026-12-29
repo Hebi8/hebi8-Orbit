@@ -40,7 +40,7 @@ They **never** activate in:
 
 - **Included ONLY for top-level sessions** (`strings.TrimSpace(parentTaskID) == ""`): covers Hebi8 (`_pa`), Scratch (`_scratch`), and top-level project sessions (both worktree and plain-folder), across both human-present and unattended turns.
 - **Strictly excluded from all delegated child sessions** (`strings.TrimSpace(parentTaskID) != ""`), regardless of delegated role (`worker`, `reviewer`, `arbiter`, `researcher`) or human takeover.
-- **4 exposure invariants**: separates concise `bus_say.body` from repeatable full-width `bus_say.detail`, specifies `orbit-ui` required fields (`seg`/`checks` `options`) and pure-arithmetic `$id` expression limits (no `&& || !`), exposes Tier 3 ```` ```mermaid ```` diagrams, and constrains `orbit-html` fence syntax strictly to `slot="right|top"` (never exposing an invalid pop-out fence slot).
+- **4 exposure invariants**: separates concise `bus_say.body` from repeatable full-width `bus_say.detail`, specifies `orbit-ui` required fields (`seg`/`checks` `options`), optional hover/click `info` rich-text details (`~~del~~`, `**bold**`, `` `code` ``, `\n`), and pure-arithmetic `$id` expression limits (no `&& || !`), exposes Tier 3 ```` ```mermaid ```` diagrams, and constrains `orbit-html` fence syntax strictly to `slot="right|top"` (never exposing an invalid pop-out fence slot).
 - **Ordering, adapter scope & reserve budget**: Inserted before `Project Instructions:` (with a 1-line static `Done.` non-empty turn note appended ONLY when `adapter == protocol.AdapterAgy` on top-level sessions). Interactive `<turn_presence>` directives (`human_present`/`hebi8_human` and `subscribed_wakeup`/`hebi8_patrol`, sharing unified inner bodies with zero `Done.` boilerplate) route structured long-form output through `bus_say.detail` while staying well within `WorkingViewMaxTotalUnits <= 5,000`.
 
 ---
@@ -72,10 +72,15 @@ Parsed by `remarkOrbitUiInline` (`web/src/lib/orbitUi/inlineParser.ts`) walking 
 
 | Kind | Example | Attributes & Defaults | Default `mode` |
 |---|---|---|---|
-| **`seg`** | `{{ui:seg id="conc" options="2\|4*\|6" label="并发"}}` | `options` (required, `\|`-delimited; trailing `*` marks default), `value`/`default` (overrides `*`), `id`, `label`, `mode` | `async` |
-| **`toggle`** *(alias `switch`)* | `{{ui:toggle id="prefetch" label="预取" value=true}}` | `value`/`default` (`true`/`1`/`yes`/`on` vs `false`), `id`, `label` (falls back to `id`), `mode` | `async` |
-| **`num`** | `{{ui:num id="mem" min=64 max=512 step=32 value=256 unit="MB" label="缓存"}}` | `min`, `max`, `step` (`> 0`, default `1`), `value`/`default` (snapped via `clampStepNumber`), `unit`, `id`, `label`, `mode` | `async` |
-| **`action`** | `{{ui:action id="run" label="立即压测" payload="bench" mode="sync"}}` | `label` (falls back to `id`), `payload` (optional structured note), `id`, `mode` | `sync` |
+| **`seg`** | `{{ui:seg id="conc" options="2\|4*\|6" label="并发"}}` | `options` (required, `\|`-delimited; trailing `*` marks default), `value`/`defaultValue`/`default` (overrides `*`), `id`, `label`, `info` (`description`/`tooltip` alias, `<= 1,024` UTF-8 bytes), `mode` | `async` |
+| **`toggle`** *(alias `switch`)* | `{{ui:toggle id="prefetch" label="预取" value=true}}` | `value`/`defaultValue`/`default` (`true`/`1`/`yes`/`on` vs `false`), `id`, `label` (falls back to `id`), `info` (`description`/`tooltip` alias), `mode` | `async` |
+| **`num`** | `{{ui:num id="mem" min=64 max=512 step=32 value=256 unit="MB" label="缓存"}}` | `min`, `max`, `step` (`> 0`, default `1`), `value`/`defaultValue`/`default` (snapped via `clampStepNumber`), `unit`, `id`, `label`, `info` (`description`/`tooltip` alias), `mode` | `async` |
+| **`action`** | `{{ui:action id="run" label="立即压测" payload="bench" mode="sync"}}` | `label` (falls back to `id`), `payload` (optional structured note), `id`, `info` (`description`/`tooltip` alias), `mode` | `sync` |
+
+**Lightweight hover / focus / click `info` details (`OrbitUiInfo.tsx`)**:
+- Optional `info` strings (clamped to `ORBIT_UI_MAX_INFO_BYTES = 1,024` UTF-8 bytes) are supported on all sentence-inline tags (`{{ui:... info="..."}}`, decoding literal `\n`), block-level flow items (`seg`, `switch`, `checks`, `slider`, `input`, `action`; aliases `description` / `tooltip`), and per-option objects in `seg` / `checks` (`{ value, label, sub?, info? }`, alias `tooltip`).
+- Triggers render as subtle low-stimulus `?` sibling buttons (strictly zero `<button>`-inside-`<button>` nesting; `stopPropagation` + `preventDefault` prevents accidental option toggling or `sync` triggers), opening a viewport-clamped Lunar Umbra portal popover (`useAnchoredPopover`) on pointer hover (with `140ms` hover-bridge), keyboard focus, or click/tap toggle, and dismissing on `Escape` or outside click.
+- `renderOrbitUiInfoRichText` tokenizes `\n` (`<br>`), `` `code` `` (`<code>`), `~~strikethrough~~` (`<del>` styled with muted/bad-tinted strike readability in dark & light themes for concise `~~before~~ → **after**` diffs), and `**bold**` (`<strong>`) purely into React nodes with zero `dangerouslySetInnerHTML` and zero `eval`.
 
 **Streaming protection (`stripStreamingIncompleteOrbitUiTail`)**:
 - Strips trailing unclosed `{{ui:...` (and partial EOF prefixes `{{u` / `{{ui`) outside code fences and inline backtick spans while `streaming === true`.
@@ -88,19 +93,21 @@ Fence info syntax: ```` ```orbit-ui [id="<groupId>"] [mode="async|sync|inbox"] `
 Body parser (`parseOrbitUiFlowBody` in `web/src/lib/orbitUi/flowParser.ts`) accepts:
 - **NDJSON** (1 JSON object per line — preferred for instant row-by-row streaming mount);
 - **JSON array** `[...]` (complete or streaming);
-- **Single or multi-line JSON objects**.
+- **Single or multi-line JSON objects**, including flattened wrapper containers `{ type: "form" | "group" | "panel", fields | items | controls: [...], submitLabel? | actionLabel?, mode? }` (inheriting wrapper `mode` on inner items and appending `{ type: "action", label: submitLabel }` when non-empty and no inner action exists).
 
-Hard caps: max **24** controls per block (`ORBIT_UI_MAX_CONTROLS_PER_BLOCK`); deterministic fallback IDs `row-<idx>` (first block) or `b<blockOrdinal>-row-<idx>` (subsequent blocks). Duplicate control IDs across sibling blocks use first-wins default registration to prevent render loops.
+Hard caps: max **24** controls per block (`ORBIT_UI_MAX_CONTROLS_PER_BLOCK`); deterministic fallback IDs `row-<idx>` (first block) or `b<blockOrdinal>-row-<idx>` (subsequent blocks). Duplicate control IDs across sibling blocks use first-wins default registration to prevent render loops. Common model-prior field aliases (`name` -> `id` when valid, `defaultValue`/`default` -> `value`, `title` -> `label`, `description`/`tooltip` -> `info`) are accepted when the canonical key is omitted.
 
-| `type` (alias) | Required Fields | Optional Fields & Defaults | Value Type |
+**Graceful non-blank `<pre>` fallback**: When a closed ```` ```orbit-ui ```` fence yields `0` valid control items (e.g., malformed YAML or prose), `<Md>` falls back to `<MdCodeBlock>` (`<pre><code>...</code></pre>`) and direct `<OrbitUiFlow rawBody={...} />` renders `<pre className="orbit-ui-fallback"><code>{rawBody}</code></pre>` instead of returning `null` so human-readable text is never invisibly swallowed (while `streaming === true` keeps the calm streaming spinner).
+
+| `type` (aliases) | Required Fields | Optional Fields & Defaults | Value Type |
 |---|---|---|---|
-| **`seg`** (`choice`) | `options` (`string[]` \| `number[]` \| `{ value, label?, sub? }[]`) | `id`, `label`, `value` (defaults to `options[0]`), `variant` (`"pills"` \| `"rows"`, auto-`"rows"` if any option has `sub`), `mode` | `string` |
-| **`switch`** (`toggle`) | *(none)* | `id`, `label`, `sub`, `value`/`default` (`false`), `mode` | `boolean` |
-| **`checks`** | `options` | `id`, `label`, `value` (`string[]`, deduplicated & filtered to valid options), `mode` | `string[]` |
-| **`slider`** | *(none)* | `id`, `label`, `min` (`0`), `max` (`100`, forced `> min`), `step` (`1`), `value`/`default` (clamped/snapped), `unit`, `mode` | `number` |
-| **`input`** | *(none)* | `id`, `label`, `placeholder`, `value` (`""`), `mode` | `string` |
-| **`metric`** | `items` (`{ label, expr, unit? }[]`, capped at **12** entries) | `id`, `mode` | *(derived read-only)* |
-| **`action`** | *(none)* | `id`, `label`, `payload`, `mode` (inherits explicit item `mode` -> explicit block `mode` -> `'sync'`) | *(trigger)* |
+| **`seg`** (`choice`, `select`, `radio`, `radiogroup`) | `options` (`string[]` \| `number[]` \| `{ value, label?, sub?, info? }[]`) | `id`/`name`, `label`/`title`, `value`/`defaultValue`/`default` (defaults to `options[0]`), `variant` (`"pills"` \| `"rows"`, auto-`"rows"` if any option has `sub`), `info`/`description`/`tooltip`, `mode` | `string` |
+| **`switch`** (`toggle`) | *(none)* | `id`/`name`, `label`/`title`, `sub`, `value`/`defaultValue`/`default` (`false`), `info`/`description`/`tooltip`, `mode` | `boolean` |
+| **`checks`** (`checkbox`, `checkboxes`, `multiselect`) | `options` | `id`/`name`, `label`/`title`, `value`/`defaultValue`/`default` (`string[]`, deduplicated & filtered to valid options), `info`/`description`/`tooltip`, `mode` | `string[]` |
+| **`slider`** (`number`, `range`) | *(none)* | `id`/`name`, `label`/`title`, `min` (`0`), `max` (`100`, forced `> min`), `step` (`1`), `value`/`defaultValue`/`default` (clamped/snapped), `unit`, `info`/`description`/`tooltip`, `mode` | `number` |
+| **`input`** (`text`) | *(none)* | `id`/`name`, `label`/`title`, `placeholder`, `value`/`defaultValue`/`default` (`""`), `info`/`description`/`tooltip`, `mode` | `string` |
+| **`metric`** | `items` (`{ label, expr, unit? }[]`, capped at **12** entries) | `id`/`name`, `mode` | *(derived read-only)* |
+| **`action`** (`button`, `submit`) | *(none)* | `id`/`name`, `label`/`title`, `payload`, `info`/`description`/`tooltip`, `mode` (inherits explicit item `mode` -> explicit wrapper/block `mode` -> `'sync'`) | *(trigger)* |
 
 **Named-group continuity & monotonic order**:
 - Unnamed controls key under `${workspaceKey('ui')}:${taskId}:${rootMessageId}:${controlId}`.
@@ -204,7 +211,8 @@ Never reparent `iframe` DOM nodes (`moveBefore` / `appendChild`); slot transitio
 | | `web/src/lib/htmlSurface/fenceParser.ts` | `parseOrbitHtmlInfo`, CommonMark `scanOrbitHtmlFences`, `isFenceClosedInSource` |
 | | `web/src/lib/htmlSurface/srcdoc.ts` | `readHostSurfaceThemeVars`, hardened `buildSurfaceSrcDoc`, `parseSurfaceGuestMessage`, `buildSurfacePopoutUrl` |
 | | `web/src/lib/htmlSurface/store.ts` | Bounded LRU `htmlSurfaceStore`, `BroadcastChannel` sync, 6-gate auto-open, `stampLiveHtmlSurfaceEvent`, React hooks |
-| **UI Components & Integration** | `web/src/components/OrbitUi.tsx` | `<OrbitUiInline>` and `<OrbitUiFlow>` frameless Lunar Umbra renderers, IME/slider-drag coordination, inline delivery status |
+| **UI Components & Integration** | `web/src/components/OrbitUi.tsx` | `<OrbitUiInline>` and `<OrbitUiFlow>` frameless Lunar Umbra renderers, `<pre className="orbit-ui-fallback">` non-blank fallback, IME/slider-drag coordination, inline delivery status |
+| | `web/src/components/OrbitUiInfo.tsx` | `<OrbitUiInfo>` hover/focus/click portal popover (`useAnchoredPopover`) & XSS-safe `renderOrbitUiInfoRichText` (`~~del~~`, `**strong**`, `` `code` ``, `\n`) |
 | | `web/src/components/HtmlSurface.tsx` | `<HtmlSurfaceInline>`, `<HtmlSurfaceRightStage>`, `<HtmlSurfaceSelectionBar>`, iframe theme/state/error bridge, filament anchors |
 | | `web/src/components/Md.tsx` | Assistant-only `surfaceContext` gating, streaming tail/fence guards, `remarkOrbitUiInline`, `<OrbitUiFlow>` & `<HtmlSurfaceInline>` dispatch |
 | | `web/src/components/MdMermaidBlock.tsx` | Dynamic `beautiful-mermaid` loader, `--mmd-*` theme aliasing, streaming closure guard, SVG sanitizer, `图形`/`源码` toggle & `<pre>` fallback |
@@ -223,6 +231,7 @@ The table below maps core behavioral contracts to existing deterministic automat
 | Invariant Domain | Covered by Existing Automated Tests | Test Suite & Case |
 |---|---|---|
 | **`orbit-ui` streaming & AST isolation** | Unclosed `{{ui:...` tail hidden while streaming; unclosed inline backtick spans protected; NDJSON rows mount progressively; user edits survive subsequent chunks; duplicate control IDs never render-loop | `web/tests/orbit-ui.test.mjs` — streaming incomplete-tail guard & unclosed backtick / duplicate ID tests |
+| **`orbit-ui` `info` popovers, synonym normalization & `<pre>` fallback** | Valid DOM nesting (zero `<button>` inside `<button>`); hover/focus/click/Escape `info` popover without firing `sync` controls; safe `<del>`/`<strong>`/`<code>`/`<br>` rendering with HTML escaping; `form`/`radiogroup`/`checkboxes`/`defaultValue`/`submitLabel` normalization; non-blank `<pre>` fallback on malformed closed blocks | `web/tests/orbit-ui.test.mjs` — `info` popover, model-prior normalization & `<pre>` fallback tests |
 | **`orbit-ui` frameless safety & isolation** | Zero outer card wrappers/headers; user `.u` bubbles and inline/fenced code spans never activate `orbit-ui` | `web/tests/orbit-ui.test.mjs` — frameless visual & safety invariants test |
 | **Pure arithmetic metric evaluator** | `$controlId` (incl. hyphenated `$row-0` vs `$mem-64`), arithmetic/comparison/ternary, whitelisted functions (`min`/`max`/`round`/`floor`/`ceil`/`abs`), division by zero, forbidden identifiers/calls (`window.alert`, `constructor`), and rejected logical operators (`&&`, `\|\|`, `!`) | `web/tests/orbit-ui.test.mjs` — frameless visual & safety invariants test; arithmetic expression parser contract test |
 | **`async` staging & Composer contract** | Zero extra DOM nodes when unstaged; staging chip renders without stealing focus; empty-textarea Send enabled; submits `[界面交互调整]`; rolls back on error | `web/tests/orbit-ui.test.mjs` — async staging & Composer test |

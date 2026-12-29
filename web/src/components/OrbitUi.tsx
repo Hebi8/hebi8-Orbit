@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Check, CornerDownLeft, Minus, Plus } from 'lucide-react';
 import { useImeGuard } from '../lib/ime';
+import { OrbitUiInfo } from './OrbitUiInfo';
 import {
   ORBIT_UI_ACTION_COALESCE_MS,
   ORBIT_UI_CONTINUOUS_DEBOUNCE_MS,
@@ -128,6 +129,7 @@ export function OrbitUiInline({
             );
           })}
         </span>
+        {spec.info && <OrbitUiInfo info={spec.info} label={label} />}
         {spec.mode !== 'async' && (
           <DeliveryMicroStatus taskId={taskId} rootMessageId={rootMessageId} status={status} inline />
         )}
@@ -172,6 +174,7 @@ export function OrbitUiInline({
           <span className="orbit-ui-inl-dot" aria-hidden="true" />
           <span>{spec.label}</span>
         </button>
+        {spec.info && <OrbitUiInfo info={spec.info} label={spec.label} />}
         {spec.mode !== 'async' && (
           <DeliveryMicroStatus taskId={taskId} rootMessageId={rootMessageId} status={status} inline />
         )}
@@ -237,6 +240,7 @@ export function OrbitUiInline({
             <Plus size={10} strokeWidth={2} aria-hidden="true" />
           </button>
         </span>
+        {spec.info && <OrbitUiInfo info={spec.info} label={label} />}
         {spec.mode !== 'async' && (
           <DeliveryMicroStatus taskId={taskId} rootMessageId={rootMessageId} status={status} inline />
         )}
@@ -270,6 +274,7 @@ export function OrbitUiInline({
           ↵
         </span>
       </button>
+      {spec.info && <OrbitUiInfo info={spec.info} label={spec.label} />}
       {spec.mode !== 'async' && (
         <DeliveryMicroStatus taskId={taskId} rootMessageId={rootMessageId} status={status} inline />
       )}
@@ -323,9 +328,12 @@ function OrbitUiSliderRow({
       data-orbit-ui-mode={item.mode}
     >
       <div className="orbit-ui-row-head">
-        <label className="orbit-ui-lbl" htmlFor={`oui-${rootMessageId}-${item.id}`}>
-          {item.label}
-        </label>
+        <span className="orbit-ui-lbl-row">
+          <label className="orbit-ui-lbl" htmlFor={`oui-${rootMessageId}-${item.id}`}>
+            {item.label}
+          </label>
+          {item.info && <OrbitUiInfo info={item.info} label={item.label} />}
+        </span>
         <span className="orbit-ui-val mono">
           {value}
           {item.unit ? ` ${item.unit}` : ''}
@@ -416,9 +424,12 @@ function OrbitUiInputRow({
       data-orbit-ui-id={item.id}
       data-orbit-ui-mode={item.mode}
     >
-      <label className="orbit-ui-lbl" htmlFor={`oui-${rootMessageId}-${item.id}`}>
-        {item.label}
-      </label>
+      <span className="orbit-ui-lbl-row">
+        <label className="orbit-ui-lbl" htmlFor={`oui-${rootMessageId}-${item.id}`}>
+          {item.label}
+        </label>
+        {item.info && <OrbitUiInfo info={item.info} label={item.label} />}
+      </span>
       <input
         id={`oui-${rootMessageId}-${item.id}`}
         type="text"
@@ -487,6 +498,7 @@ export function OrbitUiFlow({
   items,
   streaming,
   hasPendingTail,
+  rawBody,
   order,
 }: {
   taskId: string;
@@ -497,6 +509,7 @@ export function OrbitUiFlow({
   items: readonly OrbitUiFlowItem[];
   streaming: boolean;
   hasPendingTail: boolean;
+  rawBody?: string;
   order?: OrbitUiMessageOrder;
 }) {
   const snap = useOrbitUiSnapshot();
@@ -623,6 +636,13 @@ export function OrbitUiFlow({
         </div>
       );
     }
+    if (rawBody && rawBody.trim().length > 0) {
+      return (
+        <pre className="orbit-ui-fallback" data-orbit-ui-fallback={blockId}>
+          <code>{rawBody}</code>
+        </pre>
+      );
+    }
     return null;
   }
 
@@ -662,22 +682,42 @@ export function OrbitUiFlow({
                   data-orbit-ui-id={item.id}
                   data-orbit-ui-mode={item.mode}
                 >
-                  <div className="orbit-ui-lbl">{item.label}</div>
+                  <div className="orbit-ui-lbl-row">
+                    <div className="orbit-ui-lbl">{item.label}</div>
+                    {item.info && <OrbitUiInfo info={item.info} label={item.label} />}
+                  </div>
                   <div className="orbit-ui-choices" role="radiogroup" aria-label={item.label}>
                     {item.options.map((opt) => {
                       const active = value === opt.value;
+                      if (!opt.info) {
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            className={`orbit-ui-choice-item ${active ? 'is-on' : ''}`}
+                            onClick={() => selectOpt(opt.value, opt.label)}
+                          >
+                            <span className="orbit-ui-choice-main">{opt.label}</span>
+                            {opt.sub && <span className="orbit-ui-choice-sub">{opt.sub}</span>}
+                          </button>
+                        );
+                      }
                       return (
-                        <button
-                          key={opt.value}
-                          type="button"
-                          role="radio"
-                          aria-checked={active}
-                          className={`orbit-ui-choice-item ${active ? 'is-on' : ''}`}
-                          onClick={() => selectOpt(opt.value, opt.label)}
-                        >
-                          <span className="orbit-ui-choice-main">{opt.label}</span>
-                          {opt.sub && <span className="orbit-ui-choice-sub">{opt.sub}</span>}
-                        </button>
+                        <div key={opt.value} className={`orbit-ui-choice-row ${active ? 'is-on' : ''}`}>
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            className={`orbit-ui-choice-item is-in-row ${active ? 'is-on' : ''}`}
+                            onClick={() => selectOpt(opt.value, opt.label)}
+                          >
+                            <span className="orbit-ui-choice-main">{opt.label}</span>
+                            {opt.sub && <span className="orbit-ui-choice-sub">{opt.sub}</span>}
+                          </button>
+                          <OrbitUiInfo info={opt.info} label={opt.label} className="is-choice-trailing" />
+                        </div>
                       );
                     })}
                   </div>
@@ -692,20 +732,38 @@ export function OrbitUiFlow({
                 data-orbit-ui-id={item.id}
                 data-orbit-ui-mode={item.mode}
               >
-                <span className="orbit-ui-lbl">{item.label}</span>
+                <span className="orbit-ui-lbl-row">
+                  <span className="orbit-ui-lbl">{item.label}</span>
+                  {item.info && <OrbitUiInfo info={item.info} label={item.label} />}
+                </span>
                 <div className="orbit-ui-pills" role="group" aria-label={item.label}>
                   {item.options.map((opt) => {
                     const active = value === opt.value;
+                    if (!opt.info) {
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          className={`orbit-ui-pill ${active ? 'is-on' : ''}`}
+                          aria-pressed={active}
+                          onClick={() => selectOpt(opt.value, opt.label)}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    }
                     return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        className={`orbit-ui-pill ${active ? 'is-on' : ''}`}
-                        aria-pressed={active}
-                        onClick={() => selectOpt(opt.value, opt.label)}
-                      >
-                        {opt.label}
-                      </button>
+                      <span key={opt.value} className={`orbit-ui-pill-group ${active ? 'is-on' : ''}`}>
+                        <button
+                          type="button"
+                          className={`orbit-ui-pill is-in-group ${active ? 'is-on' : ''}`}
+                          aria-pressed={active}
+                          onClick={() => selectOpt(opt.value, opt.label)}
+                        >
+                          {opt.label}
+                        </button>
+                        <OrbitUiInfo info={opt.info} label={opt.label} className="is-pill-trailing" />
+                      </span>
                     );
                   })}
                 </div>
@@ -724,7 +782,10 @@ export function OrbitUiFlow({
                 data-orbit-ui-mode={item.mode}
               >
                 <div className="orbit-ui-lbl-stack">
-                  <span className="orbit-ui-lbl">{item.label}</span>
+                  <span className="orbit-ui-lbl-row">
+                    <span className="orbit-ui-lbl">{item.label}</span>
+                    {item.info && <OrbitUiInfo info={item.info} label={item.label} />}
+                  </span>
                   {item.sub && <span className="orbit-ui-sub">{item.sub}</span>}
                 </div>
                 <button
@@ -766,40 +827,63 @@ export function OrbitUiFlow({
                 data-orbit-ui-id={item.id}
                 data-orbit-ui-mode={item.mode}
               >
-                <span className="orbit-ui-lbl">{item.label}</span>
+                <span className="orbit-ui-lbl-row">
+                  <span className="orbit-ui-lbl">{item.label}</span>
+                  {item.info && <OrbitUiInfo info={item.info} label={item.label} />}
+                </span>
                 <div className="orbit-ui-pills" role="group" aria-label={item.label}>
                   {item.options.map((opt) => {
                     const checked = selectedSet.has(opt.value);
+                    const toggleCheck = () => {
+                      const next = checked
+                        ? selected.filter((v) => v !== opt.value)
+                        : [...selected, opt.value];
+                      orbitUiStore.setControlValue({
+                        taskId,
+                        rootMessageId,
+                        controlId: item.id,
+                        label: item.label,
+                        value: next,
+                        displayValue: formatOrbitUiValue(next, { options: item.options }),
+                        mode: item.mode,
+                        groupId,
+                        order,
+                        debounceMs: ORBIT_UI_DISCRETE_DEBOUNCE_MS,
+                      });
+                    };
+                    if (!opt.info) {
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="checkbox"
+                          aria-checked={checked}
+                          className={`orbit-ui-pill is-check ${checked ? 'is-on' : ''}`}
+                          onClick={toggleCheck}
+                        >
+                          <span className="orbit-ui-chk-ico" aria-hidden="true">
+                            {checked && <Check size={10} strokeWidth={2.4} />}
+                          </span>
+                          <span>{opt.label}</span>
+                        </button>
+                      );
+                    }
                     return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        role="checkbox"
-                        aria-checked={checked}
-                        className={`orbit-ui-pill is-check ${checked ? 'is-on' : ''}`}
-                        onClick={() => {
-                          const next = checked
-                            ? selected.filter((v) => v !== opt.value)
-                            : [...selected, opt.value];
-                          orbitUiStore.setControlValue({
-                            taskId,
-                            rootMessageId,
-                            controlId: item.id,
-                            label: item.label,
-                            value: next,
-                            displayValue: formatOrbitUiValue(next, { options: item.options }),
-                            mode: item.mode,
-                            groupId,
-                            order,
-                            debounceMs: ORBIT_UI_DISCRETE_DEBOUNCE_MS,
-                          });
-                        }}
-                      >
-                        <span className="orbit-ui-chk-ico" aria-hidden="true">
-                          {checked && <Check size={10} strokeWidth={2.4} />}
-                        </span>
-                        <span>{opt.label}</span>
-                      </button>
+                      <span key={opt.value} className={`orbit-ui-pill-group ${checked ? 'is-on' : ''}`}>
+                        <button
+                          type="button"
+                          role="checkbox"
+                          aria-checked={checked}
+                          className={`orbit-ui-pill is-check is-in-group ${checked ? 'is-on' : ''}`}
+                          onClick={toggleCheck}
+                        >
+                          <span className="orbit-ui-chk-ico" aria-hidden="true">
+                            {checked && <Check size={10} strokeWidth={2.4} />}
+                          </span>
+                          <span>{opt.label}</span>
+                        </button>
+                        <OrbitUiInfo info={opt.info} label={opt.label} className="is-pill-trailing" />
+                      </span>
                     );
                   })}
                 </div>
@@ -891,6 +975,7 @@ export function OrbitUiFlow({
                     ↵
                   </span>
                 </button>
+                {item.info && <OrbitUiInfo info={item.info} label={item.label} />}
               </div>
             );
         }

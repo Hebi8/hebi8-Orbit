@@ -134,6 +134,7 @@ func ToolDefinitions() []ToolDef {
 			Name:        "bus_news",
 			Description: "Pull incremental feed items (RSS, shared board, webhooks, timer digests) newer than this mailbox's subscription cursor_seq. Advances cursors atomically unless peek=true.",
 			Annotations: readOnly(),
+			Meta:        alwaysLoadMeta(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -147,6 +148,7 @@ func ToolDefinitions() []ToolDef {
 			Name:        "bus_subscribe",
 			Description: "Subscribe to wakeup events, inspect available sources, or set fallback cron/timers in priority order: (1) Webhook topics (topic_id=\"webhook:<source>\"), (2) RSS/Atom feeds (action=\"add_rss\" or topic_id=\"rss:<id>\"), (3) shared topics (e.g. group:<id>), or (4) fallback wall-clock schedules (action=\"cron\", alias \"schedule\" / tool bus_schedule, only when no event stream applies). Defaults to wake_mode=\"never\" (set \"match\" or \"always\" to wake).",
 			Annotations: coord(),
+			Meta:        alwaysLoadMeta(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

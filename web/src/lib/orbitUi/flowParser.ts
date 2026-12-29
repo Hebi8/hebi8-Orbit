@@ -2,6 +2,7 @@ import {
   ORBIT_UI_MAX_CONTROLS_PER_BLOCK,
   VALID_ID_RE,
   clampStepNumber,
+  normalizeOrbitUiInfo,
   parseBool,
   parseFiniteNum,
   parseMode,
@@ -141,12 +142,111 @@ function normalizeOptions(raw: unknown): OrbitUiOption[] {
           ? String(o.value)
           : '';
       if (!value) continue;
-      const label = typeof o.label === 'string' && o.label.trim() ? o.label.trim() : value;
+      const label =
+        (typeof o.label === 'string' && o.label.trim()) ||
+        (typeof o.title === 'string' && o.title.trim()) ||
+        value;
       const sub = typeof o.sub === 'string' && o.sub.trim() ? o.sub.trim() : undefined;
-      opts.push({ value, label, ...(sub ? { sub } : {}) });
+      const info = normalizeOrbitUiInfo(o.info) ?? normalizeOrbitUiInfo(o.tooltip);
+      opts.push({ value, label, ...(sub ? { sub } : {}), ...(info ? { info } : {}) });
     }
   }
   return opts;
+}
+
+function canonicalFlowType(typeRaw: string): string {
+  switch (typeRaw) {
+    case 'seg':
+    case 'choice':
+    case 'select':
+    case 'radio':
+    case 'radiogroup':
+      return 'seg';
+    case 'switch':
+    case 'toggle':
+      return 'switch';
+    case 'checks':
+    case 'checkbox':
+    case 'checkboxes':
+    case 'multiselect':
+      return 'checks';
+    case 'slider':
+    case 'number':
+    case 'range':
+      return 'slider';
+    case 'input':
+    case 'text':
+      return 'input';
+    case 'metric':
+      return 'metric';
+    case 'action':
+    case 'button':
+    case 'submit':
+      return 'action';
+    default:
+      return typeRaw;
+  }
+}
+
+interface FlowCandidate {
+  raw: unknown;
+  defaultMode: OrbitUiMode;
+  explicitMode?: OrbitUiMode;
+}
+
+function expandFlowCandidate(
+  raw: unknown,
+  defaultMode: OrbitUiMode,
+  explicitBlockMode?: OrbitUiMode,
+  depth = 0,
+): FlowCandidate[] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+  const obj = raw as Record<string, unknown>;
+  const typeRaw = typeof obj.type === 'string' ? obj.type.trim().toLowerCase() : '';
+  if (depth < 2 && (typeRaw === 'form' || typeRaw === 'group' || typeRaw === 'panel')) {
+    const innerRaw = Array.isArray(obj.fields)
+      ? obj.fields
+      : Array.isArray(obj.items)
+        ? obj.items
+        : Array.isArray(obj.controls)
+          ? obj.controls
+          : null;
+    if (!innerRaw) return [];
+    const wrapperMode = parseMode(obj.mode);
+    const effDefault = wrapperMode ?? defaultMode;
+    const effExplicit = wrapperMode ?? explicitBlockMode;
+    const out: FlowCandidate[] = [];
+    for (const child of innerRaw) {
+      if (out.length >= ORBIT_UI_MAX_CONTROLS_PER_BLOCK) break;
+      const expanded = expandFlowCandidate(child, effDefault, effExplicit, depth + 1);
+      for (const entry of expanded) {
+        if (out.length >= ORBIT_UI_MAX_CONTROLS_PER_BLOCK) break;
+        out.push(entry);
+      }
+    }
+    const submitLabel =
+      (typeof obj.submitLabel === 'string' && obj.submitLabel.trim()) ||
+      (typeof obj.actionLabel === 'string' && obj.actionLabel.trim()) ||
+      '';
+    if (submitLabel && out.length < ORBIT_UI_MAX_CONTROLS_PER_BLOCK) {
+      const hasAction = out.some((entry) => {
+        if (!entry.raw || typeof entry.raw !== 'object' || Array.isArray(entry.raw)) return false;
+        const t = typeof (entry.raw as Record<string, unknown>).type === 'string'
+          ? ((entry.raw as Record<string, unknown>).type as string).trim().toLowerCase()
+          : '';
+        return canonicalFlowType(t) === 'action';
+      });
+      if (!hasAction) {
+        out.push({
+          raw: { type: 'action', label: submitLabel },
+          defaultMode: effDefault,
+          explicitMode: effExplicit,
+        });
+      }
+    }
+    return out;
+  }
+  return [{ raw, defaultMode, explicitMode: explicitBlockMode }];
 }
 
 function normalizeFlowObject(
@@ -160,22 +260,37 @@ function normalizeFlowObject(
   const obj = raw as Record<string, unknown>;
   const typeRaw = typeof obj.type === 'string' ? obj.type.trim().toLowerCase() : '';
   if (!typeRaw) return null;
+  const type = canonicalFlowType(typeRaw);
 
   const rawId = typeof obj.id === 'string' ? obj.id.trim() : '';
+  const rawName = typeof obj.name === 'string' ? obj.name.trim() : '';
   const fallbackId = blockOrdinal === 0 ? `row-${idx}` : `b${blockOrdinal}-row-${idx}`;
-  const id = rawId && VALID_ID_RE.test(rawId) ? rawId : fallbackId;
+  const id = (rawId && VALID_ID_RE.test(rawId) ? rawId : '') || (rawName && VALID_ID_RE.test(rawName) ? rawName : '') || fallbackId;
   const itemMode = parseMode(obj.mode);
   const resolvedMode = itemMode ?? defaultMode;
-  const label = typeof obj.label === 'string' ? obj.label.trim() : '';
+  const label =
+    (typeof obj.label === 'string' && obj.label.trim()) ||
+    (typeof obj.title === 'string' && obj.title.trim()) ||
+    '';
+  const rawValue =
+    obj.value !== undefined
+      ? obj.value
+      : obj.defaultValue !== undefined
+        ? obj.defaultValue
+        : obj.default;
+  const info =
+    normalizeOrbitUiInfo(obj.info) ??
+    normalizeOrbitUiInfo(obj.description) ??
+    normalizeOrbitUiInfo(obj.tooltip);
 
-  if (typeRaw === 'seg' || typeRaw === 'choice') {
+  if (type === 'seg') {
     const options = normalizeOptions(obj.options);
     if (options.length === 0) return null;
     const rawVal =
-      typeof obj.value === 'string'
-        ? obj.value.trim()
-        : typeof obj.value === 'number' && Number.isFinite(obj.value)
-          ? String(obj.value)
+      typeof rawValue === 'string'
+        ? rawValue.trim()
+        : typeof rawValue === 'number' && Number.isFinite(rawValue)
+          ? String(rawValue)
           : '';
     const defaultValue = options.some((o) => o.value === rawVal) ? rawVal : options[0].value;
     const rawVariant = typeof obj.variant === 'string' ? obj.variant.trim().toLowerCase() : '';
@@ -192,29 +307,30 @@ function normalizeFlowObject(
       options,
       defaultValue,
       variant,
+      ...(info ? { info } : {}),
       mode: resolvedMode,
     };
   }
 
-  if (typeRaw === 'switch' || typeRaw === 'toggle') {
+  if (type === 'switch') {
     const sub = typeof obj.sub === 'string' && obj.sub.trim() ? obj.sub.trim() : undefined;
-    const rawVal = obj.value !== undefined ? obj.value : obj.default;
     return {
       type: 'switch',
       id,
       label: label || id,
       ...(sub ? { sub } : {}),
-      defaultValue: parseBool(rawVal, false),
+      defaultValue: parseBool(rawValue, false),
+      ...(info ? { info } : {}),
       mode: resolvedMode,
     };
   }
 
-  if (typeRaw === 'checks') {
+  if (type === 'checks') {
     const options = normalizeOptions(obj.options);
     if (options.length === 0) return null;
     const validSet = new Set(options.map((o) => o.value));
-    const defaultValue = Array.isArray(obj.value)
-      ? obj.value
+    const defaultValue = Array.isArray(rawValue)
+      ? rawValue
           .map((x) => (typeof x === 'string' ? x.trim() : typeof x === 'number' ? String(x) : ''))
           .filter((x) => x && validSet.has(x))
       : [];
@@ -224,17 +340,18 @@ function normalizeFlowObject(
       label: label || id,
       options,
       defaultValue: [...new Set(defaultValue)],
+      ...(info ? { info } : {}),
       mode: resolvedMode,
     };
   }
 
-  if (typeRaw === 'slider') {
+  if (type === 'slider') {
     const min = parseFiniteNum(obj.min) ?? 0;
     const rawMax = parseFiniteNum(obj.max) ?? 100;
     const max = rawMax > min ? rawMax : min + 1;
     const rawStep = parseFiniteNum(obj.step);
     const step = rawStep !== undefined && rawStep > 0 ? rawStep : 1;
-    const rawVal = parseFiniteNum(obj.value !== undefined ? obj.value : obj.default);
+    const rawVal = parseFiniteNum(rawValue);
     const defaultValue = clampStepNumber(rawVal ?? min, min, max, step);
     const unit = typeof obj.unit === 'string' && obj.unit.trim() ? obj.unit.trim() : undefined;
     return {
@@ -246,24 +363,31 @@ function normalizeFlowObject(
       step,
       defaultValue,
       ...(unit ? { unit } : {}),
+      ...(info ? { info } : {}),
       mode: resolvedMode,
     };
   }
 
-  if (typeRaw === 'input') {
+  if (type === 'input') {
     const placeholder = typeof obj.placeholder === 'string' ? obj.placeholder.trim() : undefined;
-    const defaultValue = typeof obj.value === 'string' ? obj.value : '';
+    const defaultValue =
+      typeof rawValue === 'string'
+        ? rawValue
+        : typeof rawValue === 'number' && Number.isFinite(rawValue)
+          ? String(rawValue)
+          : '';
     return {
       type: 'input',
       id,
       label: label || id,
       ...(placeholder ? { placeholder } : {}),
       defaultValue,
+      ...(info ? { info } : {}),
       mode: resolvedMode,
     };
   }
 
-  if (typeRaw === 'metric') {
+  if (type === 'metric') {
     const rawItems = Array.isArray(obj.items) ? obj.items : [];
     const items: OrbitUiMetricEntry[] = [];
     for (const entry of rawItems) {
@@ -285,7 +409,7 @@ function normalizeFlowObject(
     };
   }
 
-  if (typeRaw === 'action') {
+  if (type === 'action') {
     const payload = typeof obj.payload === 'string' && obj.payload.trim() ? obj.payload.trim() : undefined;
     const actionMode = itemMode ?? explicitBlockMode ?? 'sync';
     return {
@@ -293,11 +417,37 @@ function normalizeFlowObject(
       id,
       label: label || id,
       ...(payload ? { payload } : {}),
+      ...(info ? { info } : {}),
       mode: actionMode,
     };
   }
 
   return null;
+}
+
+function normalizeFlowCandidates(
+  rawObjects: readonly unknown[],
+  blockOrdinal: number,
+  defaultMode: OrbitUiMode,
+  explicitBlockMode?: OrbitUiMode,
+): OrbitUiFlowItem[] {
+  const items: OrbitUiFlowItem[] = [];
+  for (const raw of rawObjects) {
+    if (items.length >= ORBIT_UI_MAX_CONTROLS_PER_BLOCK) break;
+    const candidates = expandFlowCandidate(raw, defaultMode, explicitBlockMode);
+    for (const candidate of candidates) {
+      if (items.length >= ORBIT_UI_MAX_CONTROLS_PER_BLOCK) break;
+      const norm = normalizeFlowObject(
+        candidate.raw,
+        items.length,
+        blockOrdinal,
+        candidate.defaultMode,
+        candidate.explicitMode,
+      );
+      if (norm) items.push(norm);
+    }
+  }
+  return items;
 }
 
 /**
@@ -325,20 +475,16 @@ export function parseOrbitUiFlowBody(
     try {
       const whole = JSON.parse(trimmed) as unknown;
       if (Array.isArray(whole)) {
-        for (const el of whole) {
-          if (rawObjects.length >= ORBIT_UI_MAX_CONTROLS_PER_BLOCK) break;
-          rawObjects.push(el);
-        }
-        const items: OrbitUiFlowItem[] = [];
-        for (let i = 0; i < rawObjects.length; i++) {
-          const norm = normalizeFlowObject(rawObjects[i], items.length, blockOrdinal, defaultMode, explicitBlockMode);
-          if (norm) items.push(norm);
-        }
-        return { items, hasPendingTail: false };
+        return {
+          items: normalizeFlowCandidates(whole, blockOrdinal, defaultMode, explicitBlockMode),
+          hasPendingTail: false,
+        };
       }
       if (whole && typeof whole === 'object') {
-        const norm = normalizeFlowObject(whole, 0, blockOrdinal, defaultMode, explicitBlockMode);
-        return { items: norm ? [norm] : [], hasPendingTail: false };
+        return {
+          items: normalizeFlowCandidates([whole], blockOrdinal, defaultMode, explicitBlockMode),
+          hasPendingTail: false,
+        };
       }
     } catch {
       // Fall through to streaming object/NDJSON extraction.
@@ -420,10 +566,8 @@ export function parseOrbitUiFlowBody(
     }
   }
 
-  const items: OrbitUiFlowItem[] = [];
-  for (let idx = 0; idx < rawObjects.length && items.length < ORBIT_UI_MAX_CONTROLS_PER_BLOCK; idx++) {
-    const norm = normalizeFlowObject(rawObjects[idx], items.length, blockOrdinal, defaultMode, explicitBlockMode);
-    if (norm) items.push(norm);
-  }
-  return { items, hasPendingTail };
+  return {
+    items: normalizeFlowCandidates(rawObjects, blockOrdinal, defaultMode, explicitBlockMode),
+    hasPendingTail,
+  };
 }

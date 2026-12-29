@@ -98,6 +98,7 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
   const stepById = new Map<string, ToolStep>();
   const seenBusReplyIds = new Set<string>();
   let msgBreak = false;
+  let epochStartSeq = -Infinity;
   const sorted = [...events, ...inputs].sort((a, b) => a.seq - b.seq);
   const work = (ev: EventRecord) => {
     msgBreak = false;
@@ -109,6 +110,7 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
   };
   for (const ev of sorted) {
     if ('inputId' in ev) {
+      epochStartSeq = ev.seq;
       msgBreak = false;
       segs.push({ kind: 'input', key: 'input-' + ev.inputId, input: ev });
       continue;
@@ -148,7 +150,7 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
             );
             if (existing) {
               existing.text = trimmed;
-              if (!(interrupted && trimmedDetail === undefined)) {
+              if (!interrupted && Object.prototype.hasOwnProperty.call(p, 'detail')) {
                 existing.detail = trimmedDetail;
               }
               existing.editedAt = ev.createdAt;
@@ -166,7 +168,7 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
                   ...(phase ? { phase } : {}),
                   ...(crossAttempt ? { crossAttempt: true } : {}),
                 });
-                if (!crossAttempt) msgBreak = true;
+                if (!crossAttempt && existing.seq >= epochStartSeq) msgBreak = true;
               }
             } else {
               msgBreak = false;
@@ -316,6 +318,7 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
   let say: Reply | undefined;
   let fallback: Reply | undefined;
   let matchedSilentAnchor = false;
+  let epochStartSeq = -Infinity;
 
   const hasEdits = segs.some((s) => s.kind === 'busReply' && !s.late && Boolean(s.edits?.length));
 
@@ -323,6 +326,7 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
     if (s.kind === 'input') {
       const prev = finalSay ?? say ?? finalText ?? prose;
       if (prev) fallback = prev;
+      epochStartSeq = s.input.seq;
       finalSay = undefined;
       finalText = undefined;
       prose = undefined;
@@ -379,6 +383,12 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
     for (const step of steps) {
       if (step.editTarget) {
         const target = step.editTarget;
+        if (fallback?.kind === 'busReply' && fallback.eventId === target.eventId) {
+          fallback = target;
+        }
+        if (target.seq < epochStartSeq) {
+          continue;
+        }
         if (finalSay?.kind === 'busReply' && finalSay.eventId === target.eventId) {
           finalSay = target;
         } else if (step.editPhase === 'final_answer') {
@@ -387,9 +397,6 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
         if ((!say && !step.crossAttempt) || (say?.kind === 'busReply' && say.eventId === target.eventId)) {
           say = target;
           prose = undefined;
-        }
-        if (fallback?.kind === 'busReply' && fallback.eventId === target.eventId) {
-          fallback = target;
         }
         continue;
       }
@@ -436,6 +443,7 @@ export function projectTurnMessages(
       (seg) =>
         seg.kind === 'busReply' &&
         !seg.late &&
+        seg.seq >= startSeq &&
         Boolean(seg.edits?.some((ed) => !ed.crossAttempt && ed.seq > startSeq && ed.seq < endSeq)),
     );
 

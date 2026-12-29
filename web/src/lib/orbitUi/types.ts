@@ -8,6 +8,7 @@ export const ORBIT_UI_STORAGE_KEY_BASE = 'orbit.ui.v1';
 export const ORBIT_UI_MAX_ENTRIES = 128;
 export const ORBIT_UI_MAX_BYTES = 16 * 1024;
 export const ORBIT_UI_MAX_VALUE_BYTES = 4096;
+export const ORBIT_UI_MAX_INFO_BYTES = 1024;
 export const ORBIT_UI_MAX_CONTROLS_PER_BLOCK = 24;
 export const ORBIT_UI_MAX_EXPR_LENGTH = 512;
 export const ORBIT_UI_MAX_EXPR_TOKENS = 128;
@@ -29,6 +30,7 @@ export interface OrbitUiOption {
   value: string;
   label: string;
   sub?: string;
+  info?: string;
 }
 
 export type OrbitUiInlineSpec =
@@ -38,6 +40,7 @@ export type OrbitUiInlineSpec =
       label?: string;
       options: OrbitUiOption[];
       defaultValue: string;
+      info?: string;
       mode: OrbitUiMode;
     }
   | {
@@ -45,6 +48,7 @@ export type OrbitUiInlineSpec =
       id: string;
       label: string;
       defaultValue: boolean;
+      info?: string;
       mode: OrbitUiMode;
     }
   | {
@@ -56,6 +60,7 @@ export type OrbitUiInlineSpec =
       step: number;
       defaultValue: number;
       unit?: string;
+      info?: string;
       mode: OrbitUiMode;
     }
   | {
@@ -63,6 +68,7 @@ export type OrbitUiInlineSpec =
       id: string;
       label: string;
       payload?: string;
+      info?: string;
       mode: OrbitUiMode;
     };
 
@@ -80,6 +86,7 @@ export type OrbitUiFlowItem =
       options: OrbitUiOption[];
       defaultValue: string;
       variant: 'pills' | 'rows';
+      info?: string;
       mode: OrbitUiMode;
     }
   | {
@@ -88,6 +95,7 @@ export type OrbitUiFlowItem =
       label: string;
       sub?: string;
       defaultValue: boolean;
+      info?: string;
       mode: OrbitUiMode;
     }
   | {
@@ -96,6 +104,7 @@ export type OrbitUiFlowItem =
       label: string;
       options: OrbitUiOption[];
       defaultValue: string[];
+      info?: string;
       mode: OrbitUiMode;
     }
   | {
@@ -107,6 +116,7 @@ export type OrbitUiFlowItem =
       step: number;
       defaultValue: number;
       unit?: string;
+      info?: string;
       mode: OrbitUiMode;
     }
   | {
@@ -115,6 +125,7 @@ export type OrbitUiFlowItem =
       label: string;
       placeholder?: string;
       defaultValue: string;
+      info?: string;
       mode: OrbitUiMode;
     }
   | {
@@ -128,6 +139,7 @@ export type OrbitUiFlowItem =
       id: string;
       label: string;
       payload?: string;
+      info?: string;
       mode: OrbitUiMode;
     };
 
@@ -245,6 +257,14 @@ export function clampOrbitUiValueBytes(value: OrbitUiValue, maxBytes = ORBIT_UI_
     return out;
   }
   return value;
+}
+
+export function normalizeOrbitUiInfo(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw.replace(/\r\n?/g, '\n').trim();
+  if (!normalized) return undefined;
+  const clamped = truncateUtf8Bytes(normalized, ORBIT_UI_MAX_INFO_BYTES).trim();
+  return clamped || undefined;
 }
 
 export function compareOrbitUiOrder(a?: OrbitUiMessageOrder, b?: OrbitUiMessageOrder): number {

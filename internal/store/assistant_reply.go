@@ -25,7 +25,7 @@ type attemptReplyDetail struct {
 
 type assistantChunk struct {
 	Text              string                  `json:"text"`
-	Detail            string                  `json:"detail"`
+	Detail            *string                 `json:"detail"`
 	MessageID         string                  `json:"messageId"`
 	Phase             protocol.AssistantPhase `json:"phase"`
 	Source            string                  `json:"source"`
@@ -54,6 +54,9 @@ func isSilentTurnCloseToken(text string) bool {
 type replyProjection struct {
 	finalSay, finalText, prose, say assistantReply
 	fallback                        assistantReply
+	epoch                           int
+	bubbleEpoch                     map[string]int
+	bubbleDetail                    map[string]string
 	startID, messageID              string
 	phase                           protocol.AssistantPhase
 	text                            strings.Builder
@@ -91,6 +94,7 @@ func (p *replyProjection) resetForHumanInput() {
 	if prev := p.currentAnswer(); prev.eventID != "" {
 		p.fallback = prev
 	}
+	p.epoch++
 	p.finalSay = assistantReply{}
 	p.finalText = assistantReply{}
 	p.prose = assistantReply{}
@@ -100,25 +104,52 @@ func (p *replyProjection) resetForHumanInput() {
 func (p *replyProjection) append(id string, m assistantChunk) {
 	if m.Source == "bus_say" {
 		p.flush()
-		text := busSayCombinedText(m.Text, m.Detail)
-		if text == "" {
-			return
+		if p.bubbleEpoch == nil {
+			p.bubbleEpoch = make(map[string]int)
+		}
+		if p.bubbleDetail == nil {
+			p.bubbleDetail = make(map[string]string)
 		}
 		if targetID := strings.TrimSpace(m.EditOf); targetID != "" {
-			crossAttempt := strings.TrimSpace(m.EditedByAttemptID) != ""
-			edited := assistantReply{eventID: targetID, text: text, isBusSay: true}
-			if p.finalSay.eventID == targetID || (!m.Interrupted && m.Phase == protocol.PhaseFinalAnswer) {
-				p.finalSay = edited
+			det := p.bubbleDetail[targetID]
+			if m.Detail != nil {
+				det = *m.Detail
+				p.bubbleDetail[targetID] = det
 			}
-			if p.say.eventID == targetID || (!m.Interrupted && !crossAttempt && p.say.eventID == "") {
-				p.say = edited
-				p.prose = assistantReply{}
+			text := busSayCombinedText(m.Text, det)
+			if text == "" {
+				return
+			}
+			crossAttempt := strings.TrimSpace(m.EditedByAttemptID) != ""
+			origEpoch, knownBubble := p.bubbleEpoch[targetID]
+			olderEpoch := (knownBubble && origEpoch < p.epoch) || (!knownBubble && p.epoch > 0)
+			edited := assistantReply{eventID: targetID, text: text, isBusSay: true}
+			if !olderEpoch {
+				if p.finalSay.eventID == targetID || (!crossAttempt && !m.Interrupted && m.Phase == protocol.PhaseFinalAnswer) {
+					p.finalSay = edited
+				}
+				if p.say.eventID == targetID {
+					p.say = edited
+				} else if !crossAttempt && !m.Interrupted && p.say.eventID == "" {
+					p.say = edited
+					p.prose = assistantReply{}
+				}
 			}
 			if p.fallback.eventID == targetID {
 				p.fallback = edited
 			}
 			return
 		}
+		det := ""
+		if m.Detail != nil {
+			det = *m.Detail
+		}
+		text := busSayCombinedText(m.Text, det)
+		if text == "" {
+			return
+		}
+		p.bubbleEpoch[id] = p.epoch
+		p.bubbleDetail[id] = det
 		p.prose = assistantReply{}
 		p.say = assistantReply{eventID: id, text: text, isBusSay: true}
 		if m.Phase == protocol.PhaseFinalAnswer {
@@ -206,7 +237,7 @@ func selectAttemptReplyDetailTx(ctx context.Context, tx *sql.Tx, attemptID strin
 		}
 		var chunk assistantChunk
 		if json.Unmarshal([]byte(raw), &chunk) == nil {
-			if chunk.Source == "bus_say" && (strings.TrimSpace(chunk.Text) != "" || strings.TrimSpace(chunk.Detail) != "") {
+			if chunk.Source == "bus_say" && (strings.TrimSpace(chunk.Text) != "" || (chunk.Detail != nil && strings.TrimSpace(*chunk.Detail) != "")) {
 				detail.hasBusSay = true
 			}
 			p.append(id, chunk)

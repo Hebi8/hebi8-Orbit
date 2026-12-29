@@ -526,11 +526,13 @@ func (s *Server) resolveWorktreeRoot(proj protocol.ProjectView, anchor protocol.
 }
 
 const topLevelConversationalUIHint = "\n\nSay vs Detail & 4-Tier Visual UI:\n" +
-	"- bus_say(to=\"user\"): keep body short (1-3 sentences; spoken by TTS in Voice Mode); put tables, code, breakdowns, diagrams, or UI in repeatable full-width detail (skip orbit-ui/orbit-html in Voice Mode).\n" +
-	"- 1) Inline choice (body/detail): {{ui:seg id=m options=\"A|B*\" label=M}}, {{ui:toggle id=f label=F value=true}}, {{ui:num id=n min=1 max=9 step=1 value=4 unit=x}}, {{ui:action id=go label=Go mode=sync}} (async=stage,sync=followup,inbox=no-wake).\n" +
-	"- 2) Multi-field tuning (detail): ```orbit-ui id=\"g\" mode=\"async\" NDJSON<=24 (seg[req options],switch,checks[req options],slider[min,max,step],input,metric[items:[{label,expr}] $id arith/?:+min/max/round/floor/ceil/abs; no && || !],action).\n" +
-	"- 3) Static diagram (detail): ```mermaid (flow/sequence/state/ER).\n" +
-	"- 4) Interactive HTML (detail; data/explainers, never mock UI artboards for repo code): ```orbit-html id=\"s\" title=\"T\" slot=\"right\" (slot=\"right|top\" only; --bg,--paper,--fg,--muted,--line,--acc; window.orbit.{getState,setState,onState,select({label,text})}; connect-src 'none', no external URLs)."
+	"- bus_say(to=\"user\"): short body (1-3 sentences; TTS in Voice Mode); tables/code/diagrams/UI in repeatable detail (skip orbit-ui/orbit-html in Voice Mode).\n" +
+	"- 1) Inline: {{ui:seg id=m options=\"A|B*\" label=M}}, {{ui:toggle id=f label=F value=true}}, {{ui:num id=n min=1 max=9 step=1 value=4 unit=x}}, {{ui:action id=go label=Go mode=sync}} (async=stage,sync=followup,inbox=no-wake).\n" +
+	"- 2) Panel (detail): ```orbit-ui id=\"g\" mode=\"async\" NDJSON<=24 (seg|switch|checks|slider|input|metric|action; optional hover info; metric $id arith/?:+min/max/round/floor/ceil/abs, no && || !), e.g.:\n" +
+	"  {\"type\":\"seg\",\"id\":\"p\",\"label\":\"Plan\",\"options\":[{\"value\":\"a\",\"label\":\"A\",\"info\":\"~~old~~ → new\"}]}\n" +
+	"  {\"type\":\"action\",\"label\":\"Confirm\",\"mode\":\"sync\"}\n" +
+	"- 3) Diagram: ```mermaid (flow/sequence/state/ER).\n" +
+	"- 4) HTML (data/explainers, no mock repo UI): ```orbit-html id=\"s\" title=\"T\" slot=\"right\" (right|top; --bg,--paper,--fg,--muted,--line,--acc; window.orbit.{getState,setState,onState,select({label,text})}; connect-src 'none')."
 
 func buildOrbitSystemPromptAppend(taskID, projectID string, isPlainFolder bool, projectSystemPrompt, parentTaskID, delegatedRole string) string {
 	return buildOrbitSystemPromptAppendForAdapter(taskID, projectID, isPlainFolder, projectSystemPrompt, parentTaskID, delegatedRole, "")
@@ -605,17 +607,19 @@ func buildOrbitSystemPromptAppendForAdapter(taskID, projectID string, isPlainFol
 	if isTopLevel {
 		base += "\n\nUser Communication (`bus_say`):\n" +
 			"- `bus_say(to=\"user\", body=..., detail=..., spoken=...)` is your active, user-centric communication channel: `body` carries a crisp 1-3 sentence bubble, `detail` carries repeatable full-width structured content (tables, code, breakdowns, `mermaid` diagrams, or UI blocks), and `spoken` sets the Voice Mode TTS script when spoken language differs from `body`.\n" +
-			"- Use `edit_of` for silent in-place progress updates or revising an earlier claim with provenance (`~~old claim~~ → verified fact`), and `reply_to` to anchor to an inbound message (`<inbound_message id=\"...\" />` or mailbox `msg_id`).\n" +
+			"- Post a new `bus_say` for new progress or replies after a new user message; reserve `edit_of` strictly for factual corrections preserving `~~old claim~~ → verified fact` (omitting `detail` on `edit_of` preserves existing `detail`; pass `detail=\"\"` to clear). Use `reply_to` to anchor to an inbound message (`<inbound_message id=\"...\" />` or mailbox `msg_id`).\n" +
 			"- Sharing upfront hypotheses or plans is encouraged, while reporting a write or spawn action as completed requires running and confirming that tool first."
 	}
 	if mcpProfile == "child" || mcpProfile == "reviewer" {
 		base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`) and `bus_read` for live mid-turn replies and async mail."
 	} else {
-		base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`), `bus_read`, `bus_news`, and `bus_subscribe` for live mid-turn replies, async mail, and wakeups—prefer event wakeups (`webhook:<source>`, RSS `add_rss`, or `github:<owner>/<repo>`) over fallback `cron`/timers (alias `bus_schedule` / `h8o bus sched`)."
+		base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`), `bus_read`, `bus_news`, and `bus_subscribe` for live mid-turn replies, async mail, and wakeups—prefer event wakeups (`webhook:<source>`, RSS `add_rss`, or `github:<owner>/<repo>` via `add_github`) over fallback `cron`/timers (alias `bus_schedule` / `h8o bus sched`). For multi-workflow GitHub CI/releases, prefer `wake_mode=\"match\"` with `wake_filter=\"severity:urgent|important,release\"` (filters unrelated routine runs; note keyword clauses substring-match workflow titles/payloads) or `h8o bus gate` for strict multi-fact convergence."
 	}
 	base += "\nCall `bus_read` when notified of unread messages, at mid-run checkpoints during long multi-step work (adapt without cancelling and drain remaining unread pages as needed), or with bounded `wait_ms` standby when directed by `<turn_presence>`; do not blindly poll `bus_read` without `wait_ms` on short turns."
-	if mcpProfile == "top" || mcpProfile == "child" {
-		base += "\nFor long-running shell commands (builds, large tests, syncs), start them via `h8o bg run -- <cmd>` and end your turn immediately to sleep at zero tokens; Orbit wakes this session once when the job exits."
+	if mcpProfile == "top" {
+		base += "\nFor local long-running shell commands (builds, large test suites, syncs), start them via `h8o bg run -- <cmd>` and end your turn immediately to sleep at zero tokens; NEVER use `h8o bg run` to poll remote GitHub CI/releases (`gh run watch`)—use `bus_subscribe` (`add_github` / `add_rss` / `webhook:*`) instead."
+	} else if mcpProfile == "child" {
+		base += "\nFor local long-running shell commands (builds, large test suites, syncs), start them via `h8o bg run -- <cmd>` and end your turn immediately to sleep at zero tokens; Orbit wakes this session once when the job exits."
 	}
 	if isTopLevel {
 		base += "\nWhen phase goals advance or clearly shift, update this session's GoalTrail directly in concise Chinese via `h8o context goal --action <start|pivot|park|resume|finish> --title \"...\"`; add `--propose` only when an ambiguous or destructive pivot discarding unfinished work warrants human confirmation."

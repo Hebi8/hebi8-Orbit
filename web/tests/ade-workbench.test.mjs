@@ -569,3 +569,49 @@ test('NewThreadPage merges project and free chat without tabs and follows rememb
   await tick();
   expect(create).toHaveBeenCalledWith('_scratch', expect.objectContaining({ goal: 'Check tidal harmonic drift' }));
 });
+
+test('RightCard supports two-step inline topic unsubscribe and armed WakeGate cancellation, hidden when read-only or archived', async () => {
+  const unsubSpy = vi.spyOn(api, 'unsubscribeBusTopic');
+  const gateSpy = vi.spyOn(api, 'deleteBusGate');
+  const tl = await api.getTaskTimeline('lunar');
+
+  // 1. Read-only (displayOnly) and archived tasks hide inline cancel/unsubscribe controls.
+  await render(h(RightCard, { tl, boot, displayOnly: true }));
+  await tick(20);
+  expect(host.textContent).toContain('daily:brief');
+  expect(host.textContent).toContain('门 A · 缓存验收');
+  expect(get('[aria-label="取消订阅 daily:brief"]')).toBeNull();
+  expect(get('[aria-label="取消门闩 门 A · 缓存验收"]')).toBeNull();
+
+  await render(h(RightCard, { tl: { ...tl, task: { ...tl.task, archivedAt: Date.now() } }, boot }));
+  await tick(20);
+  expect(get('[aria-label="取消订阅 daily:brief"]')).toBeNull();
+  expect(get('[aria-label="取消门闩 门 A · 缓存验收"]')).toBeNull();
+
+  // 2. Active writable session: two-step unsubscribe and two-step WakeGate cancel with mutually exclusive arming.
+  await render(h(RightCard, { tl, boot }));
+  await tick(20);
+
+  await click('[aria-label="取消订阅 daily:brief"]');
+  expect(unsubSpy).not.toHaveBeenCalled();
+  expect(get('[aria-label="确认退订 daily:brief"]')).not.toBeNull();
+
+  // Arming gate cancel disarms the subscription confirm button cleanly.
+  await click('[aria-label="取消门闩 门 A · 缓存验收"]');
+  expect(gateSpy).not.toHaveBeenCalled();
+  expect(get('[aria-label="确认退订 daily:brief"]')).toBeNull();
+  expect(get('[aria-label="确认取消门闩 门 A · 缓存验收"]')).not.toBeNull();
+
+  // Confirm WakeGate cancellation calls deleteBusGate('gate-a') and removes the gate on refresh.
+  await click('[aria-label="确认取消门闩 门 A · 缓存验收"]');
+  await tick(30);
+  expect(gateSpy).toHaveBeenCalledWith('gate-a');
+  expect(host.textContent).not.toContain('门 A · 缓存验收');
+
+  // Now arm and confirm topic unsubscribe -> calls unsubscribeBusTopic({ mailbox_id: 'task:lunar', topic_id: 'daily:brief' }) and removes row.
+  await click('[aria-label="取消订阅 daily:brief"]');
+  await click('[aria-label="确认退订 daily:brief"]');
+  await tick(30);
+  expect(unsubSpy).toHaveBeenCalledWith({ mailbox_id: 'task:lunar', topic_id: 'daily:brief' });
+  expect(host.textContent).not.toContain('daily:brief');
+});

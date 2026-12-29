@@ -5873,6 +5873,12 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   gap: 1px;
   min-width: 0;
 }
+.orbit-ui-lbl-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
 .orbit-ui-lbl {
   font-size: 12.5px;
   color: var(--fg2);
@@ -5939,10 +5945,67 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .orbit-ui-pill.is-on .orbit-ui-chk-ico {
   border-color: var(--accent-line);
 }
+.orbit-ui-pill-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 23px;
+  padding-right: 4px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: transparent;
+  max-width: min(280px, 100%);
+  transition: background var(--motion-fast), border-color var(--motion-fast);
+}
+.orbit-ui-pill-group:hover {
+  border-color: var(--line2);
+  background: var(--hover);
+}
+.orbit-ui-pill-group.is-on {
+  border-color: var(--accent-line);
+  background: var(--accent-bg);
+}
+.orbit-ui-pill.is-in-group {
+  min-height: 21px;
+  padding: 2px 6px 2px 9px;
+  border: 0;
+  background: transparent;
+}
+.orbit-ui-pill.is-in-group:hover,
+.orbit-ui-pill.is-in-group.is-on {
+  border: 0;
+  background: transparent;
+}
 .orbit-ui-choices {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+.orbit-ui-choice-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-left: 1.5px solid transparent;
+  padding-right: 6px;
+  transition: background var(--motion-fast), border-color var(--motion-fast);
+}
+.orbit-ui-choice-row:hover {
+  background: var(--hover);
+}
+.orbit-ui-choice-row.is-on {
+  border-left-color: var(--accent);
+  background: color-mix(in srgb, var(--accent-bg) 68%, transparent);
+}
+.orbit-ui-choice-item.is-in-row {
+  flex: 1;
+  min-width: 0;
+  border-left: 0;
+  background: transparent;
+}
+.orbit-ui-choice-item.is-in-row:hover,
+.orbit-ui-choice-item.is-in-row.is-on {
+  border-left: 0;
+  background: transparent;
 }
 .orbit-ui-choice-item {
   width: 100%;
@@ -6050,6 +6113,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   display: flex;
   align-items: center;
   justify-content: flex-start;
+  gap: 6px;
   padding-bottom: 2px;
 }
 .orbit-ui-action-btn {
@@ -6108,6 +6172,89 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .orbit-ui-flush-btn:hover {
   background: var(--accent-bg);
   color: var(--fg);
+}
+.orbit-ui-info-btn {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  border-radius: 99px;
+  border: 1px solid var(--line2);
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 550;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background var(--motion-fast), color var(--motion-fast), border-color var(--motion-fast);
+}
+.orbit-ui-info-btn:hover,
+.orbit-ui-info-btn:focus-visible,
+.orbit-ui-info-btn.is-open {
+  color: var(--fg);
+  border-color: var(--accent-line);
+  background: var(--hover2);
+  outline: none;
+}
+.orbit-ui-info-btn.is-pill-trailing {
+  width: 14px;
+  height: 14px;
+  font-size: 9.5px;
+  border-color: var(--line);
+}
+.orbit-ui-info-btn.is-choice-trailing {
+  align-self: center;
+}
+.orbit-ui-info-pop {
+  z-index: 94;
+  overflow-y: auto;
+  background: var(--bg-elev, var(--overlay));
+  border: 1px solid var(--line2);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+  padding: 8px 10px;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  animation: winin 0.14s ease;
+}
+.orbit-ui-info-body {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fg2);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.orbit-ui-info-del {
+  color: color-mix(in srgb, var(--del) 74%, var(--muted));
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--del) 78%, transparent);
+  text-decoration-thickness: 1.2px;
+}
+.orbit-ui-info-strong {
+  color: var(--fg);
+  font-weight: 560;
+}
+.orbit-ui-info-code {
+  font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--hover2);
+  color: var(--fg);
+}
+.orbit-ui-fallback {
+  margin: 8px 0;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--hover);
+  color: var(--fg2);
+  font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre;
 }
 .html-surface-icon-btn {
   width: 23px;
