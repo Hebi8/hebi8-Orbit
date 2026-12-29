@@ -172,7 +172,7 @@ declare global {
 }
 
 function nativeDesktop() {
-  if (!isPreview && typeof window !== 'undefined' && typeof window.mygo?.call === 'function') {
+  if (!isPreview && !isIosShell() && typeof window !== 'undefined' && typeof window.mygo?.call === 'function') {
     return window.mygo;
   }
 }
@@ -185,9 +185,11 @@ export function detectAndRememberDesktopShell(): boolean {
   try {
     const sp = new URLSearchParams(window.location.search);
     let dirty = false;
-    const isDesktopParam = sp.get('orbitDesktop') === '1';
-    if (isDesktopParam) {
-      sessionStorage.setItem(DESKTOP_FLAG_KEY, '1');
+    const ios = isIosShell();
+    const isDesktopParam = !ios && sp.get('orbitDesktop') === '1';
+    if (isDesktopParam || (ios && sp.has('orbitDesktop'))) {
+      if (isDesktopParam) sessionStorage.setItem(DESKTOP_FLAG_KEY, '1');
+      else sessionStorage.removeItem(DESKTOP_FLAG_KEY);
       sp.delete('orbitDesktop');
       dirty = true;
     }
@@ -225,6 +227,7 @@ export function getDesktopHelperPort(): number | null {
 }
 
 export function isDesktopShell(): boolean {
+  if (isIosShell()) return false;
   if (nativeDesktop()) return true;
   try {
     return sessionStorage.getItem(DESKTOP_FLAG_KEY) === '1';

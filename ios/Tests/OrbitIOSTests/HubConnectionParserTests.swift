@@ -94,5 +94,24 @@ final class HubConnectionParserTests: XCTestCase {
         XCTAssertTrue(HubConnectionParser.isExternalPasskeyPath(URL(string: "https://orbit.example.ts.net/arm/req_123")!))
         XCTAssertTrue(HubConnectionParser.isExternalPasskeyPath(URL(string: "https://orbit.example.ts.net/arm")!))
         XCTAssertFalse(HubConnectionParser.isExternalPasskeyPath(URL(string: "https://orbit.example.ts.net/api/v1/arm/status")!))
+
+        XCTAssertTrue(HubConnectionParser.shouldGrantMediaCapture(
+            isMainFrame: true,
+            topScheme: "https", topHost: "orbit.example.ts.net", topPort: 0,
+            frameScheme: "https", frameHost: "ORBIT.EXAMPLE.TS.NET", framePort: 443,
+            hubURL: httpsHub
+        ))
+        XCTAssertFalse(HubConnectionParser.shouldGrantMediaCapture(
+            isMainFrame: false,
+            topScheme: "https", topHost: "orbit.example.ts.net", topPort: 443,
+            frameScheme: "https", frameHost: "orbit.example.ts.net", framePort: 443,
+            hubURL: httpsHub
+        ))
+        XCTAssertFalse(HubConnectionParser.shouldGrantMediaCapture(
+            isMainFrame: true,
+            topScheme: "https", topHost: "orbit.example.ts.net", topPort: 443,
+            frameScheme: "https", frameHost: "evil.example.com", framePort: 443,
+            hubURL: httpsHub
+        ))
     }
 }

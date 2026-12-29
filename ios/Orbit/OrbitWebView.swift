@@ -54,6 +54,7 @@ struct OrbitWebView: UIViewRepresentable {
         webView.allowsBackForwardNavigationGestures = true
         webView.uiDelegate = context.coordinator
         webView.navigationDelegate = context.coordinator
+        context.coordinator.observeMicCapture(on: webView)
         context.coordinator.lastRetryToken = retryToken
         webView.load(URLRequest(url: hubURL))
         return webView
@@ -63,11 +64,13 @@ struct OrbitWebView: UIViewRepresentable {
         context.coordinator.parent = self
         if context.coordinator.lastRetryToken != retryToken {
             context.coordinator.lastRetryToken = retryToken
+            context.coordinator.seedErrorActive = false
             webView.load(URLRequest(url: hubURL))
         }
     }
 
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.cleanup()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: messageHandlerName)
         webView.uiDelegate = nil
         webView.navigationDelegate = nil
@@ -79,10 +82,12 @@ struct OrbitWebView: UIViewRepresentable {
               let oJSON = String(data: oData, encoding: .utf8),
               let tJSON = String(data: tData, encoding: .utf8) else { return nil }
         return """
-        (function(){var e=\(oJSON)[0],t=\(tJSON)[0];if(window.location.origin.toLowerCase()!==e)return;\
-        try{window.localStorage.setItem('orbit.clientToken',t);}catch(_){}\
-        try{window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.\(messageHandlerName)&&\
-        window.webkit.messageHandlers.\(messageHandlerName).postMessage({type:'tokenSeeded'});}catch(_){}})();
+        (function(){var e=\(oJSON)[0],t=\(tJSON)[0],h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.\(messageHandlerName);\
+        if(window.location.origin.toLowerCase()!==e)return;\
+        try{window.localStorage.setItem('orbit.clientToken',t);\
+        if(window.localStorage.getItem('orbit.clientToken')!==t)throw new Error('storage readback mismatch');\
+        h&&h.postMessage({type:'tokenSeeded'});}\
+        catch(err){h&&h.postMessage({type:'tokenSeedFailed',message:String(err&&err.message||err||'Failed to persist login token')});}})();
         """
     }
 
@@ -90,26 +95,70 @@ struct OrbitWebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler {
         var parent: OrbitWebView
         var lastRetryToken = 0
+        var seedErrorActive = false
+        private var micObservation: NSKeyValueObservation?
+        private var pendingPanelFallbacks: [UUID: () -> Void] = [:]
+        private weak var activeAlert: UIAlertController?
+
         init(_ parent: OrbitWebView) { self.parent = parent }
+
+        func observeMicCapture(on webView: WKWebView) {
+            micObservation = webView.observe(\.microphoneCaptureState, options: [.old, .new]) { _, change in
+                let oldState = change.oldValue ?? .none
+                let newState = change.newValue ?? .none
+                Task { @MainActor in
+                    if newState == .active {
+                        AudioSessionCoordinator.shared.prepareForWebMediaCapture()
+                    } else if oldState != .none && newState == .none {
+                        AudioSessionCoordinator.shared.endWebMediaCapture()
+                    }
+                }
+            }
+        }
+
+        func cleanup() {
+            micObservation?.invalidate()
+            micObservation = nil
+            if let alert = activeAlert, alert.presentingViewController != nil { alert.dismiss(animated: false) }
+            activeAlert = nil
+            let fallbacks = Array(pendingPanelFallbacks.values)
+            pendingPanelFallbacks.removeAll()
+            fallbacks.forEach { $0() }
+            AudioSessionCoordinator.shared.endWebMediaCapture()
+        }
 
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
             guard message.name == OrbitWebView.messageHandlerName, message.frameInfo.isMainFrame else { return }
             let sec = message.frameInfo.securityOrigin
             guard HubConnectionParser.matchesHubOrigin(scheme: sec.protocol, host: sec.host, port: sec.port, hubURL: parent.hubURL),
                   let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
-            if type == "openSetup" {
+            switch type {
+            case "openSetup":
                 parent.onOpenSetup(body["origin"] as? String)
-            } else if type == "tokenSeeded" {
+            case "tokenSeeded":
+                seedErrorActive = false
                 controller.removeAllUserScripts()
                 controller.addUserScript(WKUserScript(source: OrbitWebView.shellFlagJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
                 parent.onTokenSeeded()
+            case "tokenSeedFailed":
+                seedErrorActive = true
+                let detail = (body["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                parent.onLoadError(detail?.isEmpty == false ? detail! : "Failed to save client token. Tap Retry to try again.")
+            default:
+                break
             }
         }
 
         func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
                      initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
                      decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-            guard HubConnectionParser.matchesHubOrigin(scheme: origin.protocol, host: origin.host, port: origin.port, hubURL: parent.hubURL) else {
+            let fSec = frame.securityOrigin
+            guard HubConnectionParser.shouldGrantMediaCapture(
+                isMainFrame: frame.isMainFrame,
+                topScheme: origin.protocol, topHost: origin.host, topPort: origin.port,
+                frameScheme: fSec.protocol, frameHost: fSec.host, framePort: fSec.port,
+                hubURL: parent.hubURL
+            ) else {
                 decisionHandler(.deny)
                 return
             }
@@ -133,29 +182,26 @@ struct OrbitWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
                      initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
-            guard let presenter = topViewController() else { completionHandler(); return }
-            let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
-            presenter.present(alert, animated: true)
+            presentJSPanel(from: webView, message: message, cancelFallback: completionHandler) { alert, finish in
+                alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in finish(completionHandler) })
+            }
         }
 
         func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
                      initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
-            guard let presenter = topViewController() else { completionHandler(false); return }
-            let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(false) })
-            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
-            presenter.present(alert, animated: true)
+            presentJSPanel(from: webView, message: message, cancelFallback: { completionHandler(false) }) { alert, finish in
+                alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in finish { completionHandler(false) } })
+                alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in finish { completionHandler(true) } })
+            }
         }
 
         func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
                      initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
-            guard let presenter = topViewController() else { completionHandler(nil); return }
-            let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
-            alert.addTextField { $0.text = defaultText }
-            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(nil) })
-            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(alert.textFields?.first?.text) })
-            presenter.present(alert, animated: true)
+            presentJSPanel(from: webView, message: prompt, cancelFallback: { completionHandler(nil) }) { alert, finish in
+                alert.addTextField { $0.text = defaultText }
+                alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in finish { completionHandler(nil) } })
+                alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in finish { completionHandler(alert.textFields?.first?.text) } })
+            }
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
@@ -168,24 +214,30 @@ struct OrbitWebView: UIViewRepresentable {
                 decisionHandler(.cancel)
                 return
             }
-            if navigationAction.targetFrame?.isMainFrame ?? true {
-                if HubConnectionParser.isExternalPasskeyPath(url) ||
-                    ((scheme == "http" || scheme == "https") && navigationAction.navigationType == .linkActivated &&
-                     !HubConnectionParser.matchesHubOrigin(url: url, hubURL: parent.hubURL)) ||
-                    !["http", "https", "about", "blob", "data"].contains(scheme) {
-                    UIApplication.shared.open(url)
-                    decisionHandler(.cancel)
-                    return
-                }
+            if navigationAction.targetFrame?.isMainFrame ?? true,
+               HubConnectionParser.isExternalPasskeyPath(url) ||
+               ((scheme == "http" || scheme == "https") && navigationAction.navigationType == .linkActivated &&
+                !HubConnectionParser.matchesHubOrigin(url: url, hubURL: parent.hubURL)) ||
+               !["http", "https", "about", "blob", "data"].contains(scheme) {
+                UIApplication.shared.open(url)
+                decisionHandler(.cancel)
+                return
             }
             decisionHandler(.allow)
         }
 
-        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { parent.onLoadError(nil) }
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { parent.onLoadError(nil) }
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            seedErrorActive = false
+            if webView.microphoneCaptureState == .none { AudioSessionCoordinator.shared.endWebMediaCapture() }
+        }
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { if !seedErrorActive { parent.onLoadError(nil) } }
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { if !seedErrorActive { parent.onLoadError(nil) } }
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { reportError(error) }
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { reportError(error) }
-        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webView.reload() }
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            AudioSessionCoordinator.shared.endWebMediaCapture()
+            webView.reload()
+        }
 
         private func reportError(_ error: Error) {
             let nsErr = error as NSError
@@ -194,12 +246,38 @@ struct OrbitWebView: UIViewRepresentable {
             parent.onLoadError(error.localizedDescription)
         }
 
-        private func topViewController() -> UIViewController? {
-            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
-            guard var top = scene?.windows.first(where: \.isKeyWindow)?.rootViewController
-                    ?? scene?.windows.first?.rootViewController else { return nil }
-            while let next = top.presentedViewController { top = next }
+        private func presentJSPanel(
+            from webView: WKWebView,
+            message: String,
+            cancelFallback: @escaping () -> Void,
+            configure: (UIAlertController, @escaping (@escaping () -> Void) -> Void) -> Void
+        ) {
+            guard let presenter = activePresenter(for: webView) else { cancelFallback(); return }
+            let id = UUID()
+            pendingPanelFallbacks[id] = cancelFallback
+            let finish: (@escaping () -> Void) -> Void = { [weak self] invoke in
+                guard self?.pendingPanelFallbacks.removeValue(forKey: id) != nil else { return }
+                invoke()
+            }
+            let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+            configure(alert, finish)
+            activeAlert = alert
+            presenter.present(alert, animated: true)
+            if alert.presentingViewController == nil {
+                activeAlert = nil
+                finish(cancelFallback)
+            }
+        }
+
+        private func activePresenter(for webView: WKWebView) -> UIViewController? {
+            guard let window = webView.window,
+                  window.windowScene?.activationState == .foregroundActive,
+                  var top = window.rootViewController else { return nil }
+            while let next = top.presentedViewController {
+                if next.isBeingDismissed { return nil }
+                top = next
+            }
+            guard top.viewIfLoaded?.window != nil, !top.isBeingDismissed, !top.isBeingPresented else { return nil }
             return top
         }
     }

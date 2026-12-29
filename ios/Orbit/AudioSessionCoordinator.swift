@@ -18,6 +18,14 @@ final class AudioSessionCoordinator {
         configureAndActivate()
     }
 
+    func endWebMediaCapture() {
+        guard isCaptureActive else { return }
+        isCaptureActive = false
+        let session = AVAudioSession.sharedInstance()
+        try? session.overrideOutputAudioPort(.none)
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
     private func installObserversIfNeeded() {
         guard !observersInstalled else { return }
         observersInstalled = true

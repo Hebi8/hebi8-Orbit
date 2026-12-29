@@ -30,24 +30,19 @@ struct HubSetupView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Orbit").font(.system(size: 28, weight: .semibold)).foregroundColor(OrbitPalette.text)
-                        Text("Connect to your Hub via URL, join link, or h8o join command.")
+                        Text("Connect via Hub URL, join link, or h8o join command.")
                             .font(.subheadline).foregroundColor(OrbitPalette.muted)
                     }.padding(.top, 24)
 
                     VStack(alignment: .leading, spacing: 14) {
                         fieldBlock("Hub Address or Invite") {
                             TextField("https://orbit.example.ts.net", text: $hubInput)
-                                .keyboardType(.asciiCapable)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled(true)
-                                .submitLabel(.go)
-                                .onSubmit { connect() }
+                                .keyboardType(.asciiCapable).textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true).submitLabel(.go).onSubmit { connect() }
                         }
                         fieldBlock("Device Name (for pairing)") {
                             TextField("iPhone", text: $deviceName)
-                                .autocorrectionDisabled(true)
-                                .submitLabel(.go)
-                                .onSubmit { connect() }
+                                .autocorrectionDisabled(true).submitLabel(.go).onSubmit { connect() }
                         }
                         if let errorMessage {
                             Text(errorMessage).font(.footnote).foregroundColor(OrbitPalette.err)
@@ -55,11 +50,9 @@ struct HubSetupView: View {
                         }
                         HStack(spacing: 10) {
                             if canCancel {
-                                Button("Cancel", action: onCancel)
-                                    .disabled(isConnecting)
+                                Button("Cancel", action: onCancel).disabled(isConnecting)
                                     .frame(maxWidth: .infinity).padding(.vertical, 12)
-                                    .background(Color.white.opacity(0.06)).foregroundColor(OrbitPalette.text)
-                                    .cornerRadius(10)
+                                    .background(Color.white.opacity(0.06)).foregroundColor(OrbitPalette.text).cornerRadius(10)
                             }
                             Button(action: connect) {
                                 HStack(spacing: 8) {
@@ -67,8 +60,7 @@ struct HubSetupView: View {
                                     Text(isConnecting ? "Connecting..." : "Connect").fontWeight(.semibold)
                                 }
                                 .frame(maxWidth: .infinity).padding(.vertical, 12)
-                                .background(OrbitPalette.accent).foregroundColor(OrbitPalette.bg)
-                                .cornerRadius(10)
+                                .background(OrbitPalette.accent).foregroundColor(OrbitPalette.bg).cornerRadius(10)
                             }
                             .disabled(isConnecting || hubInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }.padding(.top, 4)
@@ -88,8 +80,7 @@ struct HubSetupView: View {
     private func fieldBlock<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(label).font(.caption.weight(.medium)).foregroundColor(OrbitPalette.muted)
-            content()
-                .padding(12).background(OrbitPalette.bg).foregroundColor(OrbitPalette.text).cornerRadius(10)
+            content().padding(12).background(OrbitPalette.bg).foregroundColor(OrbitPalette.text).cornerRadius(10)
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.10), lineWidth: 1))
         }
     }
@@ -103,10 +94,10 @@ struct HubSetupView: View {
         guard let pairingCode = parsed.pairingCode else { onConnected(parsed.baseURL, nil); return }
 
         isConnecting = true
-        let trimmedName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
             do {
-                let token = try await pairClient(baseURL: parsed.baseURL, code: pairingCode, deviceName: trimmedName.isEmpty ? nil : trimmedName)
+                let token = try await pairClient(baseURL: parsed.baseURL, code: pairingCode, deviceName: name.isEmpty ? nil : name)
                 isConnecting = false
                 onConnected(parsed.baseURL, token)
             } catch {

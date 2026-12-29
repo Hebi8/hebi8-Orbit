@@ -134,6 +134,10 @@ test('iOS shell keeps isDesktopShell false, blocks desktop speech probing, and p
   window.__ORBIT_IOS_SHELL__ = true;
   window.webkit = { messageHandlers: { orbitIos: { postMessage } } };
 
+  window.history.replaceState(null, '', '/?orbitDesktop=1&desktopHelper=4321#/');
+  expect(detectAndRememberDesktopShell()).toBe(false);
+  expect(window.location.search).toBe('');
+  expect(getDesktopHelperPort()).toBeNull();
   expect(isIosShell()).toBe(true);
   expect(canOpenHostSetup()).toBe(true);
   expect(isDesktopShell()).toBe(false);

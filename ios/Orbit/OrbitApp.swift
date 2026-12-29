@@ -12,9 +12,7 @@ enum OrbitPalette {
 
 @main
 struct OrbitApp: App {
-    var body: some Scene {
-        WindowGroup { RootView() }
-    }
+    var body: some Scene { WindowGroup { RootView() } }
 }
 
 private struct RootView: View {
@@ -39,7 +37,6 @@ private struct RootView: View {
     var body: some View {
         ZStack {
             OrbitPalette.bg.ignoresSafeArea()
-
             if let hubURL = savedHubURL {
                 OrbitWebView(
                     hubURL: hubURL,
@@ -65,7 +62,6 @@ private struct RootView: View {
                     )
                 }
             }
-
             if showingSetup || savedHubURL == nil {
                 HubSetupView(
                     initialInput: setupPrefill,
