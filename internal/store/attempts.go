@@ -697,16 +697,16 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 		var prevMachine, prevAdapter, prevWT, prevPart, prevLoc, prevIso string
 		var hadPriorSessionTurn bool
 		if nextAttemptNo > 1 && p.TriggerKind != protocol.TriggerRolloverSeal {
-			qErr := tx.QueryRowContext(ctx, `
+			qErr := tx.QueryRowContext(ctx, fmt.Sprintf(`
 				SELECT a.machine_id, a.adapter, COALESCE(a.worktree_path, ''),
 				       COALESCE(a.part_id, ''), COALESCE(a.location_id, ''), COALESCE(a.isolation, '')
 				FROM attempts a
 				WHERE a.task_id = ?
 				  AND a.trigger_kind NOT IN ('rollover_seal', 'manual_import')
-				  AND a.adapter IN ('agy', 'claude', 'codex')
+				  AND a.adapter IN (%s)
 				  AND (a.prompt_dispatched = 1 OR a.state IN ('succeeded', 'running', 'swarm_monitoring', 'waiting_approval'))
 				ORDER BY a.attempt_no DESC LIMIT 1
-			`, p.TaskID).Scan(&prevMachine, &prevAdapter, &prevWT, &prevPart, &prevLoc, &prevIso)
+			`, protocol.SQLInClause(protocol.AllSessionAdapters)), p.TaskID).Scan(&prevMachine, &prevAdapter, &prevWT, &prevPart, &prevLoc, &prevIso)
 			hadPriorSessionTurn = qErr == nil
 		}
 		reused := false

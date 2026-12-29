@@ -964,7 +964,8 @@ func (r *Runner) handleRunnerRPC(ctx context.Context, req protocol.RunnerRPCFram
 			res.Error = "agent manager not enabled"
 		} else {
 			adpStr, _ := req.Args["adapter"].(string)
-			probe, rev, err := r.agentMgr.InstallBridge(ctx, protocol.Adapter(adpStr))
+			upgrade, _ := req.Args["upgrade"].(bool)
+			probe, rev, err := r.agentMgr.InstallAgentPackages(ctx, protocol.Adapter(adpStr), upgrade)
 			probes := r.agentMgr.SnapshotProbes()
 			if r.agentMgr.ConfigRev() == rev {
 				r.syncDriversFromAgentManager(probes)

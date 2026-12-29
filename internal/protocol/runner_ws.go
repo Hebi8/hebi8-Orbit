@@ -46,38 +46,44 @@ type AgentSlashCommand struct {
 
 // AgentProbe captures the probed runtime status and metadata of one ACP adapter on a machine.
 type AgentProbe struct {
-	Adapter        Adapter             `json:"adapter"`
-	State          AgentState          `json:"state"`
-	Enabled        bool                `json:"enabled"`
-	BridgeBin      string              `json:"bridgeBin,omitempty"`
-	BridgeVersion  string              `json:"bridgeVersion,omitempty"`
-	MainCLI        string              `json:"mainCli,omitempty"`
-	Source         string              `json:"source,omitempty"` // flag | file | settings | managed | path | none
-	HintCode       string              `json:"hintCode,omitempty"`
-	Detail         string              `json:"detail,omitempty"`
-	DefaultModel   string              `json:"defaultModel,omitempty"`
-	Models         []string            `json:"models,omitempty"`
-	DefaultMode    string              `json:"defaultMode,omitempty"`
-	Modes          []AgentModeOption   `json:"modes,omitempty"`
-	Commands       []AgentSlashCommand `json:"commands,omitempty"`
-	ModeViaLegacy  bool                `json:"modeViaLegacy,omitempty"`
-	DefaultEffort  string              `json:"defaultEffort,omitempty"`
-	Efforts        []string            `json:"efforts,omitempty"`
-	AuthChecked    bool                `json:"authChecked,omitempty"`
-	MaxLiveWorkers int                 `json:"maxLiveWorkers,omitempty"`
-	LockedFields   []string            `json:"lockedFields,omitempty"`
-	LastTest       *AgentTestResult    `json:"lastTest,omitempty"`
-	Quota          *AgentQuotaSnapshot `json:"quota,omitempty"`
-	ProbedAt       int64               `json:"probedAt,omitempty"`
+	Adapter          Adapter             `json:"adapter"`
+	State            AgentState          `json:"state"`
+	Enabled          bool                `json:"enabled"`
+	BridgeBin        string              `json:"bridgeBin,omitempty"`
+	BridgeVersion    string              `json:"bridgeVersion,omitempty"`
+	MainCLI          string              `json:"mainCli,omitempty"`
+	MainCLIVersion   string              `json:"mainCliVersion,omitempty"`
+	EnvKeys          []string            `json:"envKeys,omitempty"`
+	CanInstall       bool                `json:"canInstall,omitempty"`
+	ManagedInstalled bool                `json:"managedInstalled,omitempty"`
+	Source           string              `json:"source,omitempty"` // flag | file | settings | managed | path | none
+	HintCode         string              `json:"hintCode,omitempty"`
+	Detail           string              `json:"detail,omitempty"`
+	DefaultModel     string              `json:"defaultModel,omitempty"`
+	Models           []string            `json:"models,omitempty"`
+	DefaultMode      string              `json:"defaultMode,omitempty"`
+	Modes            []AgentModeOption   `json:"modes,omitempty"`
+	Commands         []AgentSlashCommand `json:"commands,omitempty"`
+	ModeViaLegacy    bool                `json:"modeViaLegacy,omitempty"`
+	DefaultEffort    string              `json:"defaultEffort,omitempty"`
+	Efforts          []string            `json:"efforts,omitempty"`
+	AuthChecked      bool                `json:"authChecked,omitempty"`
+	MaxLiveWorkers   int                 `json:"maxLiveWorkers,omitempty"`
+	LockedFields     []string            `json:"lockedFields,omitempty"`
+	LastTest         *AgentTestResult    `json:"lastTest,omitempty"`
+	Quota            *AgentQuotaSnapshot `json:"quota,omitempty"`
+	ProbedAt         int64               `json:"probedAt,omitempty"`
 }
 
 // RunnerAgentConfig carries Hub-managed dynamic overrides for one adapter on a machine.
 type RunnerAgentConfig struct {
-	Enabled        *bool    `json:"enabled,omitempty"`
-	Bin            string   `json:"bin,omitempty"`
-	Args           []string `json:"args,omitempty"`
-	DefaultModel   string   `json:"defaultModel,omitempty"`
-	MaxLiveWorkers int      `json:"maxLiveWorkers,omitempty"`
+	Enabled        *bool             `json:"enabled,omitempty"`
+	Bin            string            `json:"bin,omitempty"`
+	MainCLIBin     string            `json:"mainCliBin,omitempty"`
+	Args           []string          `json:"args,omitempty"`
+	DefaultModel   string            `json:"defaultModel,omitempty"`
+	MaxLiveWorkers int               `json:"maxLiveWorkers,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
 }
 
 // RunnerConfigPayload holds the dynamic per-machine configuration pushed from Hub to Runner.

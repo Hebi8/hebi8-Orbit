@@ -330,7 +330,7 @@ func initHubMode(cfgDirAbs, dataDir, machineFlag, workspaceName, listenAddr, ori
 	fmt.Fprintf(stdout, "  [OK  ] runner.token   (0600)\n")
 	fmt.Fprintf(stdout, "  [OK  ] client.yaml    -> http://%s\n", listenAddr)
 	if len(adapters) == 0 {
-		fmt.Fprintln(stdout, "\n  [WARN] No ACP adapters (agy / claude-agent-acp / codex-acp) were found in PATH.")
+		fmt.Fprintln(stdout, "\n  [WARN] No ACP adapters (agy / claude-agent-acp / codex-acp / opencode / pi-acp) were found in PATH.")
 		fmt.Fprintln(stdout, "         Install at least one adapter and re-run `h8o init --hub --force` or edit machines.yaml.")
 	}
 
@@ -646,6 +646,21 @@ func detectLocalAdapters() map[string]protocol.AdapterConfig {
 			IdleCloseSeconds: 14400,
 		}
 	}
+	if p, err := exec.LookPath("opencode"); err == nil {
+		out["opencode"] = protocol.AdapterConfig{
+			Bin:              p,
+			DefaultArgs:      []string{"acp"},
+			MaxLiveWorkers:   4,
+			IdleCloseSeconds: 14400,
+		}
+	}
+	if p, err := exec.LookPath("pi-acp"); err == nil {
+		out["pi"] = protocol.AdapterConfig{
+			Bin:              p,
+			MaxLiveWorkers:   4,
+			IdleCloseSeconds: 14400,
+		}
+	}
 	return out
 }
 
@@ -659,7 +674,7 @@ func sortedAdapterNames(m map[string]protocol.AdapterConfig) []string {
 }
 
 func pickPreferredAdapter(m map[string]protocol.AdapterConfig) protocol.Adapter {
-	for _, cand := range []protocol.Adapter{protocol.AdapterAgy, protocol.AdapterClaude, protocol.AdapterCodex} {
+	for _, cand := range protocol.Phase1ImplementedSessionAdapters {
 		if _, ok := m[string(cand)]; ok {
 			return cand
 		}

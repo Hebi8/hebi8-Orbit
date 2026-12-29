@@ -459,7 +459,7 @@ func New(ctx context.Context, cfg Config) (*Runner, error) {
 	}
 	if len(cfg.SupportedAdapters) == 0 {
 		derived := make([]protocol.Adapter, 0, len(drivers))
-		for _, a := range []protocol.Adapter{protocol.AdapterAgy, protocol.AdapterClaude, protocol.AdapterCodex} {
+		for _, a := range protocol.Phase1ImplementedSessionAdapters {
 			if _, ok := drivers[a]; ok {
 				derived = append(derived, a)
 			}

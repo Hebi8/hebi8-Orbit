@@ -1467,11 +1467,19 @@ type UpdateMachineRequest struct {
 
 // UpdateMachineAgentRequest patches dynamic per-machine agent overrides stored in SQLite.
 type UpdateMachineAgentRequest struct {
-	Enabled        *bool    `json:"enabled,omitempty"`
-	Bin            *string  `json:"bin,omitempty"`
-	Args           []string `json:"args,omitempty"`
-	DefaultModel   *string  `json:"defaultModel,omitempty"`
-	MaxLiveWorkers *int     `json:"maxLiveWorkers,omitempty"`
+	Enabled        *bool             `json:"enabled,omitempty"`
+	Bin            *string           `json:"bin,omitempty"`
+	MainCLIBin     *string           `json:"mainCliBin,omitempty"`
+	Args           []string          `json:"args,omitempty"`
+	DefaultModel   *string           `json:"defaultModel,omitempty"`
+	MaxLiveWorkers *int              `json:"maxLiveWorkers,omitempty"`
+	SetEnv         map[string]string `json:"setEnv,omitempty"`
+	UnsetEnv       []string          `json:"unsetEnv,omitempty"`
+}
+
+// InstallMachineAgentRequest optionally requests upgrading managed agent packages in-place.
+type InstallMachineAgentRequest struct {
+	Upgrade bool `json:"upgrade,omitempty"`
 }
 
 // MachineAgentActionResponse returns updated agent probe(s) after probe/test/install/update.

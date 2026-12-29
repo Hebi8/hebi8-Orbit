@@ -20,7 +20,7 @@
 | 配置改完热生效、不重启进程 | SQLite 动态表 + `runner.config` WS 帧热应用（惰性启停驱动，存量任务不受影响） |
 | 失败可重试、凭据与原文不进共享状态 | `AgentProbe` 只带脱敏摘要与 `hintCode`，绝不透传 token 或授权 URL |
 
-`claude` / `codex` 主 CLI 缺席不阻止私有 ACP 桥安装：只要本机有 `npm`，Runner 即可将固定版本桥装入 `<dataDir>/acp-adapters`，不改系统 bin 或全局配置。缺桥时 `hintCode=missing_bridge` 表示可安装，`hintCode=missing_npm` 表示先安装 npm。Hub 对在线 Runner 的 WebSocket 定期 Ping/Pong，测得的往返毫秒数仅在连接存活且测量成功后通过 `MachineView.latencyMs` 返回；离线或未测量时省略。
+`claude` / `codex` / `pi` 主 CLI 缺席不阻止私有 ACP 适配器安装（`opencode` 亦支持单步隔离安装）：只要本机有 `npm`，Runner 即可将固定版本包装入 `<dataDir>/acp-adapters`，不改系统 bin 或全局配置。缺桥或未安装时 `hintCode=missing_bridge`/`not_installed` 表示可安装，`hintCode=missing_npm` 表示先安装 npm。Hub 对在线 Runner 的 WebSocket 定期 Ping/Pong，测得的往返毫秒数仅在连接存活且测量成功后通过 `MachineView.latencyMs` 返回；离线或未测量时省略。
 
 ### 明确砍掉（保持 Orbit 轻量纯 Go 单二进制定位）
 
@@ -29,6 +29,7 @@
 - Standby 自动故障转移与 Hub 热迁移
 - 多租户 / 组织 / 计费
 - 成员间 OAuth / GitHub Token / env 凭据搬运表、自更新通道
+- 周边非 ACP CLI 工具（如 `h8s`/`gh`/任意自定义 `customClis`）通用包管理面板与后台静默自动升级（仅管理 5 个 ACP 会话适配器的双轨路径、单向掩码 Env 与显式手动按需更新）
 - 成员直连终端 / 文件传输通道
 - 引导动画、音效、Tour 导览、冗余引导仪式步骤
 
@@ -42,12 +43,18 @@
    - 新增 SQLite 动态表存放：配对码、动态注册机器、机器多凭据（支持为 `machines.yaml` 中已有但尚缺 `tokenHash` 的节点补发凭据）、客户端 Token、每机 Agent 稀疏覆盖配置、UI 添加的动态项目、全局 `hub_settings`；
    - 运行时有效注册表 `effective = YAML ∪ SQLite DB`，同 ID 时 YAML 显式字段优先且在 UI 显示锁定（尝试覆盖返回 `409 ERR_FILE_MANAGED`）；非 YAML 托管字段（`enabled`、`displayAlias`、`defaultModel`、动态凭据、实时探针结果等）可自由读写。
 3. **无损迁移**：Schema 迁移仅做 `CREATE TABLE IF NOT EXISTS` 与 `ALTER TABLE ADD COLUMN`，升级前自动 `VACUUM INTO` 热备份 `orbit.sqlite`。若迁移时已有任务、非 `_scratch` 项目或 `≥2` 台静态机器，自动写入 `onboarding_done (reason="migrated")`，老环境升级后绝不拦截进引导页。
-4. **ACP 桥接固定版本白名单**：
-   - Claude 桥接：`@agentclientprotocol/claude-agent-acp@0.112.0`
-   - Codex bridge `@agentclientprotocol/codex-acp@2.16.0`
-   - 装进 Orbit 自管目录 `<dataDir>/acp-adapters`（`npm install --prefix`），不做全局 `npm -g` 污染，一律直调 `exec` 不经 shell。
+4. **ACP 托管包固定版本白名单与按需更新**：
+   - Claude 桥接：`@agentclientprotocol/claude-agent-acp@0.112.0`（手动按需更新 `^0.112.0`）
+   - Codex 桥接：`@agentclientprotocol/codex-acp@2.16.0`（手动按需更新 `^2.16.0`）
+   - OpenCode（单轨 CLI + ACP）：`opencode-ai@1.19.6`（手动按需更新 `^1.19.6`；本地 Ollama 借道入口之一）
+   - Pi（双轨主 CLI + ACP 桥）：`@earendil-works/pi-coding-agent@1.12.0` + `@wenzewoo/pi-acp@0.3.6`（手动按需更新 `^1.12.0` / `^0.3.6`；本地 Ollama 借道入口之一）
+   - 全部装进 Orbit 自管目录 `<dataDir>/acp-adapters`（`npm install --prefix ... --no-global --no-audit --no-fund`），不做全局 `npm -g` 污染，一律直调 `exec` 不经 shell；通过 `POST /api/machines/{id}/agents/{adapter}/install`（请求体 `{ "upgrade": true }`）显式手动触发按需更新（仅在 `probe.canInstall && probe.managedInstalled` 时开放，不做周期静默自动升级）。
 
-The Codex probe and driver both honor an explicit `CODEX_PATH`. Otherwise the Runner uses the local CLI if the managed bridge has no bundled version or the local version is at least as new. It caches the version by executable identity. The managed npm directory comes last on the shell PATH. Bridge discovery still checks its explicit managed path before searching PATH. Probes include effort variants from `models.availableModels` across models. The Runner applies the model before any effort setting so the bridge can advertise its model-specific options.
+The Codex and Pi probes/drivers honor explicit Main CLI overrides (`mainCliBin` in `machines.yaml` or Hub settings) and adapter-specific bindings (`CODEX_PATH`, `PI_ACP_PI_PACKAGE_DIR`). Dual-track binary resolution follows two strict priority chains:
+- **Main CLI (`mainCliBin`)**: `CLI flag` (single-track only) → `machines.yaml` `mainCliBin` (single-track falls back to `bin`) → Hub settings `mainCliBin` (single-track falls back to `bin`) → system login-shell `PATH` (excluding `<dataDir>/acp-adapters/node_modules/.bin`) → private `<dataDir>/acp-adapters/node_modules/.bin`.
+- **ACP Bridge (`bin`)**: single-track (`agy`, `opencode`) shares the Main CLI chain; dual-track (`claude`, `codex`, `pi`) resolves `CLI flag` → `machines.yaml` `bin` → Hub settings `bin` → private `<dataDir>/acp-adapters/node_modules/.bin` → system login-shell `PATH`.
+
+For Codex auto-discovery without an explicit `mainCliBin` or `CODEX_PATH`, the Runner uses the local CLI if the managed bridge has no bundled version or the local version is at least as new. For Pi, `PI_ACP_PI_PACKAGE_DIR` resolves the `@earendil-works/pi-coding-agent` package root from the resolved `pi` executable (symlink-resolved walk-up) with fallback to `<dataDir>/acp-adapters/node_modules/@earendil-works/pi-coding-agent`. Main CLI versions are cached by executable identity. Probes include effort variants from `models.availableModels` across models, and the Runner applies the model before any effort setting so the bridge can advertise model-specific options.
 
 ---
 
@@ -84,12 +91,12 @@ The Codex probe and driver both honor an explicit `CODEX_PATH`. Otherwise the Ru
 
 - **Runner 探测管线**：
   - 启动时抓取登录 shell `PATH`（`$SHELL -lic 'printf %s "$PATH"'`，3s 超时，解决 LaunchAgent/systemd 缺 fnm/nvm/homebrew 路径问题）；
-  - 按优先级查找桥接二进制：`CLI flag → 本地 machines.yaml → Hub 下发配置 → <dataDir>/acp-adapters/node_modules/.bin → PATH`；
-  - 判定状态：`disabled` / `not_installed` / `missing_bridge`（缺少 Claude/Codex ACP 桥接） / `error`（ACP `initialize` 失败） / `ready`（`initialize` 成功）；`needs_login` 由探测、主动测试或真实 attempt 鉴权报错触发；
-  - `runner.hello` 与 `runner.agents_report` 上报完整 `[]AgentProbe`（后台巡检按主 CLI 与桥接二进制 `stat` 指纹懒复用 `ready`/`needs_login` 缓存、零额外子进程，仅在指纹或配置变更、显式 `probe`/`test_agent`/`install_bridge` 或登录完成后触发实机子进程探测；Agent 额度同样不在 Runner 后台周期轮询，仅在进程首启基线、对应 Adapter 回合结束及用户打开额度详情浮层/手动刷新 `POST /api/machines/{id}/quotas/refresh` 时按 Adapter 懒采集并按 `FetchedAt` 单调合并）；Hub 下发 `runner.config` 热更新驱动配置，下发 `runner.rpc`（`probe | probe_quotas | test_agent | install_bridge | list_dirs | check_repo`）接收 `runner.rpc_result`。
+  - 按上述双轨优先级分别解析主 CLI（`mainCli` / `mainCliVersion`）与 ACP Bridge（`bridgeBin` / `bridgeVersion`），并在 `AgentProbe` 上报 `canInstall`、`managedInstalled` 与排序去重后的单向掩码键名 `envKeys`；
+  - 判定状态：`disabled` / `not_installed` / `missing_bridge`（缺少 Claude/Codex/Pi ACP 桥接） / `error`（ACP `initialize` 或显式路径缺失失败） / `ready`（`initialize` 成功）；`needs_login` 由探测、主动测试或真实 attempt 鉴权报错触发；
+  - `runner.hello` 与 `runner.agents_report` 上报完整 `[]AgentProbe`（后台巡检按主 CLI、桥接二进制 `stat` 指纹、绑定包目录与单 Agent `Env` 哈希懒复用 `ready`/`needs_login` 缓存、零额外子进程，仅在指纹或配置变更、显式 `probe`/`test_agent`/`install_bridge` 或登录完成后触发实机子进程探测；Agent 额度同样不在 Runner 后台周期轮询，仅在进程首启基线、对应 Adapter 回合结束及用户打开额度详情浮层/手动刷新 `POST /api/machines/{id}/quotas/refresh` 时按 Adapter 懒采集并按 `FetchedAt` 单调合并）；Hub 下发 `runner.config` 热更新驱动配置，下发 `runner.rpc`（`probe | probe_quotas | test_agent | install_bridge | list_dirs | check_repo`）接收 `runner.rpc_result`。
 - **管理 REST API**：
   - `GET /api/machines`、`PATCH /api/machines/{id}`、`DELETE /api/machines/{id}`
-  - `POST /api/machines/{id}/agents/probe`、`POST /api/machines/{id}/agents/{adapter}/test`、`POST /api/machines/{id}/agents/{adapter}/install`、`PATCH /api/machines/{id}/agents/{adapter}`
+  - `POST /api/machines/{id}/agents/probe`、`POST /api/machines/{id}/agents/{adapter}/test`、`POST /api/machines/{id}/agents/{adapter}/install`（支持 `{ "upgrade": true }` 按需更新）、`PATCH /api/machines/{id}/agents/{adapter}`（支持 `enabled`、`bin`、`mainCliBin`、`defaultModel`、`maxLiveWorkers` 及单向掩码增量 `setEnv` / `unsetEnv`；校验键名匹配 `^[A-Za-z_][A-Za-z0-9_]{0,127}$` 并拦截 `PATH`、`ORBIT_*`、`LD_PRELOAD`、`LD_LIBRARY_PATH`、`DYLD_*`、`NODE_OPTIONS`、`BASH_ENV`、`ENV`、`ZDOTDIR`，零明文回显、前端仅在内存中暂存新增/修改值并随保存或卸载立即清空）
   - 内置 Agent 登录认证流（能力位 `agent_auth.v1`）：
     - `POST /api/machines/{machineId}/agents/{adapter}/auth/start`（可选 `methodId`）
     - `GET /api/machines/{machineId}/agents/{adapter}/auth/{sessionId}`
@@ -103,7 +110,7 @@ The Codex probe and driver both honor an explicit `CODEX_PATH`. Otherwise the Ru
 
 ### 内置 Agent 登录认证协议与安全边界（`agent_auth.v1`）
 
-为了免去切换远端终端手工敲登录命令的摩擦，Orbit 在 Hub ↔ Runner 控制面上提供纯 Go（`CGO_ENABLED=0`）内置交互登录流，覆盖 `claude`、`codex`、`agy` 三个受管会话适配器：
+为了免去切换远端终端手工敲登录命令的摩擦，Orbit 在 Hub ↔ Runner 控制面上提供纯 Go（`CGO_ENABLED=0`）内置交互登录流，覆盖 `agy`、`claude`、`codex`、`opencode`、`pi` 五个受管会话适配器（终端兜底命令分别为 `agy login`、`claude`、`codex login`、`opencode auth login`、`pi-acp --terminal-login`）：
 
 1. **状态机、单调版本与协议契约（单真源 `internal/protocol/agent_auth.go`）**：
    - 会话状态 `AgentAuthStatus`：`starting` → `auth_methods`（可选） → `authorization` / `input_required` → `authenticated` | `cancelled` | `error`；每次状态推进携带严格单调递增的 `version` 与当前 `selectedMethodId`。Hub 按 `(machineId, adapter, sessionId)` 复合键隔离缓存并在同一串行发布入口内完成版本比较、缓存更新、非持久化 WS 入队与 SQLite 落盘，防止晚到响应覆盖较新状态或并发乱序；`GET .../auth/{sessionId}` 严格只读，绝不静默推进缓存吞掉后续 Runner 推送。
@@ -123,13 +130,13 @@ The Codex probe and driver both honor an explicit `CODEX_PATH`. Otherwise the Ru
 
 - `BootstrapResponse` 包含 `setup: { needsOnboarding, readyAgents, onlineMachines, currentMachineId, workspaceName, tailscaleShare }`。
 - Web 引导（`#/onboarding`）最多两步（仅在 `needsOnboarding` 为真且落地 `#/` 时触发）：
-  1. **这台机器上的 Agent**：展示本机（及已加入节点）的 Antigravity / Claude Code / Codex 状态，支持一键「安装」「测试」「重新检查」与「添加其他机器」配对弹窗；
+  1. **这台机器上的 Agent**：展示本机（及已加入节点）的 Antigravity / Claude Code / Codex / OpenCode / Pi 状态（双轨就绪紧凑展示 `CLI v<main> · Bridge v<bridge> · <N> 个模型`），保持引导页轻量，提供按 `canInstall` 一键安装、登录、连通性测试、重新检查与「添加其他机器」配对弹窗；
   2. **加一个项目（可选）**：选在线机器 → 浏览/粘贴目录 → 校验 Git 仓库一键添加，或点「先自由对话」直接进入。
 - 新建线程页（`#/new`）升级：
   - 支持直观选择目标机器（仅在多机或自由对话/项目多锚点时显出）与该机就绪的 Agent（未就绪项置灰并在 `title` 提示原因）；
   - 智能预选顺序：项目锚定机器 → 本项目上次选择 → 当前客户端所属机器 → 第一台有就绪 Agent 的在线机器；
   - 若全网无就绪 Agent，顶部给出一行低刺激提示「还没有可用的 Agent · 去设置」。
-- 工作台设置页（`#/settings`）：由左下角 `MachinesPopover` 底部「网络与节点设置」直达，统一管理空间名称、多机共享状态、机器列表、「+ 添加机器」配对弹窗、已声明但未配对机器的「连接这台机器」预绑定入口、每机 Agent 检测/安装/测试/展开配置。
+- 工作台设置页（`#/settings`）：由左下角 `MachinesPopover` 底部「网络与节点设置」直达，统一管理空间名称、多机共享状态、机器列表、「+ 添加机器」配对弹窗、已声明但未配对机器的「连接这台机器」预绑定入口、每机 Agent 检测/安装/测试及展开高级配置（按需更新 `{ upgrade: true }`、双轨主 CLI / ACP Bridge 路径覆盖、默认模型、并发上限与单向掩码环境变量编辑器）。
 
 ---
 

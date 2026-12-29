@@ -1242,6 +1242,7 @@ func matchOrbitBuiltinMCPToolUpdate(tc acp.ToolCallUpdate, reqMeta acp.Meta, ser
 		for _, prefix := range []string{
 			"mcp_" + srv + "_",
 			"mcp__" + srv + "__",
+			srv + "_",
 			srv + ":",
 			srv + "/",
 			srv + ".",

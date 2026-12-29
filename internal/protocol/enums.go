@@ -46,6 +46,8 @@ const (
 	AdapterAgy       Adapter = "agy"
 	AdapterClaude    Adapter = "claude"
 	AdapterCodex     Adapter = "codex"
+	AdapterOpenCode  Adapter = "opencode"
+	AdapterPi        Adapter = "pi"
 	AdapterSSHDeploy Adapter = "ssh_deploy"
 	AdapterManual    Adapter = "manual"
 )
@@ -54,6 +56,8 @@ var AllAdapters = []Adapter{
 	AdapterAgy,
 	AdapterClaude,
 	AdapterCodex,
+	AdapterOpenCode,
+	AdapterPi,
 	AdapterSSHDeploy,
 	AdapterManual,
 }
@@ -64,15 +68,19 @@ func (v Adapter) IsValid() bool { return slices.Contains(AllAdapters, v) }
 type SessionAdapter string
 
 const (
-	SessionAdapterAgy    SessionAdapter = "agy"
-	SessionAdapterClaude SessionAdapter = "claude"
-	SessionAdapterCodex  SessionAdapter = "codex"
+	SessionAdapterAgy      SessionAdapter = "agy"
+	SessionAdapterClaude   SessionAdapter = "claude"
+	SessionAdapterCodex    SessionAdapter = "codex"
+	SessionAdapterOpenCode SessionAdapter = "opencode"
+	SessionAdapterPi       SessionAdapter = "pi"
 )
 
 var AllSessionAdapters = []SessionAdapter{
 	SessionAdapterAgy,
 	SessionAdapterClaude,
 	SessionAdapterCodex,
+	SessionAdapterOpenCode,
+	SessionAdapterPi,
 }
 
 func (v SessionAdapter) IsValid() bool { return slices.Contains(AllSessionAdapters, v) }
@@ -82,6 +90,8 @@ var Phase1ImplementedSessionAdapters = []Adapter{
 	AdapterAgy,
 	AdapterClaude,
 	AdapterCodex,
+	AdapterOpenCode,
+	AdapterPi,
 }
 
 // IsSessionAdapterImplemented reports whether a session adapter has a real runtime driver.
@@ -1235,10 +1245,12 @@ const (
 	RunnerCapMCPCatalogV1 = "mcp_catalog_v1"
 )
 
-// PinnedBridgePackages defines the exact whitelisted npm packages installed into <dataDir>/acp-adapters.
+// PinnedBridgePackages defines the exact whitelisted npm baseline packages installed into <dataDir>/acp-adapters.
 var PinnedBridgePackages = map[Adapter]string{
-	AdapterClaude: "@agentclientprotocol/claude-agent-acp@0.112.0",
-	AdapterCodex:  "@agentclientprotocol/codex-acp@2.16.0",
+	AdapterClaude:   "@agentclientprotocol/claude-agent-acp@0.112.0",
+	AdapterCodex:    "@agentclientprotocol/codex-acp@2.16.0",
+	AdapterOpenCode: "opencode-ai@1.19.6",
+	AdapterPi:       "@wenzewoo/pi-acp@0.3.6",
 }
 
 // IsActiveAttemptState reports whether st holds task/session exclusivity.

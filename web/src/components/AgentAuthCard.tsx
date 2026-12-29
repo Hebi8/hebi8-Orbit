@@ -23,19 +23,43 @@ export function agentDisplayName(adapter: string): string {
       return 'Claude Code';
     case 'codex':
       return 'Codex';
+    case 'opencode':
+      return 'OpenCode';
+    case 'pi':
+      return 'Pi';
     default:
       return adapter;
   }
 }
 
-function loginCommandFor(adapter: string): string {
+export function loginCommandFor(adapter: string): string {
   switch (adapter) {
     case 'claude':
       return 'claude';
     case 'codex':
       return 'codex login';
-    default:
+    case 'opencode':
+      return 'opencode auth login';
+    case 'pi':
+      return 'pi-acp --terminal-login';
+    case 'agy':
       return 'agy login';
+    default:
+      return `${adapter} login`;
+  }
+}
+
+function apiKeyPlaceholderFor(adapter: string): string {
+  switch (adapter) {
+    case 'claude':
+      return '输入 Anthropic API Key（sk-ant-...）';
+    case 'codex':
+      return '输入 OpenAI API Key（sk-...）';
+    case 'opencode':
+    case 'pi':
+      return '输入对应 Provider API Key';
+    default:
+      return '输入 API Key';
   }
 }
 
@@ -508,13 +532,7 @@ export function AgentAuthCard({
                 disabled={submitting}
                 autoComplete="off"
                 spellCheck={false}
-                placeholder={
-                  probe.adapter === 'claude'
-                    ? '输入 Anthropic API Key（sk-ant-...）'
-                    : probe.adapter === 'codex'
-                      ? '输入 OpenAI API Key（sk-...）'
-                      : '输入 API Key'
-                }
+                placeholder={apiKeyPlaceholderFor(probe.adapter)}
                 onChange={(e) => setApiKeyInput(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && apiKeyInput.trim()) {

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1056,4 +1057,293 @@ func TestHubAgentAuthPersistFailureDoesNotSwallowRetryAndDetachesRequestContext(
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("expected SQLite event persisted despite cancelled HTTP request context")
+}
+
+func TestMachineAgentsAPI_MaskedEnvMainCLIBinAndUpgrade(t *testing.T) {
+	t.Parallel()
+	_, ts, _, _ := newOnboardingTestServer(t, false)
+	devHdrs := map[string]string{
+		"X-Orbit-Dev-Token": "test-dev-token-secret",
+		"X-Orbit-Request":   "1",
+	}
+
+	// Pair a dynamic runner machine so we can capture pushed RunnerConfigFrame and install_bridge RPCs.
+	codeResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/pairing/codes", protocol.CreatePairingCodeRequest{
+		Scope: protocol.PairingScopeRunner,
+	}, devHdrs)
+	defer codeResp.Body.Close()
+	var created protocol.CreatePairingCodeResponse
+	if err := json.NewDecoder(codeResp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	claimResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/pairing/claim", protocol.ClaimPairingRequest{
+		Code:       created.Code,
+		WantRunner: true,
+		Machine:    &protocol.ClaimMachineInfo{ProposedID: "agent-box", DisplayName: "Agent Box"},
+	}, map[string]string{"X-Orbit-Request": "1"})
+	defer claimResp.Body.Close()
+	var claimed protocol.ClaimPairingResponse
+	if err := json.NewDecoder(claimResp.Body).Decode(&claimed); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"X-Orbit-Machine-Id": []string{"agent-box"},
+			"Authorization":      []string{"Bearer " + claimed.RunnerToken},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dial runner ws: %v", err)
+	}
+	defer conn.CloseNow()
+
+	helloBytes, _ := json.Marshal(protocol.RunnerHelloFrame{
+		Type:             protocol.RunnerMsgHello,
+		ProtocolVersion:  1,
+		MachineID:        "agent-box",
+		RunnerInstanceID: "run_agent_box",
+		RunnerVersion:    "0.3.0",
+		Capabilities:     []string{protocol.RunnerCapAgentsV1},
+		AgentProbes: []protocol.AgentProbe{
+			{Adapter: protocol.AdapterOpenCode, State: protocol.AgentStateNotInstalled, Enabled: true, CanInstall: true},
+			{Adapter: protocol.AdapterPi, State: protocol.AgentStateReady, Enabled: true, CanInstall: true, ManagedInstalled: true},
+		},
+		Resources: map[string]protocol.ResourceState{},
+	})
+	if err := conn.Write(ctx, websocket.MessageText, helloBytes); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := conn.Read(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	configCh := make(chan protocol.RunnerConfigFrame, 4)
+	installRPCCh := make(chan protocol.RunnerRPCFrame, 4)
+	go func() {
+		for {
+			_, raw, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var hdr protocol.RunnerFrameHeader
+			if json.Unmarshal(raw, &hdr) != nil {
+				continue
+			}
+			switch hdr.Type {
+			case protocol.RunnerMsgConfig:
+				var f protocol.RunnerConfigFrame
+				if json.Unmarshal(raw, &f) == nil {
+					configCh <- f
+				}
+			case protocol.RunnerMsgRPC:
+				var rpc protocol.RunnerRPCFrame
+				if json.Unmarshal(raw, &rpc) == nil && rpc.Op == "install_bridge" {
+					installRPCCh <- rpc
+					adp := protocol.Adapter(rpc.Args["adapter"].(string))
+					resBytes, _ := json.Marshal(protocol.RunnerRPCResultFrame{
+						Type:      protocol.RunnerMsgRPCResult,
+						RequestID: rpc.RequestID,
+						OK:        true,
+						Data: map[string]any{
+							"probe": protocol.AgentProbe{Adapter: adp, State: protocol.AgentStateReady, Enabled: true, CanInstall: true, ManagedInstalled: true},
+							"agents": []protocol.AgentProbe{
+								{Adapter: adp, State: protocol.AgentStateReady, Enabled: true, CanInstall: true, ManagedInstalled: true},
+							},
+						},
+					})
+					_ = conn.Write(ctx, websocket.MessageText, resBytes)
+				}
+			}
+		}
+	}()
+
+	// 1. Update Pi MainCLIBin + SetEnv: Runner gets plaintext Env, while HTTP responses expose ONLY sorted EnvKeys.
+	const secretVal = "sk-never-leak-to-frontend-999"
+	const ollamaVal = "http://127.0.0.1:11434"
+	patchResp := doOnbJSONReq(t, ts, http.MethodPatch, "/api/machines/agent-box/agents/pi", map[string]any{
+		"mainCliBin": "/opt/custom/bin/pi",
+		"setEnv": map[string]string{
+			"OLLAMA_HOST": ollamaVal,
+			"API_SECRET":  secretVal,
+		},
+	}, devHdrs)
+	patchRaw, _ := io.ReadAll(patchResp.Body)
+	patchResp.Body.Close()
+	if patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("patch pi agent failed (%d): %s", patchResp.StatusCode, string(patchRaw))
+	}
+	if strings.Contains(string(patchRaw), secretVal) || strings.Contains(string(patchRaw), ollamaVal) {
+		t.Fatalf("PATCH response leaked plaintext env value:\n%s", string(patchRaw))
+	}
+	var patchBody protocol.MachineAgentActionResponse
+	if err := json.Unmarshal(patchRaw, &patchBody); err != nil {
+		t.Fatal(err)
+	}
+	if patchBody.Probe == nil || !slices.Equal(patchBody.Probe.EnvKeys, []string{"API_SECRET", "OLLAMA_HOST"}) || patchBody.Probe.MainCLI != "/opt/custom/bin/pi" {
+		t.Fatalf("unexpected PATCH probe projection: %+v", patchBody.Probe)
+	}
+
+	// Online Runner MUST receive complete RunnerConfigFrame with plaintext Env & MainCLIBin.
+	select {
+	case cfgFrame := <-configCh:
+		piCfg := cfgFrame.Agents[string(protocol.AdapterPi)]
+		if piCfg.MainCLIBin != "/opt/custom/bin/pi" || piCfg.Env["API_SECRET"] != secretVal || piCfg.Env["OLLAMA_HOST"] != ollamaVal {
+			t.Fatalf("runner did not receive full config frame: %+v", piCfg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for pushed runner.config frame")
+	}
+
+	// GET /api/machines MUST NOT leak plaintext env values and MUST expose all 5 adapters with CanInstall.
+	listResp := doOnbJSONReq(t, ts, http.MethodGet, "/api/machines", nil, devHdrs)
+	listRaw, _ := io.ReadAll(listResp.Body)
+	listResp.Body.Close()
+	if strings.Contains(string(listRaw), secretVal) || strings.Contains(string(listRaw), ollamaVal) {
+		t.Fatalf("GET /api/machines leaked plaintext env value:\n%s", string(listRaw))
+	}
+	var listBody protocol.ListMachinesResponse
+	if err := json.Unmarshal(listRaw, &listBody); err != nil {
+		t.Fatal(err)
+	}
+	var foundBox *protocol.MachineView
+	for i := range listBody.Machines {
+		if listBody.Machines[i].MachineID == "agent-box" {
+			foundBox = &listBody.Machines[i]
+		}
+	}
+	if foundBox == nil || len(foundBox.Agents) != 5 {
+		t.Fatalf("expected agent-box with 5 adapters, got %+v", foundBox)
+	}
+	for _, ag := range foundBox.Agents {
+		wantInstall := ag.Adapter != protocol.AdapterAgy
+		if ag.CanInstall != wantInstall {
+			t.Errorf("adapter %s CanInstall=%v, want %v", ag.Adapter, ag.CanInstall, wantInstall)
+		}
+		if ag.Adapter == protocol.AdapterPi && !slices.Equal(ag.EnvKeys, []string{"API_SECRET", "OLLAMA_HOST"}) {
+			t.Fatalf("expected Pi EnvKeys [API_SECRET OLLAMA_HOST], got %v", ag.EnvKeys)
+		}
+	}
+
+	// 2. Incremental UnsetEnv + SetEnv merge.
+	mergeResp := doOnbJSONReq(t, ts, http.MethodPatch, "/api/machines/agent-box/agents/pi", map[string]any{
+		"unsetEnv": []string{"API_SECRET"},
+		"setEnv":   map[string]string{"EXTRA_FLAG": "1"},
+	}, devHdrs)
+	var mergeBody protocol.MachineAgentActionResponse
+	_ = json.NewDecoder(mergeResp.Body).Decode(&mergeBody)
+	mergeResp.Body.Close()
+	if mergeResp.StatusCode != http.StatusOK || mergeBody.Probe == nil || !slices.Equal(mergeBody.Probe.EnvKeys, []string{"EXTRA_FLAG", "OLLAMA_HOST"}) {
+		t.Fatalf("incremental env merge failed (%d): %+v", mergeResp.StatusCode, mergeBody.Probe)
+	}
+
+	// 3. Validation errors: reserved keys -> 400 ERR_INVALID_ENV_KEY, relative mainCliBin -> 400 ERR_INVALID_BIN.
+	for _, tc := range []struct {
+		name     string
+		body     map[string]any
+		wantCode string
+	}{
+		{"reserved_path", map[string]any{"setEnv": map[string]string{"PATH": "/tmp"}}, "ERR_INVALID_ENV_KEY"},
+		{"reserved_orbit", map[string]any{"setEnv": map[string]string{"ORBIT_FOO": "1"}}, "ERR_INVALID_ENV_KEY"},
+		{"reserved_dyld", map[string]any{"setEnv": map[string]string{"DYLD_INSERT_LIBRARIES": "x"}}, "ERR_INVALID_ENV_KEY"},
+		{"nul_value", map[string]any{"setEnv": map[string]string{"GOOD_KEY": "a\x00b"}}, "ERR_INVALID_ENV_KEY"},
+		{"bad_unset_key", map[string]any{"unsetEnv": []string{"PATH"}}, "ERR_INVALID_ENV_KEY"},
+		{"relative_main_cli", map[string]any{"mainCliBin": "relative/pi"}, "ERR_INVALID_BIN"},
+	} {
+		resp := doOnbJSONReq(t, ts, http.MethodPatch, "/api/machines/agent-box/agents/pi", tc.body, devHdrs)
+		var apiErr protocol.APIError
+		_ = json.NewDecoder(resp.Body).Decode(&apiErr)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || apiErr.Code != tc.wantCode {
+			t.Errorf("%s: got (%d, %q), want (400, %q)", tc.name, resp.StatusCode, apiErr.Code, tc.wantCode)
+		}
+	}
+
+	// 4. Install & Upgrade RPC forwarding (empty body -> upgrade=false, {"upgrade":true} -> upgrade=true, agy -> 400).
+	agyInst := doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/agent-box/agents/agy/install", nil, devHdrs)
+	agyInst.Body.Close()
+	if agyInst.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for agy install, got %d", agyInst.StatusCode)
+	}
+
+	ocInst := doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/agent-box/agents/opencode/install", nil, devHdrs)
+	ocInst.Body.Close()
+	if ocInst.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for opencode install (empty body), got %d", ocInst.StatusCode)
+	}
+	rpc1 := <-installRPCCh
+	if rpc1.Args["adapter"] != "opencode" || rpc1.Args["upgrade"] != false {
+		t.Fatalf("unexpected opencode install RPC args: %+v", rpc1.Args)
+	}
+
+	piUp := doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/agent-box/agents/pi/install", protocol.InstallMachineAgentRequest{Upgrade: true}, devHdrs)
+	piUp.Body.Close()
+	if piUp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for pi upgrade, got %d", piUp.StatusCode)
+	}
+	rpc2 := <-installRPCCh
+	if rpc2.Args["adapter"] != "pi" || rpc2.Args["upgrade"] != true {
+		t.Fatalf("unexpected pi upgrade RPC args: %+v", rpc2.Args)
+	}
+
+	// 5. Verify YAML-managed mainCliBin (dual-track pi) and single-track bin (opencode) enforce 409 ERR_FILE_MANAGED.
+	_, tsYAML, cfgDirYAML, _ := newOnboardingTestServer(t, true)
+	machinesYAMLPath := filepath.Join(cfgDirYAML, "machines.yaml")
+	rawYAML, err := os.ReadFile(machinesYAMLPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedYAML := strings.Replace(
+		string(rawYAML),
+		"maxLiveWorkers: 6",
+		"maxLiveWorkers: 6\n      opencode:\n        bin: /opt/yaml/bin/opencode\n      pi:\n        bin: /usr/local/bin/pi-acp\n        mainCliBin: /opt/yaml/bin/pi",
+		1,
+	)
+	if err := os.WriteFile(machinesYAMLPath, []byte(updatedYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloadResp := doOnbJSONReq(t, tsYAML, http.MethodPost, "/api/admin/reload-config", nil, devHdrs)
+	reloadResp.Body.Close()
+	if reloadResp.StatusCode != http.StatusOK {
+		t.Fatalf("reload-config failed: %d", reloadResp.StatusCode)
+	}
+	for _, tc := range []struct{ path string; body map[string]any }{
+		{"/api/machines/primary-box/agents/pi", map[string]any{"mainCliBin": "/opt/other/bin/pi"}},
+		{"/api/machines/primary-box/agents/opencode", map[string]any{"mainCliBin": "/opt/other/bin/opencode"}},
+	} {
+		lockResp := doOnbJSONReq(t, tsYAML, http.MethodPatch, tc.path, tc.body, devHdrs)
+		var lockErr protocol.APIError
+		_ = json.NewDecoder(lockResp.Body).Decode(&lockErr)
+		lockResp.Body.Close()
+		if lockResp.StatusCode != http.StatusConflict || lockErr.Code != "ERR_FILE_MANAGED" {
+			t.Fatalf("%s: expected 409 ERR_FILE_MANAGED, got (%d, %q)", tc.path, lockResp.StatusCode, lockErr.Code)
+		}
+	}
+	yamlMachinesResp := doOnbJSONReq(t, tsYAML, http.MethodGet, "/api/machines", nil, devHdrs)
+	var yamlMachinesBody protocol.ListMachinesResponse
+	_ = json.NewDecoder(yamlMachinesResp.Body).Decode(&yamlMachinesBody)
+	yamlMachinesResp.Body.Close()
+	var piLocked, ocLocked *protocol.AgentProbe
+	for _, m := range yamlMachinesBody.Machines {
+		if m.MachineID == "primary-box" {
+			for i := range m.Agents {
+				p := m.Agents[i]
+				if p.Adapter == protocol.AdapterPi {
+					piLocked = &p
+				}
+				if p.Adapter == protocol.AdapterOpenCode {
+					ocLocked = &p
+				}
+			}
+		}
+	}
+	if piLocked == nil || !slices.Contains(piLocked.LockedFields, "mainCliBin") || piLocked.MainCLI != "/opt/yaml/bin/pi" {
+		t.Fatalf("expected primary-box pi agent to report locked mainCliBin=/opt/yaml/bin/pi, got %+v", piLocked)
+	}
+	if ocLocked == nil || !slices.Contains(ocLocked.LockedFields, "bin") || !slices.Contains(ocLocked.LockedFields, "mainCliBin") || ocLocked.MainCLI != "/opt/yaml/bin/opencode" {
+		t.Fatalf("expected single-track opencode YAML bin to lock both bin and mainCliBin, got %+v", ocLocked)
+	}
 }

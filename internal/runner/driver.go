@@ -637,28 +637,18 @@ func (d *AgyAcpDriver) SetElicitationHandler(onElicit ElicitationHandler) {
 	d.mu.Unlock()
 }
 
-// NewAdapterDriver constructs an ACP driver configured with sensible defaults for agy, claude, or codex.
+// NewAdapterDriver constructs an ACP driver configured with table-driven defaults for any supported SessionAdapter.
 func NewAdapterDriver(adapter protocol.Adapter, cfg AgyDriverConfig) *AgyAcpDriver {
+	if adapter == "" || !protocol.SessionAdapter(adapter).IsValid() {
+		adapter = protocol.AdapterAgy
+	}
+	spec := adapterSpecFor(adapter)
 	cfg.Adapter = adapter
-	switch adapter {
-	case protocol.AdapterClaude:
-		if strings.TrimSpace(cfg.Bin) == "" {
-			cfg.Bin = "claude-agent-acp"
-		}
-	case protocol.AdapterCodex:
-		if strings.TrimSpace(cfg.Bin) == "" {
-			cfg.Bin = "codex-acp"
-		}
-	default:
-		cfg.Adapter = protocol.AdapterAgy
-		if strings.TrimSpace(cfg.Bin) == "" {
-			cfg.Bin = "agy"
-		}
-		if len(cfg.Args) == 0 {
-			cfg.Args = []string{"acp", "--stdio", "--process-per-session"}
-		} else {
-			cfg.Args = append([]string(nil), cfg.Args...)
-		}
+	if strings.TrimSpace(cfg.Bin) == "" {
+		cfg.Bin = spec.DefaultBridgeBin
+	}
+	cfg.Args = effectiveAdapterArgs(adapter, cfg.Args)
+	if adapter == protocol.AdapterAgy {
 		if bridgeDir := strings.TrimSpace(cfg.AgyBridgeDir); bridgeDir != "" && !hasAddDirArg(cfg.Args, bridgeDir) {
 			cfg.Args = append(cfg.Args, "--add-dir", bridgeDir)
 		}
@@ -845,13 +835,6 @@ func supportsAntigravityMetaSystemPrompt(adapter protocol.Adapter, meta any) boo
 
 func (d *AgyAcpDriver) buildEnv() []string {
 	env := os.Environ()
-	if d.cfg.RunnerSock != "" && d.cfg.RunnerSock != "none" {
-		sockPath := d.cfg.RunnerSock
-		if absSock, err := filepath.Abs(sockPath); err == nil {
-			sockPath = absSock
-		}
-		env = setEnvVar(env, "ORBIT_RUNNER_SOCK", sockPath)
-	}
 	if d.cfg.OrbitBinDir != "" {
 		curPath := os.Getenv("PATH")
 		if curPath == "" {
@@ -864,6 +847,13 @@ func (d *AgyAcpDriver) buildEnv() []string {
 		if idx := strings.IndexByte(kv, '='); idx > 0 {
 			env = setEnvVar(env, kv[:idx], kv[idx+1:])
 		}
+	}
+	if d.cfg.RunnerSock != "" && d.cfg.RunnerSock != "none" {
+		sockPath := d.cfg.RunnerSock
+		if absSock, err := filepath.Abs(sockPath); err == nil {
+			sockPath = absSock
+		}
+		env = setEnvVar(env, "ORBIT_RUNNER_SOCK", sockPath)
 	}
 	return env
 }

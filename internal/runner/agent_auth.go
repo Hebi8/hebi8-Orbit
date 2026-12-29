@@ -1435,6 +1435,39 @@ func (m *AgentAuthManager) defaultResolveCLILogin(adp protocol.Adapter, methodID
 			MethodID:    "agy_login",
 		}, nil
 
+	case protocol.AdapterOpenCode:
+		bin := m.cfg.AgentMgr.ResolveMainCLIBin(protocol.AdapterOpenCode)
+		if bin == "" {
+			return CLIAuthLaunchSpec{}, fmt.Errorf("opencode cli not found")
+		}
+		return CLIAuthLaunchSpec{
+			Bin:         bin,
+			Args:        []string{"auth", "login"},
+			AcceptsCode: true,
+			MethodID:    "opencode_auth_login",
+		}, nil
+
+	case protocol.AdapterPi:
+		m.cfg.AgentMgr.mu.RLock()
+		hubCfg := m.cfg.AgentMgr.hubConfigs[string(protocol.AdapterPi)]
+		m.cfg.AgentMgr.mu.RUnlock()
+		binPath, _, _, _ := m.cfg.AgentMgr.resolveBridgeBinary(protocol.AdapterPi, hubCfg)
+		if binPath == "" {
+			return CLIAuthLaunchSpec{}, fmt.Errorf("pi-acp bridge not found")
+		}
+		extraEnv := sanitizedAgentEnvPairs(hubCfg.Env)
+		mainCLI, mainSrc, _ := m.cfg.AgentMgr.resolveMainCLI(protocol.AdapterPi, hubCfg)
+		if bk, bv := m.cfg.AgentMgr.adapterBindingEnv(protocol.AdapterPi, hubCfg, mainCLI, mainSrc, binPath, extraEnv); bk != "" {
+			extraEnv = append(extraEnv, bk+"="+bv)
+		}
+		return CLIAuthLaunchSpec{
+			Bin:         binPath,
+			Args:        []string{"--terminal-login"},
+			ExtraEnv:    extraEnv,
+			AcceptsCode: true,
+			MethodID:    "pi_terminal_login",
+		}, nil
+
 	default:
 		return CLIAuthLaunchSpec{}, fmt.Errorf("%w: %s", ErrAgentAuthUnsupported, adp)
 	}
@@ -1653,14 +1686,16 @@ func (m *AgentAuthManager) defaultProbeACP(ctx context.Context, adp protocol.Ada
 	if binPath == "" {
 		return nil, errors.New("acp bridge binary not found")
 	}
-	drvArgs := append([]string(nil), args...)
-	if adp == protocol.AdapterAgy && len(drvArgs) == 0 {
-		drvArgs = []string{"acp", "--stdio", "--process-per-session"}
-	}
+	drvArgs := effectiveAdapterArgs(adp, args)
 
 	cmd := exec.Command(binPath, drvArgs...)
 	prepareManagedProcessTree(cmd)
-	env := buildAuthProcessEnv(m.mergedPATH(), nil, adp == protocol.AdapterClaude)
+	extraEnv := sanitizedAgentEnvPairs(hubCfg.Env)
+	mainCLI, mainSrc, _ := m.cfg.AgentMgr.resolveMainCLI(adp, hubCfg)
+	if bk, bv := m.cfg.AgentMgr.adapterBindingEnv(adp, hubCfg, mainCLI, mainSrc, binPath, extraEnv); bk != "" {
+		extraEnv = append(extraEnv, bk+"="+bv)
+	}
+	env := buildAuthProcessEnv(m.mergedPATH(), extraEnv, adp == protocol.AdapterClaude)
 	cleanedEnv := make([]string, 0, len(env))
 	for _, kv := range env {
 		if strings.HasPrefix(kv, "TERM=") {

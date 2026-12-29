@@ -111,8 +111,22 @@ func TestCodexExplicitOverrides(t *testing.T) {
 			t.Errorf("lost process override %q", path)
 		}
 	}
-	if m.codexCLIKey != "" {
+	if len(m.cliVerCache) != 0 {
 		t.Fatal("explicit overrides should skip version probes")
+	}
+
+	// Explicit hubCfg.MainCLIBin overrides host OS CODEX_PATH, while projectEnv["CODEX_PATH"] still wins.
+	t.Setenv("CODEX_PATH", "/opt/host/codex")
+	m.ApplyHubConfig(protocol.RunnerConfigPayload{
+		ConfigRev: 1,
+		Agents:    map[string]protocol.RunnerAgentConfig{string(protocol.AdapterCodex): {MainCLIBin: cli}},
+	})
+	if got := m.codexPath(protocol.AdapterCodex, bridge, nil); got != cli {
+		t.Fatalf("explicit MainCLIBin must win over host CODEX_PATH, got %q want %q", got, cli)
+	}
+	drvProj := m.buildDriver(protocol.AdapterCodex, bridge, nil, map[string]string{"CODEX_PATH": "/opt/project/codex"})
+	if !slices.Contains(drvProj.buildEnv(), "CODEX_PATH=/opt/project/codex") {
+		t.Fatalf("project CODEX_PATH override must still win over explicit MainCLIBin")
 	}
 }
 
@@ -721,5 +735,65 @@ func TestMCPCatalogLoadingAndMergedPATHResolution(t *testing.T) {
 	srvs2, hash2, err := r.resolveRequestedMCPs([]string{"stdio-tool"})
 	if err != nil || len(srvs2) != 1 || hash2 == "" || hash2 == hash1 {
 		t.Fatalf("expected updated hash after mcp.json edit: srvs=%v hash2=%q hash1=%q err=%v", srvs2, hash2, hash1, err)
+	}
+}
+
+func TestCodexExplicitMainCLIBinOverridesBundledVersionAndRefreshesSignature(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fake CLI fixture")
+	}
+	dir := t.TempDir()
+	local := filepath.Join(dir, "localbin")
+	modules := filepath.Join(dir, "acp-adapters", "node_modules")
+	managed := filepath.Join(modules, ".bin")
+	bundle := filepath.Join(modules, "@openai", "codex")
+	for _, p := range []string{local, managed, bundle} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bridge := filepath.Join(managed, "codex-acp")
+	localCLI := filepath.Join(local, "codex")
+	if err := os.WriteFile(bridge, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(localCLI, []byte("#!/bin/sh\necho codex-cli 0.1.0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundle, "package.json"), []byte(`{"version":"9.9.9"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &AgentManager{
+		cfg:        AgentManagerConfig{DataDir: dir},
+		mergedPATH: strings.Join([]string{local, "/usr/bin", "/bin", managed}, string(os.PathListSeparator)),
+		hubConfigs: map[string]protocol.RunnerAgentConfig{},
+		probes:     map[protocol.Adapter]protocol.AgentProbe{},
+		capCache:   map[string]cachedAgentCaps{},
+	}
+
+	// 1. Auto-discovered local codex (0.1.0) loses to newer bundled (9.9.9) -> codexPath is empty.
+	if got := m.codexPath(protocol.AdapterCodex, bridge, nil); got != "" {
+		t.Fatalf("expected auto-discovered older codex to yield to bundled, got %q", got)
+	}
+	sigAuto, ok := m.DriverSignatureFor(protocol.AdapterCodex)
+	if !ok || sigAuto == "" {
+		t.Fatal("expected valid auto DriverSignatureFor")
+	}
+
+	// 2. Pinning the EXACT same path via explicit MainCLIBin MUST bind CODEX_PATH AND change DriverSignatureFor!
+	m.ApplyHubConfig(protocol.RunnerConfigPayload{
+		ConfigRev: 1,
+		Agents: map[string]protocol.RunnerAgentConfig{
+			string(protocol.AdapterCodex): {MainCLIBin: localCLI},
+		},
+	})
+	if got := m.codexPath(protocol.AdapterCodex, bridge, nil); got != localCLI {
+		t.Fatalf("explicit MainCLIBin must win over newer bundled codex, got %q want %q", got, localCLI)
+	}
+	sigExplicit, ok := m.DriverSignatureFor(protocol.AdapterCodex)
+	if !ok || sigExplicit == sigAuto {
+		t.Fatalf("switching auto PATH -> explicit MainCLIBin for same path must change DriverSignatureFor: auto=%q explicit=%q", sigAuto, sigExplicit)
 	}
 }

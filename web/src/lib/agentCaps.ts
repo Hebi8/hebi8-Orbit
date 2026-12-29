@@ -4,9 +4,41 @@ export const ADAPTER_LABELS: Record<string, string> = {
   claude: 'Claude Code',
   codex: 'Codex',
   agy: 'Antigravity',
+  opencode: 'OpenCode',
+  pi: 'Pi',
 };
 
-const SAFE_AUTO_MODE_CANDIDATES = ['auto', 'agent', 'acceptEdits', 'accept-edits', 'workspace-write'] as const;
+const SAFE_AUTO_MODE_CANDIDATES = ['auto', 'agent', 'acceptEdits', 'accept-edits', 'workspace-write', 'build', 'policy'] as const;
+
+const AGENT_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const RESERVED_AGENT_ENV_KEYS = new Set([
+  'PATH',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'NODE_OPTIONS',
+  'BASH_ENV',
+  'ENV',
+  'ZDOTDIR',
+]);
+
+/** Reports whether an ACP adapter uses a single executable (no separate bridge binary). */
+export function isSingleTrackAdapter(adapter: string): boolean {
+  return adapter === 'agy' || adapter === 'opencode';
+}
+
+/** Validates a single-agent env key (returns Chinese error message or null when valid). */
+export function validateAgentEnvKey(rawKey: string): string | null {
+  const key = rawKey.trim();
+  if (!key) return '请输入变量名';
+  if (!AGENT_ENV_KEY_RE.test(key)) {
+    return '变量名须匹配 ^[A-Za-z_][A-Za-z0-9_]{0,127}$';
+  }
+  const upper = key.toUpperCase();
+  if (RESERVED_AGENT_ENV_KEYS.has(upper) || upper.startsWith('ORBIT_') || upper.startsWith('DYLD_')) {
+    return `变量 ${key} 为系统保留键，禁止覆盖`;
+  }
+  return null;
+}
 
 export type PermissionIconKind = 'auto' | 'ask' | 'plan' | 'yolo';
 
@@ -29,7 +61,7 @@ export function classifyPermissionMode(modeId: string | undefined | null): Permi
   if (!id) return 'auto';
   if (isFullBypassMode(id)) return 'yolo';
   if (/(plan|read[-_]?only|architect|explore)/.test(id)) return 'plan';
-  if (/(ask|confirm|prompt|suggest|untrusted|default)/.test(id)) return 'ask';
+  if (/(ask|confirm|prompt|suggest|untrusted|default|policy)/.test(id)) return 'ask';
   return 'auto';
 }
 

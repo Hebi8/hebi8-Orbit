@@ -8,7 +8,13 @@ import {
   RefreshCw,
   XCircle,
 } from 'lucide-react';
-import type { AgentAuthSessionView, AgentProbe, MachineView } from '../generated/protocol';
+import type {
+  AgentAuthSessionView,
+  AgentProbe,
+  MachineView,
+  UpdateMachineAgentRequest,
+} from '../generated/protocol';
+import { isSingleTrackAdapter, validateAgentEnvKey } from '../lib/agentCaps';
 import { ApiError, api, errMsg } from '../lib/api';
 import {
   agentAuthSessionKey,
@@ -19,6 +25,26 @@ import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { AgentAuthCard, agentDisplayName } from './AgentAuthCard';
 
 export { agentDisplayName };
+
+function stripLeadingV(ver?: string): string {
+  return (ver ?? '').trim().replace(/^v/i, '');
+}
+
+function formatReadySummary(probe: AgentProbe): string {
+  const singleTrack = isSingleTrackAdapter(probe.adapter);
+  const mainVer = stripLeadingV(probe.mainCliVersion);
+  const bridgeVer = stripLeadingV(probe.bridgeVersion);
+  const modelCnt = probe.models?.length ?? 0;
+  const parts: string[] = [];
+  if (!singleTrack && mainVer && bridgeVer && mainVer !== bridgeVer) {
+    parts.push(`CLI v${mainVer}`, `Bridge v${bridgeVer}`);
+  } else {
+    const ver = bridgeVer || mainVer;
+    parts.push(ver ? `v${ver}` : '已就绪');
+  }
+  if (modelCnt > 0) parts.push(`${modelCnt} 个模型`);
+  return parts.join(' · ');
+}
 
 interface AgentRowProps {
   machine: MachineView;
@@ -37,16 +63,34 @@ function AgentRow({
   showAdvanced,
   onRefreshDone,
 }: AgentRowProps) {
-  const [busy, setBusy] = useState<'test' | 'install' | 'save' | null>(null);
+  const singleTrack = isSingleTrackAdapter(probe.adapter);
+  const initialSingleBin = probe.mainCli || probe.bridgeBin || '';
+
+  const [busy, setBusy] = useState<'test' | 'install' | 'upgrade' | 'save' | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [authStarting, setAuthStarting] = useState(false);
   const [authLegacyFallback, setAuthLegacyFallback] = useState(false);
   // Strictly owned sessionId initiated by THIS component instance via startAgentAuth.
   const [ownedSessionId, setOwnedSessionId] = useState<string | null>(null);
-  const [binDraft, setBinDraft] = useState(probe.bridgeBin ?? '');
+
+  const [binDraft, setBinDraft] = useState(singleTrack ? initialSingleBin : (probe.bridgeBin ?? ''));
+  const [binDirty, setBinDirty] = useState(false);
+  const [mainCliDraft, setMainCliDraft] = useState(probe.mainCli ?? '');
+  const [mainCliDirty, setMainCliDirty] = useState(false);
   const [modelDraft, setModelDraft] = useState(probe.defaultModel ?? '');
+  const [modelDirty, setModelDirty] = useState(false);
   const [workersDraft, setWorkersDraft] = useState(probe.maxLiveWorkers ? String(probe.maxLiveWorkers) : '');
+  const [workersDirty, setWorkersDirty] = useState(false);
+
+  // Single in-memory source of truth for pending env value edits/additions (Map avoids
+  // prototype-key collisions like __proto__, never persisted to localStorage, cleared on save/unmount).
+  const [draftEnv, setDraftEnv] = useState<Map<string, string>>(() => new Map());
+  const [editingEnvKeys, setEditingEnvKeys] = useState<Set<string>>(() => new Set());
+  const [pendingUnsetEnv, setPendingUnsetEnv] = useState<Set<string>>(() => new Set());
+  const [newEnvKey, setNewEnvKey] = useState('');
+  const [newEnvVal, setNewEnvVal] = useState('');
+  const [envError, setEnvError] = useState('');
 
   const authStoreKey = ownedSessionId
     ? agentAuthSessionKey(machine.machineId, probe.adapter, ownedSessionId)
@@ -72,8 +116,36 @@ function AgentRow({
   const online = machine.status === 'online';
   const locked = new Set(probe.lockedFields ?? []);
   const name = agentDisplayName(probe.adapter);
+  const existingEnvKeys = probe.envKeys ?? [];
+  const singleTrackLocked = locked.has('bin') || locked.has('mainCliBin');
 
-  // On unmount, invalidate any in-flight start op and cancel ONLY this instance's owned non-terminal session.
+  // Keep untouched drafts synchronized when probe refreshes from server.
+  useEffect(() => {
+    if (!binDirty) {
+      setBinDraft(singleTrack ? (probe.mainCli || probe.bridgeBin || '') : (probe.bridgeBin ?? ''));
+    }
+  }, [singleTrack, probe.mainCli, probe.bridgeBin, binDirty]);
+
+  useEffect(() => {
+    if (!mainCliDirty) {
+      setMainCliDraft(probe.mainCli ?? '');
+    }
+  }, [probe.mainCli, mainCliDirty]);
+
+  useEffect(() => {
+    if (!modelDirty) {
+      setModelDraft(probe.defaultModel ?? '');
+    }
+  }, [probe.defaultModel, modelDirty]);
+
+  useEffect(() => {
+    if (!workersDirty) {
+      setWorkersDraft(probe.maxLiveWorkers ? String(probe.maxLiveWorkers) : '');
+    }
+  }, [probe.maxLiveWorkers, workersDirty]);
+
+  // On unmount, invalidate any in-flight start op, clear ephemeral env secrets,
+  // and cancel ONLY this instance's owned non-terminal auth session.
   useEffect(() => {
     mountedRef.current = true;
     const mid = machine.machineId;
@@ -81,6 +153,12 @@ function AgentRow({
     return () => {
       mountedRef.current = false;
       opSeqRef.current += 1;
+      setDraftEnv(new Map());
+      setEditingEnvKeys(new Set());
+      setPendingUnsetEnv(new Set());
+      setNewEnvKey('');
+      setNewEnvVal('');
+      setEnvError('');
       const ownedId = ownedSessionIdRef.current;
       const ownedSess = authSessionRef.current;
       if (ownedId) {
@@ -126,7 +204,6 @@ function AgentRow({
       const myOp = ++opSeqRef.current;
       const prevOwnedId = ownedSessionIdRef.current;
       const prevOwnedSess = authSessionRef.current;
-      // Clear previous owned session cleanly before starting a new one.
       setOwnedSessionId(null);
       ownedSessionIdRef.current = null;
       if (prevOwnedId) {
@@ -147,8 +224,6 @@ function AgentRow({
       setAuthStarting(true);
       try {
         const res = await api.startAgentAuth(machine.machineId, probe.adapter, methodId ? { methodId } : {});
-        // If component unmounted, collapsed, cancelled, or started another flow while RPC was in-flight:
-        // cancel the late-arriving session on the backend and discard it so no orphan session leaks!
         if (!mountedRef.current || opSeqRef.current !== myOp) {
           if (res.session?.sessionId && !isAgentAuthTerminal(res.session.status)) {
             void api.cancelAgentAuth(machine.machineId, probe.adapter, res.session.sessionId).catch(() => {});
@@ -213,15 +288,18 @@ function AgentRow({
     }
   };
 
-  const runInstall = async () => {
+  const runInstall = async (upgrade = false) => {
     const installOpSeq = opSeqRef.current;
     const installMachineId = machine.machineId;
     const installAdapter = probe.adapter;
-    setBusy('install');
+    setBusy(upgrade ? 'upgrade' : 'install');
     try {
-      const res = await api.installMachineAgent(installMachineId, installAdapter);
+      const res = upgrade
+        ? await api.installMachineAgent(installMachineId, installAdapter, { upgrade: true })
+        : await api.installMachineAgent(installMachineId, installAdapter);
       onRefreshDone();
       if (
+        !upgrade &&
         shouldAutoStartAuthAfterInstall({
           mounted: mountedRef.current,
           installOpSeq,
@@ -237,6 +315,8 @@ function AgentRow({
         await startAuthFlow();
       } else if (!mountedRef.current || machineIdRef.current !== installMachineId) {
         return;
+      } else if (upgrade) {
+        toast(res.probe?.state === 'needs_login' ? `${name} 已更新，请完成登录` : `${name} 已更新`);
       } else if (res.probe?.state === 'ready') {
         toast(`${name} 已隔离安装并就绪`);
       } else {
@@ -262,43 +342,254 @@ function AgentRow({
     }
   };
 
+  const clearMatchingPendingInput = (key: string) => {
+    if (newEnvKey.trim() === key) {
+      setNewEnvKey('');
+      setNewEnvVal('');
+    }
+  };
+
+  const startEditExistingEnv = (key: string) => {
+    clearMatchingPendingInput(key);
+    setPendingUnsetEnv((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+    setEditingEnvKeys((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+    setEnvError('');
+  };
+
+  const updateEditingEnvValue = (key: string, val: string) => {
+    clearMatchingPendingInput(key);
+    setDraftEnv((prev) => {
+      const next = new Map(prev);
+      if (val === '') {
+        next.delete(key);
+      } else {
+        next.set(key, val);
+      }
+      return next;
+    });
+  };
+
+  const cancelEditExistingEnv = (key: string) => {
+    clearMatchingPendingInput(key);
+    setEditingEnvKeys((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+    setDraftEnv((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Map(prev);
+      next.delete(key);
+      return next;
+    });
+  };
+
+  const markRemoveEnv = (key: string) => {
+    cancelEditExistingEnv(key);
+    if (existingEnvKeys.includes(key)) {
+      setPendingUnsetEnv((prev) => {
+        if (prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
+    }
+    setEnvError('');
+  };
+
+  const undoRemoveEnv = (key: string) => {
+    clearMatchingPendingInput(key);
+    setPendingUnsetEnv((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+    setEnvError('');
+  };
+
+  const clearStagedEnv = (key: string) => {
+    clearMatchingPendingInput(key);
+    setDraftEnv((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Map(prev);
+      next.delete(key);
+      return next;
+    });
+    setEnvError('');
+  };
+
+  const liveNewKeyError = newEnvKey.trim() ? validateAgentEnvKey(newEnvKey) : null;
+
+  const stageNewEnv = () => {
+    const key = newEnvKey.trim();
+    const keyErr = validateAgentEnvKey(key);
+    if (keyErr) {
+      setEnvError(keyErr);
+      return;
+    }
+    if (!newEnvVal) {
+      setEnvError('请输入变量值');
+      return;
+    }
+    setPendingUnsetEnv((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+    setEditingEnvKeys((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+    setDraftEnv((prev) => {
+      const next = new Map(prev);
+      next.set(key, newEnvVal);
+      return next;
+    });
+    setNewEnvKey('');
+    setNewEnvVal('');
+    setEnvError('');
+  };
+
   const saveAdvanced = async () => {
-    setBusy('save');
-    try {
-      const req: { bin?: string; defaultModel?: string; maxLiveWorkers?: number } = {
-        defaultModel: modelDraft.trim(),
-      };
-      if (!locked.has('bin')) {
+    setEnvError('');
+    const pendingKey = newEnvKey.trim();
+    if (pendingKey) {
+      const keyErr = validateAgentEnvKey(pendingKey);
+      if (keyErr) {
+        setEnvError(keyErr);
+        return;
+      }
+      if (!newEnvVal) {
+        setEnvError('请输入变量值');
+        return;
+      }
+      if (pendingUnsetEnv.has(pendingKey) || editingEnvKeys.has(pendingKey) || draftEnv.has(pendingKey)) {
+        setEnvError(`变量 ${pendingKey} 已有待保存变更，请先点击「添加」确认覆盖或清空底部输入`);
+        return;
+      }
+    }
+
+    const setEnvMap = new Map<string, string>();
+    for (const [k, v] of draftEnv.entries()) {
+      if (!pendingUnsetEnv.has(k) && v !== '') {
+        setEnvMap.set(k, v);
+      }
+    }
+    if (pendingKey && newEnvVal !== '') {
+      setEnvMap.set(pendingKey, newEnvVal);
+    }
+    for (const k of setEnvMap.keys()) {
+      const keyErr = validateAgentEnvKey(k);
+      if (keyErr) {
+        setEnvError(keyErr);
+        return;
+      }
+    }
+
+    const unsetEnv = [...pendingUnsetEnv].filter(
+      (k) => existingEnvKeys.includes(k) && !setEnvMap.has(k),
+    );
+    for (const k of unsetEnv) {
+      const keyErr = validateAgentEnvKey(k);
+      if (keyErr) {
+        setEnvError(keyErr);
+        return;
+      }
+    }
+
+    const req: UpdateMachineAgentRequest = {};
+    if (modelDirty) {
+      req.defaultModel = modelDraft.trim();
+    }
+    if (singleTrack) {
+      if (binDirty && !singleTrackLocked) {
+        const trimmed = binDraft.trim();
+        req.bin = trimmed;
+        req.mainCliBin = trimmed;
+      }
+    } else {
+      if (mainCliDirty && !locked.has('mainCliBin')) {
+        req.mainCliBin = mainCliDraft.trim();
+      }
+      if (binDirty && !locked.has('bin')) {
         req.bin = binDraft.trim();
       }
-      if (!locked.has('maxLiveWorkers')) {
-        const w = Number(workersDraft.trim());
-        req.maxLiveWorkers = Number.isFinite(w) && w > 0 ? Math.round(w) : 0;
-      }
+    }
+    if (workersDirty && !locked.has('maxLiveWorkers')) {
+      const w = Number(workersDraft.trim());
+      req.maxLiveWorkers = Number.isFinite(w) && w > 0 ? Math.round(w) : 0;
+    }
+    if (setEnvMap.size > 0) {
+      req.setEnv = Object.fromEntries(setEnvMap);
+    }
+    if (unsetEnv.length > 0) {
+      req.unsetEnv = unsetEnv;
+    }
+    if (Object.keys(req).length === 0) {
+      setEditingEnvKeys(new Set());
+      toast('没有待保存的更改');
+      return;
+    }
+
+    setBusy('save');
+    try {
       await api.updateMachineAgent(machine.machineId, probe.adapter, req);
+      if (mountedRef.current) {
+        setDraftEnv(new Map());
+        setEditingEnvKeys(new Set());
+        setPendingUnsetEnv(new Set());
+        setNewEnvKey('');
+        setNewEnvVal('');
+        setEnvError('');
+        setBinDirty(false);
+        setMainCliDirty(false);
+        setModelDirty(false);
+        setWorkersDirty(false);
+      }
       toast(`已保存 ${name} 配置`);
       onRefreshDone();
     } catch (e) {
       toast(errMsg(e), 'err');
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   };
 
-  const isInstalling = busy === 'install' || probe.state === 'installing';
-  const canSingleStepInstall = probe.state === 'not_installed' || probe.state === 'missing_bridge';
+  const isInstalling = busy === 'install' || busy === 'upgrade' || probe.state === 'installing';
+  const canSingleStepInstall =
+    Boolean(probe.canInstall) && (probe.state === 'not_installed' || probe.state === 'missing_bridge');
+  const canUpgradeManaged =
+    Boolean(probe.canInstall) && Boolean(probe.managedInstalled) && !isInstalling;
+
+  const stagedExtraKeys = [...draftEnv.keys()]
+    .filter((k) => !existingEnvKeys.includes(k))
+    .sort();
 
   let statusNote = '';
   let noteTone = '';
-  if (isInstalling) {
+  if (busy === 'upgrade') {
+    statusNote = '正在更新受管适配器…';
+  } else if (isInstalling) {
     statusNote = '隔离安装至 Orbit 私有目录…';
   } else if (busy === 'test' || probe.state === 'checking') {
     statusNote = '验证连通性中…';
   } else if (probe.state === 'ready') {
-    const modelCnt = probe.models?.length ?? 0;
-    const parts = [probe.bridgeVersion ? `v${probe.bridgeVersion.replace(/^v/i, '')}` : '已就绪'];
-    if (modelCnt > 0) parts.push(`${modelCnt} 个模型`);
-    statusNote = parts.join(' · ');
+    statusNote = formatReadySummary(probe);
   } else if (probe.state === 'needs_login') {
     statusNote = '已安装，未登录';
     noteTone = 'is-warn';
@@ -341,7 +632,7 @@ function AgentRow({
         <div className="ag-right">
           {isInstalling ? (
             <button type="button" className="btn ghost sm" disabled>
-              安装中…
+              {busy === 'upgrade' ? '更新中…' : '安装中…'}
             </button>
           ) : canSingleStepInstall ? (
             <button
@@ -349,7 +640,7 @@ function AgentRow({
               className="btn ghost sm"
               disabled={!online || !canControl || busy !== null}
               title={!online ? '设备离线' : '隔离安装至 Orbit 私有目录，不影响系统原 CLI'}
-              onClick={() => void runInstall()}
+              onClick={() => void runInstall(false)}
             >
               一键安装
             </button>
@@ -428,33 +719,91 @@ function AgentRow({
               <span>{probe.enabled ? '允许调度到这台设备' : '已停用'}</span>
             </label>
           </div>
-          <div className="ag-adv-row">
-            <span className="ag-adv-lbl">
-              可执行路径
-              {locked.has('bin') && (
-                <span className="ag-lock" title="在配置文件中设定">
-                  <Lock size={11} />
+
+          {singleTrack ? (
+            <div className="ag-adv-row">
+              <span className="ag-adv-lbl">
+                可执行路径
+                {singleTrackLocked && (
+                  <span className="ag-lock" title="在配置文件中设定">
+                    <Lock size={11} />
+                  </span>
+                )}
+              </span>
+              <input
+                className="field mono"
+                aria-label={`${name} 可执行路径`}
+                value={binDraft}
+                disabled={singleTrackLocked || busy !== null}
+                placeholder={probe.mainCli || probe.bridgeBin || '自动探测'}
+                onChange={(e) => {
+                  setBinDraft(e.target.value);
+                  setBinDirty(true);
+                }}
+              />
+            </div>
+          ) : (
+            <>
+              <div className="ag-adv-row">
+                <span className="ag-adv-lbl">
+                  主 CLI 路径
+                  {locked.has('mainCliBin') && (
+                    <span className="ag-lock" title="在配置文件中设定">
+                      <Lock size={11} />
+                    </span>
+                  )}
                 </span>
-              )}
-            </span>
-            <input
-              className="field mono"
-              value={binDraft}
-              disabled={locked.has('bin') || busy !== null}
-              placeholder="自动探测"
-              onChange={(e) => setBinDraft(e.target.value)}
-            />
-          </div>
+                <input
+                  className="field mono"
+                  aria-label={`${name} 主 CLI 路径`}
+                  value={mainCliDraft}
+                  disabled={locked.has('mainCliBin') || busy !== null}
+                  placeholder={probe.mainCli || '自动探测'}
+                  onChange={(e) => {
+                    setMainCliDraft(e.target.value);
+                    setMainCliDirty(true);
+                  }}
+                />
+              </div>
+              <div className="ag-adv-row">
+                <span className="ag-adv-lbl">
+                  ACP Bridge 路径
+                  {locked.has('bin') && (
+                    <span className="ag-lock" title="在配置文件中设定">
+                      <Lock size={11} />
+                    </span>
+                  )}
+                </span>
+                <input
+                  className="field mono"
+                  aria-label={`${name} ACP Bridge 路径`}
+                  value={binDraft}
+                  disabled={locked.has('bin') || busy !== null}
+                  placeholder={probe.bridgeBin || '自动探测'}
+                  onChange={(e) => {
+                    setBinDraft(e.target.value);
+                    setBinDirty(true);
+                  }}
+                />
+              </div>
+            </>
+          )}
+
           <div className="ag-adv-row">
             <span className="ag-adv-lbl">默认模型</span>
             <input
               className="field"
+              aria-label={`${name} 默认模型`}
               value={modelDraft}
               disabled={busy !== null}
               placeholder="跟随系统默认"
-              onChange={(e) => setModelDraft(e.target.value)}
+              onChange={(e) => {
+                setModelDraft(e.target.value);
+                setModelDirty(true);
+              }}
             />
           </div>
+
           <div className="ag-adv-row">
             <span className="ag-adv-lbl">
               并发上限
@@ -467,13 +816,199 @@ function AgentRow({
             <input
               className="field mono"
               style={{ maxWidth: 96 }}
+              aria-label={`${name} 并发上限`}
               value={workersDraft}
               disabled={locked.has('maxLiveWorkers') || busy !== null}
               placeholder="4"
-              onChange={(e) => setWorkersDraft(e.target.value)}
+              onChange={(e) => {
+                setWorkersDraft(e.target.value);
+                setWorkersDirty(true);
+              }}
             />
           </div>
+
+          <div className="ag-adv-row is-top">
+            <span className="ag-adv-lbl">环境变量</span>
+            <div className="ag-env-wrap">
+              {(existingEnvKeys.length > 0 || stagedExtraKeys.length > 0) && (
+                <div className="ag-env-list">
+                  {existingEnvKeys.map((k) => {
+                    const isRemoved = pendingUnsetEnv.has(k);
+                    const isEditing = editingEnvKeys.has(k);
+                    const hasStaged = draftEnv.has(k);
+                    return (
+                      <div key={k} className={`ag-env-item ${isRemoved ? 'is-removed' : ''}`}>
+                        <code className="ag-env-key mono">{k}</code>
+                        {isRemoved ? (
+                          <>
+                            <span className="ag-env-hint">待移除</span>
+                            <span className="ag-env-acts">
+                              <button
+                                type="button"
+                                className="btn ghost sm"
+                                disabled={busy !== null}
+                                onClick={() => undoRemoveEnv(k)}
+                              >
+                                撤销
+                              </button>
+                            </span>
+                          </>
+                        ) : isEditing ? (
+                          <>
+                            <input
+                              type="password"
+                              className="field mono ag-env-edit"
+                              aria-label={`更新环境变量 ${k} 的值`}
+                              value={draftEnv.get(k) ?? ''}
+                              disabled={busy !== null}
+                              autoComplete="off"
+                              spellCheck={false}
+                              placeholder="输入新值（不回显旧值）"
+                              onChange={(e) => updateEditingEnvValue(k, e.target.value)}
+                            />
+                            <span className="ag-env-acts">
+                              <button
+                                type="button"
+                                className="btn ghost sm"
+                                disabled={busy !== null}
+                                onClick={() => cancelEditExistingEnv(k)}
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                className="btn ghost sm"
+                                disabled={busy !== null}
+                                onClick={() => markRemoveEnv(k)}
+                              >
+                                移除
+                              </button>
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="ag-env-mask mono">••••••••</span>
+                            {hasStaged && <span className="ag-env-hint">待更新</span>}
+                            <span className="ag-env-acts">
+                              <button
+                                type="button"
+                                className="btn ghost sm"
+                                disabled={busy !== null}
+                                aria-label={`更新环境变量 ${k}`}
+                                onClick={() => startEditExistingEnv(k)}
+                              >
+                                更新值
+                              </button>
+                              {hasStaged && (
+                                <button
+                                  type="button"
+                                  className="btn ghost sm"
+                                  disabled={busy !== null}
+                                  onClick={() => clearStagedEnv(k)}
+                                >
+                                  撤销
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn ghost sm"
+                                disabled={busy !== null}
+                                aria-label={`移除环境变量 ${k}`}
+                                onClick={() => markRemoveEnv(k)}
+                              >
+                                移除
+                              </button>
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {stagedExtraKeys.map((k) => (
+                    <div key={k} className="ag-env-item">
+                      <code className="ag-env-key mono">{k}</code>
+                      <span className="ag-env-mask mono">••••••••</span>
+                      <span className="ag-env-hint">待新增</span>
+                      <span className="ag-env-acts">
+                        <button
+                          type="button"
+                          className="btn ghost sm"
+                          disabled={busy !== null}
+                          onClick={() => clearStagedEnv(k)}
+                        >
+                          移除
+                        </button>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="ag-env-add">
+                <input
+                  type="text"
+                  className="field mono"
+                  aria-label={`${name} 新增环境变量名`}
+                  value={newEnvKey}
+                  disabled={busy !== null}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="KEY（如 OLLAMA_HOST）"
+                  onChange={(e) => {
+                    setNewEnvKey(e.target.value);
+                    if (envError) setEnvError('');
+                  }}
+                />
+                <input
+                  type="password"
+                  className="field mono"
+                  aria-label={`${name} 新增环境变量值`}
+                  value={newEnvVal}
+                  disabled={busy !== null}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="VALUE（单向写入）"
+                  onChange={(e) => {
+                    setNewEnvVal(e.target.value);
+                    if (envError) setEnvError('');
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      stageNewEnv();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  disabled={busy !== null || !newEnvKey.trim() || !newEnvVal || Boolean(liveNewKeyError)}
+                  onClick={stageNewEnv}
+                >
+                  添加
+                </button>
+              </div>
+              {(liveNewKeyError || envError) && (
+                <div className="ag-env-err" role="alert">
+                  {liveNewKeyError || envError}
+                </div>
+              )}
+            </div>
+          </div>
+
           <div className="ag-adv-foot">
+            {canUpgradeManaged && (online ? canControl : true) && (
+              <button
+                type="button"
+                className="btn ghost sm"
+                disabled={!online || !canControl || busy !== null}
+                title={!online ? '设备离线' : '按需更新 Orbit 私有目录中的受管适配器'}
+                onClick={() => void runInstall(true)}
+              >
+                {!online ? '按需更新（离线）' : '按需更新'}
+              </button>
+            )}
             {(online ? canControl : true) && (
               <button
                 type="button"

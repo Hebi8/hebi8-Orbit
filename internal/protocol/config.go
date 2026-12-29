@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -68,6 +70,7 @@ type MachineConfig struct {
 
 type AdapterConfig struct {
 	Bin              string   `yaml:"bin" json:"bin"`
+	MainCLIBin       string   `yaml:"mainCliBin,omitempty" json:"mainCliBin,omitempty"`
 	DefaultArgs      []string `yaml:"defaultArgs,omitempty" json:"defaultArgs,omitempty"`
 	MaxLiveWorkers   int      `yaml:"maxLiveWorkers,omitempty" json:"maxLiveWorkers,omitempty"`
 	IdleCloseSeconds int      `yaml:"idleCloseSeconds,omitempty" json:"idleCloseSeconds,omitempty"`
@@ -310,6 +313,7 @@ func IsAgyYoloMode(adapter Adapter, mode string) bool {
 //   - agy -> maps "full" and "yolo" to persistent "yolo" (preserves explicit one-shot modes like "bypassPermissions")
 //   - codex -> preserves "agent-full-access", maps other full-bypass aliases to "full"
 //   - claude -> preserves "bypassPermissions", maps other full-bypass aliases to "full"
+//   - pi -> preserves "yolo" as a per-attempt full-bypass mode, maps other full-bypass aliases to "full"
 //   - other adapters -> maps full-bypass aliases to "full"
 func NormalizeFullBypassModeForAdapter(adapter Adapter, mode string) string {
 	trimmed := strings.TrimSpace(mode)
@@ -336,9 +340,92 @@ func NormalizeFullBypassModeForAdapter(adapter Adapter, mode string) string {
 			return "bypassPermissions"
 		}
 		return "full"
+	case "yolo":
+		if adapter == AdapterPi {
+			return "yolo"
+		}
+		return "full"
 	default:
 		return "full"
 	}
+}
+
+var agentEnvKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+
+// ValidateAgentEnvKey validates a single-agent environment variable name and rejects
+// reserved or security-sensitive process/loader keys (case-insensitive).
+func ValidateAgentEnvKey(key string) error {
+	trimmed := strings.TrimSpace(key)
+	if !agentEnvKeyPattern.MatchString(trimmed) {
+		return fmt.Errorf("invalid env key %q: must match ^[A-Za-z_][A-Za-z0-9_]{0,127}$", key)
+	}
+	upper := strings.ToUpper(trimmed)
+	switch upper {
+	case "PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "NODE_OPTIONS", "BASH_ENV", "ENV", "ZDOTDIR":
+		return fmt.Errorf("reserved env key %q is not allowed", trimmed)
+	}
+	if strings.HasPrefix(upper, "ORBIT_") || strings.HasPrefix(upper, "DYLD_") {
+		return fmt.Errorf("reserved env key %q is not allowed", trimmed)
+	}
+	return nil
+}
+
+// ValidateAgentEnvValue rejects values containing NUL bytes.
+func ValidateAgentEnvValue(val string) error {
+	if strings.ContainsRune(val, '\x00') {
+		return errors.New("env value must not contain NUL bytes")
+	}
+	return nil
+}
+
+// SanitizeAgentEnvKeys trims, validates, deduplicates, and sorts a list of agent env keys.
+func SanitizeAgentEnvKeys(keys []string) []string {
+	if len(keys) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(keys))
+	out := make([]string, 0, len(keys))
+	for _, raw := range keys {
+		k := strings.TrimSpace(raw)
+		if k == "" || ValidateAgentEnvKey(k) != nil {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, k)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
+// SortedValidAgentEnvKeys returns the sorted, deduplicated list of valid keys from an agent env map.
+func SortedValidAgentEnvKeys(env map[string]string) []string {
+	if len(env) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(env))
+	out := make([]string, 0, len(env))
+	for rawKey, val := range env {
+		k := strings.TrimSpace(rawKey)
+		if ValidateAgentEnvKey(k) != nil || ValidateAgentEnvValue(val) != nil {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, k)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
 }
 
 const maxAgentSessionTitleRunes = 120

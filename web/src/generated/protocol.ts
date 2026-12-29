@@ -15,10 +15,10 @@ export type TransportMode = (typeof TransportModeValues)[number];
 export const MachineStatusValues = ["online", "offline", "degraded"] as const;
 export type MachineStatus = (typeof MachineStatusValues)[number];
 
-export const AdapterValues = ["agy", "claude", "codex", "ssh_deploy", "manual"] as const;
+export const AdapterValues = ["agy", "claude", "codex", "opencode", "pi", "ssh_deploy", "manual"] as const;
 export type Adapter = (typeof AdapterValues)[number];
 
-export const SessionAdapterValues = ["agy", "claude", "codex"] as const;
+export const SessionAdapterValues = ["agy", "claude", "codex", "opencode", "pi"] as const;
 export type SessionAdapter = (typeof SessionAdapterValues)[number];
 
 export const TaskStateValues = ["queued", "waiting_resource", "running", "waiting_approval", "in_review", "done", "failed", "cancelled"] as const;
@@ -349,6 +349,10 @@ export interface AgentProbe {
   bridgeBin?: string;
   bridgeVersion?: string;
   mainCli?: string;
+  mainCliVersion?: string;
+  envKeys?: string[];
+  canInstall?: boolean;
+  managedInstalled?: boolean;
   source?: string;
   hintCode?: string;
   detail?: string;
@@ -1729,9 +1733,16 @@ export interface UpdateMachineRequest {
 export interface UpdateMachineAgentRequest {
   enabled?: boolean | null;
   bin?: string | null;
+  mainCliBin?: string | null;
   args?: string[];
   defaultModel?: string | null;
   maxLiveWorkers?: number | null;
+  setEnv?: Record<string, string>;
+  unsetEnv?: string[];
+}
+
+export interface InstallMachineAgentRequest {
+  upgrade?: boolean;
 }
 
 export interface MachineAgentActionResponse {
@@ -2573,9 +2584,11 @@ export interface HandledApprovalDecision {
 export interface RunnerAgentConfig {
   enabled?: boolean | null;
   bin?: string;
+  mainCliBin?: string;
   args?: string[];
   defaultModel?: string;
   maxLiveWorkers?: number;
+  env?: Record<string, string>;
 }
 
 export interface RunnerConfigPayload {

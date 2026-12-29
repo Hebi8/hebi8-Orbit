@@ -353,6 +353,10 @@ func allToolDefinitions(profile string) []mcpToolDef {
 			},
 		}
 	}
+	adapterEnum := make([]string, len(protocol.AllSessionAdapters))
+	for i, a := range protocol.AllSessionAdapters {
+		adapterEnum[i] = string(a)
+	}
 	return []mcpToolDef{
 		{
 			Name:        "orbit_spawn_child",
@@ -367,7 +371,7 @@ func allToolDefinitions(profile string) []mcpToolDef {
 					"role":          map[string]any{"type": "string", "description": "Role label (e.g. worker, reviewer, researcher)"},
 					"project_id":    map[string]any{"type": "string", "description": "Target project ID (default: parent project)"},
 					"machine_id":    map[string]any{"type": "string", "description": "Target machine ID"},
-					"adapter":       map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}, "description": "Agent adapter"},
+					"adapter":       map[string]any{"type": "string", "enum": adapterEnum, "description": "Agent adapter"},
 					"model":         map[string]any{"type": "string", "description": "Model override"},
 					"effort":        map[string]any{"type": "string", "description": "Thought/effort level"},
 					"mode":          map[string]any{"type": "string", "description": "Permission mode (ask|auto|full|yolo)"},
@@ -380,7 +384,7 @@ func allToolDefinitions(profile string) []mcpToolDef {
 						"type":        "object",
 						"description": "Bounded Worker <-> Reviewer gate with optional 1-shot Arbiter",
 						"properties": map[string]any{
-							"adapter":          map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}},
+							"adapter":          map[string]any{"type": "string", "enum": adapterEnum},
 							"model":            map[string]any{"type": "string"},
 							"effort":           map[string]any{"type": "string"},
 							"rubric":           map[string]any{"type": "string"},
@@ -392,7 +396,7 @@ func allToolDefinitions(profile string) []mcpToolDef {
 								"description": "Optional 1-shot 3rd-party Arbiter",
 								"properties": map[string]any{
 									"disabled": map[string]any{"type": "boolean"},
-									"adapter":  map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}},
+									"adapter":  map[string]any{"type": "string", "enum": adapterEnum},
 									"model":    map[string]any{"type": "string"},
 									"effort":   map[string]any{"type": "string"},
 								},

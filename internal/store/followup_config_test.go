@@ -652,3 +652,122 @@ func TestMCPConfigContinuityAndUpdate(t *testing.T) {
 		t.Fatalf("expected ErrTaskArchived for archived task, got %v", err)
 	}
 }
+
+func TestOpenCodeAndPiCrossAdapterSessionResetReason(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openTestStore(t)
+
+	created, err := s.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:     "proj-a",
+		Goal:          "opencode to pi cross adapter",
+		MachineID:     "hub-node",
+		Adapter:       protocol.AdapterOpenCode,
+		CreateAttempt: true,
+		Prompt:        "turn 1 on opencode",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestOutboxBatch(ctx, "hub-node", "runner-test", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  created.Attempt.AttemptID,
+		LeaseToken: created.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 1,
+			EventID:   "ev_oc_done",
+			FrameType: protocol.OutboxFrameState,
+			Payload: map[string]any{
+				"state":             string(protocol.AttemptSucceeded),
+				"providerSessionId": "sid-opencode-1",
+				"worktreePath":      "/home/orbit/wt-oc",
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Switching opencode -> pi must recognize the prior opencode session turn and emit SessionResetCrossAdapter.
+	swPi, err := s.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
+		TaskID:     created.Task.TaskID,
+		Body:       "switch to pi",
+		Mode:       protocol.FollowupModeQueue,
+		Source:     protocol.PendingSourceHuman,
+		MachineID:  "hub-node",
+		Adapter:    protocol.AdapterPi,
+		LeaseTTLMs: 45000,
+	})
+	if err != nil || swPi.Attempt == nil {
+		t.Fatalf("opencode -> pi followup: res=%+v err=%v", swPi, err)
+	}
+	if swPi.Attempt.SessionResetReason != protocol.SessionResetCrossAdapter {
+		t.Fatalf("expected SessionResetCrossAdapter on opencode -> pi switch, got %q", swPi.Attempt.SessionResetReason)
+	}
+	if _, err := s.IngestOutboxBatch(ctx, "hub-node", "runner-test", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  swPi.Attempt.AttemptID,
+		LeaseToken: swPi.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 1,
+			EventID:   "ev_pi_done",
+			FrameType: protocol.OutboxFrameState,
+			Payload: map[string]any{
+				"state":             string(protocol.AttemptSucceeded),
+				"providerSessionId": "sid-pi-1",
+				"worktreePath":      "/home/orbit/wt-oc",
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same-adapter pi follow-up reporting runtime resume_fallback must persist via taskHasPriorDispatchedSessionTurnTx.
+	warmPi, err := s.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
+		TaskID:     created.Task.TaskID,
+		Body:       "continue on pi",
+		Mode:       protocol.FollowupModeQueue,
+		Source:     protocol.PendingSourceHuman,
+		MachineID:  "hub-node",
+		Adapter:    protocol.AdapterPi,
+		LeaseTTLMs: 45000,
+	})
+	if err != nil || warmPi.Attempt == nil {
+		t.Fatalf("pi followup: res=%+v err=%v", warmPi, err)
+	}
+	if _, err := s.IngestOutboxBatch(ctx, "hub-node", "runner-test", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  warmPi.Attempt.AttemptID,
+		LeaseToken: warmPi.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{
+				OutboxSeq: 1,
+				EventID:   "ev_pi_run_fb",
+				FrameType: protocol.OutboxFrameState,
+				Payload: map[string]any{
+					"state":              string(protocol.AttemptRunning),
+					"providerSessionId":  "sid-pi-2",
+					"worktreePath":       "/home/orbit/wt-oc",
+					"sessionResetReason": string(protocol.SessionResetResumeFallback),
+				},
+			},
+			{
+				OutboxSeq: 2,
+				EventID:   "ev_pi_done_fb",
+				FrameType: protocol.OutboxFrameState,
+				Payload:   map[string]any{"state": string(protocol.AttemptSucceeded)},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tl, err := s.GetTaskTimeline(ctx, created.Task.TaskID, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotReason protocol.SessionResetReason
+	for _, a := range tl.Attempts {
+		if a.AttemptID == warmPi.Attempt.AttemptID {
+			gotReason = a.SessionResetReason
+		}
+	}
+	if gotReason != protocol.SessionResetResumeFallback {
+		t.Fatalf("expected persisted SessionResetResumeFallback for pi follow-up after prior pi/opencode turn, got %q", gotReason)
+	}
+}

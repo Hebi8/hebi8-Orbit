@@ -185,6 +185,28 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 		}
 	}
 
+	// Verify orbit_spawn_child adapter enums dynamically include all SessionAdapters (including opencode & pi).
+	spawnProps, _ := listResp.Result.Tools[0].InputSchema["properties"].(map[string]any)
+	rgProps, _ := spawnProps["review_gate"].(map[string]any)["properties"].(map[string]any)
+	arbProps, _ := rgProps["arbiter"].(map[string]any)["properties"].(map[string]any)
+	for label, field := range map[string]map[string]any{
+		"adapter":                     spawnProps["adapter"].(map[string]any),
+		"review_gate.adapter":         rgProps["adapter"].(map[string]any),
+		"review_gate.arbiter.adapter": arbProps["adapter"].(map[string]any),
+	} {
+		rawEnum, _ := field["enum"].([]any)
+		got := make([]string, len(rawEnum))
+		for i, v := range rawEnum {
+			got[i], _ = v.(string)
+		}
+		joined := "," + strings.Join(got, ",") + ","
+		for _, wantAdp := range []string{"agy", "claude", "codex", "opencode", "pi"} {
+			if !strings.Contains(joined, ","+wantAdp+",") {
+				t.Fatalf("orbit_spawn_child %s enum missing %q: %v", label, wantAdp, got)
+			}
+		}
+	}
+
 	// Verify all 7 delegate actions reached the Unix socket with properly mapped fields
 	mu.Lock()
 	defer mu.Unlock()

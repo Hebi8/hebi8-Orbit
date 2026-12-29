@@ -169,7 +169,7 @@ test('first child uses the worker adapter by default, excludes unsupported roles
   expect(label('审查 Agent').textContent).toContain('跟随 · Codex');
   expect(label('最多轮数').textContent).toBe('2 轮');
   await click(label('审查 Agent'));
-  expect(all('[role=menuitemradio]').map((n) => n.textContent)).toEqual(['跟随 · Codex', 'Antigravity', 'Claude Code', 'Codex']);
+  expect(all('[role=menuitemradio]').map((n) => n.textContent)).toEqual(['跟随 · Codex', 'Antigravity', 'Claude Code', 'Codex', 'OpenCode', 'Pi']);
   await click(all('[role=menuitemradio]')[0]);
   await click(button('创建子会话'));
   expect(spawn).toHaveBeenCalledExactlyOnceWith('field', { goal: '检查采样文件', projectId: 'notes', machineId: 'hub-node',

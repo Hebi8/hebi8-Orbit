@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ArrowLeftRight, Check, Plus, RefreshCw } from 'lucide-react';
 import { WorkbenchIcon } from '../components/WorkbenchIcon';
-import type { BootstrapResponse, ProjectView } from '../generated/protocol';
+import { SessionAdapterValues, type BootstrapResponse, type ProjectView } from '../generated/protocol';
 import { AgentList } from '../components/AgentList';
 import { ProjectDirPicker } from '../components/AddProjectModal';
 import { DeviceRoleIcon } from '../components/DeviceRoleIcon';
@@ -107,7 +107,7 @@ export function OnboardingPage({ boot }: { boot: BootstrapResponse }) {
 
   const firstReadyPick = useMemo(() => {
     for (const m of onlineMachines) {
-      for (const adp of ['agy', 'claude', 'codex'] as const) {
+      for (const adp of SessionAdapterValues) {
         const probe = (m.agents ?? []).find((a) => a.adapter === adp);
         if (probe && probe.state === 'ready' && probe.enabled) {
           return { machineId: m.machineId, adapter: adp };
@@ -143,7 +143,10 @@ export function OnboardingPage({ boot }: { boot: BootstrapResponse }) {
     for (const mid of orderedIds) {
       const m = execMachines.find((x) => x.machineId === mid);
       if (!m) continue;
-      for (const adp of [proj.defaultAdapter, 'agy', 'claude', 'codex'] as const) {
+      const orderedAdapters = proj.defaultAdapter
+        ? [proj.defaultAdapter, ...SessionAdapterValues.filter((a) => a !== proj.defaultAdapter)]
+        : [...SessionAdapterValues];
+      for (const adp of orderedAdapters) {
         if (!adp) continue;
         const probe = (m.agents ?? []).find((a) => a.adapter === adp);
         if (probe && probe.state === 'ready' && probe.enabled) {

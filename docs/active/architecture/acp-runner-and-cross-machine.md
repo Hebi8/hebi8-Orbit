@@ -171,25 +171,29 @@ Hub 扫描超时后锁定可能已执行的会话并保留 `provider_session_id`
 
 ---
 
-## 3. 三适配器极薄隔离层（`AcpAdapterDriver`）
+## 3. 五适配器极薄隔离层（`AcpAdapterDriver`）
 
-三家均走上游官方标准 ACP，仅用极薄适配层抹平微小差异，不引入非标准私有扩展：
+五家受管会话适配器均走上游官方标准 ACP，仅用极薄适配层（表驱动元数据见 `internal/runner/adapter_spec.go`）抹平微小差异，不引入非标准私有扩展。**本地 Ollama 借道策略**：本地 Ollama 统一通过原生支持标准 MCP 与工具调用的 `opencode`（单轨 `opencode acp`）或 `pi`（双轨 `pi` + `pi-acp`）接入，不接入不支持 MCP 的玩具桥接包（如 `ollama-acp`）。
 
-| 维度 | `agy` | `claude-agent-acp` | `codex-acp` |
-|---|---|---|---|
-| **启动命令** | `agy acp --stdio --process-per-session` | `claude-agent-acp`（`@agentclientprotocol/claude-agent-acp`） | `codex-acp`（`@agentclientprotocol/codex-acp`） |
-| **进程模型** | 单前置进程按会话 fork `--worker`（~230 MB/会话），`session/close` 秒回收 | 按会话独立子进程（关闭即退出） | 共享 `codex app-server` 进程模型（按会话复用连接） |
-| **冷恢复** | `session/resume` (0 回放) → `session/load` → `session/new` | 按 `initialize` 能力探测选 `resume` 或 `load` | 同左 |
-| **配置映射** | 固定 `model` / `thought_level` / `mode` | 按 `configOptions[].category` 动态映射 | 同左 |
-| **契约注入** | `session/new._meta.antigravity.systemPrompt.append` | 首轮 prompt 前置 `<orbit_contract>` | 同左 |
-| **MCP tools** | `h8o mcp-serve` scoped by `ORBIT_MCP_PROFILE` (`top` \| `child` \| `reviewer` \| `pa`), eager (`_meta["antigravity/alwaysLoad"]: true`) on `orbit_spawn_child`/`orbit_list_children`/`orbit_read_child`/`bus_say`/`bus_read` in `top`/`pa` and on `bus_say`/`bus_read` in `child`/`reviewer` (remaining tools lazy) | Same tools, scoped by `ORBIT_MCP_PROFILE` | Same tools, scoped by `ORBIT_MCP_PROFILE` |
+| 维度 | `agy`（单轨） | `claude`（双轨） | `codex`（双轨） | `opencode`（单轨） | `pi`（双轨） |
+|---|---|---|---|---|---|
+| **启动命令** | `agy acp --stdio --process-per-session` | `claude-agent-acp`（`@agentclientprotocol/claude-agent-acp`） | `codex-acp`（`@agentclientprotocol/codex-acp`） | `opencode acp`（`opencode-ai`） | `pi-acp`（`@wenzewoo/pi-acp` + `@earendil-works/pi-coding-agent`） |
+| **主 CLI 绑定** | 单轨复用 `agy` | 探测 `claude` 版本与路径（缺席不阻断私有桥安装） | 按优先级绑定 `CODEX_PATH`（显式配置 > 宿主机 env > 自动版本比较） | 单轨复用 `opencode` | 解析主 CLI 所属包目录注入 `PI_ACP_PI_PACKAGE_DIR`（回退私有 `acp-adapters`） |
+| **进程模型** | 单前置进程按会话 fork `--worker`（~230 MB/会话），`session/close` 秒回收 | 按会话独立子进程（关闭即退出） | 共享 `codex app-server` 进程模型（按会话复用连接） | 按会话独立子进程（关闭即退出） | 同左，按会话独立子进程 |
+| **冷恢复** | `session/resume` (0 回放) → `session/load` → `session/new` | 按 `initialize` 能力探测选 `resume` 或 `load` | 同左 | 同左 | 同左 |
+| **配置映射** | 固定 `model` / `thought_level` / `mode` | 按 `configOptions[].category` 动态映射 | 同左 | 同左（模式含 `build` / `plan`） | 同左（支持 category `_approvals` 寻址 `approvals`：`policy` / `readonly` / `yolo`） |
+| **契约注入** | `session/new._meta.antigravity.systemPrompt.append` | 首轮 prompt 前置 `<orbit_contract>` | 同左 | 同左 | 同左 |
+| **MCP tools** | `h8o mcp-serve` scoped by `ORBIT_MCP_PROFILE` (`top` \| `child` \| `reviewer` \| `pa`), eager (`_meta["antigravity/alwaysLoad"]: true`) on `orbit_spawn_child`/`orbit_list_children`/`orbit_read_child`/`bus_say`/`bus_read` in `top`/`pa` and on `bus_say`/`bus_read` in `child`/`reviewer` (remaining tools lazy) | Same tools, scoped by `ORBIT_MCP_PROFILE` | Same tools, scoped by `ORBIT_MCP_PROFILE` | Same tools, scoped by `ORBIT_MCP_PROFILE`（匹配 `<srv>_<tool>` 命名空间） | Same tools, scoped by `ORBIT_MCP_PROFILE` |
+
+- **Pi `approvals=yolo` 单轮全权限硬门控**：与 `agy` 持久化 YOLO 不同，Pi 的 `yolo` 严格属于单轮授权。未带 `ExplicitFullPermission` 时，请求 `DesiredConfig["mode"]`、`DesiredConfig["approvals"]` 或分类别名 `DesiredConfig["_approvals"]` 为任意 full-bypass 值均在 `SetSessionConfigOption` 与 `Prompt` 之前直接拒绝报错；暖会话续轮处于 `yolo` 且未带 `ExplicitFullPermission` 时，仅当三者均未显式传入非 bypass 安全模式时强制写入 `mode=policy` 复位并校验生效。
+- **单向掩码单 Agent 环境变量**：Runner 启动受管 ACP 进程时按「宿主进程默认环境 → 经校验过滤的单 Agent `Env`（`machine_agent_settings.env_json`）→ 项目/任务级 `ProjectEnv` → 适配器主 CLI 绑定变量（`CODEX_PATH` / `PI_ACP_PI_PACKAGE_DIR`，不覆盖用户显式配置）」合并环境，拒绝 `PATH`、`ORBIT_*`、`LD_PRELOAD`、`LD_LIBRARY_PATH`、`DYLD_*`、`NODE_OPTIONS`、`BASH_ENV`、`ENV`、`ZDOTDIR` 及含 NUL 字节的值；单 Agent `Env` 的内容哈希计入驱动启动签名与能力缓存键，且原始报错文本经脱敏后才进入 `AgentProbe` / WS / REST，严禁泄出明文密钥。
 
 The Runner attaches `h8o mcp-serve` with a deterministic per-`wbSessionID` server name `orbit<8hex>` computed via `HMAC-SHA256(secret, "orbit-mcp-v1:"+wbSessionID)` (first 4 bytes as 8 lowercase hex characters; `secret` is `BearerToken` when configured, else a per-`Runner` 32-byte random key; falls back to 4 random bytes only when `wbSessionID` is empty) so `ResumeSession` and `LoadSession` keep the exact same server name across idle closes and restarts. Hub populates `AttemptDispatchFrame.MCPProfile` (`top` = all 10 tools, `child` = 5 tools, `reviewer` = 4 tools for `reviewer`/`arbiter`/`researcher`/`*-reviewer` roles, `pa` = 5 bus tools for `_pa`), and Runner forwards it as `ORBIT_MCP_PROFILE` so `h8o mcp-serve` exposes only the role-appropriate `tools/list` and rejects out-of-profile `tools/call` calls before touching the socket.
 
 The Runner matches a built-in tool against the session's `orbit<8hex>` MCP server name, correlating `session/request_permission` and `tool_call_update` frames with prior `tool_call` frames tracked by `toolCallId`:
 
 - **`agy` lazy wrapper (`call_mcp_tool`)**: reads top-level string fields `ServerName` and `ToolName` in Pascal, camel, or snake case (rejecting duplicate case variants).
-- **Direct namespaced tool names (`claude-agent-acp` / `agy`)**: matches `mcp_<srv>_`, `mcp__<srv>__`, `<srv>:`, `<srv>/`, or `<srv>.` prefixes followed by one of the 10 built-in tool names.
+- **Direct namespaced tool names (`claude-agent-acp` / `agy` / `opencode` / `pi`)**: matches `mcp_<srv>_`, `mcp__<srv>__`, `<srv>_` (OpenCode), `<srv>:`, `<srv>/`, or `<srv>.` prefixes followed by one of the 10 built-in tool names.
 - **`codex-acp` nameless MCP calls**: requires an omitted (unset) tool name (explicit empty or whitespace names are rejected), `_meta.is_mcp_tool_call: true` (on the tracked `tool_call` or permission payload) or `_meta.is_mcp_tool_approval: true` (on the permission request), top-level string `server` matching `<srv>` and `tool` matching one of the 10 built-in tools in `rawInput`, and no shell-execution keys (`command`, `cmd`, `CommandLine`).
 
 `edit`, `move`, and `delete` kinds (on either the permission request or the tracked `tool_call`), titles, the static server name `orbit`, foreign servers, and unknown tools never trigger this allowance. `execute` is permitted only when one of the three structured MCP forms above matches the session's `orbit<8hex>` server, and matched built-in Orbit MCP calls do not mark the attempt as performing local folder writes. Plan and read-only sessions auto-allow `orbit_list_children`, `orbit_read_child`, `bus_read`, `bus_news`, and conversational `bus_say` targeting `user`, `@parent`, or `@root` (matching the local Runner socket guard, while cross-session/fanout `bus_say` and all other write actions remain blocked with `403`). Both `h8o mcp-serve` and `h8o-busd mcp-serve` declare standard MCP `tools/list` `annotations` (`readOnlyHint`, `destructiveHint: false`, `openWorldHint: false`) on every tool; `h8o mcp-serve` declares `_meta: {"antigravity/alwaysLoad": true}` on `orbit_spawn_child`, `orbit_list_children`, `orbit_read_child`, `bus_say`, and `bus_read` in `top`/`pa` profiles and only on `bus_say` and `bus_read` in `child`/`reviewer` profiles (where `bus_say`'s schema narrows to `@parent`/`@root`/sibling `taskId`), keeping remaining tools lazy in `agy`.

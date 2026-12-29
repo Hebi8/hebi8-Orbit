@@ -127,8 +127,8 @@ func TestSchemaMigrationPreservesLegacyTasks(t *testing.T) {
 	if err := s.ReadDB().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&maxVer); err != nil {
 		t.Fatal(err)
 	}
-	if maxVer != 7 {
-		t.Fatalf("expected schema version 7, got %d", maxVer)
+	if maxVer != 8 {
+		t.Fatalf("expected schema version 8, got %d", maxVer)
 	}
 
 	// Verify _scratch exists

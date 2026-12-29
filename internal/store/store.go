@@ -106,6 +106,11 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("backup before v7 migration: %w", err)
 	}
 
+	if err := backupBeforeV8Migration(ctx, rw, absPath); err != nil {
+		_ = rw.Close()
+		return nil, fmt.Errorf("backup before v8 migration: %w", err)
+	}
+
 	if err := repairDanglingAttemptForeignKeys(ctx, rw, absPath); err != nil {
 		_ = rw.Close()
 		return nil, fmt.Errorf("repair dangling attempt foreign keys: %w", err)
@@ -129,6 +134,11 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	if err := upgradeApprovalsTableForElicitation(ctx, rw); err != nil {
 		_ = rw.Close()
 		return nil, fmt.Errorf("upgrade approvals table for elicitation: %w", err)
+	}
+
+	if err := applyMigrationV8AdapterUnbind(ctx, rw); err != nil {
+		_ = rw.Close()
+		return nil, fmt.Errorf("apply v8 migration: %w", err)
 	}
 
 	s, err := OpenReadOnly(ctx, absPath)

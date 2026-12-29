@@ -335,14 +335,21 @@ done
 		t.Fatalf("expected single-flight to invoke fake agy once, got %d", n)
 	}
 
-	// CollectAll (force=false) reuses agy cache and fetches claude + codex once.
+	// CollectAll (force=false) reuses agy cache and fetches all session adapters once.
 	all := qc.CollectAll(ctx, nil, false)
-	if len(all) != 3 {
-		t.Fatalf("expected 3 adapter snapshots, got %d", len(all))
+	if len(all) != len(protocol.Phase1ImplementedSessionAdapters) {
+		t.Fatalf("expected %d adapter snapshots, got %d", len(protocol.Phase1ImplementedSessionAdapters), len(all))
 	}
 	for _, s := range all {
-		if !s.Available || len(s.Windows) == 0 {
-			t.Fatalf("expected available snapshot for %s, got %+v", s.Adapter, s)
+		switch s.Adapter {
+		case protocol.AdapterAgy, protocol.AdapterClaude, protocol.AdapterCodex:
+			if !s.Available || len(s.Windows) == 0 {
+				t.Fatalf("expected available snapshot for %s, got %+v", s.Adapter, s)
+			}
+		default:
+			if s.Available {
+				t.Fatalf("expected unavailable quota snapshot for %s, got %+v", s.Adapter, s)
+			}
 		}
 	}
 	if n := countLines(agyCountFile); n != 1 {
@@ -358,10 +365,10 @@ done
 		t.Fatalf("expected TTL cache hits across all adapters")
 	}
 
-	// Snapshot returns all 3 without invoking anything.
+	// Snapshot returns all session adapters without invoking anything.
 	snaps := qc.Snapshot()
-	if len(snaps) != 3 {
-		t.Fatalf("expected 3 cached snapshots, got %d", len(snaps))
+	if len(snaps) != len(protocol.Phase1ImplementedSessionAdapters) {
+		t.Fatalf("expected %d cached snapshots, got %d", len(protocol.Phase1ImplementedSessionAdapters), len(snaps))
 	}
 
 	// CollectAll(force=true) refreshes all 3 adapters.

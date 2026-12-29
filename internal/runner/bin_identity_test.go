@@ -33,7 +33,7 @@ type fakeACPScriptOpts struct {
 	OnCloseShell     string
 }
 
-// newIsolatedAgyAgentManager creates an AgentManager that disables claude and codex so
+// newIsolatedAgyAgentManager creates an AgentManager that disables non-agy adapters so
 // ProbeAll never probes unrelated host PATH binaries during tests.
 func newIsolatedAgyAgentManager(dataDir, agyBin string) *AgentManager {
 	disabled := false
@@ -41,12 +41,15 @@ func newIsolatedAgyAgentManager(dataDir, agyBin string) *AgentManager {
 		DataDir:  dataDir,
 		FlagBins: map[protocol.Adapter]string{protocol.AdapterAgy: agyBin},
 	})
+	agents := make(map[string]protocol.RunnerAgentConfig, len(protocol.Phase1ImplementedSessionAdapters))
+	for _, adp := range protocol.Phase1ImplementedSessionAdapters {
+		if adp != protocol.AdapterAgy {
+			agents[string(adp)] = protocol.RunnerAgentConfig{Enabled: &disabled}
+		}
+	}
 	mgr.ApplyHubConfig(protocol.RunnerConfigPayload{
 		ConfigRev: 1,
-		Agents: map[string]protocol.RunnerAgentConfig{
-			string(protocol.AdapterClaude): {Enabled: &disabled},
-			string(protocol.AdapterCodex):  {Enabled: &disabled},
-		},
+		Agents:    agents,
 	})
 	return mgr
 }

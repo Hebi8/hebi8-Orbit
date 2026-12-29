@@ -225,15 +225,15 @@ func taskHasPriorDispatchedSessionTurnTx(ctx context.Context, tx *sql.Tx, taskID
 		return false
 	}
 	var exists int
-	err := tx.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, fmt.Sprintf(`
 		SELECT 1 FROM attempts
 		WHERE task_id = ?
 		  AND attempt_no < ?
 		  AND trigger_kind NOT IN ('rollover_seal', 'manual_import')
-		  AND adapter IN ('agy', 'claude', 'codex')
+		  AND adapter IN (%s)
 		  AND (prompt_dispatched = 1 OR state IN ('succeeded', 'running', 'swarm_monitoring', 'waiting_approval'))
 		LIMIT 1
-	`, taskID, beforeAttemptNo).Scan(&exists)
+	`, protocol.SQLInClause(protocol.AllSessionAdapters)), taskID, beforeAttemptNo).Scan(&exists)
 	return err == nil
 }
 

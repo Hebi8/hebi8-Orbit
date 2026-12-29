@@ -1,9 +1,11 @@
 import type {
   AgentProbe, BootstrapResponse, CreateProjectLocationRequest, DirEntryView, FleetUpdateStatusResponse,
-  ListDirsResponse, MachineView, NetworkSettingsView, ProjectPartKind, ProjectPartView, ProjectView,
+  InstallMachineAgentRequest, ListDirsResponse, MachineView, NetworkSettingsView, ProjectPartKind,
+  ProjectPartView, ProjectView, UpdateMachineAgentRequest,
 } from '../generated/protocol';
 
 import { ApiError } from '../lib/api';
+import { isSingleTrackAdapter, validateAgentEnvKey } from '../lib/agentCaps';
 import { absoluteBrowsePath, activeBrowseRoot, browseRoots } from '../lib/browseRoots';
 import { previewBus } from './bus';
 
@@ -45,21 +47,117 @@ export function listDirs(machine: MachineView, value?: string): ListDirsResponse
 }
 
 function agents(now: number): AgentProbe[] {
-  return [
-    { adapter: 'agy' as const, models: ['gemini-4-carbon', 'gemini-4-neon'] },
-    { adapter: 'codex' as const, models: ['gpt-5.5', 'gpt-5.4', 'gpt-6.3-astra'] },
-    { adapter: 'claude' as const, models: ['sonnet', 'opus'] },
-  ].map(({ adapter, models }) => ({
-    adapter, models, state: 'ready', enabled: true, defaultModel: models[0], bridgeVersion: '1.2.0',
-    defaultEffort: 'high', efforts: adapter === 'codex' ? ['low', 'medium', 'high', 'persistent'] : ['low', 'medium', 'high'],
-    defaultMode: 'auto',
-    modes: [{ id: 'ask', name: 'Ask' }, { id: 'auto', name: 'Auto' }, { id: 'plan', name: 'Plan' }, { id: 'yolo', name: 'YOLO' }],
-    commands: [{ name: 'compact', description: '压缩当前上下文' }, { name: 'review', description: '审阅当前改动' }],
-    quota: { adapter, available: true, fetchedAt: now, windows: [
+  const managedBin = `${home}/.local/share/hebi8-orbit/acp-adapters/node_modules/.bin`;
+  const quotaFor = (adapter: AgentProbe['adapter']) => ({
+    adapter,
+    available: true,
+    fetchedAt: now,
+    windows: [
       { window: '5h', usedPercent: 14, remainingPercent: 86, resetsAt: now + 7_200_000 },
       { window: '7d', usedPercent: 29, remainingPercent: 71, resetsAt: now + 259_200_000 },
-    ] },
-  }));
+    ],
+  });
+  const commonCommands = [
+    { name: 'compact', description: '压缩当前上下文' },
+    { name: 'review', description: '审阅当前改动' },
+  ];
+  return [
+    {
+      adapter: 'agy',
+      state: 'ready',
+      enabled: true,
+      mainCli: `${home}/.local/bin/agy`,
+      mainCliVersion: '1.2.0',
+      bridgeBin: `${home}/.local/bin/agy`,
+      bridgeVersion: '1.2.0',
+      canInstall: false,
+      managedInstalled: false,
+      models: ['gemini-4-carbon', 'gemini-4-neon'],
+      defaultModel: 'gemini-4-carbon',
+      defaultEffort: 'high',
+      efforts: ['low', 'medium', 'high'],
+      defaultMode: 'auto',
+      modes: [{ id: 'ask', name: 'Ask' }, { id: 'auto', name: 'Auto' }, { id: 'plan', name: 'Plan' }, { id: 'yolo', name: 'YOLO' }],
+      commands: commonCommands,
+      quota: quotaFor('agy'),
+    },
+    {
+      adapter: 'codex',
+      state: 'ready',
+      enabled: true,
+      mainCli: '/usr/local/bin/codex',
+      mainCliVersion: '0.118.0',
+      bridgeBin: `${managedBin}/codex-acp`,
+      bridgeVersion: '2.16.0',
+      canInstall: true,
+      managedInstalled: true,
+      models: ['gpt-5.5', 'gpt-5.4', 'gpt-6.3-astra'],
+      defaultModel: 'gpt-5.5',
+      defaultEffort: 'high',
+      efforts: ['low', 'medium', 'high', 'persistent'],
+      defaultMode: 'auto',
+      modes: [{ id: 'ask', name: 'Ask' }, { id: 'auto', name: 'Auto' }, { id: 'plan', name: 'Plan' }, { id: 'yolo', name: 'YOLO' }],
+      commands: commonCommands,
+      quota: quotaFor('codex'),
+    },
+    {
+      adapter: 'claude',
+      state: 'ready',
+      enabled: true,
+      mainCli: '/usr/local/bin/claude',
+      mainCliVersion: '2.1.40',
+      bridgeBin: `${managedBin}/claude-agent-acp`,
+      bridgeVersion: '0.112.0',
+      envKeys: ['ANTHROPIC_BASE_URL'],
+      canInstall: true,
+      managedInstalled: true,
+      models: ['sonnet', 'opus'],
+      defaultModel: 'sonnet',
+      defaultEffort: 'high',
+      efforts: ['low', 'medium', 'high'],
+      defaultMode: 'auto',
+      modes: [{ id: 'ask', name: 'Ask' }, { id: 'auto', name: 'Auto' }, { id: 'plan', name: 'Plan' }, { id: 'yolo', name: 'YOLO' }],
+      commands: commonCommands,
+      quota: quotaFor('claude'),
+    },
+    {
+      adapter: 'opencode',
+      state: 'ready',
+      enabled: true,
+      mainCli: `${managedBin}/opencode`,
+      mainCliVersion: '1.19.6',
+      bridgeBin: `${managedBin}/opencode`,
+      bridgeVersion: '1.19.6',
+      envKeys: ['OLLAMA_HOST'],
+      canInstall: true,
+      managedInstalled: true,
+      models: ['ollama/qwen3-coder', 'anthropic/claude-sonnet'],
+      defaultModel: 'ollama/qwen3-coder',
+      defaultEffort: 'medium',
+      efforts: ['low', 'medium', 'high'],
+      defaultMode: 'build',
+      modes: [{ id: 'build', name: 'Build' }, { id: 'plan', name: 'Plan' }],
+      commands: commonCommands,
+    },
+    {
+      adapter: 'pi',
+      state: 'ready',
+      enabled: true,
+      mainCli: '/usr/local/bin/pi',
+      mainCliVersion: '1.12.0',
+      bridgeBin: `${managedBin}/pi-acp`,
+      bridgeVersion: '0.3.6',
+      canInstall: true,
+      managedInstalled: true,
+      models: ['ollama/qwen3-coder', 'anthropic/claude-sonnet'],
+      defaultModel: 'ollama/qwen3-coder',
+      defaultEffort: 'high',
+      efforts: ['low', 'medium', 'high'],
+      defaultMode: 'policy',
+      modes: [{ id: 'policy', name: 'Policy' }, { id: 'readonly', name: 'Read-only' }, { id: 'yolo', name: 'YOLO' }],
+      commands: commonCommands,
+    },
+  ];
 }
 
 export function previewWorkspace(now: number, pureHub = false) {
@@ -67,8 +165,8 @@ export function previewWorkspace(now: number, pureHub = false) {
     const probes = agents(now);
     return {
       machineId, displayName: machineId, role: 'full', status: 'online', transportMode: 'remote_ws',
-      os: 'linux', capabilities: ['code'], resources: {}, adapters: ['agy', 'codex', 'claude'], agents: probes,
-      agentQuotas: probes.map((a) => a.quota!), allowedRoots: [home], runnerVersion: '0.3.6',
+      os: 'linux', capabilities: ['code'], resources: {}, adapters: ['agy', 'codex', 'claude', 'opencode', 'pi'], agents: probes,
+      agentQuotas: probes.flatMap((a) => (a.quota ? [a.quota] : [])), allowedRoots: [home], runnerVersion: '0.3.6',
       source: 'paired', lastSeenAt: now, updatedAt: now, ...opts,
     };
   }
@@ -143,7 +241,7 @@ export function previewWorkspace(now: number, pureHub = false) {
   };
   const boot: BootstrapResponse = {
     projects, machines, busEnabled: true, workspaceName: network.workspaceName, snapshotSeq: 200, activeTasks: [], openInboxItems: [],
-    setup: { ...network, needsOnboarding: false, readyAgents: 6, onlineMachines: 3, currentMachineId: 'hub-node' },
+    setup: { ...network, needsOnboarding: false, readyAgents: 10, onlineMachines: 3, currentMachineId: 'hub-node' },
     voiceSettings: {
       provider: 'native',
       hubNativeAvailable: true,
@@ -175,4 +273,68 @@ export function previewWorkspace(now: number, pureHub = false) {
     updateAvailable: false, canSelfUpdate: true, state: 'idle', updatedAt: now,
   });
   return { boot, network, fleet, project, part, location, bus: previewBus(boot, now) };
+}
+
+export function applyPreviewAgentInstall(
+  machine: MachineView,
+  adapter: string,
+  req: InstallMachineAgentRequest = {},
+) {
+  const agents = machine.agents ?? [];
+  const probe = agents.find((a) => a.adapter === adapter);
+  if (!probe) throw new ApiError(404, 'ERR_INVALID_ADAPTER', 'unsupported adapter');
+  if (!probe.canInstall) throw new ApiError(400, 'ERR_INSTALL_UNSUPPORTED', 'adapter does not support managed install');
+  probe.managedInstalled = true;
+  probe.state = probe.enabled ? 'ready' : 'disabled';
+  if (req.upgrade && probe.bridgeVersion) {
+    const parts = probe.bridgeVersion.split('.');
+    const patch = Number(parts[2]);
+    if (parts.length === 3 && Number.isFinite(patch)) {
+      probe.bridgeVersion = `${parts[0]}.${parts[1]}.${patch + 1}`;
+      if (isSingleTrackAdapter(probe.adapter)) probe.mainCliVersion = probe.bridgeVersion;
+    }
+  }
+  return structuredClone({ machineId: machine.machineId, adapter: probe.adapter, agents, probe });
+}
+
+export function applyPreviewAgentUpdate(
+  machine: MachineView,
+  adapter: string,
+  input: UpdateMachineAgentRequest,
+) {
+  const agents = machine.agents ?? [];
+  const probe = agents.find((a) => a.adapter === adapter);
+  if (!probe) throw new ApiError(404, 'ERR_INVALID_ADAPTER', 'unsupported adapter');
+  if (input.defaultModel !== undefined) probe.defaultModel = input.defaultModel || undefined;
+  if (input.maxLiveWorkers !== undefined) probe.maxLiveWorkers = input.maxLiveWorkers || undefined;
+  if (isSingleTrackAdapter(probe.adapter)) {
+    const nextBin = input.mainCliBin !== undefined ? input.mainCliBin : input.bin;
+    if (nextBin !== undefined) {
+      probe.bridgeBin = nextBin || undefined;
+      probe.mainCli = nextBin || undefined;
+    }
+  } else {
+    if (input.bin !== undefined) probe.bridgeBin = input.bin || undefined;
+    if (input.mainCliBin !== undefined) probe.mainCli = input.mainCliBin || undefined;
+  }
+  if (input.enabled !== undefined && input.enabled !== null) {
+    probe.enabled = input.enabled;
+    probe.state = probe.enabled ? 'ready' : 'disabled';
+  }
+  if (input.unsetEnv?.length || (input.setEnv && Object.keys(input.setEnv).length > 0)) {
+    const keys = new Set(probe.envKeys ?? []);
+    for (const rawKey of input.unsetEnv ?? []) {
+      const err = validateAgentEnvKey(rawKey);
+      if (err) throw new ApiError(400, 'ERR_INVALID_ENV_KEY', err);
+      keys.delete(rawKey.trim());
+    }
+    for (const rawKey of Object.keys(input.setEnv ?? {})) {
+      const err = validateAgentEnvKey(rawKey);
+      if (err) throw new ApiError(400, 'ERR_INVALID_ENV_KEY', err);
+      keys.add(rawKey.trim());
+    }
+    const sorted = [...keys].sort();
+    probe.envKeys = sorted.length > 0 ? sorted : undefined;
+  }
+  return structuredClone({ machineId: machine.machineId, adapter: probe.adapter, agents, probe });
 }

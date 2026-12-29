@@ -20,7 +20,6 @@ import (
 	acp "github.com/coder/acp-go-sdk"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
-	"github.com/Hebi8/hebi8-Orbit/internal/updater"
 )
 
 // AgentManagerConfig configures runtime ACP adapter discovery, probing, testing, and bridge installation.
@@ -65,9 +64,8 @@ type AgentManager struct {
 	cacheEpoch map[protocol.Adapter]uint64
 	installMu  sync.Mutex
 
-	codexMu         sync.Mutex
-	codexCLIKey     string
-	codexCLIVersion string
+	cliVerMu    sync.Mutex
+	cliVerCache map[string]string
 }
 
 // NewAgentManager initializes an AgentManager and captures the user's login-shell PATH once.
@@ -86,33 +84,29 @@ func NewAgentManager(cfg AgentManagerConfig) *AgentManager {
 		cfg.FileConfigs = map[protocol.Adapter]protocol.AdapterConfig{}
 	}
 	return &AgentManager{
-		cfg:        cfg,
-		mergedPATH: resolveLoginShellPATH(cfg.DataDir, cfg.OrbitBinDir),
-		hubConfigs: map[string]protocol.RunnerAgentConfig{},
-		probes:     map[protocol.Adapter]protocol.AgentProbe{},
-		capCache:   map[string]cachedAgentCaps{},
-		cacheEpoch: map[protocol.Adapter]uint64{},
+		cfg:         cfg,
+		mergedPATH:  resolveLoginShellPATH(cfg.DataDir, cfg.OrbitBinDir),
+		hubConfigs:  map[string]protocol.RunnerAgentConfig{},
+		probes:      map[protocol.Adapter]protocol.AgentProbe{},
+		capCache:    map[string]cachedAgentCaps{},
+		cacheEpoch:  map[protocol.Adapter]uint64{},
+		cliVerCache: map[string]string{},
 	}
 }
 
 // MergedPATH returns the resolved search PATH including login-shell and managed adapter bins.
 func (m *AgentManager) MergedPATH() string { return m.mergedPATH }
 
-// ResolveMainCLIBin resolves the main CLI executable for adp (respecting agy flag/file/settings overrides
-// and searching the login-shell merged PATH for claude/codex).
+// ResolveMainCLIBin resolves the main CLI executable for adp using Closed Decision #2 priority.
 func (m *AgentManager) ResolveMainCLIBin(adp protocol.Adapter) string {
 	if m == nil {
 		return ""
 	}
-	if adp == protocol.AdapterAgy {
-		m.mu.RLock()
-		hubCfg := m.hubConfigs[string(adp)]
-		m.mu.RUnlock()
-		if binPath, _, _, _ := m.resolveBridgeBinary(adp, hubCfg); binPath != "" {
-			return binPath
-		}
-	}
-	return m.findInPATH(defaultMainCLIBin(adp))
+	m.mu.RLock()
+	hubCfg := m.hubConfigs[string(adp)]
+	m.mu.RUnlock()
+	p, _, _ := m.resolveMainCLI(adp, hubCfg)
+	return p
 }
 
 // ConfigRev returns the last applied Hub configuration revision.
@@ -344,28 +338,46 @@ func (m *AgentManager) probeOneForRevWithEpoch(ctx context.Context, adp protocol
 	prev := m.probes[adp]
 	m.mu.RUnlock()
 
+	spec := adapterSpecFor(adp)
 	enabled := true
 	if hubCfg.Enabled != nil {
 		enabled = *hubCfg.Enabled
 	}
 
 	probe := protocol.AgentProbe{
-		Adapter:        adp,
-		Enabled:        enabled,
-		DefaultModel:   hubCfg.DefaultModel,
-		MaxLiveWorkers: m.effectiveMaxWorkers(adp, hubCfg),
-		LastTest:       prev.LastTest,
-		ProbedAt:       now,
+		Adapter:          adp,
+		Enabled:          enabled,
+		EnvKeys:          protocol.SortedValidAgentEnvKeys(hubCfg.Env),
+		CanInstall:       spec.CanInstall(),
+		ManagedInstalled: m.isManagedInstalled(spec),
+		DefaultModel:     hubCfg.DefaultModel,
+		MaxLiveWorkers:   m.effectiveMaxWorkers(adp, hubCfg),
+		LastTest:         prev.LastTest,
+		ProbedAt:         now,
 	}
 
-	// Detect main CLI regardless of enabled state for helpful hints
-	probe.MainCLI = m.findInPATH(defaultMainCLIBin(adp))
+	// Detect main CLI regardless of enabled state for helpful hints.
+	mainCLI, mainSource, mainExplicitMissing := m.resolveMainCLI(adp, hubCfg)
+	probe.MainCLI = mainCLI
 
 	if !enabled {
 		probe.State = protocol.AgentStateDisabled
 		probe.Source = "settings"
 		probe, committed := m.storeProbeIfRevAndEpoch(adp, probe, expectedRev, startEpoch)
 		return probe, "", false, committed
+	}
+
+	if mainExplicitMissing != "" {
+		probe.State = protocol.AgentStateError
+		probe.Source = mainSource
+		probe.HintCode = "bin_not_found"
+		probe.Detail = sanitizeOneLine("executable not found: "+mainExplicitMissing, 200)
+		probe, committed := m.storeProbeIfRevAndEpoch(adp, probe, expectedRev, startEpoch)
+		return probe, "", false, committed
+	}
+
+	if !spec.SingleTrack && mainCLI != "" {
+		probe.MainCLIVersion = m.mainCLIVersion(mainCLI)
 	}
 
 	binPath, args, source, explicitMissing := m.resolveBridgeBinary(adp, hubCfg)
@@ -375,12 +387,19 @@ func (m *AgentManager) probeOneForRevWithEpoch(ctx context.Context, adp protocol
 			probe.State = protocol.AgentStateError
 			probe.HintCode = "bin_not_found"
 			probe.Detail = sanitizeOneLine("executable not found: "+explicitMissing, 200)
-		} else if adp == protocol.AdapterClaude || adp == protocol.AdapterCodex {
+		} else if !spec.SingleTrack && spec.CanInstall() {
 			probe.State = protocol.AgentStateMissingBridge
 			if m.findInPATH("npm") == "" {
 				probe.HintCode = "missing_npm"
 			} else {
 				probe.HintCode = "missing_bridge"
+			}
+		} else if spec.SingleTrack && spec.CanInstall() {
+			probe.State = protocol.AgentStateNotInstalled
+			if m.findInPATH("npm") == "" {
+				probe.HintCode = "missing_npm"
+			} else {
+				probe.HintCode = "not_installed"
 			}
 		} else {
 			probe.State = protocol.AgentStateNotInstalled
@@ -391,7 +410,7 @@ func (m *AgentManager) probeOneForRevWithEpoch(ctx context.Context, adp protocol
 	}
 
 	probe.BridgeBin = binPath
-	capKey, hasCapKey := m.probeCacheKey(adp, probe.MainCLI, binPath, args)
+	capKey, hasCapKey := m.probeCacheKey(adp, hubCfg, probe.MainCLI, mainSource, binPath, args)
 	if hasCapKey {
 		m.mu.RLock()
 		cached, hasCached := m.capCache[capKey]
@@ -399,12 +418,15 @@ func (m *AgentManager) probeOneForRevWithEpoch(ctx context.Context, adp protocol
 		m.mu.RUnlock()
 		if hasCached && sameEpoch {
 			applyCachedCapsToProbe(adp, &probe, cached)
+			if spec.SingleTrack && probe.MainCLIVersion == "" {
+				probe.MainCLIVersion = probe.BridgeVersion
+			}
 			probe, committed := m.storeProbeIfRevAndEpoch(adp, probe, expectedRev, startEpoch)
 			return probe, capKey, hasCapKey, committed
 		}
 	}
 
-	ver, freshCaps, initErr := m.probeACPCapabilities(ctx, adp, binPath, args)
+	ver, freshCaps, initErr := m.probeACPCapabilities(ctx, adp, hubCfg, mainCLI, mainSource, binPath, args)
 	if initErr != nil {
 		probe.State = protocol.AgentStateError
 		probe.HintCode = "init_error"
@@ -438,6 +460,9 @@ func (m *AgentManager) probeOneForRevWithEpoch(ctx context.Context, adp protocol
 			m.mu.Unlock()
 		}
 		applyCachedCapsToProbe(adp, &probe, effCaps)
+		if spec.SingleTrack && probe.MainCLIVersion == "" {
+			probe.MainCLIVersion = probe.BridgeVersion
+		}
 	}
 
 	probe, committed := m.storeProbeIfRevAndEpoch(adp, probe, expectedRev, startEpoch)
@@ -471,17 +496,19 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 
 	// Re-resolve and fingerprint the binary right before launching the active test driver so we detect
 	// any in-place replacement that occurred after probeOneForRevWithKey.
+	spec := adapterSpecFor(adp)
 	binPath, args, _, _ := m.resolveBridgeBinary(adp, hubCfg)
 	if binPath == "" {
 		binPath = probe.BridgeBin
 	}
-	mainCLI := m.findInPATH(defaultMainCLIBin(adp))
-	capKey, hasCapKey := m.probeCacheKey(adp, mainCLI, binPath, args)
+	mainCLI, mainSource, _ := m.resolveMainCLI(adp, hubCfg)
+	capKey, hasCapKey := m.probeCacheKey(adp, hubCfg, mainCLI, mainSource, binPath, args)
 	sameBinaryAsProbe := hasCapKey && hasProbedCapKey && capKey == probedCapKey
 
 	cmdCollector := &commandProbeClient{updates: make(chan struct{}, 1)}
 	drv := m.buildDriver(adp, binPath, args, nil)
 	drv.observeProbeLine = cmdCollector.observeModels
+	testStage := "init"
 	err = drv.Start(testCtx, cmdCollector.SessionUpdate,
 		func(context.Context, acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
 			return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
@@ -492,6 +519,7 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 		drv.mu.Lock()
 		drvVersion = drv.agentVersion
 		drv.mu.Unlock()
+		testStage = "session_new"
 		var sessResp acp.NewSessionResponse
 		sessResp, err = drv.NewSession(testCtx, tmpDir, "")
 		if err == nil {
@@ -514,10 +542,19 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 
 	now := m.now().UnixMilli()
 	if err != nil {
-		detail := sanitizeOneLine(err.Error(), 200)
+		// Never propagate raw bridge stderr or RPC error text into AgentProbe / LastTest / WS / REST,
+		// because subprocess errors may echo configured secret environment variables.
 		isAuth := looksLikeAuthError(err.Error())
-		if isAuth {
+		var detail string
+		switch {
+		case isAuth:
 			detail = "尚未登录，请先在该机器终端完成登录认证"
+		case errors.Is(err, context.DeadlineExceeded):
+			detail = "ACP 连通性测试超时，请检查桥接程序与本机环境"
+		case testStage == "session_new":
+			detail = "ACP session/new 测试失败，请检查登录状态或本机配置"
+		default:
+			detail = "ACP 初始化测试失败，请检查桥接程序与本机环境"
 		}
 		if !sameBinaryAsProbe {
 			probe.BridgeBin = binPath
@@ -571,6 +608,11 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 		if probe.BridgeVersion == "" {
 			probe.BridgeVersion = m.readManagedPackageVersion(adp)
 		}
+		if spec.SingleTrack {
+			probe.MainCLIVersion = probe.BridgeVersion
+		} else if mainCLI != "" {
+			probe.MainCLIVersion = m.mainCLIVersion(mainCLI)
+		}
 	}
 	probe.Models = append([]string(nil), caps.models...)
 	probe.Commands = append([]protocol.AgentSlashCommand(nil), caps.commands...)
@@ -596,7 +638,8 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 	caps.detail = ""
 	caps.bridgeVersion = probe.BridgeVersion
 	caps.probedAt = now
-	afterCapKey, hasAfterCapKey := m.probeCacheKey(adp, m.findInPATH(defaultMainCLIBin(adp)), binPath, args)
+	afterMainCLI, afterMainSrc, _ := m.resolveMainCLI(adp, hubCfg)
+	afterCapKey, hasAfterCapKey := m.probeCacheKey(adp, hubCfg, afterMainCLI, afterMainSrc, binPath, args)
 	if hasCapKey && hasAfterCapKey && afterCapKey == capKey {
 		m.mu.Lock()
 		m.storeCachedCapsLocked(adp, capKey, startEpoch, caps)
@@ -606,11 +649,21 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 	return probe, startRev, nil
 }
 
-// InstallBridge installs the exact pinned ACP bridge package into <dataDir>/acp-adapters via npm (no shell).
+// InstallBridge installs the baseline pinned ACP package(s) into <dataDir>/acp-adapters via npm.
 func (m *AgentManager) InstallBridge(ctx context.Context, adp protocol.Adapter) (protocol.AgentProbe, int64, error) {
-	pkg, ok := protocol.PinnedBridgePackages[adp]
-	if !ok {
-		return protocol.AgentProbe{}, m.ConfigRev(), fmt.Errorf("no managed bridge package for %s", adp)
+	return m.InstallAgentPackages(ctx, adp, false)
+}
+
+// InstallAgentPackages installs (or upgrades when upgrade=true) the whitelisted npm package(s)
+// for adp into <dataDir>/acp-adapters without invoking a shell, then runs a fresh live probe.
+func (m *AgentManager) InstallAgentPackages(ctx context.Context, adp protocol.Adapter, upgrade bool) (protocol.AgentProbe, int64, error) {
+	spec := adapterSpecFor(adp)
+	if !spec.CanInstall() {
+		return protocol.AgentProbe{}, m.ConfigRev(), fmt.Errorf("no managed package for %s", adp)
+	}
+	pkgs := spec.InstallPackages
+	if upgrade && len(spec.UpgradePackages) > 0 {
+		pkgs = spec.UpgradePackages
 	}
 
 	m.installMu.Lock()
@@ -626,12 +679,12 @@ func (m *AgentManager) InstallBridge(ctx context.Context, adp protocol.Adapter) 
 		return probe, rev, errors.New("npm not found in PATH")
 	}
 
-	adaptersDir := filepath.Join(m.cfg.DataDir, "acp-adapters")
+	adaptersDir := m.managedAdaptersDir()
 	if err := os.MkdirAll(adaptersDir, 0o755); err != nil {
 		return protocol.AgentProbe{}, m.ConfigRev(), err
 	}
 
-	// Mark installing state while npm runs
+	// Mark installing state while npm runs.
 	m.mu.Lock()
 	cur := m.probes[adp]
 	cur.Adapter = adp
@@ -642,7 +695,10 @@ func (m *AgentManager) InstallBridge(ctx context.Context, adp protocol.Adapter) 
 	instCtx, cancel := context.WithTimeout(ctx, 175*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(instCtx, npmBin, "install", "--prefix", adaptersDir, "--no-global", "--no-audit", "--no-fund", pkg)
+	npmArgs := make([]string, 0, 6+len(pkgs))
+	npmArgs = append(npmArgs, "install", "--prefix", adaptersDir, "--no-global", "--no-audit", "--no-fund")
+	npmArgs = append(npmArgs, pkgs...)
+	cmd := exec.CommandContext(instCtx, npmBin, npmArgs...)
 	cmd.Dir = adaptersDir
 	cmd.Env = setEnvVar(os.Environ(), "PATH", m.mergedPATH)
 	var outBuf bytes.Buffer
@@ -663,10 +719,10 @@ func (m *AgentManager) InstallBridge(ctx context.Context, adp protocol.Adapter) 
 		return probe, rev, errors.New(probe.Detail)
 	}
 
-	// Re-probe bound to current configRev (respecting any disable received during install)
+	// Re-probe bound to current configRev (respecting any disable received during install).
 	probe, rev, _ := m.ReprobeOneFresh(ctx, adp)
 	if probe.State != protocol.AgentStateReady && probe.State != protocol.AgentStateNeedsLogin && probe.State != protocol.AgentStateDisabled {
-		return probe, rev, fmt.Errorf("installed %s, but probe reported state=%s (%s)", pkg, probe.State, probe.Detail)
+		return probe, rev, fmt.Errorf("installed %s, but probe reported state=%s (%s)", strings.Join(pkgs, ", "), probe.State, probe.Detail)
 	}
 	return probe, rev, nil
 }
@@ -687,8 +743,8 @@ func capabilityCacheKey(adp protocol.Adapter, binPath string, args []string) (st
 	return string(adp) + "\x00" + sig, true
 }
 
-func (m *AgentManager) probeCacheKey(adp protocol.Adapter, mainCLI, binPath string, args []string) (string, bool) {
-	capKey, ok := capabilityCacheKey(adp, binPath, args)
+func (m *AgentManager) launchSignatureWithMain(adp protocol.Adapter, hubCfg protocol.RunnerAgentConfig, mainCLI, mainSrc, binPath string, args []string) (string, bool) {
+	sig, ok := driverLaunchSignature(binPath, effectiveAdapterArgs(adp, args))
 	if !ok {
 		return "", false
 	}
@@ -702,22 +758,34 @@ func (m *AgentManager) probeCacheKey(adp protocol.Adapter, mainCLI, binPath stri
 			mainSig = mainCLI
 		}
 	}
-	if adp == protocol.AdapterCodex {
-		capKey += "\x00bundled=" + m.bundledCodexVersion(binPath)
+	spec := adapterSpecFor(adp)
+	if spec.BundledMainCLIPkgRelDir != "" {
+		sig += "\x00bundled=" + m.bundledMainCLIVersion(adp, binPath)
 	}
-	return capKey + "\x00main=" + mainSig, true
+	if adp == protocol.AdapterPi {
+		sig += "\x00pipkg=" + m.resolvePiPackageDir(mainCLI)
+	}
+	if envHash := hashAgentEnv(hubCfg.Env); envHash != "" {
+		sig += "\x00env=" + envHash
+	}
+	return sig + "\x00mainsrc=" + mainSrc + "\x00main=" + mainSig, true
 }
 
-func (m *AgentManager) launchSignature(adp protocol.Adapter, binPath string, args []string) (string, bool) {
-	// A running Codex bridge keeps its original CLI even after a local upgrade.
-	if adp == protocol.AdapterCodex {
-		return m.probeCacheKey(adp, m.findInPATH("codex"), binPath, args)
+func (m *AgentManager) probeCacheKey(adp protocol.Adapter, hubCfg protocol.RunnerAgentConfig, mainCLI, mainSrc, binPath string, args []string) (string, bool) {
+	sig, ok := m.launchSignatureWithMain(adp, hubCfg, mainCLI, mainSrc, binPath, args)
+	if !ok {
+		return "", false
 	}
-	return driverLaunchSignature(binPath, args)
+	return string(adp) + "\x00" + sig, true
+}
+
+func (m *AgentManager) launchSignature(adp protocol.Adapter, hubCfg protocol.RunnerAgentConfig, binPath string, args []string) (string, bool) {
+	mainCLI, mainSrc, _ := m.resolveMainCLI(adp, hubCfg)
+	return m.launchSignatureWithMain(adp, hubCfg, mainCLI, mainSrc, binPath, args)
 }
 
 // DriverSignatureFor computes the current on-disk launch signature (bin path, file identity
-// fingerprint, and launch args) for adp without spawning any subprocesses.
+// fingerprint, main CLI identity, sanitized env hash, and launch args) for adp without spawning subprocesses.
 func (m *AgentManager) DriverSignatureFor(adp protocol.Adapter) (string, bool) {
 	if m == nil {
 		return "", false
@@ -731,11 +799,14 @@ func (m *AgentManager) DriverSignatureFor(adp protocol.Adapter) (string, bool) {
 	if hubCfg.Enabled != nil && !*hubCfg.Enabled {
 		return "", false
 	}
+	if _, _, missingMain := m.resolveMainCLI(adp, hubCfg); missingMain != "" {
+		return "", false
+	}
 	binPath, args, _, _ := m.resolveBridgeBinary(adp, hubCfg)
 	if binPath == "" {
 		return "", false
 	}
-	return m.launchSignature(adp, binPath, args)
+	return m.launchSignature(adp, hubCfg, binPath, args)
 }
 
 // BuildDriverFor constructs an AgyAcpDriver for adp using the currently resolved executable and settings,
@@ -758,11 +829,14 @@ func (m *AgentManager) BuildDriverWithEnvFor(adp protocol.Adapter, projectEnv ma
 	if hubCfg.Enabled != nil && !*hubCfg.Enabled {
 		return nil, "", false
 	}
+	if _, _, missingMain := m.resolveMainCLI(adp, hubCfg); missingMain != "" {
+		return nil, "", false
+	}
 	binPath, args, _, _ := m.resolveBridgeBinary(adp, hubCfg)
 	if binPath == "" {
 		return nil, "", false
 	}
-	sig, ok := m.launchSignature(adp, binPath, args)
+	sig, ok := m.launchSignature(adp, hubCfg, binPath, args)
 	if !ok {
 		return nil, "", false
 	}
@@ -798,15 +872,23 @@ func (m *AgentManager) resolveOrbitBinPath() string {
 }
 
 func (m *AgentManager) buildDriver(adp protocol.Adapter, binPath string, args []string, projectEnv map[string]string) *AgyAcpDriver {
-	extraEnv := []string{"PATH=" + m.mergedPATH}
+	m.mu.RLock()
+	hubCfg := m.hubConfigs[string(adp)]
+	m.mu.RUnlock()
+	mainCLI, mainSrc, _ := m.resolveMainCLI(adp, hubCfg)
+
+	// Precedence: Runner OS Env < Machine Agent Env (filtered) < ProjectEnv < Binding Env (if unset) < Orbit isolation (PATH, ORBIT_RUNNER_SOCK).
+	extraEnv := sanitizedAgentEnvPairs(hubCfg.Env)
 	for k, v := range projectEnv {
 		if key := strings.TrimSpace(k); key != "" {
 			extraEnv = append(extraEnv, key+"="+v)
 		}
 	}
-	if path := m.codexPath(adp, binPath, extraEnv); path != "" {
-		extraEnv = append(extraEnv, "CODEX_PATH="+path)
+	if bk, bv := m.adapterBindingEnv(adp, hubCfg, mainCLI, mainSrc, binPath, extraEnv); bk != "" {
+		extraEnv = append(extraEnv, bk+"="+bv)
 	}
+	extraEnv = append(extraEnv, "PATH="+m.mergedPATH)
+
 	agyBridgeDir := ""
 	if adp == protocol.AdapterAgy && m.cfg.DataDir != "" && m.cfg.SocketPath != "" && m.cfg.SocketPath != "none" {
 		if dir, err := EnsureAgyBridgeDir(m.cfg.DataDir, m.resolveOrbitBinPath()); err == nil {
@@ -825,66 +907,6 @@ func (m *AgentManager) buildDriver(adp protocol.Adapter, binPath string, args []
 	})
 	drv.managedByAgentMgr = true
 	return drv
-}
-
-func (m *AgentManager) effectiveMaxWorkers(adp protocol.Adapter, hubCfg protocol.RunnerAgentConfig) int {
-	if fc, ok := m.cfg.FileConfigs[adp]; ok && fc.MaxLiveWorkers > 0 {
-		return fc.MaxLiveWorkers
-	}
-	if hubCfg.MaxLiveWorkers > 0 {
-		return hubCfg.MaxLiveWorkers
-	}
-	if adp == protocol.AdapterAgy {
-		return 6
-	}
-	return 4
-}
-
-func (m *AgentManager) resolveBridgeBinary(adp protocol.Adapter, hubCfg protocol.RunnerAgentConfig) (resolved string, args []string, source string, explicitMissing string) {
-	fileCfg, hasFile := m.cfg.FileConfigs[adp]
-	if hasFile && len(fileCfg.DefaultArgs) > 0 {
-		args = append([]string(nil), fileCfg.DefaultArgs...)
-	} else if len(hubCfg.Args) > 0 {
-		args = append([]string(nil), hubCfg.Args...)
-	}
-
-	// 1. CLI flag override
-	if fb := strings.TrimSpace(m.cfg.FlagBins[adp]); fb != "" {
-		if p := m.resolveExecutable(fb); p != "" {
-			return p, args, "flag", ""
-		}
-		return "", args, "flag", fb
-	}
-
-	// 2. Local machines.yaml explicit bin
-	if hasFile && strings.TrimSpace(fileCfg.Bin) != "" {
-		if p := m.resolveExecutable(fileCfg.Bin); p != "" {
-			return p, args, "file", ""
-		}
-		return "", args, "file", fileCfg.Bin
-	}
-
-	// 3. Hub dynamic settings override
-	if sb := strings.TrimSpace(hubCfg.Bin); sb != "" {
-		if p := m.resolveExecutable(sb); p != "" {
-			return p, args, "settings", ""
-		}
-		return "", args, "settings", sb
-	}
-
-	// 4. Managed bridge dir (<dataDir>/acp-adapters/node_modules/.bin/<bridge>)
-	defBin := defaultBridgeBin(adp)
-	managedCand := filepath.Join(m.cfg.DataDir, "acp-adapters", "node_modules", ".bin", defBin)
-	if isExecutableFile(managedCand) {
-		return managedCand, args, "managed", ""
-	}
-
-	// 5. Merged login-shell PATH
-	if p := m.findInPATH(defBin); p != "" {
-		return p, args, "path", ""
-	}
-
-	return "", args, "none", ""
 }
 
 func (m *AgentManager) resolveExecutable(raw string) string {
@@ -937,59 +959,6 @@ func findExecutableInPATH(name, pathEnv string) string {
 	return ""
 }
 
-func (m *AgentManager) bundledCodexVersion(binPath string) string {
-	dir := filepath.Join(m.cfg.DataDir, "acp-adapters")
-	if !strings.HasPrefix(filepath.Clean(binPath), dir+string(os.PathSeparator)) {
-		return ""
-	}
-	return readPackageVersion(filepath.Join(dir, "node_modules", "@openai", "codex", "package.json"))
-}
-
-func (m *AgentManager) localCodexVersion(cli string) string {
-	m.codexMu.Lock()
-	defer m.codexMu.Unlock()
-	fp, ok := executableFingerprint(cli)
-	if !ok {
-		return ""
-	}
-	key := cli + "\x00" + fp
-	if m.codexCLIKey != key {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, cli, "--version")
-		cmd.Env = setEnvVar(os.Environ(), "PATH", m.mergedPATH)
-		cmd.WaitDelay = 200 * time.Millisecond
-		m.codexCLIKey, m.codexCLIVersion = key, ""
-		if out, err := cmd.Output(); err == nil {
-			m.codexCLIVersion = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(out)), "codex-cli "))
-		}
-	}
-	return m.codexCLIVersion
-}
-
-// An empty result leaves the explicit environment or the bridge's own CLI intact.
-func (m *AgentManager) codexPath(adp protocol.Adapter, binPath string, extraEnv []string) string {
-	if adp != protocol.AdapterCodex {
-		return ""
-	}
-	if _, set := os.LookupEnv("CODEX_PATH"); set || slices.ContainsFunc(extraEnv, func(kv string) bool {
-		return strings.HasPrefix(kv, "CODEX_PATH=")
-	}) {
-		return ""
-	}
-	cli := m.findInPATH("codex")
-	if cli == "" {
-		return ""
-	}
-	local := m.localCodexVersion(cli)
-	if bundled := m.bundledCodexVersion(binPath); bundled != "" {
-		if cmp, ok := updater.CompareVersion(local, bundled); !ok || cmp < 0 {
-			return ""
-		}
-	}
-	return cli
-}
-
 type lockedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -1012,20 +981,24 @@ var (
 	errACPSessionNewFailed = errors.New("acp session/new failed")
 )
 
-func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Adapter, binPath string, args []string) (string, *cachedAgentCaps, error) {
+func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Adapter, hubCfg protocol.RunnerAgentConfig, mainCLI, mainSrc, binPath string, args []string) (string, *cachedAgentCaps, error) {
 	pctx, cancel := context.WithTimeout(ctx, 22*time.Second)
 	defer cancel()
 
-	drvArgs := args
-	if adp == protocol.AdapterAgy && len(drvArgs) == 0 {
-		drvArgs = []string{"acp", "--stdio", "--process-per-session"}
-	}
+	drvArgs := effectiveAdapterArgs(adp, args)
 	cmd := exec.Command(binPath, drvArgs...)
 	prepareManagedProcessTree(cmd)
-	cmd.Env = setEnvVar(os.Environ(), "PATH", m.mergedPATH)
-	if path := m.codexPath(adp, binPath, nil); path != "" {
-		cmd.Env = append(cmd.Env, "CODEX_PATH="+path)
+	env := os.Environ()
+	agentPairs := sanitizedAgentEnvPairs(hubCfg.Env)
+	for _, kv := range agentPairs {
+		if idx := strings.IndexByte(kv, '='); idx > 0 {
+			env = setEnvVar(env, kv[:idx], kv[idx+1:])
+		}
 	}
+	if bk, bv := m.adapterBindingEnv(adp, hubCfg, mainCLI, mainSrc, binPath, agentPairs); bk != "" {
+		env = setEnvVar(env, bk, bv)
+	}
+	cmd.Env = setEnvVar(env, "PATH", m.mergedPATH)
 	// Discard subprocess stderr during capability probes so raw provider output can never leak into persisted probes or logs.
 	cmd.Stderr = nil
 
@@ -1120,19 +1093,6 @@ func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Ad
 	return ver, &caps, nil
 }
 
-func (m *AgentManager) readManagedPackageVersion(adp protocol.Adapter) string {
-	var pkgDir string
-	switch adp {
-	case protocol.AdapterClaude:
-		pkgDir = filepath.Join(m.cfg.DataDir, "acp-adapters", "node_modules", "@agentclientprotocol", "claude-agent-acp", "package.json")
-	case protocol.AdapterCodex:
-		pkgDir = filepath.Join(m.cfg.DataDir, "acp-adapters", "node_modules", "@agentclientprotocol", "codex-acp", "package.json")
-	default:
-		return ""
-	}
-	return readPackageVersion(pkgDir)
-}
-
 func readPackageVersion(path string) string {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -1166,28 +1126,6 @@ func (m *AgentManager) storeProbeIfRevAndEpoch(adp protocol.Adapter, p protocol.
 		return cur, false
 	}
 	return p, false
-}
-
-func defaultBridgeBin(adp protocol.Adapter) string {
-	switch adp {
-	case protocol.AdapterClaude:
-		return "claude-agent-acp"
-	case protocol.AdapterCodex:
-		return "codex-acp"
-	default:
-		return "agy"
-	}
-}
-
-func defaultMainCLIBin(adp protocol.Adapter) string {
-	switch adp {
-	case protocol.AdapterClaude:
-		return "claude"
-	case protocol.AdapterCodex:
-		return "codex"
-	default:
-		return "agy"
-	}
 }
 
 func isExecutableFile(p string) bool {
@@ -1343,7 +1281,7 @@ func extractSessionCapabilities(resp acp.NewSessionResponse, modelIDs ...string)
 			if cur := string(sel.CurrentValue); cur != "" {
 				out.defaultModel = cur
 			}
-		case id == "mode" || cat == "mode":
+		case id == "mode" || cat == "mode" || id == "approvals" || cat == "_approvals":
 			for _, item := range items {
 				desc := ""
 				if item.Description != nil {

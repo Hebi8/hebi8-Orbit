@@ -89,6 +89,7 @@ import type {
   HubHandoverResponse,
   IDEScheme,
   ImportMachineMCPsRequest,
+  InstallMachineAgentRequest,
   ListArtifactsResponse,
   ListChildrenResponse,
   ListClientsResponse,
@@ -1142,10 +1143,14 @@ export const api = {
     );
   },
 
-  installMachineAgent(machineId: string, adapter: string): Promise<MachineAgentActionResponse> {
+  installMachineAgent(
+    machineId: string,
+    adapter: string,
+    req: InstallMachineAgentRequest = {},
+  ): Promise<MachineAgentActionResponse> {
     return apiFetch<MachineAgentActionResponse>(
       `/api/machines/${enc(machineId)}/agents/${enc(adapter)}/install`,
-      { method: 'POST', json: {} },
+      { method: 'POST', json: req },
     );
   },
 

@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1035,5 +1038,246 @@ func TestReadPoolLimitsAndConcurrency(t *testing.T) {
 		if err != nil {
 			t.Fatalf("concurrent WithReadTx failed: %v", err)
 		}
+	}
+}
+
+func TestMigrationV8AdapterUnbindPreservesAll14ForeignKeyChildTables(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "legacy-v7.sqlite")
+
+	// 1. Create a normal DB first, populate all 14 FK child tables, then downgrade the 4 adapter
+	//    tables to legacy v7 IN(...) CHECKs (without v8 marker or main_cli_bin/env_json).
+	s0, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("seed open: %v", err)
+	}
+	now := time.Now().UnixMilli()
+	rw := s0.WriteDB()
+	seedStmts := []struct {
+		q    string
+		args []any
+	}{
+		{`INSERT INTO projects (project_id, display_name, repo_identity, default_branch, mirror_bare_path, config_json, archived, updated_at)
+		  VALUES ('demo-app', 'Demo', 'github.com/example/demo', 'main', '/tmp/demo.git', '{}', 0, ?)`, []any{now}},
+		{`INSERT INTO machines (machine_id, transport_mode, status, capabilities_json, resources_json, updated_at)
+		  VALUES ('hub-node', 'local_ws', 'online', '["primary-dev"]', '{}', ?)`, []any{now}},
+		{`INSERT INTO tasks (task_id, project_id, title, goal, required_capability, preferred_adapter, state, created_by, created_at, updated_at)
+		  VALUES ('tsk_parent', 'demo-app', 'Parent', 'goal', 'primary-dev', 'agy', 'running', 'human', ?, ?)`, []any{now, now}},
+		{`INSERT INTO tasks (task_id, project_id, parent_task_id, title, goal, required_capability, preferred_adapter, state, created_by, created_at, updated_at, delegation_depth)
+		  VALUES ('tsk_child', 'demo-app', 'tsk_parent', 'Child', 'child goal', 'primary-dev', 'claude', 'done', 'human', ?, ?, 1)`, []any{now, now}},
+		{`INSERT INTO agent_sessions (wb_session_id, task_id, project_id, machine_id, adapter, cwd, desired_config_json, runtime_state, last_activity_at, created_at)
+		  VALUES ('wbs_1', 'tsk_parent', 'demo-app', 'hub-node', 'agy', '/tmp', '{}', 'live', ?, ?)`, []any{now, now}},
+		{`INSERT INTO attempts (attempt_id, task_id, project_id, attempt_no, machine_id, adapter, wb_session_id, trigger_kind, state, lease_token, lease_expires_at, started_at)
+		  VALUES ('att_1', 'tsk_parent', 'demo-app', 1, 'hub-node', 'agy', 'wbs_1', 'initial', 'succeeded', 'tok_1', ?, ?)`, []any{now + 60000, now}},
+		{`INSERT INTO task_pending_inputs (input_id, task_id, project_id, kind, payload_json, state, created_at, dispatched_attempt_id)
+		  VALUES ('inp_1', 'tsk_parent', 'demo-app', 'followup', '{}', 'queued', ?, 'att_1')`, []any{now}},
+		{`INSERT INTO deliveries (delivery_id, project_id, task_id, attempt_id, source_machine_id, repo_identity, base_sha, head_sha, git_ref, kind, summary, manifest_json, created_at)
+		  VALUES ('del_1', 'demo-app', 'tsk_parent', 'att_1', 'hub-node', 'github.com/example/demo', 'aaa', 'bbb', 'refs/orbit/del_1', 'code_diff', 'sum', '{}', ?)`, []any{now}},
+		{`INSERT INTO ryugi_bindings (binding_id, delivery_id, project_id, task_id, frozen_project_dir, artifact_locator, derived_artifact_id, open_url, created_at, updated_at)
+		  VALUES ('ryu_1', 'del_1', 'demo-app', 'tsk_parent', '/tmp/snap', 'doc.md', 'der_1', 'http://localhost', ?, ?)`, []any{now, now}},
+		{`INSERT INTO annotations (annotation_id, project_id, task_id, delivery_id, source, anchor_json, body, status, triggered_attempt_id, resolution_delivery_id, created_at)
+		  VALUES ('ann_1', 'demo-app', 'tsk_parent', 'del_1', 'diff_drawer', '{}', 'note', 'open', 'att_1', 'del_1', ?)`, []any{now}},
+		{`INSERT INTO approvals (approval_id, project_id, task_id, attempt_id, kind, action_name, target_env, input_sha, payload_json, payload_sha256, options_json, requested_by, state, expires_at, created_at)
+		  VALUES ('apr_1', 'demo-app', 'tsk_parent', 'att_1', 'acp_tool_permission', 'exec', 'hub-node:worktree', 'aaa', '{}', 'sha', '[]', 'agent', 'pending', ?, ?)`, []any{now + 60000, now}},
+		{`INSERT INTO inbox_items (inbox_id, project_id, task_id, category, ref_id, title, summary, state, created_at, updated_at)
+		  VALUES ('inb_1', 'demo-app', 'tsk_parent', 'delivery_review', 'del_1', 'Review', 'sum', 'open', ?, ?)`, []any{now, now}},
+		{`INSERT INTO task_sources (source_id, task_id, project_id, kind, label, uri_or_ref, created_at)
+		  VALUES ('src_1', 'tsk_parent', 'demo-app', 'file', 'README', 'README.md', ?)`, []any{now}},
+		{`INSERT INTO board_messages (message_id, task_id, project_id, author_name, body, created_at)
+		  VALUES ('bm_1', 'tsk_parent', 'demo-app', 'worker', 'hi', ?)`, []any{now}},
+		{`INSERT INTO board_members (task_id, project_id, member_name, worker_task_id, updated_at)
+		  VALUES ('tsk_parent', 'demo-app', 'worker-1', 'tsk_child', ?)`, []any{now}},
+		{`INSERT INTO child_parent_notifications (child_attempt_id, child_task_id, parent_task_id, child_state, status, created_at)
+		  VALUES ('att_child_1', 'tsk_child', 'tsk_parent', 'succeeded', 'pending', ?)`, []any{now}},
+		{`INSERT INTO task_continuity_state (task_id, tier, updated_at)
+		  VALUES ('tsk_parent', 'interactive', ?)`, []any{now}},
+		{`INSERT INTO task_context_inputs (input_id, task_id, actor_kind, actor_id, provenance, raw_body, raw_sha256, created_at)
+		  VALUES ('cin_1', 'tsk_parent', 'human', 'u1', 'human_direct', 'hello', 'deadbeef', ?)`, []any{now}},
+		{`INSERT INTO machine_agent_settings (machine_id, adapter, enabled, bin, updated_at)
+		  VALUES ('hub-node', 'claude', 1, '/usr/local/bin/claude-agent-acp', ?)`, []any{now}},
+	}
+	for i, st := range seedStmts {
+		if _, err := rw.ExecContext(ctx, st.q, st.args...); err != nil {
+			t.Fatalf("seed stmt %d failed: %v", i, err)
+		}
+	}
+	if err := s0.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rawDB, err := sql.Open("sqlite3", "file:"+filepath.ToSlash(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;`); err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range []struct {
+		tbl, oldExpr, newExpr string
+	}{
+		{"tasks", "CHECK (length(trim(preferred_adapter)) > 0)", "CHECK (preferred_adapter IN ('agy', 'claude', 'codex', 'ssh_deploy', 'manual'))"},
+		{"agent_sessions", "CHECK (length(trim(adapter)) > 0)", "CHECK (adapter IN ('agy', 'claude', 'codex'))"},
+		{"attempts", "CHECK (length(trim(adapter)) > 0)", "CHECK (adapter IN ('agy', 'claude', 'codex', 'ssh_deploy', 'manual'))"},
+	} {
+		var ddl string
+		if err := rawDB.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='table' AND name=?`, spec.tbl).Scan(&ddl); err != nil {
+			t.Fatal(err)
+		}
+		legacyDDL := strings.Replace(ddl, spec.oldExpr, spec.newExpr, 1)
+		legacyDDL = strings.Replace(legacyDDL, "CREATE TABLE "+spec.tbl, "CREATE TABLE "+spec.tbl+"_legacy_tmp", 1)
+		if _, err := rawDB.ExecContext(ctx, legacyDDL+"; INSERT INTO "+spec.tbl+"_legacy_tmp SELECT * FROM "+spec.tbl+"; DROP TABLE "+spec.tbl+"; ALTER TABLE "+spec.tbl+"_legacy_tmp RENAME TO "+spec.tbl+";"); err != nil {
+			t.Fatalf("downgrade %s: %v", spec.tbl, err)
+		}
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		CREATE TABLE machine_agent_settings_legacy_tmp (
+			machine_id       TEXT NOT NULL,
+			adapter          TEXT NOT NULL CHECK (adapter IN ('agy', 'claude', 'codex')),
+			enabled          INTEGER,
+			bin              TEXT,
+			args_json        TEXT,
+			default_model    TEXT,
+			max_live_workers INTEGER,
+			updated_at       INTEGER NOT NULL,
+			PRIMARY KEY (machine_id, adapter)
+		);
+		INSERT INTO machine_agent_settings_legacy_tmp (machine_id, adapter, enabled, bin, args_json, default_model, max_live_workers, updated_at)
+		SELECT machine_id, adapter, enabled, bin, args_json, default_model, max_live_workers, updated_at FROM machine_agent_settings;
+		DROP TABLE machine_agent_settings;
+		ALTER TABLE machine_agent_settings_legacy_tmp RENAME TO machine_agent_settings;
+		-- Simulate a historical audit row referencing an earlier hard-deleted machine_id
+		-- (created before tombstoned RemoveMachine): v8 must preserve it without bricking startup
+		-- while still enforcing zero newly introduced FK violations across all 14 child tables.
+		INSERT INTO attempts (attempt_id, task_id, project_id, attempt_no, machine_id, adapter, trigger_kind, state, lease_token, lease_expires_at, started_at)
+		VALUES ('att_retired_node', 'tsk_parent', 'demo-app', 2, 'retired-aux-node', 'codex', 'followup', 'succeeded', 'tok_2', 999999, 1000);
+		DELETE FROM schema_migrations WHERE version = 8;
+	`); err != nil {
+		t.Fatalf("downgrade machine_agent_settings: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Re-open with store.Open -> triggers .pre-v8.bak backup + atomic v8 adapter unbind.
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("store.Open v8 migration failed: %v", err)
+	}
+	defer s.Close()
+
+	if st, err := os.Stat(dbPath + ".pre-v8.bak"); err != nil || st.Size() == 0 {
+		t.Fatalf("expected non-empty pre-v8 backup, err=%v", err)
+	}
+
+	var hasV8, fkOn int
+	if err := s.WriteDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 8`).Scan(&hasV8); err != nil || hasV8 != 1 {
+		t.Fatalf("expected v8 recorded in schema_migrations, got %d (%v)", hasV8, err)
+	}
+	if err := s.WriteDB().QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&fkOn); err != nil || fkOn != 1 {
+		t.Fatalf("expected PRAGMA foreign_keys=1 after v8 migration, got %d (%v)", fkOn, err)
+	}
+
+	for _, tbl := range []string{
+		"tasks", "agent_sessions", "attempts", "task_pending_inputs", "deliveries",
+		"ryugi_bindings", "annotations", "approvals", "inbox_items", "task_sources",
+		"board_messages", "board_members", "child_parent_notifications",
+		"task_continuity_state", "task_context_inputs", "machine_agent_settings",
+	} {
+		var cnt int
+		if err := s.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM `+tbl).Scan(&cnt); err != nil || cnt == 0 {
+			t.Fatalf("expected rows preserved in %s after v8 migration, got cnt=%d err=%v", tbl, cnt, err)
+		}
+	}
+
+	for _, adp := range []protocol.Adapter{protocol.AdapterOpenCode, protocol.AdapterPi} {
+		res, err := s.CreateTask(ctx, store.CreateTaskParams{
+			ProjectID:     "demo-app",
+			Title:         "Task " + string(adp),
+			Goal:          "run " + string(adp),
+			MachineID:     "hub-node",
+			Adapter:       adp,
+			CreateAttempt: true,
+			LeaseTTLMs:    60000,
+		})
+		if err != nil {
+			t.Fatalf("CreateTask(%s) after v8 migration failed: %v", adp, err)
+		}
+		if _, err := s.WriteDB().ExecContext(ctx, `
+			INSERT INTO agent_sessions (wb_session_id, task_id, project_id, machine_id, adapter, cwd, desired_config_json, runtime_state, last_activity_at, created_at)
+			VALUES (?, ?, 'demo-app', 'hub-node', ?, '/tmp', '{}', 'live', ?, ?)
+		`, "wbs_"+string(adp), res.Task.TaskID, string(adp), now, now); err != nil {
+			t.Fatalf("insert agent_sessions(%s) failed: %v", adp, err)
+		}
+		enabled := true
+		if _, err := s.UpsertMachineAgentSetting(ctx, "hub-node", adp, protocol.UpdateMachineAgentRequest{
+			Enabled: &enabled,
+		}); err != nil {
+			t.Fatalf("UpsertMachineAgentSetting(%s) failed: %v", adp, err)
+		}
+	}
+	if _, err := s.WriteDB().ExecContext(ctx, `
+		INSERT INTO machine_agent_settings (machine_id, adapter, updated_at) VALUES ('hub-node', '   ', 1)
+	`); err == nil {
+		t.Fatal("expected whitespace-only adapter to fail CHECK(length(trim(adapter)) > 0)")
+	}
+}
+
+func TestMachineAgentSettingsEnvMergeAndProbeSanitization(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openTestStore(t)
+
+	mainBin := "/opt/custom/bin/pi"
+	if _, err := s.UpsertMachineAgentSetting(ctx, "hub-node", protocol.AdapterPi, protocol.UpdateMachineAgentRequest{
+		MainCLIBin: &mainBin,
+		SetEnv: map[string]string{
+			"OLLAMA_HOST": "http://127.0.0.1:11434",
+			"API_KEY":     "secret-1",
+		},
+	}); err != nil {
+		t.Fatalf("initial upsert failed: %v", err)
+	}
+
+	empty := ""
+	if _, err := s.UpsertMachineAgentSetting(ctx, "hub-node", protocol.AdapterPi, protocol.UpdateMachineAgentRequest{
+		MainCLIBin: &empty,
+		UnsetEnv:   []string{"API_KEY"},
+		SetEnv:     map[string]string{"EXTRA_VAR": "ok"},
+	}); err != nil {
+		t.Fatalf("incremental merge failed: %v", err)
+	}
+	settings, _, err := s.GetMachineAgentSettings(ctx, "hub-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	piCfg := settings[string(protocol.AdapterPi)]
+	if piCfg.MainCLIBin != "" {
+		t.Fatalf("expected cleared MainCLIBin, got %q", piCfg.MainCLIBin)
+	}
+	if piCfg.Env["OLLAMA_HOST"] != "http://127.0.0.1:11434" || piCfg.Env["EXTRA_VAR"] != "ok" || piCfg.Env["API_KEY"] != "" {
+		t.Fatalf("unexpected merged env: %+v", piCfg.Env)
+	}
+
+	for _, bad := range []protocol.UpdateMachineAgentRequest{
+		{SetEnv: map[string]string{"PATH": "/tmp"}},
+		{SetEnv: map[string]string{"ORBIT_RUNNER_SOCK": "/tmp/s"}},
+		{SetEnv: map[string]string{"LD_PRELOAD": "/tmp/a.so"}},
+		{SetEnv: map[string]string{"GOOD": "bad\x00val"}},
+		{UnsetEnv: []string{"DYLD_LIBRARY_PATH"}},
+	} {
+		if _, err := s.UpsertMachineAgentSetting(ctx, "hub-node", protocol.AdapterPi, bad); !errors.Is(err, store.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for %+v, got %v", bad, err)
+		}
+	}
+
+	if _, err := s.SaveMachineAgentProbes(ctx, "hub-node", []protocol.AgentProbe{
+		{Adapter: protocol.AdapterPi, State: protocol.AgentStateReady, Enabled: true, EnvKeys: []string{"Z_KEY", "PATH", "A_KEY", "A_KEY", "ORBIT_X"}},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	probes, err := s.GetMachineAgentProbes(ctx, "hub-node")
+	if err != nil || len(probes) != 1 || !slices.Equal(probes[0].EnvKeys, []string{"A_KEY", "Z_KEY"}) {
+		t.Fatalf("expected sanitized sorted EnvKeys [A_KEY Z_KEY], got %+v err=%v", probes, err)
 	}
 }

@@ -77,6 +77,10 @@ CREATE TABLE machines (
 
 ```sql
 -- 逻辑任务（归属某 Project；跨机/跨模型及一等子会话通过 parent_task_id 关联）
+-- 注（SQLite v8 枚举解绑）：tasks.preferred_adapter、agent_sessions.adapter、attempts.adapter 与
+-- machine_agent_settings.adapter 均已迁移为 CHECK (length(trim(<col>)) > 0)，允许的适配器枚举统一由
+-- internal/protocol（AllAdapters / AllSessionAdapters：agy、claude、codex、opencode、pi 等）在应用层单源校验，
+-- 未来新增适配器无需重建 SQLite 表。
 CREATE TABLE tasks (
   task_id             TEXT PRIMARY KEY,           -- ULID，如 'tsk_01J...'
   project_id          TEXT NOT NULL REFERENCES projects(project_id),
@@ -85,7 +89,7 @@ CREATE TABLE tasks (
   goal                TEXT NOT NULL,
   required_capability TEXT NOT NULL,              -- 如 'primary-dev' | 'macos-env' | 'deploy-node'
   required_resources  TEXT NOT NULL DEFAULT '[]', -- JSON 数组，如 ["chrome_logged_in"] 或 ["xcode_sim"]
-  preferred_adapter   TEXT NOT NULL DEFAULT 'agy' CHECK (preferred_adapter IN ('agy', 'claude', 'codex', 'ssh_deploy', 'manual')),
+  preferred_adapter   TEXT NOT NULL DEFAULT 'agy' CHECK (length(trim(preferred_adapter)) > 0),
   desired_config_json TEXT NOT NULL DEFAULT '{}', -- {"model":"gemini-4-neon","thought_level":"high","mode":"auto"}
   state               TEXT NOT NULL CHECK (state IN (
                         'queued',
@@ -123,8 +127,8 @@ CREATE TABLE agent_sessions (
   task_id             TEXT NOT NULL,
   project_id          TEXT NOT NULL,
   machine_id          TEXT NOT NULL REFERENCES machines(machine_id),
-  adapter             TEXT NOT NULL CHECK (adapter IN ('agy', 'claude', 'codex')),
-  provider_session_id TEXT,                       -- agy/claude/codex 返回的原生 sessionId
+  adapter             TEXT NOT NULL CHECK (length(trim(adapter)) > 0),
+  provider_session_id TEXT,                       -- agy/claude/codex/opencode/pi 返回的原生 sessionId
   cwd                 TEXT NOT NULL,              -- 强绑定的隔离 worktree 绝对路径（换目录必须开新会话）
   desired_config_json TEXT NOT NULL,              -- 每次 session/resume 后强制重发的 configOptions
   system_prompt_hash  TEXT,                       -- 注入契约哈希，用于审计
@@ -147,7 +151,7 @@ CREATE TABLE attempts (
   project_id          TEXT NOT NULL,
   attempt_no          INTEGER NOT NULL,
   machine_id          TEXT NOT NULL REFERENCES machines(machine_id),
-  adapter             TEXT NOT NULL CHECK (adapter IN ('agy', 'claude', 'codex', 'ssh_deploy', 'manual')),
+  adapter             TEXT NOT NULL CHECK (length(trim(adapter)) > 0),
   wb_session_id       TEXT REFERENCES agent_sessions(wb_session_id),
   trigger_kind        TEXT NOT NULL CHECK (trigger_kind IN ('initial', 'followup', 'annotation_batch', 'retry', 'deploy', 'workspace_import', 'manual_import', 'child_result')),
   trigger_payload_json TEXT NOT NULL DEFAULT '{}',-- 触发本轮的提示词/批注 ID 列表/审批 ID
@@ -209,6 +213,13 @@ CREATE INDEX idx_attempts_worktree ON attempts(task_id, machine_id, worktree_pat
 CREATE INDEX idx_attempts_machine_active
   ON attempts(machine_id, state)
   WHERE state IN ('leased', 'preparing', 'waiting_resource', 'running', 'swarm_monitoring', 'waiting_approval');
+
+-- 每机 Agent 稀疏覆盖配置（SQLite v8 解绑 adapter CHECK 并新增双轨主 CLI 路径与单向掩码 env_json）
+-- 完整定义见 internal/store/schema.go：
+--   machine_agent_settings(machine_id, adapter CHECK(length(trim(adapter)) > 0),
+--     enabled, bin, main_cli_bin, args_json, default_model, max_live_workers, env_json, updated_at)
+-- 投影铁律：env_json 仅在 Hub -> Runner 的 runner.config 通道按需下发；对外 REST/WS 的 AgentProbe
+-- 仅暴露排序去重后的键名数组 envKeys（绝不回显明文），PATCH 仅接受增量 setEnv / unsetEnv。
 
 -- 批注/followup 排队表（当目标任务正处于 running/swarm_monitoring 且用户选择"等当前轮结束后续跑"时持久暂存）
 CREATE TABLE task_pending_inputs (
@@ -488,10 +499,21 @@ machines:
         idleCloseSeconds: 1200     # 20 分钟无活跃转 session/close
       claude:
         bin: "claude-agent-acp"
+        mainCliBin: "/usr/local/bin/claude"  # 可选：显式指定双轨主 CLI 路径（YAML 字段在 UI 锁定）
         maxLiveWorkers: 4
         idleCloseSeconds: 900
       codex:
         bin: "codex-acp"
+        maxLiveWorkers: 4
+        idleCloseSeconds: 900
+      opencode:
+        bin: "opencode"
+        defaultArgs: ["acp"]
+        maxLiveWorkers: 4
+        idleCloseSeconds: 900
+      pi:
+        bin: "pi-acp"
+        mainCliBin: "/usr/local/bin/pi"
         maxLiveWorkers: 4
         idleCloseSeconds: 900
     exclusiveResources: {}
@@ -729,7 +751,7 @@ On a live connection, timelines, Hebi8 main and active project lists remain fres
 | Hub → Runner | `attempt.cancel` | `{ attemptId, leaseToken }` → 触发 ACP `session/cancel` 与子进程清理。 |
 | Hub → Runner | `approval.decision` | `{ approvalId, decisionId, attemptId, payloadSha256, optionId, decidedBy }` → Runner 按 `decisionId` 幂等去重；核对内存挂起句柄的 `approvalId + payloadSha256` 一致后回写 ACP `session/request_permission` 响应，再通过统一 Outbox 上报 `approval_ack`。若句柄已不在，回报 `approval.stale`。 |
 | Hub → Runner | `session.close` | `{ wbSessionId, providerSessionId }` → 进入该 session 串行队列并关闭空闲 worker。 |
-| Hub → Runner | `runner.config` / `runner.rpc` | 热下发每机 Agent 覆盖配置或按需触发 `probe \| test_agent \| install_bridge \| list_dirs \| check_repo`（详见 [onboarding-and-machine-setup.md](./onboarding-and-machine-setup.md)）。 |
+| Hub → Runner | `runner.config` / `runner.rpc` | 热下发每机 Agent 覆盖配置（含 `bin`、`mainCliBin`、`env`）或按需触发 `probe \| test_agent \| install_bridge(upgrade?) \| list_dirs \| check_repo`（详见 [onboarding-and-machine-setup.md](./onboarding-and-machine-setup.md)）。 |
 | Runner → Hub | `runner.heartbeat` | 每 10s 发送 `{ machineId, runnerInstanceId, heartbeatSeq?, liveAttemptLeaseTokens[], resources, workerRssMb, outboxPending?, busSpoolPending? }`。迟到心跳和重连握手共用下述恢复条件。 |
 | Hub → Runner | `hub.heartbeat_ack` | 对宣告 `lease.v2` 的 Runner 回传 `heartbeatSeq`、`serverTime`、`leaseTtlMs`、`renewedUntilByAttempt` 和 `expiredAttemptIds`。已开工的尝试收到明确过期通知才按失租处理。 |
 | Runner → Hub | `attempt.outbox_batch` | **每 Attempt 唯一有序通道**（统一承载事件、状态变更、审批请求、审批回执、交付发布与 `input_injected` 确认帧）：`{ attemptId, leaseToken, items: [{ outboxSeq, eventId, frameType, payload, ts }] }`。 |

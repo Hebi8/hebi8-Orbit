@@ -67,7 +67,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   after_task_id       TEXT NOT NULL DEFAULT '',
   required_capability TEXT NOT NULL,
   required_resources  TEXT NOT NULL DEFAULT '[]',
-  preferred_adapter   TEXT NOT NULL DEFAULT 'agy' CHECK (preferred_adapter IN (%s)),
+  preferred_adapter   TEXT NOT NULL DEFAULT 'agy' CHECK (length(trim(preferred_adapter)) > 0),
   desired_config_json TEXT NOT NULL DEFAULT '{}',
   state               TEXT NOT NULL CHECK (state IN (%s)),
   waiting_reason      TEXT,
@@ -95,7 +95,7 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
   task_id             TEXT NOT NULL,
   project_id          TEXT NOT NULL,
   machine_id          TEXT NOT NULL REFERENCES machines(machine_id),
-  adapter             TEXT NOT NULL CHECK (adapter IN (%s)),
+  adapter             TEXT NOT NULL CHECK (length(trim(adapter)) > 0),
   provider_session_id TEXT,
   cwd                 TEXT NOT NULL,
   desired_config_json TEXT NOT NULL,
@@ -120,7 +120,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   project_id          TEXT NOT NULL,
   attempt_no          INTEGER NOT NULL,
   machine_id          TEXT NOT NULL REFERENCES machines(machine_id),
-  adapter             TEXT NOT NULL CHECK (adapter IN (%s)),
+  adapter             TEXT NOT NULL CHECK (length(trim(adapter)) > 0),
   wb_session_id       TEXT REFERENCES agent_sessions(wb_session_id),
   trigger_kind        TEXT NOT NULL CHECK (trigger_kind IN (%s)),
   trigger_payload_json TEXT NOT NULL DEFAULT '{}',
@@ -357,12 +357,9 @@ END;
 `,
 		protocol.SQLInClause(protocol.AllTransportModes),
 		protocol.SQLInClause(protocol.AllMachineStatuses),
-		protocol.SQLInClause(protocol.AllAdapters),
 		protocol.SQLInClause(protocol.AllTaskStates),
 		protocol.SQLInClause(protocol.AllTaskCreatedBy),
-		protocol.SQLInClause(protocol.AllSessionAdapters),
 		protocol.SQLInClause(protocol.AllSessionRuntimeStates),
-		protocol.SQLInClause(protocol.AllAdapters),
 		protocol.SQLInClause(protocol.AllTriggerKinds),
 		protocol.SQLInClause(protocol.AllDeployPhases),
 		protocol.SQLInClause(protocol.AllAttemptStates),
@@ -578,12 +575,14 @@ CREATE INDEX IF NOT EXISTS idx_pairing_codes_state_exp
 
 CREATE TABLE IF NOT EXISTS machine_agent_settings (
   machine_id       TEXT NOT NULL,
-  adapter          TEXT NOT NULL CHECK (adapter IN (%s)),
+  adapter          TEXT NOT NULL CHECK (length(trim(adapter)) > 0),
   enabled          INTEGER,
   bin              TEXT,
+  main_cli_bin     TEXT,
   args_json        TEXT,
   default_model    TEXT,
   max_live_workers INTEGER,
+  env_json         TEXT,
   updated_at       INTEGER NOT NULL,
   PRIMARY KEY (machine_id, adapter)
 );
@@ -591,7 +590,6 @@ CREATE TABLE IF NOT EXISTS machine_agent_settings (
 		protocol.SQLInClause(protocol.AllTransportModes),
 		protocol.SQLInClause(protocol.AllPairingScopes),
 		protocol.SQLInClause(protocol.AllPairingCodeStates),
-		protocol.SQLInClause(protocol.AllSessionAdapters),
 	)
 }
 

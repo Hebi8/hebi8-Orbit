@@ -288,6 +288,13 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	if wantsAgyYolo && !d.ExplicitFullPermission {
 		return "", "", false, "", "", errors.New("agy YOLO requires explicit full permission for this turn")
 	}
+	wantsPiYolo := adapter == protocol.AdapterPi &&
+		(protocol.IsFullBypassMode(d.DesiredConfig["mode"]) ||
+			protocol.IsFullBypassMode(d.DesiredConfig["approvals"]) ||
+			protocol.IsFullBypassMode(d.DesiredConfig["_approvals"]))
+	if wantsPiYolo && !d.ExplicitFullPermission {
+		return "", "", false, "", "", errors.New("pi YOLO requires explicit full permission for this turn")
+	}
 	oldAgyYolo := agyDriverSkipsPermissions(slot.driver)
 	modeChanged := adapter == protocol.AdapterAgy && slot.driver != nil && oldAgyYolo != wantsAgyYolo
 	sameAdapter := slot.adapter == "" || slot.adapter == adapter
@@ -846,6 +853,22 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		}
 	}
 
+	// Pi YOLO is single-turn only: when an unauthorized follow-up reuses or resumes a Pi session
+	// still in yolo mode without an explicit mode override, force reset to "policy" and verify it
+	// before Prompt so pi-acp never silently skips permission gating across turns.
+	if adapter == protocol.AdapterPi && !d.ExplicitFullPermission &&
+		strings.TrimSpace(desiredForApply["mode"]) == "" &&
+		strings.TrimSpace(desiredForApply["approvals"]) == "" &&
+		strings.TrimSpace(desiredForApply["_approvals"]) == "" &&
+		(protocol.IsFullBypassMode(currentSessionMode(sessionOpts, sessionModes)) || protocol.IsFullBypassMode(slot.appliedMode)) {
+		cloned := make(map[string]string, len(desiredForApply)+1)
+		for k, v := range desiredForApply {
+			cloned[k] = v
+		}
+		cloned["mode"] = "policy"
+		desiredForApply = cloned
+	}
+
 	// IRON LAW: Re-apply and strictly verify every desired config option before sending prompt
 	updatedOpts, appliedMode, err := r.applyAndVerifyConfig(ctx, drv, sid, desiredForApply, sessionOpts, sessionModes)
 	if err != nil {
@@ -1020,16 +1043,26 @@ func hashProjectEnv(env map[string]string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+func isModeConfigOption(sel *acp.SessionConfigOptionSelect) bool {
+	if sel == nil {
+		return false
+	}
+	id := string(sel.Id)
+	if id == "mode" || id == "approvals" {
+		return true
+	}
+	if sel.Category != nil {
+		cat := configCategoryString(*sel.Category)
+		if cat == "mode" || cat == "_approvals" {
+			return true
+		}
+	}
+	return false
+}
+
 func currentSessionMode(opts []acp.SessionConfigOption, modes *acp.SessionModeState) string {
 	for _, opt := range opts {
-		if opt.Select == nil {
-			continue
-		}
-		cat := ""
-		if opt.Select.Category != nil {
-			cat = configCategoryString(*opt.Select.Category)
-		}
-		if cat == "mode" || string(opt.Select.Id) == "mode" {
+		if isModeConfigOption(opt.Select) {
 			return strings.TrimSpace(string(opt.Select.CurrentValue))
 		}
 	}
@@ -1127,7 +1160,7 @@ func (r *Runner) applyAndVerifyConfig(
 		if !verifyConfigOptionApplied(resp.ConfigOptions, resolvedID, resolvedVal) {
 			return currentOpts, appliedMode, fmt.Errorf("configId %q (resolved %q) verification mismatch (expected %q)", k, resolvedID, resolvedVal)
 		}
-		isModeOpt := k == "mode" || resolvedID == "mode" || (matched != nil && matched.Category != nil && configCategoryString(*matched.Category) == "mode")
+		isModeOpt := k == "mode" || resolvedID == "mode" || resolvedID == "approvals" || isModeConfigOption(matched)
 		if isModeOpt {
 			appliedMode = resolvedVal
 		}
@@ -1174,14 +1207,19 @@ func resolveConfigOptionTarget(opts []acp.SessionConfigOption, desiredKey, desir
 			break
 		}
 	}
-	// 2. Category match fallback (e.g. Orbit "thought_level" or "effort" -> category "thought_level")
+	// 2. Category match fallback (e.g. Orbit "thought_level" or "effort" -> category "thought_level",
+	//    or Orbit "mode" -> category "mode" / "_approvals")
 	if matched == nil {
 		wantCat := desiredKey
 		if wantCat == "effort" || wantCat == "reasoning_effort" {
 			wantCat = "thought_level"
 		}
 		for _, o := range opts {
-			if o.Select != nil && o.Select.Category != nil && configCategoryString(*o.Select.Category) == wantCat {
+			if o.Select == nil || o.Select.Category == nil {
+				continue
+			}
+			cat := configCategoryString(*o.Select.Category)
+			if cat == wantCat || (wantCat == "mode" && cat == "_approvals") {
 				matched = o.Select
 				break
 			}
@@ -1200,6 +1238,14 @@ func resolveConfigOptionTarget(opts []acp.SessionConfigOption, desiredKey, desir
 			}
 		}
 	}
+	if matched == nil && desiredKey == "mode" {
+		for _, o := range opts {
+			if isModeConfigOption(o.Select) {
+				matched = o.Select
+				break
+			}
+		}
+	}
 	if matched == nil {
 		return nil, desiredKey, desiredVal
 	}
@@ -1210,11 +1256,7 @@ func resolveConfigOptionTarget(opts []acp.SessionConfigOption, desiredKey, desir
 	}
 
 	// Normalized cross-adapter alias mapping ONLY when the option explicitly advertises the mapped value
-	cat := ""
-	if matched.Category != nil {
-		cat = configCategoryString(*matched.Category)
-	}
-	if cat == "mode" || string(matched.Id) == "mode" {
+	if isModeConfigOption(matched) {
 		for _, cand := range normalizedModeCandidates(desiredVal) {
 			if slices.Contains(allowed, cand) {
 				return matched, string(matched.Id), cand
@@ -1248,15 +1290,15 @@ func collectSelectOptionValues(opts acp.SessionConfigSelectOptions) []string {
 func normalizedModeCandidates(raw string) []string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "ask", "default":
-		return []string{"default", "workspace-write", "read-only"}
+		return []string{"default", "workspace-write", "policy", "build", "read-only"}
 	case "auto":
-		return []string{"auto", "agent", "acceptEdits", "accept-edits"}
+		return []string{"auto", "agent", "acceptEdits", "accept-edits", "policy", "build"}
 	case "full", "yolo", "bypass", "bypasspermissions", "agent-full-access":
-		return []string{"bypassPermissions", "agent-full-access", "auto"}
+		return []string{"bypassPermissions", "agent-full-access", "yolo", "auto", "build"}
 	case "accept-edits", "acceptedits":
-		return []string{"accept-edits", "acceptEdits", "workspace-write"}
-	case "plan":
-		return []string{"plan", "read-only"}
+		return []string{"accept-edits", "acceptEdits", "workspace-write", "policy", "build"}
+	case "plan", "read-only", "readonly":
+		return []string{"plan", "read-only", "readonly"}
 	default:
 		return nil
 	}
@@ -1433,12 +1475,7 @@ func generateOrbitMCPServerName() string {
 }
 
 func isSupportedMCPNamespaceAdapter(adapter protocol.Adapter) bool {
-	switch adapter {
-	case protocol.AdapterAgy, protocol.AdapterClaude, protocol.AdapterCodex:
-		return true
-	default:
-		return false
-	}
+	return protocol.SessionAdapter(adapter).IsValid()
 }
 
 func (r *Runner) ensureSessionDelegateTokenLocked(slot *sessionSlot, d protocol.AttemptDispatchFrame) string {

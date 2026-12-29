@@ -51,6 +51,8 @@ func main() {
 		agyBin      = flag.String("agy-bin", "", "override agy executable path")
 		claudeBin   = flag.String("claude-bin", "", "override claude-agent-acp executable path")
 		codexBin    = flag.String("codex-bin", "", "override codex-acp executable path")
+		opencodeBin = flag.String("opencode-bin", "", "override opencode executable path")
+		piBin       = flag.String("pi-bin", "", "override pi-acp executable path")
 		h8oBinDir   = flag.String("h8o-bin-dir", "", "directory containing h8o CLI to prepend to child PATH")
 		idleClose   = flag.Int("idle-close-seconds", -1, "idle ACP session close timeout in seconds (0 disables)")
 		parentPID   = flag.Int("parent-pid", 0, "optional parent PID to watch; exits cleanly if parent disappears")
@@ -171,9 +173,11 @@ func main() {
 	}
 
 	binOverrides := map[protocol.Adapter]string{
-		protocol.AdapterAgy:    strings.TrimSpace(*agyBin),
-		protocol.AdapterClaude: strings.TrimSpace(*claudeBin),
-		protocol.AdapterCodex:  strings.TrimSpace(*codexBin),
+		protocol.AdapterAgy:      strings.TrimSpace(*agyBin),
+		protocol.AdapterClaude:   strings.TrimSpace(*claudeBin),
+		protocol.AdapterCodex:    strings.TrimSpace(*codexBin),
+		protocol.AdapterOpenCode: strings.TrimSpace(*opencodeBin),
+		protocol.AdapterPi:       strings.TrimSpace(*piBin),
 	}
 
 	const defaultIdleCloseSeconds = 14400

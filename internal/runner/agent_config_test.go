@@ -3,9 +3,11 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -365,5 +367,395 @@ func TestScopedDriverCleanedOnConfigFailureAndRunnerClose(t *testing.T) {
 	defer mu.Unlock()
 	if !created[1].closed {
 		t.Fatalf("expected Runner.Close to close remaining slot scopedDriver #1")
+	}
+}
+
+func TestOpenCodeAndPiPathResolutionPiPkgDirAndEnvHotReload(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fake CLI fixtures")
+	}
+
+	// Verify OpenCode default args are ["acp"] (never "--stdio").
+	ocDrv := NewAdapterDriver(protocol.AdapterOpenCode, AgyDriverConfig{})
+	if ocDrv.cfg.Bin != "opencode" || !slices.Equal(ocDrv.cfg.Args, []string{"acp"}) {
+		t.Fatalf("unexpected OpenCode defaults: bin=%q args=%v", ocDrv.cfg.Bin, ocDrv.cfg.Args)
+	}
+
+	tmp := t.TempDir()
+	sysBin := filepath.Join(tmp, "sysbin")
+	dataDir := filepath.Join(tmp, "data")
+	managedBin := filepath.Join(dataDir, "acp-adapters", "node_modules", ".bin")
+	customPkg := filepath.Join(tmp, "custom-node", "lib", "node_modules", "@earendil-works", "pi-coding-agent")
+	customPiTarget := filepath.Join(customPkg, "bin", "pi.js")
+	for _, d := range []string{sysBin, managedBin, filepath.Dir(customPiTarget)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeExec := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	envLog := filepath.Join(tmp, "probe-env.log")
+	acpScript := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.19.6"; exit 0; fi
+printf 'ARGS=%%s|OLLAMA=%%s|PIPKG=%%s|PATH=%%s\n' "$*" "$OLLAMA_HOST" "$PI_ACP_PI_PACKAGE_DIR" "$PATH" >> %q
+while IFS= read -r line; do
+  id=$(printf '%%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"fake","version":"1.19.6"}}}\n' "$id";;
+    *'"session/new"'*) printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"s1","configOptions":[{"id":"approvals","name":"Approvals","type":"select","category":"_approvals","currentValue":"policy","options":[{"value":"policy","name":"Policy"},{"value":"yolo","name":"YOLO"},{"value":"readonly","name":"Read-only"}]}]}}\n' "$id";;
+  esac
+done
+`, envLog)
+
+	// 1. OpenCode (SingleTrack): system PATH beats managed acp-adapters.
+	sysOpenCode := filepath.Join(sysBin, "opencode")
+	managedOpenCode := filepath.Join(managedBin, "opencode")
+	writeExec(sysOpenCode, acpScript)
+	writeExec(managedOpenCode, acpScript)
+
+	m := &AgentManager{
+		cfg:        AgentManagerConfig{DataDir: dataDir, SocketPath: filepath.Join(tmp, "runner.sock")},
+		mergedPATH: strings.Join([]string{sysBin, "/usr/bin", "/bin", managedBin}, string(os.PathListSeparator)),
+		hubConfigs: map[string]protocol.RunnerAgentConfig{},
+		probes:     map[protocol.Adapter]protocol.AgentProbe{},
+		capCache:   map[string]cachedAgentCaps{},
+		cacheEpoch: map[protocol.Adapter]uint64{},
+	}
+
+	ocProbe := m.ProbeOne(t.Context(), protocol.AdapterOpenCode)
+	if ocProbe.State != protocol.AgentStateReady || ocProbe.BridgeBin != sysOpenCode || ocProbe.MainCLI != sysOpenCode || ocProbe.Source != "path" || !ocProbe.CanInstall || !ocProbe.ManagedInstalled {
+		t.Fatalf("expected system opencode to beat managed: %+v", ocProbe)
+	}
+	// Remove system opencode -> falls back to managed.
+	if err := os.Remove(sysOpenCode); err != nil {
+		t.Fatal(err)
+	}
+	ocFallback := m.ProbeOne(t.Context(), protocol.AdapterOpenCode)
+	if ocFallback.BridgeBin != managedOpenCode || ocFallback.Source != "managed" {
+		t.Fatalf("expected fallback to managed opencode, got %+v", ocFallback)
+	}
+
+	// 2. Pi (DualTrack): Main CLI prefers system PATH (with EvalSymlinks -> PI_ACP_PI_PACKAGE_DIR),
+	//    while Bridge prefers managed acp-adapters over system PATH.
+	piVerCount := filepath.Join(tmp, "pi-ver.log")
+	writeExec(customPiTarget, fmt.Sprintf("#!/bin/sh\necho hit >> %q\necho 1.12.0\n", piVerCount))
+	if err := os.WriteFile(filepath.Join(customPkg, "package.json"), []byte(`{"name":"@earendil-works/pi-coding-agent","version":"1.12.0"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sysPiLink := filepath.Join(sysBin, "pi")
+	if err := os.Symlink(customPiTarget, sysPiLink); err != nil {
+		t.Fatal(err)
+	}
+	writeExec(filepath.Join(managedBin, "pi"), "#!/bin/sh\necho 1.0.0\n")
+	writeExec(filepath.Join(sysBin, "pi-acp"), acpScript)
+	managedPiACP := filepath.Join(managedBin, "pi-acp")
+	writeExec(managedPiACP, acpScript)
+
+	// Apply machine agent Env (including reserved keys that must be filtered out).
+	m.ApplyHubConfig(protocol.RunnerConfigPayload{
+		ConfigRev: 1,
+		Agents: map[string]protocol.RunnerAgentConfig{
+			string(protocol.AdapterPi): {
+				Env: map[string]string{
+					"OLLAMA_HOST":       "http://127.0.0.1:11434",
+					"PATH":              "/evil/path",
+					"ORBIT_RUNNER_SOCK": "/evil/sock",
+				},
+			},
+		},
+	})
+
+	piProbe := m.ProbeOne(t.Context(), protocol.AdapterPi)
+	if piProbe.State != protocol.AgentStateReady || piProbe.MainCLI != sysPiLink || piProbe.MainCLIVersion != "1.12.0" || piProbe.BridgeBin != managedPiACP || piProbe.Source != "managed" {
+		t.Fatalf("unexpected pi probe: %+v", piProbe)
+	}
+	if !slices.Equal(piProbe.EnvKeys, []string{"OLLAMA_HOST"}) {
+		t.Fatalf("expected sanitized EnvKeys [OLLAMA_HOST], got %v", piProbe.EnvKeys)
+	}
+	if len(piProbe.Modes) != 3 || piProbe.DefaultMode != "policy" {
+		t.Fatalf("expected approvals configOptions mapped to modes, got default=%q modes=%+v", piProbe.DefaultMode, piProbe.Modes)
+	}
+
+	// Second probe without binary change must NOT re-spawn `pi --version`.
+	_ = m.ProbeOne(t.Context(), protocol.AdapterPi)
+	if verLog, err := os.ReadFile(piVerCount); err != nil || strings.Count(string(verLog), "hit") != 1 {
+		t.Fatalf("expected cached pi --version (1 hit), got %q (%v)", verLog, err)
+	}
+
+	// Check probeACPCapabilities received OLLAMA_HOST, resolved PI_ACP_PI_PACKAGE_DIR, and untouched PATH.
+	rawEnvLog, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedPkgDir, _ := filepath.EvalSymlinks(customPkg)
+	if !strings.Contains(string(rawEnvLog), "OLLAMA=http://127.0.0.1:11434|PIPKG="+resolvedPkgDir) &&
+		!strings.Contains(string(rawEnvLog), "OLLAMA=http://127.0.0.1:11434|PIPKG="+customPkg) {
+		t.Fatalf("expected probe env to carry OLLAMA_HOST and PI_ACP_PI_PACKAGE_DIR, log:\n%s", rawEnvLog)
+	}
+	if strings.Contains(string(rawEnvLog), "/evil/path") {
+		t.Fatalf("reserved PATH override leaked into probe env:\n%s", rawEnvLog)
+	}
+
+	// Check buildDriver precedence: Machine Agent Env < ProjectEnv < Orbit isolation (PATH, ORBIT_RUNNER_SOCK).
+	sig1, ok := m.DriverSignatureFor(protocol.AdapterPi)
+	if !ok || sig1 == "" {
+		t.Fatal("expected valid DriverSignatureFor(pi)")
+	}
+	drv, _, ok := m.BuildDriverWithEnvFor(protocol.AdapterPi, map[string]string{
+		"OLLAMA_HOST":       "http://127.0.0.1:22434",
+		"ORBIT_RUNNER_SOCK": "/evil/project-sock",
+	})
+	if !ok {
+		t.Fatal("BuildDriverWithEnvFor(pi) failed")
+	}
+	drvEnv := drv.buildEnv()
+	if !slices.Contains(drvEnv, "OLLAMA_HOST=http://127.0.0.1:22434") {
+		t.Fatalf("expected ProjectEnv to override Machine Agent Env: %v", drvEnv)
+	}
+	if !slices.Contains(drvEnv, "PATH="+m.mergedPATH) {
+		t.Fatalf("expected Orbit mergedPATH to win over agent/project env")
+	}
+	absSock, _ := filepath.Abs(m.cfg.SocketPath)
+	if !slices.Contains(drvEnv, "ORBIT_RUNNER_SOCK="+absSock) {
+		t.Fatalf("expected Orbit ORBIT_RUNNER_SOCK to win over project env")
+	}
+
+	// Mutating Hub Env must change DriverSignatureFor immediately.
+	m.ApplyHubConfig(protocol.RunnerConfigPayload{
+		ConfigRev: 2,
+		Agents: map[string]protocol.RunnerAgentConfig{
+			string(protocol.AdapterPi): {
+				Env: map[string]string{"OLLAMA_HOST": "http://127.0.0.1:33434"},
+			},
+		},
+	})
+	sig2, ok := m.DriverSignatureFor(protocol.AdapterPi)
+	if !ok || sig2 == sig1 {
+		t.Fatalf("expected DriverSignatureFor to change after Env update: sig1=%q sig2=%q", sig1, sig2)
+	}
+
+	// Missing explicit MainCLIBin reports AgentStateError (hintCode: bin_not_found).
+	m.ApplyHubConfig(protocol.RunnerConfigPayload{
+		ConfigRev: 3,
+		Agents: map[string]protocol.RunnerAgentConfig{
+			string(protocol.AdapterPi): {MainCLIBin: filepath.Join(tmp, "nonexistent-pi")},
+		},
+	})
+	missProbe := m.ProbeOne(t.Context(), protocol.AdapterPi)
+	if missProbe.State != protocol.AgentStateError || missProbe.HintCode != "bin_not_found" {
+		t.Fatalf("expected bin_not_found error for missing MainCLIBin, got %+v", missProbe)
+	}
+}
+
+func TestOpenCodeAndPiModeMappingAndCLILoginSpecs(t *testing.T) {
+	t.Parallel()
+	catApprovals := acp.SessionConfigOptionCategory("_approvals")
+	piOpts := []acp.SessionConfigOption{
+		{
+			Select: &acp.SessionConfigOptionSelect{
+				Id:           "approvals",
+				Category:     &catApprovals,
+				CurrentValue: "policy",
+				Options: acp.SessionConfigSelectOptions{
+					Ungrouped: &acp.SessionConfigSelectOptionsUngrouped{
+						{Value: "policy", Name: "Policy"},
+						{Value: "yolo", Name: "YOLO"},
+						{Value: "readonly", Name: "Read-only"},
+					},
+				},
+			},
+		},
+	}
+	if got := currentSessionMode(piOpts, nil); got != "policy" {
+		t.Fatalf("currentSessionMode(approvals) = %q, want policy", got)
+	}
+	for _, tc := range []struct{ want, resolved string }{
+		{"ask", "policy"},
+		{"auto", "policy"},
+		{"full", "yolo"},
+		{"yolo", "yolo"},
+		{"plan", "readonly"},
+		{"read-only", "readonly"},
+		{"readonly", "readonly"},
+	} {
+		matched, id, val := resolveConfigOptionTarget(piOpts, "mode", tc.want)
+		if matched == nil || id != "approvals" || val != tc.resolved {
+			t.Errorf("Pi mode %q -> (%v, %q, %q), want (approvals, %q)", tc.want, matched != nil, id, val, tc.resolved)
+		}
+	}
+
+	ocModes := []acp.SessionMode{{Id: "build", Name: "Build"}, {Id: "plan", Name: "Plan"}}
+	for _, tc := range []struct{ want, resolved string }{
+		{"ask", "build"},
+		{"auto", "build"},
+		{"full", "build"},
+		{"plan", "plan"},
+	} {
+		got, ok := resolveLegacySessionMode(ocModes, tc.want)
+		if !ok || got != tc.resolved {
+			t.Errorf("OpenCode mode %q -> (%q, %v), want %q", tc.want, got, ok, tc.resolved)
+		}
+	}
+
+	// Verify defaultResolveCLILogin for OpenCode and Pi.
+	tmp := t.TempDir()
+	ocBin := filepath.Join(tmp, "opencode")
+	piBridge := filepath.Join(tmp, "pi-acp")
+	for _, p := range []string{ocBin, piBridge} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	am := &AgentManager{
+		cfg: AgentManagerConfig{
+			DataDir: tmp,
+			FlagBins: map[protocol.Adapter]string{
+				protocol.AdapterOpenCode: ocBin,
+				protocol.AdapterPi:       piBridge,
+			},
+		},
+		mergedPATH: tmp,
+		hubConfigs: map[string]protocol.RunnerAgentConfig{},
+	}
+	authMgr := NewAgentAuthManager(AgentAuthManagerConfig{MachineID: "test-node", AgentMgr: am})
+	defer authMgr.Close()
+
+	ocSpec, err := authMgr.defaultResolveCLILogin(protocol.AdapterOpenCode, "")
+	if err != nil || ocSpec.Bin != ocBin || !slices.Equal(ocSpec.Args, []string{"auth", "login"}) {
+		t.Fatalf("unexpected opencode CLI login spec: %+v err=%v", ocSpec, err)
+	}
+	piSpec, err := authMgr.defaultResolveCLILogin(protocol.AdapterPi, "")
+	if err != nil || piSpec.Bin != piBridge || !slices.Equal(piSpec.Args, []string{"--terminal-login"}) {
+		t.Fatalf("unexpected pi CLI login spec: %+v err=%v", piSpec, err)
+	}
+}
+
+func TestTestAgentNeverLeaksEnvSecretFromStderrOrRPCError(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fake ACP fixture")
+	}
+	const secret = "MY_CUSTOM_NONPREFIX_SECRET_987654"
+
+	// First call (probe) succeeds; second call (active TestAgent) dumps the configured Env secret
+	// to stderr AND returns it in a JSON-RPC error before exiting.
+	scriptTemplate := `#!/bin/sh
+if [ -f %q ]; then
+  echo "fatal env dump: CUSTOM_TOKEN=$CUSTOM_TOKEN" >&2
+  while IFS= read -r line; do
+    id=$(printf '%%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    case "$line" in
+      *'"initialize"'*)
+        if [ "$(cat %q)" = "init" ]; then exit 1; fi
+        printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"oc","version":"1.19.6"}}}\n' "$id"
+        ;;
+      *'"session/new"'*)
+        printf '{"jsonrpc":"2.0","id":%%s,"error":{"code":-32000,"message":"rpc leaked $CUSTOM_TOKEN"}}\n' "$id"
+        exit 0
+        ;;
+    esac
+  done
+  exit 1
+fi
+printf %q > %q
+while IFS= read -r line; do
+  id=$(printf '%%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"oc","version":"1.19.6"}}}\n' "$id";;
+    *'"session/new"'*) printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"s1"}}\n' "$id";;
+  esac
+done
+`
+
+	for _, failMode := range []string{"init", "session"} {
+		t.Run(failMode, func(t *testing.T) {
+			subDir := t.TempDir()
+			subFlag := filepath.Join(subDir, "fail-next")
+			subScript := fmt.Sprintf(scriptTemplate, subFlag, subFlag, failMode, subFlag)
+			subBin := filepath.Join(subDir, "opencode")
+			if err := os.WriteFile(subBin, []byte(subScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			m := &AgentManager{
+				cfg: AgentManagerConfig{
+					DataDir:  subDir,
+					FlagBins: map[protocol.Adapter]string{protocol.AdapterOpenCode: subBin},
+				},
+				mergedPATH: "/usr/bin:/bin",
+				hubConfigs: map[string]protocol.RunnerAgentConfig{
+					string(protocol.AdapterOpenCode): {
+						Env: map[string]string{"CUSTOM_TOKEN": secret},
+					},
+				},
+				probes:     map[protocol.Adapter]protocol.AgentProbe{},
+				capCache:   map[string]cachedAgentCaps{},
+				cacheEpoch: map[protocol.Adapter]uint64{},
+			}
+			probe, _, err := m.TestAgent(t.Context(), protocol.AdapterOpenCode)
+			if err == nil {
+				t.Fatalf("expected TestAgent error for %s failure", failMode)
+			}
+			if strings.Contains(err.Error(), secret) ||
+				strings.Contains(probe.Detail, secret) ||
+				(probe.LastTest != nil && strings.Contains(probe.LastTest.Error, secret)) {
+				t.Fatalf("TestAgent leaked env secret! err=%q detail=%q lastTest=%+v", err.Error(), probe.Detail, probe.LastTest)
+			}
+			if probe.State != protocol.AgentStateError || probe.HintCode != "test_error" || probe.LastTest == nil || probe.LastTest.OK {
+				t.Fatalf("unexpected probe after failed TestAgent: %+v", probe)
+			}
+		})
+	}
+}
+
+func TestMainCLIVersionConcurrentSingleFlight(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fake CLI fixture")
+	}
+	tmp := t.TempDir()
+	counter := filepath.Join(tmp, "hits.log")
+	cli := filepath.Join(tmp, "pi")
+	script := fmt.Sprintf("#!/bin/sh\n/bin/sleep 0.05\necho hit >> %q\necho 1.12.0\n", counter)
+	if err := os.WriteFile(cli, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := &AgentManager{
+		cfg:        AgentManagerConfig{DataDir: tmp},
+		mergedPATH: "/usr/bin:/bin",
+		hubConfigs: map[string]protocol.RunnerAgentConfig{},
+	}
+
+	const workers = 4
+	results := make([]string, workers)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			results[idx] = m.mainCLIVersion(cli)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, v := range results {
+		if v != "1.12.0" {
+			t.Fatalf("worker %d got version %q, want 1.12.0", i, v)
+		}
+	}
+	raw, err := os.ReadFile(counter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits := strings.Count(string(raw), "hit"); hits != 1 {
+		t.Fatalf("expected exactly 1 concurrent --version spawn, got %d", hits)
 	}
 }

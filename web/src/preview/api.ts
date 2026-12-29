@@ -8,7 +8,7 @@ import { saveBlob } from '../lib/blobCache';
 import { diffFile, diffText } from './diff';
 import { media } from './media';
 import { mainId, previewTimelines } from './timelines';
-import { listDirs, previewWorkspace } from './workspace';
+import { applyPreviewAgentInstall, applyPreviewAgentUpdate, listDirs, previewWorkspace } from './workspace';
 import { previewParticipation } from './participation';
 
 type Hub = typeof api;
@@ -1062,13 +1062,13 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       const agents = getMachine(machineId).agents!;
       return { machineId, agents, probe: agents.find((a) => a.adapter === adapter) };
     },
+    async installMachineAgent(machineId, adapter, req = {}) {
+      assertWorkWrite();
+      return applyPreviewAgentInstall(getMachine(machineId), adapter, req);
+    },
     async updateMachineAgent(machineId, adapter, input) {
-      const agents = getMachine(machineId).agents!;
-      const probe = agents.find((a) => a.adapter === adapter)!;
-      probe.defaultModel = input.defaultModel ?? probe.defaultModel;
-      probe.enabled = input.enabled ?? probe.enabled;
-      probe.state = probe.enabled ? 'ready' : 'disabled';
-      return structuredClone({ machineId, agents, probe });
+      assertWorkWrite();
+      return applyPreviewAgentUpdate(getMachine(machineId), adapter, input);
     },
     async handoverHub({ targetMachineId }) {
       const blockers = allTasks().filter((t) => t.activeAttemptId).map(({ taskId, title, state }) => ({ taskId, title, state }));

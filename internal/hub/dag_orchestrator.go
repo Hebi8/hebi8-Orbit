@@ -808,7 +808,13 @@ func (s *Server) resolveArbiterRoute(proj protocol.ProjectView, workerTask proto
 		return explicit, route, nil
 	}
 
-	candidates := []protocol.Adapter{protocol.AdapterClaude, protocol.AdapterAgy, protocol.AdapterCodex}
+	candidates := make([]protocol.Adapter, 0, len(protocol.Phase1ImplementedSessionAdapters))
+	candidates = append(candidates, protocol.AdapterClaude)
+	for _, adp := range protocol.Phase1ImplementedSessionAdapters {
+		if adp != protocol.AdapterClaude {
+			candidates = append(candidates, adp)
+		}
+	}
 	// Pass 1: pick the first online adapter distinct from BOTH Worker and Reviewer.
 	for _, cand := range candidates {
 		if cand == workerTask.PreferredAdapter || cand == gate.Adapter {

@@ -74,12 +74,61 @@ func TestNormalizeFullBypassModeForAdapter(t *testing.T) {
 		{protocol.AdapterCodex, "agent-full-access", "agent-full-access"},
 		{protocol.AdapterClaude, "yolo", "full"},
 		{protocol.AdapterClaude, "bypassPermissions", "bypassPermissions"},
+		{protocol.AdapterOpenCode, "yolo", "full"},
+		{protocol.AdapterPi, "yolo", "yolo"},
+		{protocol.AdapterPi, " YOLO ", "yolo"},
+		{protocol.AdapterPi, "full", "full"},
 		{protocol.AdapterAgy, "auto", "auto"},
 	}
 	for _, tc := range cases {
 		if got := protocol.NormalizeFullBypassModeForAdapter(tc.adapter, tc.mode); got != tc.want {
 			t.Errorf("NormalizeFullBypassModeForAdapter(%s, %q) = %q, want %q", tc.adapter, tc.mode, got, tc.want)
 		}
+	}
+	if protocol.IsAgyYoloMode(protocol.AdapterPi, "yolo") {
+		t.Fatal("Pi yolo mode must not be treated as persistent Agy YOLO mode")
+	}
+}
+
+func TestValidateAgentEnvKeyAndValue(t *testing.T) {
+	t.Parallel()
+	validKeys := []string{"OLLAMA_HOST", "OPENAI_API_KEY", "_PRIVATE_1", "a", strings.Repeat("A", 128), "  TRIMMED_KEY  "}
+	for _, k := range validKeys {
+		if err := protocol.ValidateAgentEnvKey(k); err != nil {
+			t.Errorf("expected valid env key %q, got error: %v", k, err)
+		}
+	}
+	invalidKeys := []string{
+		"",
+		"   ",
+		"1STARTS_WITH_DIGIT",
+		"BAD-DASH",
+		"BAD=EQ",
+		strings.Repeat("A", 129),
+		"PATH",
+		"path",
+		"ORBIT_RUNNER_SOCK",
+		"orbit_custom",
+		"LD_PRELOAD",
+		"ld_preload",
+		"LD_LIBRARY_PATH",
+		"DYLD_INSERT_LIBRARIES",
+		"dyld_library_path",
+		"NODE_OPTIONS",
+		"BASH_ENV",
+		"ENV",
+		"ZDOTDIR",
+	}
+	for _, k := range invalidKeys {
+		if err := protocol.ValidateAgentEnvKey(k); err == nil {
+			t.Errorf("expected invalid/reserved env key %q to fail validation", k)
+		}
+	}
+	if err := protocol.ValidateAgentEnvValue("http://127.0.0.1:11434"); err != nil {
+		t.Errorf("unexpected error for normal env value: %v", err)
+	}
+	if err := protocol.ValidateAgentEnvValue("bad\x00value"); err == nil {
+		t.Errorf("expected NUL byte env value to fail validation")
 	}
 }
 

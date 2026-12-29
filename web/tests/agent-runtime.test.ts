@@ -2,7 +2,16 @@
 import assert from 'node:assert/strict';
 import { beforeEach, expect, test } from 'vitest';
 import type { AgentAuthSessionView, AgentProbe, MachineView } from '../src/generated/protocol';
-import { effortLabel, probeEfforts } from '../src/lib/agentCaps';
+import { agentDisplayName, loginCommandFor } from '../src/components/AgentAuthCard';
+import {
+  ADAPTER_LABELS,
+  classifyPermissionMode,
+  defaultModeFor,
+  effortLabel,
+  isSingleTrackAdapter,
+  probeEfforts,
+  validateAgentEnvKey,
+} from '../src/lib/agentCaps';
 import {
   loadComposerPrefs,
   pickRememberedAdapter,
@@ -240,4 +249,64 @@ test('composerPrefs persists lastAdapter and per-adapter model/effort/mode acros
     effort: '',
     mode: 'full',
   });
+});
+
+test('opencode and pi labels, login commands, permission mode classification, and env key validation work cleanly', () => {
+  expect(ADAPTER_LABELS.opencode).toBe('OpenCode');
+  expect(ADAPTER_LABELS.pi).toBe('Pi');
+  expect(agentDisplayName('opencode')).toBe('OpenCode');
+  expect(agentDisplayName('pi')).toBe('Pi');
+  expect(loginCommandFor('opencode')).toBe('opencode auth login');
+  expect(loginCommandFor('pi')).toBe('pi-acp --terminal-login');
+  expect(isSingleTrackAdapter('agy')).toBe(true);
+  expect(isSingleTrackAdapter('opencode')).toBe(true);
+  expect(isSingleTrackAdapter('claude')).toBe(false);
+  expect(isSingleTrackAdapter('codex')).toBe(false);
+  expect(isSingleTrackAdapter('pi')).toBe(false);
+
+  expect(classifyPermissionMode('policy')).toBe('ask');
+  expect(classifyPermissionMode('readonly')).toBe('plan');
+  expect(classifyPermissionMode('build')).toBe('auto');
+  expect(classifyPermissionMode('yolo')).toBe('yolo');
+
+  const opencodeProbe: AgentProbe = {
+    adapter: 'opencode',
+    state: 'ready',
+    enabled: true,
+    modes: [{ id: 'plan', name: 'Plan' }, { id: 'build', name: 'Build' }],
+  };
+  const piProbe: AgentProbe = {
+    adapter: 'pi',
+    state: 'ready',
+    enabled: true,
+    modes: [{ id: 'readonly', name: 'Read-only' }, { id: 'policy', name: 'Policy' }, { id: 'yolo', name: 'YOLO' }],
+  };
+  expect(defaultModeFor(opencodeProbe, 'opencode', true)).toBe('build');
+  expect(defaultModeFor(opencodeProbe, 'opencode', false)).toBe('');
+  expect(defaultModeFor(piProbe, 'pi', true)).toBe('policy');
+  expect(defaultModeFor(piProbe, 'pi', false)).toBe('');
+
+  for (const okKey of ['OLLAMA_HOST', 'ANTHROPIC_BASE_URL', '_CUSTOM_KEY_1', 'a']) {
+    expect(validateAgentEnvKey(okKey)).toBeNull();
+  }
+  for (const badKey of [
+    '',
+    '123_BAD',
+    'FOO-BAR',
+    'A'.repeat(129),
+    'PATH',
+    'path',
+    'ORBIT_TOKEN',
+    'orbit_mcp_profile',
+    'LD_PRELOAD',
+    'LD_LIBRARY_PATH',
+    'DYLD_INSERT_LIBRARIES',
+    'dyld_library_path',
+    'NODE_OPTIONS',
+    'BASH_ENV',
+    'ENV',
+    'ZDOTDIR',
+  ]) {
+    expect(validateAgentEnvKey(badKey)).not.toBeNull();
+  }
 });
