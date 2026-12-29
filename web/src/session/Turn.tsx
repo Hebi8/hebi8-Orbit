@@ -22,6 +22,7 @@ import type {
   EventRecord,
   InboxItemView,
   MachineView,
+  PendingInput,
   ProjectView,
   TaskSummary,
   TaskTimelineResponse,
@@ -57,14 +58,8 @@ import {
 import { collectProjectMachineRoots } from '../lib/fileLinks';
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
-import { buildSegments, lastLiveStep, mergeTurnSegmentEvents, projectTurnMessages, selectTurnReply } from '../lib/segments';
-import {
-  indexChildReceiptBodies,
-  isBusOrSystemWakeup,
-  isDelegatedInitialAttempt,
-  isNonHumanWakeupAttempt,
-  resolveChildReceiptBody,
-} from '../lib/wakeup';
+import { lastLiveStep } from '../lib/segments';
+import { indexChildReceiptBodies, resolveChildReceiptBody } from '../lib/wakeup';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import {
   ChildReceiptCommRail,
@@ -75,82 +70,20 @@ import {
   stripChildReceiptLinesFromMixedWakeup,
   stripSystemWakeupBoilerplate,
 } from './CommRails';
+import { VoicePendingActions, VoiceReadTick } from './QueueBubbles';
 import { Segments } from './Segments';
+import {
+  buildVoiceTimelinePlan,
+  classifyTurnPrompt,
+  hasVoicePrewarmVisibleEvidence,
+  isEmptyVoicePrewarmAttempt,
+  isNativeVoiceTurn,
+  isVoiceC2CTurn,
+  isVoiceTurnContext,
+  projectAttemptSegments,
+} from './voiceChatGrouping';
 
-export { ChildReceiptCommRail, InboundCommRail, WakeupRail };
-
-function isSilentPrewarmReplyText(text: string): boolean {
-  const t = text.trim();
-  return t === '' || t === 'Done.' || t === 'Done';
-}
-
-function eventTextNonSilent(ev: EventRecord): boolean {
-  const p = ev.payload ?? {};
-  const source = typeof p.source === 'string' ? p.source : '';
-  if (source === 'bus_say') {
-    const body = typeof p.body === 'string' ? p.body : typeof p.text === 'string' ? p.text : '';
-    const detail = typeof p.detail === 'string' ? p.detail : '';
-    const spoken = typeof p.spoken === 'string' ? p.spoken : '';
-    return Boolean(body.trim() || detail.trim() || spoken.trim());
-  }
-  const messages = Array.isArray(p.messages) ? p.messages : [];
-  for (const m of messages) {
-    if (!m || typeof m !== 'object') continue;
-    const rec = m as Record<string, unknown>;
-    if (rec.kind === 'thought' || rec.kind === 'tool_call' || rec.kind === 'tool_result') continue;
-    const txt = typeof rec.text === 'string' ? rec.text : typeof rec.body === 'string' ? rec.body : '';
-    if (!isSilentPrewarmReplyText(txt)) return true;
-  }
-  const direct = typeof p.text === 'string' ? p.text : typeof p.body === 'string' ? p.body : '';
-  return !isSilentPrewarmReplyText(direct);
-}
-
-/**
- * Reports whether a `voice_prewarm` attempt already has any user-visible evidence
- * (prompt, injected human input, bus_say / non-"Done." prose, delivery, folder changes, or approval).
- */
-export function hasVoicePrewarmVisibleEvidence(
-  attempt: AttemptView,
-  tl: TaskTimelineResponse,
-  rawEvents?: readonly EventRecord[],
-): boolean {
-  if ((attempt.promptText ?? '').trim() !== '') return true;
-  if (attempt.outputDeliveryId) return true;
-  if ((attempt.folderChanges?.files?.length ?? 0) > 0) return true;
-  if (tl.inTurnInputs?.some((inp) => inp.attemptId === attempt.attemptId)) return true;
-  if (tl.approvals.some((ap) => ap.attemptId === attempt.attemptId)) return true;
-  if (tl.deliveries.some((d) => d.attemptId === attempt.attemptId)) return true;
-  for (const ev of tl.events) {
-    if (ev.attemptId !== attempt.attemptId) continue;
-    if (ev.kind === 'attempt.input_injected' || ev.kind === 'delivery.published') return true;
-    if (ev.kind === 'acp.message_batch' && eventTextNonSilent(ev)) return true;
-  }
-  if (rawEvents) {
-    for (const ev of rawEvents) {
-      if (ev.attemptId && ev.attemptId !== attempt.attemptId) continue;
-      if (ev.kind === 'attempt.input_injected') return true;
-      if (ev.kind === 'acp.message_batch' && eventTextNonSilent(ev)) return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Reports whether a `voice_prewarm` attempt is a confirmed empty standby shell that must be hidden.
- * For terminal historical attempts whose raw stream has not finished loading (`rawComplete === false`),
- * returns `false` until raw hydration completes so real historical `bus_say` replies are never masked.
- */
-export function isEmptyVoicePrewarmAttempt(
-  attempt: AttemptView,
-  tl: TaskTimelineResponse,
-  rawEvents?: readonly EventRecord[],
-  rawComplete = true,
-): boolean {
-  if (attempt.triggerKind !== 'voice_prewarm') return false;
-  if (hasVoicePrewarmVisibleEvidence(attempt, tl, rawEvents)) return false;
-  if (!isAttemptLive(attempt.state) && !rawComplete) return false;
-  return true;
-}
+export { ChildReceiptCommRail, InboundCommRail, WakeupRail, hasVoicePrewarmVisibleEvidence, isEmptyVoicePrewarmAttempt };
 
 /** Invisible raw loader for hidden `voice_prewarm` shells so cold historical raw still hydrates without rendering a card. */
 export function HiddenVoicePrewarmRawLoader({ attemptId, enabled, live }: { attemptId: string; enabled: boolean; live: boolean }) {
@@ -403,6 +336,10 @@ export const Turn = memo(function Turn({
   jumpFallbackByEventId,
   inspectedAttemptId,
   onInspectRun,
+  voiceCallActiveForTask = false,
+  fusedPendingInputs,
+  editingPendingId,
+  onEditPending,
 }: {
   attempt: AttemptView;
   index: number;
@@ -426,6 +363,10 @@ export const Turn = memo(function Turn({
   jumpFallbackByEventId?: Readonly<Record<string, string>>;
   inspectedAttemptId?: string | null;
   onInspectRun?: (attemptId: string) => void;
+  voiceCallActiveForTask?: boolean;
+  fusedPendingInputs?: readonly PendingInput[];
+  editingPendingId?: string | null;
+  onEditPending?: (item: PendingInput) => void;
 }) {
   const qc = useQueryClient();
   const live = isAttemptLive(attempt.state);
@@ -444,14 +385,28 @@ export const Turn = memo(function Turn({
     }
     return savedProseRef.current.events;
   }, [tl.events, attempt.attemptId]);
-  const segs = useMemo(
-    () => buildSegments(
-      mergeTurnSegmentEvents(raw.data ?? savedProse, tl.events, attempt.attemptId),
-      tl.inTurnInputs?.filter((input) => input.attemptId === attempt.attemptId),
-    ),
-    [raw.data, savedProse, tl.events, tl.inTurnInputs, attempt.attemptId],
-  );
   const prompt = usePromptFor(attempt, tl);
+  const promptCls = useMemo(() => classifyTurnPrompt(attempt, tl, prompt.text), [attempt, tl, prompt.text]);
+  const {
+    isPA,
+    isPureChildResultTurn,
+    isChildResult,
+    isPAChildResult,
+    attemptChildResults,
+    turnChildResults,
+    hasChildResults,
+    isVoicePrewarm,
+    showNonReceiptPrompt,
+    effectivePromptText,
+    isBusWakeup,
+    isNonHumanWakeup,
+    isDelegatedInitial,
+    hasInitialHumanBubble,
+  } = promptCls;
+  const { segs, turnReply, projectedSegs } = useMemo(
+    () => projectAttemptSegments(attempt, tl, raw.data ?? savedProse, promptCls),
+    [attempt, tl, raw.data, savedProse, promptCls],
+  );
   const openReview = useWorkbenchStore((s) => s.openReview);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
 
@@ -478,30 +433,9 @@ export const Turn = memo(function Turn({
   const inlineImages = delivery ? deliveryInlineImages(delivery) : [];
   const artifacts = delivery ? deliveryReusableArtifacts(delivery, tl.annotations) : [];
   const hasCodeDiff = !!delivery && CODE_KINDS.has(delivery.kind) && delivery.manifest.filesChanged > 0;
-  const isPureChildResultTurn = attempt.triggerKind === 'child_result';
-  const isChildResult =
-    isPureChildResultTurn ||
-    !!attempt.childResult ||
-    Boolean(attempt.childResults && attempt.childResults.length > 0);
 
-  // Detect inbound delegated sibling/parent followup directly from AttemptView projection (with event fallback).
   const delegatedInbound = useMemo(() => {
-    if (isPureChildResultTurn) return null;
-    let fromId = attempt.delegatedFromTaskId ?? '';
-    let relation = attempt.delegatedRelation ?? '';
-    if (!fromId) {
-      const matchEv = tl.events.find((e) => {
-        if (e.kind === 'attempt.started' && e.attemptId === attempt.attemptId) {
-          return typeof e.payload?.delegatedFromTaskId === 'string' && e.payload.delegatedFromTaskId.length > 0;
-        }
-        if (e.kind === 'queue.updated' && e.payload?.dispatchedAttemptId === attempt.attemptId) {
-          return typeof e.payload?.delegatedFromTaskId === 'string' && e.payload.delegatedFromTaskId.length > 0;
-        }
-        return false;
-      });
-      fromId = typeof matchEv?.payload?.delegatedFromTaskId === 'string' ? matchEv.payload.delegatedFromTaskId : '';
-      relation = typeof matchEv?.payload?.delegatedRelation === 'string' ? matchEv.payload.delegatedRelation : '';
-    }
+    const fromId = promptCls.delegatedFromId;
     if (!fromId) return null;
     const sibMatch = (siblingChildren ?? tl.siblingChildren ?? []).find((s) => s.taskId === fromId);
     const parentMatch = tl.parentSummary?.taskId === fromId ? tl.parentSummary : undefined;
@@ -511,57 +445,15 @@ export const Turn = memo(function Turn({
       parentMatch?.title ||
       (taskMatch && taskTitle(taskMatch)) ||
       fromId;
-    return { fromId, relation, senderTitle };
-  }, [
-    isPureChildResultTurn,
-    attempt.delegatedFromTaskId,
-    attempt.delegatedRelation,
-    tl.events,
-    tl.siblingChildren,
-    tl.parentSummary,
-    attempt.attemptId,
-    siblingChildren,
-    allTasks,
-  ]);
+    return { fromId, relation: promptCls.delegatedRelation, senderTitle };
+  }, [promptCls.delegatedFromId, promptCls.delegatedRelation, tl.siblingChildren, tl.parentSummary, siblingChildren, allTasks]);
 
-  const isPA = tl.task.projectId === PA_PROJECT_ID;
   const contextInjection = useMemo(
     () => extractAttemptContextInjection(tl.events, attempt.attemptId),
     [tl.events, attempt.attemptId],
   );
   const replyEventId = tl.replyEventIds?.[attempt.attemptId];
   const isTopLevel = !tl.task.parentTaskId;
-  const attemptChildResults = useMemo(() => {
-    if (attempt.childResults && attempt.childResults.length > 0) return attempt.childResults;
-    if (attempt.childResult) return [attempt.childResult];
-    return [];
-  }, [attempt.childResults, attempt.childResult]);
-  const turnChildResults = isPA ? [] : attemptChildResults;
-  const hasChildResults = turnChildResults.length > 0;
-  const isVoicePrewarm = attempt.triggerKind === 'voice_prewarm';
-  const hideEmptyVoicePrewarmPrompt =
-    isVoicePrewarm &&
-    !prompt.text &&
-    !(attempt.attachments && attempt.attachments.length > 0) &&
-    !(attempt.refTasks && attempt.refTasks.length > 0);
-  const showNonReceiptPrompt = !hideEmptyVoicePrewarmPrompt && (isPA || !isPureChildResultTurn);
-  const effectivePromptText =
-    !isPA && hasChildResults && !isPureChildResultTurn
-      ? stripChildReceiptLinesFromMixedWakeup(prompt.text)
-      : prompt.text;
-  const isBusWakeup = isBusOrSystemWakeup(attempt, effectivePromptText);
-  const isNonHumanWakeup = isNonHumanWakeupAttempt(attempt, effectivePromptText);
-  const isDelegatedInitial = isDelegatedInitialAttempt(attempt, effectivePromptText);
-  const turnReply = useMemo(() => selectTurnReply(segs, live, replyEventId), [segs, live, replyEventId]);
-  const projectedSegs = useMemo(
-    () =>
-      projectTurnMessages(segs, turnReply, live, {
-        isPA,
-        isNonHumanWakeup,
-        isSubscribedWakeup: attempt.turnPresenceMode === 'subscribed_wakeup',
-      }),
-    [segs, turnReply, live, isPA, isNonHumanWakeup, attempt.turnPresenceMode],
-  );
   const hasVisibleBusSay = useMemo(
     () => projectedSegs.some((s) => s.kind === 'busReply' && !s.late),
     [projectedSegs],
@@ -763,25 +655,59 @@ export const Turn = memo(function Turn({
   );
 
   const effectiveTurnSsh = turnMachineDiffers ? turnRecommendedSsh : parentLinkCtx.recommendedSshHost;
-  const isPAChildResult = isPA && isChildResult;
   const hasHiddenChildResultInfo =
     isPAChildResult && (attemptChildResults.length > 0 || Boolean((attempt.promptText ?? '').trim()));
+  const isNativeVoice = useMemo(() => isNativeVoiceTurn(attempt, segs), [attempt, segs]);
+  const isVoiceC2C = useMemo(
+    () => isVoiceC2CTurn(attempt, segs, { isPA, voiceCallActiveForTask }),
+    [attempt, segs, isPA, voiceCallActiveForTask],
+  );
+  const isVoiceChat = isVoiceC2C || (isPA && isVoiceTurnContext(attempt, segs, voiceCallActiveForTask));
+  const hideInlineProcess = isPA || isVoiceC2C;
+  const renderMsgAsSay = isPA || (isNativeVoice && !isNonHumanWakeup);
+  const voicePlan = useMemo(
+    () =>
+      buildVoiceTimelinePlan({
+        projectedSegs,
+        isVoiceChat,
+        hasInitialHumanBubble,
+        initialPromptText: effectivePromptText,
+        initialStartedAt: attempt.startedAt,
+        initialVoiceMode: Boolean(attempt.voiceMode),
+        fusedPendingInputs: isLast && live ? (fusedPendingInputs ?? []) : [],
+      }),
+    [
+      projectedSegs,
+      isVoiceChat,
+      hasInitialHumanBubble,
+      effectivePromptText,
+      attempt.startedAt,
+      attempt.voiceMode,
+      isLast,
+      live,
+      fusedPendingInputs,
+    ],
+  );
+  const isInitialVoiceBubble = isVoiceChat || Boolean(attempt.voiceMode);
+  const initialReceiptState: 'sent' | 'read' =
+    isAttemptQueuedUndispatched(attempt) || voicePlan.initialHasFusedPending ? 'sent' : 'read';
   const canInspectRun =
-    isPA && !compact && Boolean(onInspectRun) && (hasProcessWork || dispatchedChildren.length > 0 || hasHiddenChildResultInfo);
+    (isPA || isVoiceC2C) && !compact && Boolean(onInspectRun) && (hasProcessWork || dispatchedChildren.length > 0 || hasHiddenChildResultInfo);
   const isInspecting = canInspectRun && inspectedAttemptId === attempt.attemptId;
+  const inspectLabel = isPA ? '查看运行' : '查看推理';
   const runInspectorTrigger = canInspectRun ? (
     <button
       type="button"
       className={`pa-run-btn${isInspecting ? ' is-active' : ''}`}
-      aria-label="查看运行"
+      aria-label={inspectLabel}
       aria-pressed={isInspecting}
       onClick={() => onInspectRun?.(attempt.attemptId)}
     >
-      查看运行
+      {inspectLabel}
     </button>
   ) : null;
-  const showPATypingBubble =
-    isPA && live && attempt.state !== 'waiting_approval' && attempt.state !== 'waiting_resource';
+  const showTypingBubble =
+    hideInlineProcess && live && attempt.state !== 'waiting_approval' && attempt.state !== 'waiting_resource';
   const showSegmentsContent = !((!rawEnabled || raw.isLoading) && !raw.data && !savedProse.length && !raw.isError);
   const attachRunTriggerToSegments = Boolean(runInspectorTrigger && showSegmentsContent && hasVisibleBubble);
 
@@ -857,7 +783,17 @@ export const Turn = memo(function Turn({
           openLinkLabel={tl.parentSummary ? '打开父会话' : undefined}
         />
       ) : (
-        <div className="it u" data-voice-origin={attempt.voiceMode ? 'true' : undefined}>
+        <div
+          className={`it u${voicePlan.initialFusedPending.length > 0 ? ' has-voice-pending-acts' : ''}`}
+          data-voice-origin={voicePlan.initialVoiceOrigin || isVoiceC2C ? 'true' : undefined}
+          data-input-id={voicePlan.initialAbsorbedInputIds[0] || undefined}
+          data-input-ids={voicePlan.initialAbsorbedInputIds.length > 1 ? voicePlan.initialAbsorbedInputIds.join(' ') : undefined}
+          data-pending-input-ids={
+            voicePlan.initialFusedPending.length > 0
+              ? voicePlan.initialFusedPending.map((p) => p.inputId).join(' ')
+              : undefined
+          }
+        >
           {attempt.refTasks && attempt.refTasks.length > 0 && (
             <div className="turn-refs" aria-label="引用的对话">
               {attempt.refTasks.map((ref) => (
@@ -880,14 +816,14 @@ export const Turn = memo(function Turn({
           {attempt.attachments && attempt.attachments.length > 0 && (
             <PromptAttachmentList attachments={attempt.attachments} align="end" />
           )}
-          {(effectivePromptText || !(attempt.attachments && attempt.attachments.length > 0)) && (
+          {(voicePlan.initialBubbleText || !(attempt.attachments && attempt.attachments.length > 0)) && (
             <div className={`ub ${prompt.placeholder ? 'phd' : ''}`}>
-              {attempt.voiceMode && (
+              {voicePlan.initialVoiceOrigin && (
                 <span className="voice-origin-ico" title="语音输入" aria-label="语音输入">
                   <AudioLines size={12.5} strokeWidth={1.85} aria-hidden="true" />
                 </span>
               )}
-              {effectivePromptText}
+              {voicePlan.initialBubbleText}
             </div>
           )}
           {prompt.detail.length > 0 && (
@@ -900,7 +836,24 @@ export const Turn = memo(function Turn({
               {prompt.detail.length > 8 && <div className="faint">… 另 {prompt.detail.length - 8} 条</div>}
             </div>
           )}
-          <div className="umeta hover-meta">{hhmm(attempt.startedAt)}</div>
+          {isInitialVoiceBubble ? (
+            <div className="umeta is-voice-meta">
+              {voicePlan.initialFusedPending.length > 0 && (
+                <VoicePendingActions
+                  taskId={tl.task.taskId}
+                  pendingItems={voicePlan.initialFusedPending}
+                  busy={live}
+                  displayOnly={displayOnly || !!tl.task.archivedAt}
+                  editingId={editingPendingId}
+                  onEdit={onEditPending}
+                />
+              )}
+              <span className="umeta-time mono">{hhmm(voicePlan.initialBubbleTime)}</span>
+              <VoiceReadTick state={initialReceiptState} />
+            </div>
+          ) : (
+            <div className="umeta hover-meta">{hhmm(attempt.startedAt)}</div>
+          )}
         </div>
       ))}
 
@@ -914,7 +867,7 @@ export const Turn = memo(function Turn({
       )}
 
       {!showSegmentsContent ? (
-        isPA ? null : (
+        hideInlineProcess ? null : (
           <div className="it running">
             <span className="spin" /> 载入过程…
           </div>
@@ -924,10 +877,14 @@ export const Turn = memo(function Turn({
           <Segments
             segs={segs}
             projectedSegs={projectedSegs}
+            renderSegs={voicePlan.renderSegs}
             turnReply={turnReply}
             live={live}
             isPA={isPA}
-            voiceMode={attempt.voiceMode}
+            isVoiceC2C={isVoiceC2C}
+            hideInlineProcess={hideInlineProcess}
+            renderMsgAsSay={renderMsgAsSay}
+            voiceMode={attempt.voiceMode || voiceCallActiveForTask}
             isNonHumanWakeup={isNonHumanWakeup}
             isSubscribedWakeup={attempt.turnPresenceMode === 'subscribed_wakeup'}
             promoteFirstInput={isVoicePrewarm}
@@ -940,6 +897,9 @@ export const Turn = memo(function Turn({
             jumpFallbackByEventId={jumpFallbackByEventId}
             turnTokenMeta={live || attempt.state === 'succeeded' ? turnTokenMeta : null}
             runInspectorTrigger={attachRunTriggerToSegments ? runInspectorTrigger : undefined}
+            onInspectAttempt={isVoiceC2C && canInspectRun ? () => onInspectRun?.(attempt.attemptId) : undefined}
+            editingPendingId={editingPendingId}
+            onEditPending={onEditPending}
           />
           {raw.isError && !displayOnly && (
             <div className="it nt">
@@ -1032,7 +992,7 @@ export const Turn = memo(function Turn({
           </details>
         ))}
 
-      {showPATypingBubble ? (
+      {showTypingBubble ? (
         <div className="it say-msg is-typing" role="status" aria-label="正在输入">
           <div className="say-msg-body say-typing-body">
             <span className="say-typing-dots" aria-hidden="true">
@@ -1051,7 +1011,7 @@ export const Turn = memo(function Turn({
         )
       )}
 
-      {!isPA && live && attempt.state !== 'waiting_approval' && attempt.state !== 'waiting_resource' && !hasActiveToolStep && segs.at(-1)?.kind !== 'work' && (
+      {!hideInlineProcess && live && attempt.state !== 'waiting_approval' && attempt.state !== 'waiting_resource' && !hasActiveToolStep && segs.at(-1)?.kind !== 'work' && (
         <div className="it running">
           <span className="spin" />
           <span className="shim ell">

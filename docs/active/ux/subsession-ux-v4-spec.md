@@ -140,6 +140,11 @@
   - 每回合只保留一个过程入口（遇到回合中途人类 `.u-injected` 插话则分段）。思考、工具、过程文字和收尾短句按时间顺序合并，回合结束自动收起，重开后刷新保持选择。历史正式答复永久可见。
   - 前后端严格保持同一回复选择契约（不再为普通会话与 `Hebi8` 维护分支折叠逻辑）：在同一人类输入纪元内，回复优先级为 `finalSay > say > finalText > prose`——任何 `bus_say` 或 `edit_of`（无论是否携带 `end=true`）均接管本纪元并将尾部原始 ACP 正文折入过程块；仅匹配大小写无关的独立 `Done` / `Done.` 静默收尾词一律静默折叠（不吞 `"OK"` / `"Yes"` / 数字等真实短答复）；出现回合中途人类输入时开启新候选纪元，仅在输入后无任何新回复时回退到输入前候选；存在 `replyEventIds[attemptId]` 时严格按锚点匹配（若历史持久化锚点误指 `Done.` 则自动跳过并回退恢复本纪元 `bus_say` 锚点，真实非 `Done.` 历史锚点继续完整保留），不提前把分页前缀标成结果。
   - **流式过程组与降噪**：末尾活动组保持固定首排状态、工具计数和耗时，第二排展示最新完整有效思考段落（跳过 agy 占位句与未闭合标题）；连续已完成读取合并为一行；`acp.compact_done` and historical completed `session.rollover` (`status === "done"`) events show quiet chronological markers; 工具失败不显示红色错误标记；已处理审批不附在回答末尾。
+- **语音对话态时间线同构（Voice C2C Timeline）**：
+  - **生效范围**：所有语音轮次（`attempt.voiceMode`、`voice_prewarm` 或含 `voiceMode` 回合内输入）以及当前会话纯语音通话开启期间，主对话流自动采用与 `Hebi8` 同构的简洁对话态（通话挂断后历史语音轮次保持简洁态，后续纯键盘工程轮次恢复标准 `ProcessGroup`）。
+  - **单气泡自然换行续写（去虚线与「待并入 / 已并入」标签）**：同一人类发言节拍内连续发出的语音分句（含最新运行中轮次末尾尚未被模型读取的 `voiceMode` `pendingInputs`，忽略其间隐藏的 `work` 段落，但绝不跨越助手 `Say` / 回复合并）以 `\n` 自然换行拼接至同一个平滑变长的实底 `.ub` 用户气泡；落在助手回复之后或排入下轮的连续 `voiceMode` 待发项同样在 `QueueBubbles` 内合并为实底 `.bub.is-voice-solid` 气泡并保留悬停编辑/撤回/打断入口。
+  - **Telegram 风格单双勾已读回执**：语音用户气泡时间戳旁常显克制回执勾号——单勾 **`✓`**（`var(--muted)`，`data-read-receipt="sent"`）表示已发出/含未读分句或排队等待送达；所有分句被模型读取/并入后即刻升为双勾 **`✓✓`**（`var(--accent)`，`data-read-receipt="read"`）。
+  - **隐藏内联推理与右侧按需 `<Hebi8RunInspector>`**：语音对话态隐藏主对话流内的 `<ProcessGroup>` 与 `.it.running`（运行中展示左对齐轻呼吸打字点气泡，保留 `TurnDetailBlock`、子会话通信轨与审批/表单卡片），支持**点击 `查看推理`** 或 **长按助手 `Say` 气泡（`~420ms`，位移 `> 8px`/提前松手/右键/点击交互控件/划词选区自动取消）** 在 `SessionPage` 右侧分屏（与子会话抽屉和交互画布互斥）打开共享 `<Hebi8RunInspector>` 查阅本轮思考与工具调用。
 
 ---
 

@@ -39,6 +39,7 @@ import { ScrollToBottomPill } from './ScrollToBottomPill';
 import { useSessionScrollMemory } from './useSessionScrollMemory';
 import { extractBusReplyCandidates } from './VoiceCallControls';
 import { voiceCallController, type VoiceReplyCandidate } from '../lib/voiceCall';
+import { partitionPendingVoiceInputs } from './voiceChatGrouping';
 
 interface FoldDividerInfo {
   eventId: string;
@@ -749,7 +750,7 @@ export function SessionConversation({
       if (allIds && allIds.split(' ').includes(targetRef)) return node;
     }
     for (const node of root.querySelectorAll<HTMLElement>('[data-input-id]')) {
-      if (node.dataset.inputId === targetRef) return node;
+      if (node.dataset.inputId === targetRef || node.dataset.inputIds?.split(' ').includes(targetRef)) return node;
     }
     for (const node of root.querySelectorAll<HTMLElement>('[data-attempt-id]')) {
       if (node.dataset.attemptId === targetRef) {
@@ -925,10 +926,11 @@ export function SessionConversation({
   const hasFoldableWakeups = useMemo(
     () =>
       isPA ||
+      tl.pendingInputs.some((p) => p.payload?.voiceMode === true) ||
       tl.attempts.some(
         (a) => a.turnPresenceMode === 'subscribed_wakeup' || a.triggerKind === 'voice_prewarm',
       ),
-    [isPA, tl.attempts],
+    [isPA, tl.pendingInputs, tl.attempts],
   );
   const [paRawCacheRev, setPaRawCacheRev] = useState(0);
   const [expandedPatrolKeys, setExpandedPatrolKeys] = useState<ReadonlySet<string>>(() => new Set());
@@ -1168,6 +1170,12 @@ export function SessionConversation({
     }
   }, [pendingJumpAttemptId, expandedPatrolKeys, patrolGroupByAttemptId]);
 
+  const { fusedForLastTurn, remainingPendingInputs } = useMemo(() => partitionPendingVoiceInputs({
+    tl, lastAttempt, lastAttemptHidden: Boolean(lastAttempt && hiddenAttemptIds.has(lastAttempt.attemptId)),
+    lastAttemptRaw: lastAttempt ? qc.getQueryData<EventRecord[]>(['attempt-raw', lastAttempt.attemptId]) ?? tl.recentAttemptRaw?.[lastAttempt.attemptId] : undefined,
+    pendingInputs, editingId: editing?.inputId ?? null, voiceCallActiveForTask: voiceCallActiveHere,
+  }), [tl, lastAttempt, hiddenAttemptIds, qc, paRawCacheRev, pendingInputs, editing?.inputId, voiceCallActiveHere]);
+
   const renderTurn = (a: AttemptView, i: number) => (
     <Turn
       key={a.attemptId}
@@ -1193,6 +1201,10 @@ export function SessionConversation({
       jumpFallbackByEventId={jumpFallbacks}
       inspectedAttemptId={inspectedAttemptId}
       onInspectRun={onInspectRun}
+      voiceCallActiveForTask={voiceCallActiveHere}
+      fusedPendingInputs={i === tl.attempts.length - 1 ? fusedForLastTurn : undefined}
+      editingPendingId={editing?.inputId ?? null}
+      onEditPending={setEditing}
     />
   );
 
@@ -1346,7 +1358,8 @@ export function SessionConversation({
               ))}
               <QueueBubbles
                 taskId={taskId}
-                items={pendingInputs}
+                items={remainingPendingInputs}
+                allItems={pendingInputs}
                 displayOnly={displayOnly}
                 busy={!!task.activeAttemptId}
                 editingId={editing?.inputId ?? null}

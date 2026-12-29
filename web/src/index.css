@@ -6369,3 +6369,59 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   }
   .say-typing-dots > span { animation: none; opacity: 0.6; }
 }
+
+/* Voice C2C Timeline Coalescing & Read Ticks */
+.umeta.is-voice-meta {
+  opacity: 0.78;
+  transition: opacity 0.14s ease;
+}
+.it.u:hover .umeta.is-voice-meta,
+.it.u:focus-within .umeta.is-voice-meta {
+  opacity: 1;
+}
+.it.u.has-voice-pending-acts:hover .qacts,
+.it.u.has-voice-pending-acts:focus-within .qacts {
+  display: flex;
+}
+.voice-read-tick {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  flex: none;
+}
+.voice-read-tick.is-sent {
+  color: var(--muted);
+}
+.voice-read-tick.is-read {
+  color: var(--accent);
+}
+.qb.is-voice-qb .bub.is-voice-solid {
+  background: var(--user-bubble);
+  border: 1px solid transparent;
+  color: var(--fg);
+}
+.qb.is-voice-qb:hover .bub.is-voice-solid {
+  border-color: transparent;
+  color: var(--fg);
+}
+.qb.is-voice-qb .qb-foot.is-voice-foot .qb-foot-live {
+  opacity: 0.78;
+  transition: opacity 0.14s ease;
+}
+.qb.is-voice-qb:hover .qb-foot.is-voice-foot .qb-foot-live,
+.qb.is-voice-qb:focus-within .qb-foot.is-voice-foot .qb-foot-live {
+  opacity: 1;
+}
+.say-msg-body[data-long-press-inspect="true"] {
+  -webkit-touch-callout: none;
+}
+.voice-inspector-split {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.voice-inspector-split > .h8-drawer {
+  flex: 1;
+  min-height: 0;
+}

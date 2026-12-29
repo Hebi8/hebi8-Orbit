@@ -1,11 +1,16 @@
 import { useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { AudioLines, ChevronDown, ChevronRight, ChevronUp, CornerUpLeft } from 'lucide-react';
+import type { PendingInput } from '../generated/protocol';
 import { Md, MdLinkContext, type MdSurfaceContext } from '../components/Md';
 import { hhmm, type TurnTokenMeta } from '../lib/format';
 import { useHtmlSurfaceSnapshot } from '../lib/htmlSurface';
 import { groupReadSteps, selectTurnReply, projectTurnMessages, type Segment, type ToolStep, type WorkItem } from '../lib/segments';
 import { latestThoughtParagraph, thoughtExcerpt } from '../lib/thoughtPreview';
 import { voiceCallController } from '../lib/voiceCall';
+import { VoicePendingActions, VoiceReadTick } from './QueueBubbles';
+import { buildVoiceTimelinePlan, useLongPressInspect, type RenderableSegment } from './voiceChatGrouping';
+
+export { VoiceReadTick };
 
 function elapsed(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1000));
@@ -225,6 +230,7 @@ function DuetSayBubbleBody({
   voiceMode,
   bodyClass,
   surfaceContext,
+  onLongPressInspect,
 }: {
   eventId: string;
   text: string;
@@ -234,12 +240,14 @@ function DuetSayBubbleBody({
   voiceMode?: boolean;
   bodyClass: string;
   surfaceContext?: MdSurfaceContext;
+  onLongPressInspect?: () => void;
 }) {
   const [spokenOpen, setSpokenOpen] = useState(false);
   const callSnap = useSyncExternalStore(
     voiceCallController.subscribe,
     voiceCallController.getSnapshot,
   );
+  const longPressHandlers = useLongPressInspect(onLongPressInspect);
   const isSpeaking = Boolean(eventId) && callSnap.speakingEventId === eventId;
   const trimmedSpoken = spoken?.trim() ?? '';
   const hasDistinctSpoken = Boolean(trimmedSpoken && trimmedSpoken !== text.trim());
@@ -247,7 +255,11 @@ function DuetSayBubbleBody({
 
   if (!showVoiceChrome) {
     return (
-      <div className={bodyClass}>
+      <div
+        className={bodyClass}
+        data-long-press-inspect={onLongPressInspect ? 'true' : undefined}
+        {...longPressHandlers}
+      >
         <Md text={text} surfaceContext={surfaceContext} />
       </div>
     );
@@ -257,6 +269,8 @@ function DuetSayBubbleBody({
     <div
       className={`${bodyClass} is-duet`}
       data-has-spoken={hasDistinctSpoken ? 'true' : undefined}
+      data-long-press-inspect={onLongPressInspect ? 'true' : undefined}
+      {...longPressHandlers}
     >
       <div className="say-duet-main">
         <button
@@ -350,9 +364,12 @@ function MsgSegmentRow({
   segment,
   answer,
   isPA,
+  isVoiceC2C,
+  renderAsSay,
   voiceMode,
   attemptFinishedAt,
   runTrigger,
+  onInspectAttempt,
   taskId,
   streaming,
   isLatestTurn,
@@ -360,9 +377,12 @@ function MsgSegmentRow({
   segment: Extract<Segment, { kind: 'msg' }>;
   answer: boolean;
   isPA: boolean;
+  isVoiceC2C?: boolean;
+  renderAsSay: boolean;
   voiceMode?: boolean;
   attemptFinishedAt?: number | null;
   runTrigger?: ReactNode;
+  onInspectAttempt?: () => void;
   taskId?: string;
   streaming: boolean;
   isLatestTurn: boolean;
@@ -379,16 +399,16 @@ function MsgSegmentRow({
             taskId,
             rootMessageId,
             eventIds: segment.eventIds,
-            isBubble: isPA,
+            isBubble: renderAsSay,
             streaming,
             isLatestTurn,
             orderSeq,
             createdAt: segment.createdAt,
           }
         : undefined,
-    [taskId, rootMessageId, segment.eventIds, isPA, streaming, isLatestTurn, orderSeq, segment.createdAt],
+    [taskId, rootMessageId, segment.eventIds, renderAsSay, streaming, isLatestTurn, orderSeq, segment.createdAt],
   );
-  if (isPA) {
+  if (renderAsSay) {
     const timeEl =
       segment.createdAt !== undefined && segment.createdAt > 0 ? (
         <div className="say-msg-time mono">{hhmm(segment.createdAt)}</div>
@@ -414,6 +434,7 @@ function MsgSegmentRow({
           voiceMode={voiceMode}
           bodyClass="say-msg-body"
           surfaceContext={surfaceContext}
+          onLongPressInspect={isVoiceC2C && !isPA ? onInspectAttempt : undefined}
         />
         {runTrigger ? (
           <div className="say-msg-foot">
@@ -436,10 +457,12 @@ function MsgSegmentRow({
       >
         <div className="turn-answer-heading">迟到记录</div>
         <Md text={segment.text} surfaceContext={surfaceContext} />
+        {runTrigger && <div className="turn-detail-foot is-with-action">{runTrigger}</div>}
       </div>
     );
   }
   const timeMs = (answer && attemptFinishedAt ? attemptFinishedAt : segment.createdAt) || segment.createdAt || attemptFinishedAt || 0;
+  const detailTimeEl = timeMs > 0 ? <div className="turn-response-time mono">{hhmm(timeMs)}</div> : null;
   return (
     <TurnDetailBlock
       className={answer ? 'turn-answer' : 'turn-draft is-draft'}
@@ -448,7 +471,16 @@ function MsgSegmentRow({
       eventIds={eventIdsAttr}
       text={segment.text}
       surfaceContext={surfaceContext}
-      footer={timeMs > 0 ? <div className="turn-response-time mono">{hhmm(timeMs)}</div> : null}
+      footer={
+        runTrigger ? (
+          <div className="turn-detail-foot is-with-action">
+            {runTrigger}
+            {detailTimeEl}
+          </div>
+        ) : (
+          detailTimeEl
+        )
+      }
     />
   );
 }
@@ -456,20 +488,24 @@ function MsgSegmentRow({
 function BusReplyRow({
   segment,
   answer,
+  isVoiceC2C,
   voiceMode,
   onJumpToAnchor,
   fallbackSummary,
   runTrigger,
+  onInspectAttempt,
   taskId,
   streaming,
   isLatestTurn,
 }: {
   segment: Extract<Segment, { kind: 'busReply' }>;
   answer: boolean;
+  isVoiceC2C?: boolean;
   voiceMode?: boolean;
   onJumpToAnchor?: (targetRef: string, fromEventId: string) => void;
   fallbackSummary?: string;
   runTrigger?: ReactNode;
+  onInspectAttempt?: () => void;
   taskId?: string;
   streaming: boolean;
   isLatestTurn: boolean;
@@ -610,6 +646,7 @@ function BusReplyRow({
         voiceMode={voiceMode}
         bodyClass="say-msg-body bus-reply-body"
         surfaceContext={surfaceContext}
+        onLongPressInspect={isVoiceC2C ? onInspectAttempt : undefined}
       />
       {!hasDetail && runTrigger ? (
         <div className="say-msg-foot">
@@ -646,9 +683,13 @@ function usage(before?: number, after?: number): string { return before !== unde
 export function Segments({
   segs,
   projectedSegs,
+  renderSegs,
   turnReply,
   live = false,
   isPA = false,
+  isVoiceC2C = false,
+  hideInlineProcess,
+  renderMsgAsSay,
   voiceMode = false,
   isNonHumanWakeup = false,
   isSubscribedWakeup = false,
@@ -656,16 +697,24 @@ export function Segments({
   attemptFinishedAt,
   replyEventId,
   taskId,
+  displayOnly = false,
   onJumpToAnchor,
   jumpFallbackByEventId,
   turnTokenMeta,
   runInspectorTrigger,
+  onInspectAttempt,
+  editingPendingId,
+  onEditPending,
 }: {
   segs: Segment[];
   projectedSegs?: Segment[];
+  renderSegs?: readonly RenderableSegment[];
   turnReply?: Extract<Segment, { kind: 'msg' | 'busReply' }>;
   live?: boolean;
   isPA?: boolean;
+  isVoiceC2C?: boolean;
+  hideInlineProcess?: boolean;
+  renderMsgAsSay?: boolean;
   voiceMode?: boolean;
   isNonHumanWakeup?: boolean;
   isSubscribedWakeup?: boolean;
@@ -679,6 +728,9 @@ export function Segments({
   jumpFallbackByEventId?: Readonly<Record<string, string>>;
   turnTokenMeta?: TurnTokenMeta | null;
   runInspectorTrigger?: ReactNode;
+  onInspectAttempt?: () => void;
+  editingPendingId?: string | null;
+  onEditPending?: (item: PendingInput) => void;
 }) {
   const mdLinkCtx = useContext(MdLinkContext);
   const surfaceSnap = useHtmlSurfaceSnapshot();
@@ -693,14 +745,39 @@ export function Segments({
     () => projectedSegs ?? projectTurnMessages(segs, reply, live, { isPA, isNonHumanWakeup, isSubscribedWakeup }),
     [projectedSegs, segs, reply, live, isPA, isNonHumanWakeup, isSubscribedWakeup],
   );
+  const effectiveVoiceC2C = Boolean(isVoiceC2C);
+  const effectiveHideProcess = Boolean(hideInlineProcess ?? (isPA || effectiveVoiceC2C));
+  const effectiveRenderMsgAsSay = renderMsgAsSay ?? (isPA || Boolean(effectiveVoiceC2C && !isNonHumanWakeup));
+  const effectiveVoiceChat = useMemo(
+    () =>
+      Boolean(
+        effectiveVoiceC2C ||
+          voiceMode ||
+          visible.some((s) => s.kind === 'input' && s.input.voiceMode === true),
+      ),
+    [effectiveVoiceC2C, voiceMode, visible],
+  );
+  const displaySegs = useMemo<readonly RenderableSegment[]>(() => {
+    if (renderSegs) return renderSegs;
+    if (!effectiveVoiceChat) return visible;
+    return buildVoiceTimelinePlan({
+      projectedSegs: visible,
+      isVoiceChat: true,
+      hasInitialHumanBubble: false,
+      initialPromptText: '',
+      initialStartedAt: 0,
+      initialVoiceMode: Boolean(voiceMode),
+      fusedPendingInputs: [],
+    }).renderSegs;
+  }, [renderSegs, effectiveVoiceChat, visible, voiceMode]);
   const lastBubbleKey = useMemo(() => {
-    if (!isPA || !runInspectorTrigger) return '';
-    for (let i = visible.length - 1; i >= 0; i--) {
-      const s = visible[i];
+    if (!(isPA || effectiveVoiceC2C) || !runInspectorTrigger) return '';
+    for (let i = displaySegs.length - 1; i >= 0; i--) {
+      const s = displaySegs[i];
       if (s.kind === 'busReply' || s.kind === 'msg') return s.key;
     }
     return '';
-  }, [isPA, runInspectorTrigger, visible]);
+  }, [isPA, effectiveVoiceC2C, runInspectorTrigger, displaySegs]);
   const { workByKey, lastWorkKey } = useMemo(() => {
     const byKey = new Map<string, Extract<Segment, { kind: 'work' }>>();
     let current: Extract<Segment, { kind: 'work' }> | null = null;
@@ -724,9 +801,9 @@ export function Segments({
   }, [visible]);
   const promotedInputKey = useMemo(() => {
     if (!promoteFirstInput) return '';
-    const first = visible.find((s) => s.kind === 'input');
+    const first = displaySegs.find((s) => s.kind === 'input');
     return first ? first.key : '';
-  }, [promoteFirstInput, visible]);
+  }, [promoteFirstInput, displaySegs]);
   const hasProcess = useMemo(
     () => Array.from(workByKey.values()).some((g) => g.items.length > 0) || (workByKey.size > 0 && live),
     [workByKey, live],
@@ -742,10 +819,10 @@ export function Segments({
           {turnTokenMeta.text}
         </div>
       )}
-      {visible.map((s) => {
+      {displaySegs.map((s) => {
         switch (s.kind) {
           case 'work': {
-            if (isPA) return null;
+            if (effectiveHideProcess) return null;
             const group = workByKey.get(s.key);
             if (!group || (group.items.length === 0 && !live)) return null;
             const isLastGroup = s.key === lastWorkKey;
@@ -760,6 +837,43 @@ export function Segments({
                 live={groupLive}
                 tokenMeta={isLastGroup ? turnTokenMeta : undefined}
               />
+            );
+          }
+          case 'voiceInputGroup': {
+            const receiptState: 'sent' | 'read' = s.hasFusedPending ? 'sent' : 'read';
+            const hasFused = s.fusedPending.length > 0;
+            return (
+              <div
+                className={`it u${hasFused ? ' has-voice-pending-acts' : ''}`}
+                key={s.key}
+                data-input-id={s.inputIds[0]}
+                data-input-ids={s.inputIds.length > 1 ? s.inputIds.join(' ') : undefined}
+                data-pending-input-ids={hasFused ? s.fusedPending.map((p) => p.inputId).join(' ') : undefined}
+                data-voice-origin={s.voiceOrigin || effectiveVoiceC2C ? 'true' : undefined}
+              >
+                <div className="ub">
+                  {s.voiceOrigin && (
+                    <span className="voice-origin-ico" title="语音输入" aria-label="语音输入">
+                      <AudioLines size={12.5} strokeWidth={1.85} aria-hidden="true" />
+                    </span>
+                  )}
+                  {s.body}
+                </div>
+                <div className="umeta is-voice-meta">
+                  {hasFused && effectiveTaskId && (
+                    <VoicePendingActions
+                      taskId={effectiveTaskId}
+                      pendingItems={s.fusedPending}
+                      busy={live}
+                      displayOnly={displayOnly}
+                      editingId={editingPendingId}
+                      onEdit={onEditPending}
+                    />
+                  )}
+                  <span className="umeta-time mono">{hhmm(s.createdAt)}</span>
+                  <VoiceReadTick state={receiptState} />
+                </div>
+              </div>
             );
           }
           case 'input': {
@@ -816,9 +930,12 @@ export function Segments({
                 segment={s}
                 answer={s === reply}
                 isPA={isPA}
+                isVoiceC2C={effectiveVoiceC2C}
+                renderAsSay={effectiveRenderMsgAsSay}
                 voiceMode={voiceMode}
                 attemptFinishedAt={attemptFinishedAt}
                 runTrigger={s.key === lastBubbleKey ? runInspectorTrigger : undefined}
+                onInspectAttempt={effectiveVoiceC2C ? onInspectAttempt : undefined}
                 taskId={effectiveTaskId}
                 streaming={live}
                 isLatestTurn={isLatestTurn}
@@ -830,10 +947,12 @@ export function Segments({
                 key={s.key}
                 answer={s === reply}
                 segment={s}
+                isVoiceC2C={effectiveVoiceC2C}
                 voiceMode={voiceMode}
                 onJumpToAnchor={onJumpToAnchor}
                 fallbackSummary={jumpFallbackByEventId?.[s.eventId]}
                 runTrigger={s.key === lastBubbleKey ? runInspectorTrigger : undefined}
+                onInspectAttempt={effectiveVoiceC2C ? onInspectAttempt : undefined}
                 taskId={effectiveTaskId}
                 streaming={live}
                 isLatestTurn={isLatestTurn}

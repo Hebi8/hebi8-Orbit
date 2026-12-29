@@ -143,9 +143,10 @@ test('Claude Duet bilingual Say bubble renders inline waveform play button, coll
   );
 
   await act(async () => { root.render(createElement(Segments, { segs, voiceMode: true })); });
-  const injected = host.querySelector('.it.u.u-injected');
+  const injected = host.querySelector('.it.u:not(.u-injected)');
   expect(injected?.getAttribute('data-voice-origin')).toBe('true');
   expect(injected?.querySelector('.voice-origin-ico')).not.toBeNull();
+  expect(injected?.querySelector('[data-read-receipt="read"]')).not.toBeNull();
 
   expect(host.querySelector('.say-spoken-sub')).toBeNull();
   const toggleBtn = host.querySelector('button.say-spoken-toggle');
@@ -1370,10 +1371,11 @@ test('voice_prewarm anti-ghost rendering: empty shells stay hidden and first inT
   expect(userBubbles[0].getAttribute('data-voice-origin')).toBe('true');
   expect(userBubbles[0].textContent).toContain('第一句真正说出的问题');
   expect(userBubbles[0].textContent).not.toContain('已并入');
-  expect(userBubbles[1].classList.contains('u-injected')).toBe(true);
+  expect(userBubbles[1].classList.contains('u-injected')).toBe(false);
   expect(userBubbles[1].getAttribute('data-input-id')).toBe('inp_second');
   expect(userBubbles[1].textContent).toContain('第二句中途补充');
-  expect(userBubbles[1].textContent).toContain('已并入');
+  expect(userBubbles[1].textContent).not.toContain('已并入');
+  expect(userBubbles[1].querySelector('[data-read-receipt="read"]')).not.toBeNull();
   expect(turns[0].textContent).toContain('已经帮你查完日志了。');
 
   // Direct Turn fallback also hides an empty voice_prewarm shell.

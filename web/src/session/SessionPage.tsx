@@ -4,8 +4,10 @@ import { ArrowLeft, Layers, MessageSquare, MoreHorizontal, Trash2 } from 'lucide
 import { WorkbenchIcon } from '../components/WorkbenchIcon';
 import type { BoardMemberCursor, BootstrapResponse, ChildTaskView } from '../generated/protocol';
 import { CardIcon } from '../components/Icons';
+import { Hebi8RunInspector } from '../components/Hebi8RunInspector';
 import { HtmlSurfaceStage } from '../components/HtmlSurface';
 import { IdeOpenButton } from '../components/IdeOpenButton';
+import { MdLinkProvider } from '../components/Md';
 import { PageHeader, type PageHeaderCrumb } from '../components/PageHeader';
 import { StatusMark } from '../components/StatusMark';
 import { cachedTaskSummary, useTaskChildren, useTimeline } from '../hooks/queries';
@@ -39,6 +41,7 @@ import { ChildSessionDrawer } from './ChildSessionDrawer';
 import { RightCard } from './RightCard';
 import { LoadingConversation, SessionConversation } from './SessionConversation';
 import { TaskSubscriptionBell } from './TaskSubscriptionBell';
+import { resolveChildAnchorAttemptId } from './Turn';
 
 const CODE_KINDS = new Set(['code_diff', 'mixed', 'workspace_snapshot']);
 const EMPTY_CHILDREN: ChildTaskView[] = [];
@@ -168,6 +171,7 @@ export function SessionPage({
   const resting = useResting();
   const [actionBusy, setActionBusy] = useState(false);
   const [activeNativeMemberName, setActiveNativeMemberName] = useState<string | null>(null);
+  const [inspectedAttemptId, setInspectedAttemptId] = useState<string | null>(null);
   const [drawerWidth, setDrawerWidth] = useState<number>(readDrawerWidth);
   const [hasExplicitDrawerWidth, setHasExplicitDrawerWidth] = useState<boolean>(hasSavedDrawerWidth);
   const [stageWidth, setStageWidth] = useState<number>(0);
@@ -209,7 +213,10 @@ export function SessionPage({
   const manualRightOpenSeq = useManualRightOpenSeq(taskId);
   const lastManualRightSeqRef = useRef(manualRightOpenSeq);
   const surfaceStageOpen = !childDrawerOpen && Boolean(activeRightSurfaceKey);
-  const rightSplitOpen = childDrawerOpen || surfaceStageOpen;
+  const inspectedAttempt = useMemo(() => (inspectedAttemptId && tl ? tl.attempts.find((a) => a.attemptId === inspectedAttemptId) ?? null : null), [inspectedAttemptId, tl]);
+  const inspectedChildren = useMemo(() => (!inspectedAttempt || !tl ? EMPTY_CHILDREN : childrenList.filter((c) => resolveChildAnchorAttemptId(c, tl.attempts) === inspectedAttempt.attemptId)), [inspectedAttempt, tl, childrenList]);
+  const runInspectorOpen = !childDrawerOpen && !surfaceStageOpen && Boolean(inspectedAttempt);
+  const rightSplitOpen = childDrawerOpen || surfaceStageOpen || runInspectorOpen;
 
   const sessionArtifacts = useMemo(() => collectSessionArtifacts(tl), [tl]);
   const inboxByTask = useMemo(() => indexInboxByTask(boot.openInboxItems), [boot.openInboxItems]);
@@ -237,6 +244,7 @@ export function SessionPage({
     setConfirmDeleteMenu(false);
     setConfirmDeleteBanner(false);
     setActiveNativeMemberName(null);
+    setInspectedAttemptId(null);
   }, [taskId, setMobileDock]);
 
   useEffect(() => {
@@ -253,36 +261,51 @@ export function SessionPage({
     }
   }, [rightSplitOpen, setMobileDock]);
 
-  // Report childDrawer occupancy to 6-gate auto-open tracker and yield on explicit user surface-stage click.
+  // Report childDrawer / runInspector occupancy to 6-gate auto-open tracker and yield on explicit user surface-stage click.
   useLayoutEffect(() => {
-    htmlSurfaceStore.setRightSlotOccupied(taskId, childDrawerOpen);
+    htmlSurfaceStore.setRightSlotOccupied(taskId, childDrawerOpen || runInspectorOpen);
     return () => {
       htmlSurfaceStore.setRightSlotOccupied(taskId, false);
     };
-  }, [taskId, childDrawerOpen]);
+  }, [taskId, childDrawerOpen, runInspectorOpen]);
 
   useEffect(() => {
     if (manualRightOpenSeq !== lastManualRightSeqRef.current) {
       lastManualRightSeqRef.current = manualRightOpenSeq;
+      if (inspectedAttemptId) setInspectedAttemptId(null);
       if (childDrawerOpen) {
         setActiveNativeMemberName(null);
         if (childId || worker) navigate(paths.session(taskId));
       }
     }
-  }, [manualRightOpenSeq, childDrawerOpen, childId, worker, taskId]);
+  }, [manualRightOpenSeq, childDrawerOpen, inspectedAttemptId, childId, worker, taskId]);
 
   useEffect(() => {
-    if (!surfaceStageOpen || !activeRightSurfaceKey) return;
+    if (childDrawerOpen) setInspectedAttemptId(null);
+  }, [childDrawerOpen]);
+
+  useEffect(() => {
+    if (!surfaceStageOpen && !runInspectorOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented) return;
       const st = useWorkbenchStore.getState();
       if (st.cmdkOpen || st.machinesOpen || st.filePreview || st.review) return;
       e.preventDefault();
-      htmlSurfaceStore.dismissRightStage(taskId, activeRightSurfaceKey);
+      if (surfaceStageOpen && activeRightSurfaceKey) htmlSurfaceStore.dismissRightStage(taskId, activeRightSurfaceKey);
+      else setInspectedAttemptId(null);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [surfaceStageOpen, activeRightSurfaceKey, taskId]);
+  }, [surfaceStageOpen, runInspectorOpen, activeRightSurfaceKey, taskId]);
+
+  const handleInspectRun = useCallback((attemptId: string) => {
+    if (inspectedAttemptId === attemptId) { setInspectedAttemptId(null); return; }
+    setActiveNativeMemberName(null);
+    setMobileDock(false);
+    if (childId || worker) navigate(paths.session(taskId));
+    if (activeRightSurfaceKey) htmlSurfaceStore.closeRightStage(taskId);
+    setInspectedAttemptId(attemptId);
+  }, [inspectedAttemptId, childId, worker, taskId, activeRightSurfaceKey, setMobileDock]);
 
   useEffect(() => {
     if (childId) setActiveNativeMemberName(null);
@@ -658,6 +681,7 @@ export function SessionPage({
       navigate(paths.session(cid));
       return;
     }
+    setInspectedAttemptId(null);
     setActiveNativeMemberName(null);
     setMobileDock(false);
     navigate(paths.session(taskId, undefined, cid));
@@ -670,6 +694,7 @@ export function SessionPage({
       return;
     }
     if (childId || worker) navigate(paths.session(taskId));
+    setInspectedAttemptId(null);
     setMobileDock(false);
     setActiveNativeMemberName(member.memberName);
   };
@@ -830,23 +855,16 @@ export function SessionPage({
               title="右侧浮卡"
               aria-label="右侧浮卡"
               onClick={() => {
-                if (childDrawerOpen) {
-                  closeChildDrawer();
+                if (rightSplitOpen) {
+                  if (childDrawerOpen) closeChildDrawer();
+                  else if (surfaceStageOpen) htmlSurfaceStore.closeRightStage(taskId);
+                  else setInspectedAttemptId(null);
                   if (hasCardContent) setCardOpen(true);
                   else setManualCardOpen(true);
                   return;
                 }
-                if (surfaceStageOpen) {
-                  htmlSurfaceStore.closeRightStage(taskId);
-                  if (hasCardContent) setCardOpen(true);
-                  else setManualCardOpen(true);
-                  return;
-                }
-                if (hasCardContent) {
-                  setCardOpen(!cardOpen);
-                } else {
-                  setManualCardOpen(!manualCardOpen);
-                }
+                if (hasCardContent) setCardOpen(!cardOpen);
+                else setManualCardOpen(!manualCardOpen);
               }}
             >
               <CardIcon />
@@ -858,6 +876,7 @@ export function SessionPage({
               aria-label="会话上下文"
               onClick={() => {
                 if (childDrawerOpen) closeChildDrawer();
+                if (runInspectorOpen) setInspectedAttemptId(null);
                 setMobileDock(true);
               }}
             >
@@ -998,7 +1017,7 @@ export function SessionPage({
 
       <div
         ref={setSessNode}
-        className={`sess ${childDrawerOpen ? 'has-child-drawer' : surfaceStageOpen ? 'has-surface-stage' : ''}`}
+        className={`sess ${childDrawerOpen ? 'has-child-drawer' : (surfaceStageOpen || runInspectorOpen) ? 'has-surface-stage' : ''}`}
       >
         <div className="session-main-col">
           <SessionConversation
@@ -1015,6 +1034,8 @@ export function SessionPage({
             activeNativeMember={activeNativeMember?.memberName}
             onOpenChild={openChildDrawer}
             onOpenNativeMember={isChildSession ? undefined : openNativeMemberDrawer}
+            inspectedAttemptId={inspectedAttempt?.attemptId ?? null}
+            onInspectRun={handleInspectRun}
             onOpenReview={() => {
               if (hasCodeReview) openReview('code', taskId, undefined, undefined, isChildSession ? 'total' : 'step');
               else if (sessionArtifacts[0]) openReview('art', taskId, sessionArtifacts[0].deliveryId, sessionArtifacts[0].artifactId);
@@ -1027,12 +1048,12 @@ export function SessionPage({
             <div
               role="separator"
               aria-orientation="vertical"
-              aria-label={childDrawerOpen ? '拖拽调整子会话分屏宽度' : '拖拽调整交互画布分屏宽度'}
+              aria-label={childDrawerOpen ? '拖拽调整子会话分屏宽度' : surfaceStageOpen ? '拖拽调整交互画布分屏宽度' : '拖拽调整运行详情分屏宽度'}
               aria-valuemin={SUB_DRAWER_MIN}
               aria-valuemax={SUB_DRAWER_MAX}
               aria-valuenow={effectiveDrawerWidth}
               tabIndex={0}
-              className={`sub-resize-handle ${surfaceStageOpen ? 'is-surface-sash' : ''} no-mobile ${draggingSash ? 'is-dragging' : ''}`}
+              className={`sub-resize-handle ${surfaceStageOpen || runInspectorOpen ? 'is-surface-sash' : ''} no-mobile ${draggingSash ? 'is-dragging' : ''}`}
               title="拖拽调整分屏宽度"
               onPointerDown={(e) => {
                 if (e.button !== 0) return;
@@ -1085,16 +1106,14 @@ export function SessionPage({
                 onSelectNativeMember={openNativeMemberDrawer}
                 onClose={closeChildDrawer}
               />
-            ) : (
-              activeRightSurfaceKey && (
-                <HtmlSurfaceStage
-                  taskId={taskId}
-                  surfaceKey={activeRightSurfaceKey}
-                  width={effectiveDrawerWidth}
-                  variant="split"
-                  onClose={() => htmlSurfaceStore.dismissRightStage(taskId, activeRightSurfaceKey)}
-                />
-              )
+            ) : surfaceStageOpen && activeRightSurfaceKey ? (
+              <HtmlSurfaceStage taskId={taskId} surfaceKey={activeRightSurfaceKey} width={effectiveDrawerWidth} variant="split" onClose={() => htmlSurfaceStore.dismissRightStage(taskId, activeRightSurfaceKey)} />
+            ) : inspectedAttempt && (
+              <div className="sub-drawer voice-inspector-split" style={{ width: effectiveDrawerWidth }}>
+                <MdLinkProvider taskId={taskId} attemptId={inspectedAttempt.attemptId} machineId={sessionFileCtx.machineId} worktreePath={sessionFileCtx.worktreePath} machines={boot.machines} hubCurrentMachineId={boot.setup?.currentMachineId} ideScheme={sessionFileCtx.ideScheme}>
+                  <Hebi8RunInspector taskId={taskId} attempt={inspectedAttempt} tl={tl} dispatchedChildren={inspectedChildren} machines={boot.machines} readOnly={isArchived || tlq.isPlaceholderData} onClose={() => setInspectedAttemptId(null)} />
+                </MdLinkProvider>
+              </div>
             )}
           </>
         ) : (
