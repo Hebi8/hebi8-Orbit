@@ -95,7 +95,7 @@ test('voiceCall pure helpers strip markdown/code, split sentences, classify VAD/
   expect(canUseExternalTts({ provider: 'native', hubNativeAvailable: true, hasApiKey: false, polishEnabled: false, ttsEnabled: false, ttsEndpointUrl: 'http://127.0.0.1:8766' })).toBe(false);
 });
 
-test('VoiceVadEngine preserves 240ms pre-roll, commits after ~540ms silence, and triggers >=40ms barge-in', () => {
+test('VoiceVadEngine preserves 240ms pre-roll, slices 440ms clauses, commits after 1400ms EOT silence, and triggers <35ms barge-in', () => {
   const vad = new VoiceVadEngine();
   for (let i = 0; i < 4; i++) {
     expect(vad.pushFrame({ samples: QUIET_FRAME, isSpeaking: false, mode: 'vad', pttPressed: false }).utterance).toBeNull();
@@ -103,15 +103,19 @@ test('VoiceVadEngine preserves 240ms pre-roll, commits after ~540ms silence, and
   for (let i = 0; i < 4; i++) {
     vad.pushFrame({ samples: VOICE_FRAME, isSpeaking: false, mode: 'vad', pttPressed: false });
   }
-  let committed = null;
-  let commitFrameIdx = -1;
-  for (let i = 0; i < 10; i++) {
+  let clause = null;
+  let clauseFrameIdx = -1;
+  let turnEndIdx = -1;
+  for (let i = 0; i < 22; i++) {
     const r = vad.pushFrame({ samples: QUIET_FRAME, isSpeaking: false, mode: 'vad', pttPressed: false });
-    if (r.utterance) { committed = r.utterance; commitFrameIdx = i; break; }
+    if (r.clause && !clause) { clause = r.clause; clauseFrameIdx = i; }
+    if (r.turnEnd) { turnEndIdx = i; break; }
   }
-  expect(committed).not.toBeNull();
-  expect(commitFrameIdx).toBeLessThanOrEqual(7); // 68 hops = 544ms <= 8 * 80ms
-  expect(committed.length).toBeGreaterThan(16000 * 0.5);
+  expect(clause).not.toBeNull();
+  expect(clauseFrameIdx).toBeLessThanOrEqual(6); // 55 hops = 440ms <= 7 * 80ms
+  expect(clause.length).toBeGreaterThan(16000 * 0.5);
+  expect(turnEndIdx).toBeGreaterThanOrEqual(16); // 175 hops = 1400ms (~18 * 80ms)
+  expect(turnEndIdx).toBeLessThanOrEqual(19);
 
   let barged = false;
   for (let i = 0; i < 5; i++) {
@@ -198,7 +202,7 @@ test('VoiceCallController enforces active-session bus_say auto-speak, TTS fallba
   expect(h.abortedPlayback).toBe(true);
   expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
   h.releasePlayback();
-  await act(async () => { feedFrames(QUIET_FRAME, 12); await new Promise((r) => setTimeout(r, 15)); });
+  await act(async () => { feedFrames(QUIET_FRAME, 20); await new Promise((r) => setTimeout(r, 15)); });
 
   setVoiceSettings({ ttsEnabled: false, ttsEndpointUrl: undefined });
   await act(async () => {
@@ -236,7 +240,7 @@ test('VoiceCallController guards stale polish failures, mic async races, and rea
     onSubmitUtterance: (text) => { submitted.push(text); },
   });
   await voiceCallController.start('call:stale-polish');
-  await feedUtterance(4, 12, VOICE_FRAME, 0);
+  await feedUtterance(4, 20, VOICE_FRAME, 0);
   expect(typeof rejectPolish).toBe('function');
 
   voiceCallController.stop();
@@ -399,7 +403,7 @@ test('Composer blocks voice auto-submit when needsVerifyAttemptId requires human
 
   await act(async () => host.querySelector('button.voice-call-btn').click());
   expect(voiceCallController.getSnapshot().active).toBe(true);
-  await act(async () => { await feedUtterance(4, 12, VOICE_FRAME, 0); });
+  await act(async () => { await feedUtterance(4, 20, VOICE_FRAME, 0); });
   expect(followupSpy).not.toHaveBeenCalled();
   followupSpy.mockRestore();
 });
@@ -500,7 +504,7 @@ test('VoiceCallController full-duplex v2: barge-in send/stop_tts/ignore, earcons
   transcriptQueue = ['嗯'];
   feedFrames(LOUD_FRAME, 4);
   expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
-  feedFrames(QUIET_FRAME, 12);
+  feedFrames(QUIET_FRAME, 20);
   await new Promise((r) => setTimeout(r, 15));
   expect(h.interruptCalls).toHaveLength(0);
   expect(submitted).toHaveLength(0);
@@ -515,7 +519,7 @@ test('VoiceCallController full-duplex v2: barge-in send/stop_tts/ignore, earcons
   expect(voiceCallController.getSnapshot().speakingEventId).toBe('say_stop_me');
 
   transcriptQueue = ['别说了'];
-  await feedUtterance(4, 12, LOUD_FRAME, 15);
+  await feedUtterance(4, 20, LOUD_FRAME, 15);
   expect(h.interruptCalls).toHaveLength(1);
   expect(h.interruptCalls[0].taskId).toBe('t_fd');
   expect(h.interruptCalls[0].req.eventId).toBe('say_stop_me');
@@ -540,7 +544,7 @@ test('VoiceCallController full-duplex v2: barge-in send/stop_tts/ignore, earcons
 
   h.earcons.length = 0;
   transcriptQueue = ['直接给我改代码吧'];
-  await feedUtterance(4, 12, LOUD_FRAME, 50);
+  await feedUtterance(4, 20, LOUD_FRAME, 50);
   expect(submitted).toHaveLength(1);
   expect(submitted[0].text).toBe('直接给我改代码吧');
   expect(submitted[0].viNote?.eventId).toBe('say_barge_send');
@@ -583,7 +587,7 @@ test('VoiceCallController full-duplex v2: barge-in send/stop_tts/ignore, earcons
     voiceCallController.observeBusReplies('busy-voice-1', [{ eventId: 'evt_busy_say_1', seq: 5, phase: 'commentary', text: '正在检查很长的一段日志输出。' }]);
     await Promise.resolve();
   });
-  await act(async () => { await feedUtterance(4, 12, LOUD_FRAME, 15); });
+  await act(async () => { await feedUtterance(4, 20, LOUD_FRAME, 15); });
   expect(followupSpy).toHaveBeenCalledTimes(1);
   expect(followupSpy.mock.calls[0][1]).toMatchObject({
     message: '插话直接跳过前面的步骤', mode: 'inject', voiceMode: true,
@@ -639,7 +643,7 @@ test('VoiceCallController review regressions: recording/ASR playback lock, captu
 
   nextAsrText = '嗯';
   feedFrames(QUIET_FRAME, 4);
-  await feedUtterance(6, 12, LOUD_FRAME, 15);
+  await feedUtterance(6, 20, LOUD_FRAME, 15);
   const controlWavSize = wavSizes[0];
   expect(controlWavSize).toBeGreaterThan(0);
 
@@ -662,10 +666,12 @@ test('VoiceCallController review regressions: recording/ASR playback lock, captu
   expect(h1.synthCalls.length).toBe(synthCountMidRec);
 
   feedFrames(LOUD_FRAME, 2);
-  feedFrames(QUIET_FRAME, 12);
+  feedFrames(QUIET_FRAME, 20);
   await Promise.resolve();
   expect(voiceCallController.getSnapshot().phase).toBe('transcribing');
-  expect(wavSizes[1]).toBe(controlWavSize);
+  // Barge-in onset triggers <=32ms (earlier than idle 56ms onset), preserving >= control pre-roll + speech.
+  expect(wavSizes[1]).toBeGreaterThanOrEqual(controlWavSize);
+  expect(wavSizes[1] - controlWavSize).toBeLessThanOrEqual(1024);
 
   voiceCallController.observeBusReplies('t_r2', [{ eventId: 'say_C', seq: 13, phase: 'final_answer', text: '转写期间到达的旧总结播报。' }]);
   baselineSeq = 13;
@@ -683,7 +689,7 @@ test('VoiceCallController review regressions: recording/ASR playback lock, captu
   feedFrames(LOUD_FRAME, 4);
   voiceCallController.observeBusReplies('t_r2', [{ eventId: 'say_D', seq: 14, phase: 'final_answer', text: '忽略咳嗽后继续播放的回复。' }]);
   baselineSeq = 14;
-  feedFrames(QUIET_FRAME, 12);
+  feedFrames(QUIET_FRAME, 20);
   await Promise.resolve();
   expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
   releaseAsr();
@@ -696,7 +702,7 @@ test('VoiceCallController review regressions: recording/ASR playback lock, captu
   voiceCallController.toggleMute();
   releaseAsr = null;
   nextAsrText = '这是一句全新的提问内容';
-  await feedUtterance(4, 12, LOUD_FRAME, 15);
+  await feedUtterance(4, 20, LOUD_FRAME, 15);
   expect(submitted).toHaveLength(2);
   expect(submitted[1].viNote).toBeUndefined();
 
@@ -706,7 +712,7 @@ test('VoiceCallController review regressions: recording/ASR playback lock, captu
   await Promise.resolve();
   releaseAsr = 'hold';
   nextAsrText = '嗯';
-  await feedUtterance(4, 12, LOUD_FRAME, 0);
+  await feedUtterance(4, 20, LOUD_FRAME, 0);
   voiceCallController.setInputMode('ptt');
   releaseAsr();
   await new Promise((r) => setTimeout(r, 15));
@@ -826,7 +832,7 @@ test('VoiceCallController review regressions: recording/ASR playback lock, captu
       createElement(NewThreadPage, { boot: paBoot, mode: 'pa', initialMachineId: 'hub-node', initialAdapter: 'agy' })));
   });
   await act(async () => host.querySelector('button.voice-call-btn').click());
-  await act(async () => { await feedUtterance(4, 12, LOUD_FRAME, 25); });
+  await act(async () => { await feedUtterance(4, 20, LOUD_FRAME, 25); });
   expect(followupPaSpy).toHaveBeenCalledTimes(1);
   expect(followupPaSpy.mock.calls[0][0]).toBe('hebi8');
   expect(followupPaSpy.mock.calls[0][1]).toMatchObject({ message: '语音从新建页插话到忙碌助手', mode: 'inject', voiceMode: true });
@@ -842,7 +848,7 @@ test('VoiceCallController review regressions: recording/ASR playback lock, captu
       createElement(NewThreadPage, { boot: paBoot, mode: 'pa', initialMachineId: 'hub-node', initialAdapter: 'codex' })));
   });
   await act(async () => host.querySelector('button.voice-call-btn').click());
-  await act(async () => { await feedUtterance(4, 12, LOUD_FRAME, 25); });
+  await act(async () => { await feedUtterance(4, 20, LOUD_FRAME, 25); });
   expect(followupPaSpy).toHaveBeenCalledTimes(1);
   expect(followupPaSpy.mock.calls[0][1]).toMatchObject({ message: '语音从新建页插话到忙碌助手', mode: 'steer', voiceMode: true, adapter: 'codex' });
   getMainSpy.mockRestore();
@@ -1066,12 +1072,12 @@ test('VoiceCallController keeps deferred TTS locked when a single PCM block comm
   await Promise.resolve();
   expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
 
-  // Build ONE combined 16 kHz PCM block containing enough silence to commit Utterance 1 (12 * 2048)
-  // followed immediately by enough voiced speech to trigger Utterance 2 (6 * 2048)
-  const silenceLen = QUIET_FRAME.length * 12;
+  // Build ONE combined 16 kHz PCM block containing enough silence to commit Utterance 1 (20 * 1280 = 1600ms > 1400ms EOT)
+  // followed immediately by enough voiced speech to trigger Utterance 2 (6 * 1280)
+  const silenceLen = QUIET_FRAME.length * 20;
   const voiceLen = LOUD_FRAME.length * 6;
   const combined = new Float32Array(silenceLen + voiceLen);
-  for (let i = 0; i < 12; i++) combined.set(QUIET_FRAME, i * QUIET_FRAME.length);
+  for (let i = 0; i < 20; i++) combined.set(QUIET_FRAME, i * QUIET_FRAME.length);
   for (let i = 0; i < 6; i++) combined.set(LOUD_FRAME, silenceLen + i * LOUD_FRAME.length);
 
   voiceCallController.feedTestPcmFrame(combined, 16000);
@@ -1080,7 +1086,7 @@ test('VoiceCallController keeps deferred TTS locked when a single PCM block comm
   expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
 
   // Finish Utterance 2 -> deferred reply now plays
-  feedFrames(QUIET_FRAME, 12);
+  feedFrames(QUIET_FRAME, 20);
   await new Promise((r) => setTimeout(r, 15));
   expect(voiceCallController.getSnapshot().speakingEventId).toBe('say_handoff');
 
@@ -1224,14 +1230,14 @@ test('VoiceCallController 150ms prewarm, <4-char ignore standby reuse, mute rele
   expect(h.prewarmCalls).toEqual(['tsk_pw']);
 
   // Commit utterance -> ASR returns '嗯' (<4 chars ignore): MUST preserve standby (0 releaseStandby) and reuse without duplicate prewarm!
-  feedFrames(QUIET_FRAME, 8);
+  feedFrames(QUIET_FRAME, 20);
   await new Promise((r) => setTimeout(r, 15));
   expect(submitted).toEqual([]);
   expect(h.interruptCalls).toEqual([]);
 
   feedFrames(VOICE_FRAME, 3);
   expect(h.prewarmCalls).toEqual(['tsk_pw']);
-  feedFrames(QUIET_FRAME, 8);
+  feedFrames(QUIET_FRAME, 20);
   await new Promise((r) => setTimeout(r, 15));
   expect(submitted).toEqual(['帮我查一下部署状态']);
 
@@ -1283,7 +1289,7 @@ test('VoiceCallController 150ms prewarm, <4-char ignore standby reuse, mute rele
     })));
   });
   await act(async () => host.querySelector('button.voice-call-btn').click());
-  await act(async () => { await feedUtterance(4, 8, VOICE_FRAME, 15); });
+  await act(async () => { await feedUtterance(4, 20, VOICE_FRAME, 15); });
   expect(followupSpy).toHaveBeenCalledTimes(1);
   expect(followupSpy.mock.calls[0][1]).toMatchObject({
     message: '直接开始分析测试结果',

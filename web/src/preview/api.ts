@@ -586,6 +586,10 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         }
         tl.runtimeConfig = Object.keys(nextCfg).length > 0 ? nextCfg : undefined;
       }
+      if (req.voiceStream?.stage === 'commit' && !req.message.trim()) {
+        if (!tl) throw new ApiError(404, 'ERR_TASK_NOT_FOUND', '会话不存在');
+        return structuredClone({ mode: req.mode ?? 'inject', task: tl.task, dispatched: false });
+      }
       return { ...send(id, req.message, req.machineId, req.attachments, req.voiceMode), mode: req.mode ?? 'queue' };
     },
     async interruptVoiceSay(taskId, req) {

@@ -136,6 +136,7 @@ type Server struct {
 	standbyWaiters     map[string]*busReadStandbyWaiter
 	standbyWokenMsgIDs map[string]standbyWokenEntry
 	standbyPendingAcks map[string]*busReadPendingAck
+	voiceSpec          voiceSpeculativeState
 
 	githubAPIBaseURL      string
 	githubHTTPClient      *http.Client
@@ -389,6 +390,7 @@ func (s *Server) startBG(fn func()) bool {
 func (s *Server) Shutdown() {
 	s.lifeCancel()
 	s.closeAllBusReadStandby()
+	s.cancelAllVoiceSpeculativeGates()
 	if s.updates != nil {
 		s.updates.mu.Lock()
 		s.updates.stopped = true
@@ -529,7 +531,7 @@ func (s *Server) ReloadConfig(ctx context.Context) (protocol.ReloadConfigRespons
 
 func (s *Server) buildRouter() http.Handler {
 	r := chi.NewRouter()
-	r.Use(gzipMiddleware, s.securityHeadersMiddleware, s.fenceRequests)
+	r.Use(gzipMiddleware, s.securityHeadersMiddleware, s.fenceRequestsWithVoiceSpecBypass)
 
 	// Unauthenticated lightweight health probe (exposes only opaque discoveryId — never projects/tasks/names)
 	r.Get("/api/health", func(w http.ResponseWriter, r *http.Request) {

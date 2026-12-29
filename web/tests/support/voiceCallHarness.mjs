@@ -58,11 +58,15 @@ export function feedFrames(frame, count) {
   for (let i = 0; i < count; i++) voiceCallController.feedTestPcmFrame(frame);
 }
 
-export async function feedUtterance(voiceFrames = 4, quietFrames = 12, frame = LOUD_FRAME, waitMs = 15) {
+export const CLAUSE_QUIET_FRAMES = 7; // 7 * 80ms = 560ms (> 440ms clause threshold, < 1400ms EOT)
+export const EOT_QUIET_FRAMES = 20; // 20 * 80ms = 1600ms (> 1400ms EOT commit threshold)
+
+export async function feedUtterance(voiceFrames = 4, quietFrames = EOT_QUIET_FRAMES, frame = LOUD_FRAME, waitMs = 15) {
   feedFrames(frame, voiceFrames);
   feedFrames(QUIET_FRAME, quietFrames);
   if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
   else {
+    await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
   }

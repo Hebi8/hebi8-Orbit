@@ -18,6 +18,7 @@ export interface QueuedSpeechItem {
   text: string;
   phase?: 'commentary' | 'final_answer';
   lang?: string;
+  ephemeral?: boolean;
 }
 
 export interface ActivePlaybackCursor {
@@ -26,6 +27,7 @@ export interface ActivePlaybackCursor {
   bodyText: string;
   spokenText?: string;
   phase?: 'commentary' | 'final_answer';
+  ephemeral?: boolean;
   sentences: string[];
   currentChunkIndex: number;
   chunkStartedAt: number;
@@ -103,15 +105,43 @@ export class VoiceTtsPlayback {
       return;
     }
     if (this.speechRunning || this.speechQueue.length > 0) {
-      this.speechQueue = this.speechQueue.filter((q) => q.phase === 'final_answer');
-      if (this.speechRunning && this.activePlayback && this.activePlayback.phase !== 'final_answer') {
-        this.activePlayback.skipRemainingSentences = true;
-        if (!this.activePlayback.currentChunkStarted) {
+      this.speechQueue = this.speechQueue.filter((q) => !q.ephemeral && q.phase === 'final_answer');
+      if (this.speechRunning && this.activePlayback) {
+        if (this.activePlayback.ephemeral) {
+          this.activePlayback.skipRemainingSentences = true;
           this.activePlayback.abortCtrl.abort();
+        } else if (this.activePlayback.phase !== 'final_answer') {
+          this.activePlayback.skipRemainingSentences = true;
+          if (!this.activePlayback.currentChunkStarted) {
+            this.activePlayback.abortCtrl.abort();
+          }
         }
       }
     }
     this.enqueueSpeech(item);
+  }
+
+  /**
+   * Plays a short off-timeline spoken backchannel cue without mutating speakingEventId
+   * or creating a timeline interrupt target; preempted immediately if a real bus_say arrives.
+   */
+  enqueueEphemeralSpeech(item: { text: string; lang?: string; taskId?: string | null }): void {
+    const clean = item.text.trim();
+    if (!clean || !this.host.isCallActive() || this.host.isUserCaptureOrTranscribeActive()) {
+      return;
+    }
+    if (this.speechRunning || this.speechQueue.length > 0 || this.activePlayback !== null) {
+      return;
+    }
+    this.enqueueSpeech({
+      eventId: '__ephemeral_backchannel__',
+      taskId: item.taskId ?? this.host.getTaskId(),
+      bodyText: clean,
+      text: clean,
+      phase: 'commentary',
+      lang: item.lang,
+      ephemeral: true,
+    });
   }
 
   flushDeferredReplies(): void {
@@ -242,7 +272,7 @@ export class VoiceTtsPlayback {
 
   captureInterruptSnapshot(): CapturedUtteranceInterrupt | null {
     const ap = this.activePlayback;
-    if (!this.host.isCallActive() || !ap || !ap.taskId || !ap.audioStarted) {
+    if (!this.host.isCallActive() || !ap || !ap.taskId || !ap.audioStarted || ap.ephemeral) {
       return null;
     }
     const hooks = this.host.getHooks();
@@ -306,8 +336,10 @@ export class VoiceTtsPlayback {
     if (sentences.length === 0) return;
 
     if (this.host.isCallActive() && this.host.isUserCaptureOrTranscribeActive()) {
-      this.deferredReplies = this.deferredReplies.filter((q) => q.phase === 'final_answer');
-      this.deferredReplies.push(item);
+      if (!item.ephemeral) {
+        this.deferredReplies = this.deferredReplies.filter((q) => q.phase === 'final_answer');
+        this.deferredReplies.push(item);
+      }
       return;
     }
 
@@ -321,6 +353,7 @@ export class VoiceTtsPlayback {
       bodyText: item.bodyText,
       spokenText: item.spokenText,
       phase: item.phase,
+      ephemeral: item.ephemeral,
       sentences,
       currentChunkIndex: 0,
       chunkStartedAt: 0,
@@ -349,15 +382,19 @@ export class VoiceTtsPlayback {
           if (cursor.skipRemainingSentences && (i > 0 || !cursor.audioStarted)) return;
           if (i === 0) {
             if (this.host.isCallActive() && this.host.isUserCaptureOrTranscribeActive()) {
-              this.deferredReplies = this.deferredReplies.filter((q) => q.phase === 'final_answer');
-              this.deferredReplies.push(item);
+              if (!item.ephemeral) {
+                this.deferredReplies = this.deferredReplies.filter((q) => q.phase === 'final_answer');
+                this.deferredReplies.push(item);
+              }
               return;
             }
-            this.host.clearThinkingPulse();
-            this.host.onStateChange({
-              speakingEventId: item.eventId,
-              ...(this.host.isCallActive() ? { phase: 'speaking' } : {}),
-            });
+            if (!item.ephemeral) {
+              this.host.clearThinkingPulse();
+              this.host.onStateChange({
+                speakingEventId: item.eventId,
+                ...(this.host.isCallActive() ? { phase: 'speaking' } : {}),
+              });
+            }
           }
           cursor.currentChunkIndex = i;
           cursor.chunkEstimatedMs = ms;
@@ -421,7 +458,7 @@ export class VoiceTtsPlayback {
                 return;
               }
               useHubSpeech = false;
-              if (!this.ttsFallbackNotified) {
+              if (!item.ephemeral && !this.ttsFallbackNotified) {
                 this.ttsFallbackNotified = true;
                 const detail = err instanceof Error && err.message.trim() ? `：${err.message.trim()}` : '';
                 toast(`外部 TTS 合成失败，已回退系统语音${detail}`, 'err');
@@ -448,8 +485,10 @@ export class VoiceTtsPlayback {
         if (cursor.skipRemainingSentences && (i > 0 || !cursor.audioStarted)) return;
 
         if (i === 0 && this.host.isCallActive() && this.host.isUserCaptureOrTranscribeActive()) {
-          this.deferredReplies = this.deferredReplies.filter((q) => q.phase === 'final_answer');
-          this.deferredReplies.push(item);
+          if (!item.ephemeral) {
+            this.deferredReplies = this.deferredReplies.filter((q) => q.phase === 'final_answer');
+            this.deferredReplies.push(item);
+          }
           return;
         }
 
@@ -459,7 +498,7 @@ export class VoiceTtsPlayback {
           prefetched = null;
         }
 
-        if (i === 0) {
+        if (i === 0 && !item.ephemeral) {
           this.host.clearThinkingPulse();
           this.host.onStateChange({
             speakingEventId: item.eventId,
@@ -469,7 +508,7 @@ export class VoiceTtsPlayback {
         cursor.chunkEstimatedMs = estimateChunkDurationMs(sentence);
         if (blob && blob.size > 0) {
           await this.playAudioBlob(blob, abortCtrl.signal, markPlaybackStarted);
-        } else {
+        } else if (!item.ephemeral || hooks.speakBrowser) {
           await this.speakWithBrowserSynthesis(sentence, lang, abortCtrl.signal, markPlaybackStarted);
         }
       }

@@ -811,7 +811,12 @@ func (s *Server) followupTaskInternal(
 	if attErr != nil {
 		return resp, nil, attStatus, attCode, attErr
 	}
-	if req.Message == "" && len(validAttachments) == 0 {
+	cleanVoiceStream, vsErr := normalizeVoiceStreamNote(req.VoiceStream)
+	if vsErr != nil {
+		return resp, nil, http.StatusBadRequest, "ERR_INVALID_INPUT", vsErr
+	}
+	allowEmptyVoiceCommit := req.VoiceMode && cleanVoiceStream != nil && cleanVoiceStream.Stage == protocol.VoiceStreamCommit
+	if req.Message == "" && len(validAttachments) == 0 && !allowEmptyVoiceCommit {
 		return resp, nil, http.StatusBadRequest, "ERR_EMPTY_MESSAGE", errors.New("message or attachments is required")
 	}
 	mode := req.Mode
@@ -835,45 +840,24 @@ func (s *Server) followupTaskInternal(
 	if task.ArchivedAt != nil {
 		return resp, nil, http.StatusConflict, "ERR_TASK_ARCHIVED", errors.New("该会话已归档，请先恢复后再继续执行")
 	}
+	if allowEmptyVoiceCommit {
+		if handled, cResp, cSt := s.handleVoiceSpeculativeCommit(task, req, cleanVoiceStream); handled {
+			return cResp, nil, cSt, "", nil
+		}
+	}
 
 	proj, err := s.store.GetProject(ctx, task.ProjectID)
 	if err != nil {
 		return resp, nil, http.StatusInternalServerError, "ERR_PROJECT_LOOKUP", err
 	}
 
-	var cleanVoiceInterrupt *protocol.VoiceInterruptNote
-	if req.VoiceInterrupt != nil {
-		evID := strings.TrimSpace(req.VoiceInterrupt.EventID)
-		hb := truncateVoiceRunes(req.VoiceInterrupt.HeardBody, protocol.MaxVoiceSpokenRunes)
-		hs := truncateVoiceRunes(req.VoiceInterrupt.HeardSpoken, protocol.MaxVoiceSpokenRunes)
-		if evID != "" && hb != "" {
-			cleanVoiceInterrupt = &protocol.VoiceInterruptNote{
-				EventID:     evID,
-				HeardBody:   hb,
-				HeardSpoken: hs,
-			}
-			reqIdemp := voiceInterruptIdempKeyFromContext(ctx)
-			if reqIdemp == "" && paIdemp != nil {
-				reqIdemp = paIdemp.Key
-			}
-			idemKey := voiceInterruptFollowupIdempotencyKey(taskID, reqIdemp, cleanVoiceInterrupt, req.Message)
-			intEv, origEvID, _, intErr := s.store.RecordBusSayToUserInterrupt(
-				ctx, taskID, cleanVoiceInterrupt.EventID, cleanVoiceInterrupt.HeardBody, cleanVoiceInterrupt.HeardSpoken, idemKey,
-			)
-			if intErr == nil {
-				s.broker.Broadcast(intEv)
-				if origEvID != "" {
-					cleanVoiceInterrupt.EventID = origEvID
-				}
-			} else if !errors.Is(intErr, store.ErrNotFound) && !errors.Is(intErr, store.ErrInvalidInput) {
-				log.Printf("hub: best-effort voice interrupt truncation on %s failed: %v", taskID, intErr)
-			}
-		}
+	cleanVoiceInterrupt := s.applyVoiceInterruptForFollowup(ctx, taskID, req, paIdemp, cleanVoiceStream)
+	if cleanVoiceStream == nil {
+		s.clearCanceledVoiceSpeculativeGate(taskID)
 	}
-
 	refMetas := s.resolveReferencedTaskMetas(ctx, req.ReferencedTaskIDs, taskID)
 	effPayloadExtra := payloadExtra
-	if len(refMetas) > 0 || len(validAttachments) > 0 || req.VoiceMode || cleanVoiceInterrupt != nil {
+	if len(refMetas) > 0 || len(validAttachments) > 0 || req.VoiceMode || cleanVoiceInterrupt != nil || cleanVoiceStream != nil {
 		cloned := map[string]any{}
 		for k, v := range payloadExtra {
 			cloned[k] = v
@@ -889,6 +873,9 @@ func (s *Server) followupTaskInternal(
 		}
 		if cleanVoiceInterrupt != nil {
 			cloned["voiceInterrupt"] = cleanVoiceInterrupt
+		}
+		if cleanVoiceStream != nil {
+			cloned["voiceStream"] = cleanVoiceStream
 		}
 		effPayloadExtra = cloned
 	}
@@ -1261,16 +1248,24 @@ func (s *Server) followupTaskInternal(
 	defer releaseFollowupMailbox()
 
 	if req.VoiceMode && mode == protocol.FollowupModeQueue && busMirrorEligible {
-		if curTask, tErr := s.store.GetTask(ctx, taskID); tErr == nil && strings.TrimSpace(curTask.ActiveAttemptID) != "" {
+		if allowEmptyVoiceCommit {
+			mode, submitParams.Mode = protocol.FollowupModeInject, protocol.FollowupModeInject
+		} else if curTask, tErr := s.store.GetTask(ctx, taskID); tErr == nil && strings.TrimSpace(curTask.ActiveAttemptID) != "" {
 			if curAtt, aErr := s.store.GetAttemptRecord(ctx, curTask.ActiveAttemptID); aErr == nil &&
 				curAtt.TriggerKind == protocol.TriggerVoicePrewarm && !curAtt.CancelRequested {
-				mode = protocol.FollowupModeInject
-				submitParams.Mode = protocol.FollowupModeInject
+				mode, submitParams.Mode = protocol.FollowupModeInject, protocol.FollowupModeInject
 			}
 		}
 	}
 
+	var specPrefixGate *voiceSpeculativeUtterance
+	if req.VoiceMode && cleanVoiceStream != nil && cleanVoiceStream.Stage == protocol.VoiceStreamPrefix {
+		specPrefixGate = s.openVoiceSpeculativeGate(taskID, cleanVoiceStream.UtteranceID, req.Message)
+	}
 	subRes, err := s.store.SubmitFollowupAtomic(ctx, submitParams)
+	if err != nil {
+		s.cancelVoiceSpeculativeGateIfSame(taskID, specPrefixGate)
+	}
 	if errors.Is(err, store.ErrForbidden) {
 		return resp, nil, http.StatusForbidden, "ERR_FORBIDDEN", err
 	}
@@ -1305,6 +1300,7 @@ func (s *Server) followupTaskInternal(
 		return resp, subRes.ReplayedReceipt, http.StatusOK, "", nil
 	}
 
+	s.bindVoiceSpeculativeAttempt(taskID, specPrefixGate, subRes)
 	if len(subRes.Events) > 0 {
 		s.broker.Broadcast(subRes.Events...)
 	}
@@ -1336,6 +1332,14 @@ func (s *Server) followupTaskInternal(
 	}
 
 	if subRes.PendingInput != nil {
+		if allowEmptyVoiceCommit {
+			if handoffResp, ok := s.tryHandoffVoiceTailToParkedBusSay(ctx, taskID, cleanVoiceStream, req.Message, subRes, releaseFollowupMailbox); ok {
+				return handoffResp, nil, http.StatusAccepted, "", nil
+			}
+			if unlockFollowupMailbox == nil && s.bus != nil && !strings.HasPrefix(actorID, "bus:") {
+				unlockFollowupMailbox = s.bus.lockTaskMailbox(taskID)
+			}
+		}
 		if busMirrorEligible && subRes.InjectEligible {
 			if req.VoiceMode &&
 				mode == protocol.FollowupModeQueue &&
@@ -1381,6 +1385,9 @@ func (s *Server) followupTaskInternal(
 			// Deferred or override-bearing followups cannot inject mid-turn; release standby so the turn exits promptly.
 			s.closeBusReadStandby(taskID)
 		}
+		if allowEmptyVoiceCommit {
+			s.completeVoiceSpeculativeCommitWithInput(taskID, cleanVoiceStream.UtteranceID, req.Message, subRes.PendingInput.InputID, false)
+		}
 		releaseFollowupMailbox()
 		resp = protocol.FollowupTaskResponse{
 			Mode:           mode,
@@ -1394,14 +1401,21 @@ func (s *Server) followupTaskInternal(
 	dispatched := false
 	var attView *protocol.AttemptView
 	if subRes.Attempt != nil {
+		if allowEmptyVoiceCommit {
+			s.completeVoiceSpeculativeCommitWithInput(taskID, cleanVoiceStream.UtteranceID, req.Message, "", true)
+		}
 		s.syncBusTaskPresenceFromStore(ctx, subRes.Task.TaskID)
-		dec, decErr := s.decorateAttemptPromptWithMeta(ctx, *subRes.Attempt, req.Message, refMetas)
+		llmMsg := decorateRawVoiceAudioPrompt(req.Message, req.VoiceMode, validAttachments)
+		dec, decErr := s.decorateAttemptPromptWithMeta(ctx, *subRes.Attempt, llmMsg, refMetas)
 		if decErr != nil {
 			log.Printf("hub: failed to build fold opening for attempt %s: %v", subRes.Attempt.AttemptID, decErr)
 			if failErr := s.failUndispatchedAttemptDetached(ctx, subRes.Attempt.AttemptID, "ERR_HEBI8_OPENING", decErr.Error()); failErr != nil {
 				return resp, nil, http.StatusInternalServerError, "ERR_HEBI8_OPENING", fmt.Errorf("%w (cleanup failed: %v)", decErr, failErr)
 			}
 			return resp, nil, http.StatusInternalServerError, "ERR_HEBI8_OPENING", decErr
+		}
+		if specPrefixGate != nil {
+			dec.prompt = s.decorateVoiceSpeculativeIdlePrompt(ctx, subRes.Task, *subRes.Attempt, dec.prompt, req.Message, cleanVoiceStream)
 		}
 		meta := attemptDispatchMeta{
 			promptOverride:      dec.prompt,

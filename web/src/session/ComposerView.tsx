@@ -14,6 +14,7 @@ import type {
   TaskSummary,
   TaskTokenUsageSummary,
   VoiceInterruptNote,
+  VoiceStreamNote,
 } from '../generated/protocol';
 import { useAllTasks, useMachines } from '../hooks/queries';
 import { MediaAttachButton, MediaDraftChips } from '../components/MediaAttachments';
@@ -117,6 +118,8 @@ export interface ComposerViewProps {
     text: string,
     callGen: number,
     voiceInterrupt?: VoiceInterruptNote,
+    voiceStream?: VoiceStreamNote,
+    attachments?: PromptAttachment[],
   ) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
 }
 

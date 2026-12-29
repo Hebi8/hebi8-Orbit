@@ -34,6 +34,55 @@ type DrainedHumanInput struct {
 	FormattedBody  string
 	VoiceMode      bool
 	VoiceInterrupt *protocol.VoiceInterruptNote
+	VoiceStream    *protocol.VoiceStreamNote
+}
+
+// ExtractVoiceStreamNote extracts an optional VoiceStreamNote from a persisted payload map.
+func ExtractVoiceStreamNote(payload map[string]any) *protocol.VoiceStreamNote {
+	if len(payload) == 0 {
+		return nil
+	}
+	raw, ok := payload["voiceStream"]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case *protocol.VoiceStreamNote:
+		if v == nil {
+			return nil
+		}
+		uid := strings.TrimSpace(v.UtteranceID)
+		if uid == "" || !v.Stage.IsValid() {
+			return nil
+		}
+		return &protocol.VoiceStreamNote{
+			UtteranceID: uid,
+			Stage:       v.Stage,
+			FullText:    strings.TrimSpace(v.FullText),
+		}
+	case protocol.VoiceStreamNote:
+		uid := strings.TrimSpace(v.UtteranceID)
+		if uid == "" || !v.Stage.IsValid() {
+			return nil
+		}
+		return &protocol.VoiceStreamNote{
+			UtteranceID: uid,
+			Stage:       v.Stage,
+			FullText:    strings.TrimSpace(v.FullText),
+		}
+	case map[string]any:
+		uid := strings.TrimSpace(stringField(v, "utteranceId"))
+		stage := protocol.VoiceStreamStage(strings.TrimSpace(stringField(v, "stage")))
+		if uid == "" || !stage.IsValid() {
+			return nil
+		}
+		return &protocol.VoiceStreamNote{
+			UtteranceID: uid,
+			Stage:       stage,
+			FullText:    strings.TrimSpace(stringField(v, "fullText")),
+		}
+	}
+	return nil
 }
 
 // ExtractVoiceInterruptNote extracts an optional VoiceInterruptNote from a persisted payload map.
@@ -469,6 +518,7 @@ func (s *Store) DrainInTurnHumanInputsWithFormatter(
 				FormattedBody:  pi.Body,
 				VoiceMode:      boolField(pi.Payload, "voiceMode"),
 				VoiceInterrupt: ExtractVoiceInterruptNote(pi.Payload),
+				VoiceStream:    ExtractVoiceStreamNote(pi.Payload),
 			}
 			if formatBody != nil {
 				candidate.FormattedBody = formatBody(candidate)
@@ -500,6 +550,95 @@ func (s *Store) DrainInTurnHumanInputsWithFormatter(
 		return nil
 	})
 	return drained, events, usedBytes, err
+}
+
+// PendingHumanConsumeStatus distinguishes atomic consumption from already-consumed or
+// native-steering-owned pending human inputs.
+type PendingHumanConsumeStatus int
+
+const (
+	PendingHumanAlreadyConsumed PendingHumanConsumeStatus = iota
+	PendingHumanConsumed
+	PendingHumanSteeringInFlight
+)
+
+// ConsumePendingHumanInputInTurn atomically consumes one queued human pending input into
+// an active attempt by reusing consumeHumanInputInTurnTx + syncTaskPendingDrainTx, while
+// refusing to steal an input currently owned by an in-flight native _session/steering push.
+func (s *Store) ConsumePendingHumanInputInTurn(
+	ctx context.Context,
+	taskID, inputID, attemptID, mechanism string,
+) (PendingHumanConsumeStatus, string, *protocol.EventRecord, error) {
+	taskID = strings.TrimSpace(taskID)
+	inputID = strings.TrimSpace(inputID)
+	attemptID = strings.TrimSpace(attemptID)
+	mechanism = strings.TrimSpace(mechanism)
+	if taskID == "" || inputID == "" || attemptID == "" {
+		return PendingHumanAlreadyConsumed, "", nil, nil
+	}
+	if mechanism == "" {
+		mechanism = "voice_tail_gate"
+	}
+	var (
+		status     = PendingHumanAlreadyConsumed
+		latestBody string
+		outEv      *protocol.EventRecord
+	)
+	ts := time.Now().UnixMilli()
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		row := tx.QueryRowContext(ctx, `
+			SELECT input_id, task_id, project_id, kind, source, body, payload_json, position, state, created_at, updated_at, dispatched_attempt_id
+			FROM task_pending_inputs
+			WHERE task_id = ? AND input_id = ?
+		`, taskID, inputID)
+		cur, scanErr := scanPendingInput(row)
+		if scanErr != nil {
+			if scanErr == sql.ErrNoRows {
+				status = PendingHumanAlreadyConsumed
+				return nil
+			}
+			return scanErr
+		}
+		if cur.State != protocol.PendingInputQueued {
+			status = PendingHumanAlreadyConsumed
+			return nil
+		}
+		if strings.TrimSpace(stringField(cur.Payload, "steeringInFlightAttemptId")) != "" {
+			status = PendingHumanSteeringInFlight
+			return nil
+		}
+		pi, ok, checkErr := pendingInputConsumableByAttemptTx(ctx, tx, taskID, inputID, attemptID)
+		if checkErr != nil {
+			return checkErr
+		}
+		if !ok {
+			status = PendingHumanAlreadyConsumed
+			return nil
+		}
+		att, aErr := loadAttemptRecordTx(ctx, tx, attemptID)
+		if aErr != nil {
+			if aErr == sql.ErrNoRows {
+				status = PendingHumanAlreadyConsumed
+				return nil
+			}
+			return aErr
+		}
+		evID := fmt.Sprintf("evt_inj_%s_%s", attemptID, pi.InputID)
+		ev, inserted, cErr := consumeHumanInputInTurnTx(ctx, tx, &att, pi, evID, pi.InputID, mechanism, ts)
+		if cErr != nil {
+			return cErr
+		}
+		if err := syncTaskPendingDrainTx(ctx, tx, taskID, ts); err != nil {
+			return err
+		}
+		status = PendingHumanConsumed
+		latestBody = pi.Body
+		if inserted {
+			outEv = &ev
+		}
+		return nil
+	})
+	return status, latestBody, outEv, err
 }
 
 // RecordInTurnBusInjections records durable attempt.input_injected audit events for cross-session bus

@@ -1,6 +1,9 @@
 package protocol
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"slices"
+)
 
 //go:generate go run ../../cmd/gen-ts -out ../../web/src/generated/protocol.ts
 
@@ -1170,6 +1173,7 @@ type FollowupTaskRequest struct {
 	VerifiedAttemptID      string              `json:"verifiedAttemptId,omitempty"`
 	VoiceMode              bool                `json:"voiceMode,omitempty"`
 	VoiceInterrupt         *VoiceInterruptNote `json:"voiceInterrupt,omitempty"`
+	VoiceStream            *VoiceStreamNote    `json:"voiceStream,omitempty"`
 }
 
 // FollowupTaskResponse reports whether the follow-up was queued, steered, dispatched, or forked.
@@ -2372,6 +2376,31 @@ type VoiceInterruptResponse struct {
 	EventID         string `json:"eventId"`
 	RevisionEventID string `json:"revisionEventId"`
 	Seq             int64  `json:"seq"`
+}
+
+// VoiceStreamStage tags a speculative voice utterance prefix or end-of-turn commit.
+type VoiceStreamStage string
+
+const (
+	VoiceStreamPrefix VoiceStreamStage = "prefix"
+	VoiceStreamCommit VoiceStreamStage = "commit"
+)
+
+var AllVoiceStreamStages = []VoiceStreamStage{
+	VoiceStreamPrefix,
+	VoiceStreamCommit,
+}
+
+func (v VoiceStreamStage) IsValid() bool {
+	return slices.Contains(AllVoiceStreamStages, v)
+}
+
+// VoiceStreamNote tags a speculative voice prefix or end-of-turn commit so Hub
+// can reconcile in-memory bus_say delivery against the sentence tail without schema changes.
+type VoiceStreamNote struct {
+	UtteranceID string           `json:"utteranceId"`
+	Stage       VoiceStreamStage `json:"stage"`
+	FullText    string           `json:"fullText,omitempty"`
 }
 
 // VoicePrewarmRequest carries optional parameters for POST /api/tasks/{taskId}/voice-prewarm.

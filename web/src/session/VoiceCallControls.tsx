@@ -1,6 +1,14 @@
 import { useEffect, useId, useRef, useSyncExternalStore } from 'react';
 import { AudioLines, Loader2, Mic, MicOff, PhoneOff } from 'lucide-react';
-import type { ChildTaskView, EventRecord, ProjectView, TaskSummary, VoiceInterruptNote } from '../generated/protocol';
+import type {
+  ChildTaskView,
+  EventRecord,
+  ProjectView,
+  PromptAttachment,
+  TaskSummary,
+  VoiceInterruptNote,
+  VoiceStreamNote,
+} from '../generated/protocol';
 import {
   voiceCallController,
   type VoiceCallPhase,
@@ -127,6 +135,8 @@ export interface VoiceCallButtonProps {
     text: string,
     callGen: number,
     voiceInterrupt?: VoiceInterruptNote,
+    voiceStream?: VoiceStreamNote,
+    attachments?: PromptAttachment[],
   ) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
 }
 
@@ -206,8 +216,14 @@ export function VoiceCallButton({
         changedPaths: latestRef.current.changedPaths,
       }),
       onVoiceInterrupted: () => latestRef.current.onVoiceInterrupted?.(),
-      onSubmitUtterance: (text: string, callGen: number, voiceInterrupt?: VoiceInterruptNote) =>
-        latestRef.current.onSubmitUtterance(text, callGen, voiceInterrupt),
+      onSubmitUtterance: (
+        text: string,
+        callGen: number,
+        voiceInterrupt?: VoiceInterruptNote,
+        voiceStream?: VoiceStreamNote,
+        attachments?: PromptAttachment[],
+      ) =>
+        latestRef.current.onSubmitUtterance(text, callGen, voiceInterrupt, voiceStream, attachments),
     });
   }, [ready, effectiveScopeKey, taskId, inDrawer]);
 
@@ -308,6 +324,16 @@ export function VoiceCallBar({
         )}
       </div>
 
+      {snap.liveTranscript && (
+        <span
+          className="voice-call-caption"
+          data-testid="voice-call-live-caption"
+          title={snap.liveTranscript}
+        >
+          <span className="voice-call-caption-inner">{snap.liveTranscript}</span>
+        </span>
+      )}
+
       <div className="voice-call-acts">
         {showCompactHint && (
           <button
@@ -333,6 +359,22 @@ export function VoiceCallBar({
           onClick={() => voiceCallController.setInputMode(snap.inputMode === 'vad' ? 'ptt' : 'vad')}
         >
           <span>{snap.inputMode === 'vad' ? '免手按' : '按住空格'}</span>
+        </button>
+
+        <button
+          type="button"
+          className={`voice-bar-btn is-raw-audio ${snap.rawAudioMode ? 'is-active' : ''}`}
+          data-testid="voice-bar-raw-audio"
+          aria-pressed={snap.rawAudioMode}
+          aria-label="切换原声直通"
+          title={
+            snap.rawAudioMode
+              ? '原声直通已开启：整句 16kHz 原声 WAV 与转写文本双路送入模型（点击切回极速流式文字）'
+              : '开启原声直通：将整句 16kHz 原声 WAV 连同转写文本送入模型（适合练口语纠音与自检回听）'
+          }
+          onClick={() => voiceCallController.toggleRawAudioMode()}
+        >
+          <span>原声</span>
         </button>
 
         {snap.inputMode === 'ptt' && !snap.muted && (

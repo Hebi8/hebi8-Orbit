@@ -2,26 +2,36 @@ import type {
   AudioPolishResponse,
   AudioSpeechRequest,
   AudioTranscribeResponse,
+  PromptAttachment,
   VoiceInterruptNote,
   VoiceInterruptRequest,
   VoiceInterruptResponse,
   VoicePrewarmResponse,
   VoiceProviderMode,
+  VoiceStreamNote,
 } from '../generated/protocol';
 import { isPreview } from '../preview/mode';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { api } from './api';
 import { hasAudioRecorderSupport, startPcmCaptureStream, type PcmCaptureHandle } from './audioRecorder';
-import { buildDictationContext, localeToIso639, type DictationContextInput } from './dictationContext';
+import { localeToIso639, type DictationContextInput } from './dictationContext';
 import { voiceDictationController } from './voiceDictation';
 import { encodeWav16kMonoBlob } from './voiceDsp';
 import { VoiceEarconController, type VoiceEarconKind } from './voice/earcons';
+import {
+  DEFAULT_BACKCHANNEL_DELAY_MS,
+  SPECULATIVE_PREFIX_MIN_CJK,
+  SPECULATIVE_PREFIX_MIN_WORDS,
+  VoiceSpeculativeStream,
+  joinVoiceClauses,
+  meetsSpeculativePrefixThreshold,
+  pickBackchannelPhrase,
+} from './voice/speculativeStream';
 import {
   canUseExternalTts,
   classifyVoiceUtterance,
   computeInterruptedSayPrefix,
   detectSpeechLang,
-  shouldRunVoicePolish,
   splitSpokenSentences,
   stripSpeakableMarkdown,
   type InterruptedSayPrefix,
@@ -30,6 +40,8 @@ import {
 } from './voice/speechText';
 import { VoiceTtsPlayback, type CapturedUtteranceInterrupt } from './voice/ttsPlayback';
 import {
+  CLAUSE_SILENCE_MS,
+  EOT_SILENCE_MS,
   MIN_UTTERANCE_SAMPLES,
   PREWARM_SPEECH_MS,
   PREWARM_SPEECH_SAMPLES,
@@ -37,13 +49,22 @@ import {
   VoiceVadEngine,
   type VoiceVadFrameInput,
   type VoiceVadFrameOutput,
+  type VoiceVadOptions,
 } from './voice/vadEngine';
 
 export {
+  CLAUSE_SILENCE_MS,
+  DEFAULT_BACKCHANNEL_DELAY_MS,
+  EOT_SILENCE_MS,
+  SPECULATIVE_PREFIX_MIN_CJK,
+  SPECULATIVE_PREFIX_MIN_WORDS,
   canUseExternalTts,
   classifyVoiceUtterance,
   computeInterruptedSayPrefix,
   detectSpeechLang,
+  joinVoiceClauses,
+  meetsSpeculativePrefixThreshold,
+  pickBackchannelPhrase,
   splitSpokenSentences,
   stripSpeakableMarkdown,
   VoiceVadEngine,
@@ -54,6 +75,7 @@ export type {
   VoiceUtteranceClassification,
   VoiceVadFrameInput,
   VoiceVadFrameOutput,
+  VoiceVadOptions,
 };
 
 export type VoiceCallPhase =
@@ -70,10 +92,12 @@ export interface VoiceCallSnapshot {
   taskId: string | null;
   scopeKey: string | null;
   inputMode: VoiceCallInputMode;
+  rawAudioMode: boolean;
   pttPressed: boolean;
   muted: boolean;
   level: number;
   speakingEventId: string | null;
+  liveTranscript: string;
 }
 
 export type VoiceCallSubmitResult =
@@ -94,6 +118,8 @@ export interface VoiceCallTargetBinding {
     text: string,
     callGen: number,
     voiceInterrupt?: VoiceInterruptNote,
+    voiceStream?: VoiceStreamNote,
+    attachments?: PromptAttachment[],
   ) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
 }
 
@@ -113,12 +139,14 @@ export interface VoiceCallTestHooks {
   previewSpeakMs?: number;
   thinkingPulseInitialMs?: number;
   thinkingPulseRepeatMs?: number;
+  backchannelDelayMs?: number;
   pttPrewarmMs?: number;
   hasMicSupport?: (() => boolean) | null;
   getUserMedia?: ((constraints: MediaStreamConstraints) => Promise<MediaStream>) | null;
   createAudioContext?: (() => AudioContext) | null;
   transcribeAudio?: ((blob: Blob, opts: { language?: string; prompt?: string; provider?: VoiceProviderMode; signal?: AbortSignal }) => Promise<AudioTranscribeResponse>) | null;
   polishAudioText?: ((req: { text: string; context?: string }) => Promise<AudioPolishResponse>) | null;
+  uploadVoiceAudio?: ((wavBlob: Blob, filename: string) => Promise<PromptAttachment>) | null;
   synthesizeSpeech?: ((req: AudioSpeechRequest, signal?: AbortSignal) => Promise<Blob>) | null;
   playAudioBlob?: ((blob: Blob, signal: AbortSignal) => Promise<void>) | null;
   speakBrowser?: ((text: string, lang: string, signal: AbortSignal) => Promise<void>) | null;
@@ -129,10 +157,24 @@ export interface VoiceCallTestHooks {
   getPlaybackProgress?: (() => number) | null;
 }
 
-interface QueuedUtterance {
-  pcm16k: Float32Array;
-  inputMode: VoiceCallInputMode;
-  interrupt: CapturedUtteranceInterrupt | null;
+const RAW_AUDIO_STORAGE_KEY = 'orbit.voiceCall.rawAudio';
+
+function readStoredRawAudioMode(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(RAW_AUDIO_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeStoredRawAudioMode(enabled: boolean): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (enabled) localStorage.setItem(RAW_AUDIO_STORAGE_KEY, '1');
+    else localStorage.removeItem(RAW_AUDIO_STORAGE_KEY);
+  } catch {
+    // Ignore storage quota / privacy mode errors.
+  }
 }
 
 function isEditableKeyboardTarget(target: EventTarget | null): boolean {
@@ -155,16 +197,19 @@ class VoiceCallController {
     taskId: null,
     scopeKey: null,
     inputMode: 'vad',
+    rawAudioMode: readStoredRawAudioMode(),
     pttPressed: false,
     muted: false,
     level: 0,
     speakingEventId: null,
+    liveTranscript: '',
   };
 
   private callGen = 0;
   private vad = new VoiceVadEngine();
   private earcons = new VoiceEarconController();
   private playback: VoiceTtsPlayback;
+  private stream: VoiceSpeculativeStream;
 
   // Shared streaming PCM capture handle & abort controllers
   private micStream: PcmCaptureHandle | null = null;
@@ -182,8 +227,6 @@ class VoiceCallController {
   // Bus reply deduplication for active Voice Call session
   private seenReplyIds = new Set<string>();
   private baselineReplySeq = 0;
-  private utteranceQueue: QueuedUtterance[] = [];
-  private processingUtterance = false;
   private handoffTaskId: string | null = null;
   private handoffBaselineSeq = 0;
   private handoffTimer: ReturnType<typeof setTimeout> | null = null;
@@ -200,6 +243,38 @@ class VoiceCallController {
       isUserCaptureOrTranscribeActive: () => this.isUserCaptureOrTranscribeActive(),
       getHooks: () => this.hooks,
       clearThinkingPulse: () => this.earcons.clearThinkingPulse(),
+      onStateChange: (patch) => this.setSnapshot(patch),
+    });
+
+    this.stream = new VoiceSpeculativeStream({
+      isCallGenActive: (gen) => this.isCallGenActive(gen),
+      isPreviewMode: () => this.isPreviewMode(),
+      isRawAudioMode: () => this.snapshot.rawAudioMode,
+      getPhase: () => this.snapshot.phase,
+      getSpeakingEventId: () => this.snapshot.speakingEventId,
+      getActiveTarget: () => (this.snapshot.scopeKey ? this.targets.get(this.snapshot.scopeKey) : undefined),
+      getHooks: () => this.hooks,
+      isUserCaptureOrTranscribeActive: () => this.isUserCaptureOrTranscribeActive(),
+      hasActivePlayback: () => this.playback.hasActivePlayback(),
+      captureInterruptSnapshot: () => this.playback.captureInterruptSnapshot(),
+      clearDeferredReplies: () => this.playback.clearDeferredReplies(),
+      resetErrorNotices: () => this.playback.resetErrorNotices(),
+      stopPlayback: () => this.playback.stopPlayback(),
+      flushDeferredReplies: () => this.playback.flushDeferredReplies(),
+      playEarcon: (kind) => this.playEarcon(kind),
+      clearThinkingPulse: () => this.earcons.clearThinkingPulse(),
+      startThinkingPulse: (gen) => this.startThinkingPulseTimer(gen),
+      playEphemeralBackchannel: (text, lang) =>
+        this.playback.enqueueEphemeralSpeech({ text, lang, taskId: this.snapshot.taskId }),
+      cancelSpeculativeGate: () => this.releaseStandbyIfBound(this.snapshot.taskId),
+      advanceBaselineSeq: (nextSeq) => {
+        const clean = Math.max(0, nextSeq);
+        if (clean > this.baselineReplySeq) this.baselineReplySeq = clean;
+      },
+      onPrewarmConsumed: () => {
+        this.prewarmIssuedForTurn = false;
+      },
+      prepareHandoff: (taskId, baselineSeq, gen) => this.prepareHandoff(taskId, baselineSeq, gen),
       onStateChange: (patch) => this.setSnapshot(patch),
     });
 
@@ -248,11 +323,6 @@ class VoiceCallController {
     return true;
   }
 
-  /**
-   * Arms seamless handoff from a standalone composer (e.g. New Thread) to a destination task
-   * before navigation unmounts the source composer, preserving the pre-send event seq watermark
-   * so existing tasks (such as Hebi8) never replay historical bus_say bubbles.
-   */
   prepareHandoff(taskId: string, baselineSeq = 0, expectedGen?: number): void {
     const nextTaskId = taskId.trim();
     if (!this.isCallGenActive(expectedGen) || !nextTaskId) return;
@@ -287,7 +357,6 @@ class VoiceCallController {
   registerTarget(binding: VoiceCallTargetBinding): () => void {
     this.targets.set(binding.scopeKey, binding);
 
-    // Complete seamless handoff ONLY into a ready (non-disabled) destination target.
     if (
       this.snapshot.active &&
       this.handoffTaskId &&
@@ -411,8 +480,7 @@ class VoiceCallController {
       if (inflight.releaseScheduled) return;
       inflight.releaseScheduled = true;
       void inflight.promise.finally(() => {
-        // Never release standby if the user unmuted or redialed an active unmuted call on this task.
-        if (this.snapshot.active && this.snapshot.taskId === taskId && !this.snapshot.muted) {
+        if (this.snapshot.active && this.snapshot.taskId === taskId && !this.snapshot.muted && !this.snapshot.rawAudioMode) {
           return;
         }
         sendRelease();
@@ -428,6 +496,7 @@ class VoiceCallController {
       !this.snapshot.active ||
       this.snapshot.phase !== 'listening' ||
       this.snapshot.muted ||
+      this.snapshot.rawAudioMode ||
       this.prewarmIssuedForTurn
     ) {
       return;
@@ -473,7 +542,6 @@ class VoiceCallController {
       return;
     }
 
-    // Keep unit tests that mock synthesizeSpeech/transcribeAudio isolated from implicit warmup calls.
     if (this.hooks.synthesizeSpeech || this.hooks.transcribeAudio) {
       return;
     }
@@ -503,14 +571,43 @@ class VoiceCallController {
     }
   }
 
+  setRawAudioMode(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (this.snapshot.rawAudioMode === next) return;
+    writeStoredRawAudioMode(next);
+    this.setSnapshot({ rawAudioMode: next });
+    if (next && this.snapshot.active) {
+      this.clearPttPrewarmTimer();
+      this.prewarmIssuedForTurn = false;
+      const target = this.snapshot.scopeKey ? this.targets.get(this.snapshot.scopeKey) : undefined;
+      const taskId = target?.taskId ?? this.snapshot.taskId;
+      if (taskId && (!target || !target.isBusy())) {
+        this.releaseStandbyIfBound(taskId);
+      }
+    }
+  }
+
+  toggleRawAudioMode(): void {
+    this.setRawAudioMode(!this.snapshot.rawAudioMode);
+  }
+
   setInputMode(mode: VoiceCallInputMode): void {
     if (this.snapshot.inputMode === mode) return;
     this.clearPttPrewarmTimer();
+    this.stream.clearBackchannel();
     this.vad.reset();
     this.userSpeaking = false;
     this.activeCaptureInterrupt = null;
     this.activeCaptureMode = null;
-    this.setSnapshot({ inputMode: mode, pttPressed: false });
+    const hadPrefix = this.stream.abortActiveCapture();
+    const nextPhase =
+      this.snapshot.phase === 'transcribing' && !this.stream.hasOpenOrPendingWork()
+        ? (this.snapshot.speakingEventId ? 'speaking' : 'listening')
+        : this.snapshot.phase;
+    this.setSnapshot({ inputMode: mode, pttPressed: false, liveTranscript: '', phase: nextPhase });
+    if (hadPrefix) {
+      this.releaseStandbyIfBound(this.snapshot.taskId);
+    }
     this.playback.flushDeferredReplies();
   }
 
@@ -519,6 +616,7 @@ class VoiceCallController {
     const nextMuted = !this.snapshot.muted;
     if (nextMuted) {
       this.clearPttPrewarmTimer();
+      this.stream.reset();
       this.vad.reset();
       this.userSpeaking = false;
       this.activeCaptureInterrupt = null;
@@ -527,7 +625,17 @@ class VoiceCallController {
     } else if (this.inflightPrewarm && this.inflightPrewarm.taskId === this.snapshot.taskId) {
       this.prewarmIssuedForTurn = true;
     }
-    this.setSnapshot({ muted: nextMuted, level: nextMuted ? 0 : this.snapshot.level, pttPressed: false });
+    const nextPhase =
+      nextMuted && this.snapshot.phase === 'transcribing'
+        ? (this.snapshot.speakingEventId ? 'speaking' : 'listening')
+        : this.snapshot.phase;
+    this.setSnapshot({
+      muted: nextMuted,
+      level: nextMuted ? 0 : this.snapshot.level,
+      pttPressed: false,
+      phase: nextPhase,
+      ...(nextMuted ? { liveTranscript: '' } : {}),
+    });
     if (nextMuted) {
       this.releaseStandbyIfBound(this.snapshot.taskId);
       this.playback.flushDeferredReplies();
@@ -540,17 +648,20 @@ class VoiceCallController {
     if (pressed) {
       const myGen = this.callGen;
       this.earcons.clearThinkingPulse();
+      this.stream.clearBackchannel();
       this.userSpeaking = true;
       this.activeCaptureMode = 'ptt';
       if (this.playback.hasActivePlayback()) {
         this.activeCaptureInterrupt = this.playback.captureInterruptSnapshot();
         this.playback.stopPlayback();
+        this.playback.clearDeferredReplies();
       } else {
         this.activeCaptureInterrupt = null;
         if (this.snapshot.phase === 'thinking') {
           this.setSnapshot({ phase: 'listening' });
         }
       }
+      this.stream.beginCapture(myGen, 'ptt', this.activeCaptureInterrupt);
       this.setSnapshot({ pttPressed: true });
       this.clearPttPrewarmTimer();
       this.pttPrewarmTimer = setTimeout(() => {
@@ -567,6 +678,7 @@ class VoiceCallController {
       this.userSpeaking = false;
       this.activeCaptureInterrupt = null;
       this.activeCaptureMode = null;
+      this.stream.abortActiveCaptureIfEmpty();
       this.playback.flushDeferredReplies();
     }
   }
@@ -575,18 +687,17 @@ class VoiceCallController {
     return (
       this.userSpeaking ||
       this.snapshot.pttPressed ||
-      this.processingUtterance ||
-      this.utteranceQueue.length > 0 ||
+      this.stream.hasOpenOrPendingWork() ||
       this.snapshot.phase === 'transcribing'
     );
   }
 
-  /** Transitions phase from thinking back to listening and re-arms voice prewarm when the bound task becomes idle. */
   notifyTaskIdle(taskId: string): void {
     if (!this.snapshot.active || !taskId || this.snapshot.taskId !== taskId) {
       return;
     }
     this.prewarmIssuedForTurn = false;
+    this.stream.clearBackchannel();
     if (this.snapshot.speakingEventId !== null || this.snapshot.phase !== 'thinking') {
       return;
     }
@@ -594,7 +705,6 @@ class VoiceCallController {
     this.setSnapshot({ phase: 'listening' });
   }
 
-  /** Seeds already-visible bus_say replies and timeline seq watermark when entering Voice Mode so history is never auto-spoken. */
   seedExistingReplies(replies: readonly VoiceReplyCandidate[], baselineSeq = 0): void {
     this.seenReplyIds.clear();
     let maxSeq = Math.max(0, baselineSeq);
@@ -605,10 +715,6 @@ class VoiceCallController {
     this.baselineReplySeq = maxSeq;
   }
 
-  /**
-   * Observes bus_say(to="user") bubbles on a session timeline.
-   * Only newly arriving non-late, non-interrupted bubbles in the ACTIVE Voice Mode session are auto-spoken.
-   */
   observeBusReplies(taskId: string, replies: readonly VoiceReplyCandidate[]): void {
     if (!this.snapshot.active || !taskId || this.snapshot.taskId !== taskId) return;
     const vs = useWorkbenchStore.getState().voiceSettings;
@@ -632,6 +738,7 @@ class VoiceCallController {
       const bodyText = r.text.trim();
       const script = spokenText || bodyText;
       if (!stripSpeakableMarkdown(script)) continue;
+      this.stream.clearBackchannel();
       const lang = spokenText
         ? detectSpeechLang(spokenText, locale, vs?.ttsSpokenLang)
         : detectSpeechLang(bodyText, locale);
@@ -679,6 +786,7 @@ class VoiceCallController {
     if (voiceDictationController.getSnapshot().phase !== 'idle') return;
 
     this.vad.reset();
+    this.stream.reset();
     this.clearPttPrewarmTimer();
     this.userSpeaking = false;
     this.activeCaptureInterrupt = null;
@@ -686,8 +794,6 @@ class VoiceCallController {
     this.prewarmIssuedForTurn = false;
     this.playback.resetErrorNotices();
     this.playback.clearDeferredReplies();
-    this.utteranceQueue = [];
-    this.processingUtterance = false;
     this.seedExistingReplies(initialReplies, baselineSeq);
     this.ensureKeyListeners();
 
@@ -699,6 +805,7 @@ class VoiceCallController {
       pttPressed: false,
       muted: false,
       level: 0,
+      liveTranscript: '',
     });
 
     if (this.isPreviewMode()) {
@@ -725,7 +832,7 @@ class VoiceCallController {
           },
         },
         {
-          scriptBufferSize: 2048,
+          scriptBufferSize: 512,
           signal: abortCtrl.signal,
           getUserMedia: this.hooks.getUserMedia ?? undefined,
           createAudioContext: this.hooks.createAudioContext ?? undefined,
@@ -758,6 +865,7 @@ class VoiceCallController {
     this.handoffBaselineSeq = 0;
     this.clearPttPrewarmTimer();
     this.earcons.clearThinkingPulse();
+    this.stream.reset();
     this.userSpeaking = false;
     this.activeCaptureInterrupt = null;
     this.activeCaptureMode = null;
@@ -772,8 +880,6 @@ class VoiceCallController {
     this.playback.stopPlayback();
     this.removeKeyListeners();
     this.vad.reset();
-    this.utteranceQueue = [];
-    this.processingUtterance = false;
     this.seenReplyIds.clear();
     this.baselineReplySeq = 0;
 
@@ -787,6 +893,7 @@ class VoiceCallController {
         muted: false,
         level: 0,
         speakingEventId: null,
+        liveTranscript: '',
       });
     }
 
@@ -795,7 +902,6 @@ class VoiceCallController {
     }
   }
 
-  /** Plays or stops a single Say bubble on demand (usable both inside and outside Voice Mode). */
   toggleSpeakMessage(item: {
     eventId: string;
     text: string;
@@ -807,7 +913,6 @@ class VoiceCallController {
     this.playback.toggleSpeakMessage(item);
   }
 
-  /** Immediately interrupts active TTS audio, aborts prefetches, and clears queued speech (<100ms). */
   stopPlayback(): void {
     this.playback.stopPlayback();
   }
@@ -833,7 +938,6 @@ class VoiceCallController {
     });
   }
 
-  /** Feeds a synthetic PCM frame into the active Voice Call VAD pipeline (for tests or preview). */
   feedTestPcmFrame(samples: Float32Array, sampleRate = TARGET_SAMPLE_RATE): void {
     if (!this.snapshot.active) return;
     this.handleAudioFrame(this.callGen, samples, sampleRate);
@@ -857,7 +961,7 @@ class VoiceCallController {
     const wasUserSpeaking = this.userSpeaking;
     const priorInterrupt = this.activeCaptureInterrupt;
     const priorMode = this.activeCaptureMode;
-    const isSpeaking = this.snapshot.speakingEventId !== null;
+    const isSpeaking = this.snapshot.speakingEventId !== null || this.playback.hasActivePlayback();
     const res = this.vad.pushFrame({
       samples,
       sampleRate,
@@ -871,51 +975,69 @@ class VoiceCallController {
       this.setSnapshot({ level: res.level });
     }
 
-    if (res.utterance) {
+    if (res.clause && res.clause.length >= MIN_UTTERANCE_SAMPLES) {
+      const clauseMode = priorMode ?? this.snapshot.inputMode;
+      const clauseInterrupt = wasUserSpeaking
+        ? priorInterrupt
+        : (res.bargeIn || this.playback.hasActivePlayback() ? this.playback.captureInterruptSnapshot() : null);
+      this.stream.pushClause(myGen, res.clause, clauseMode, clauseInterrupt);
+    }
+
+    if (res.turnEnd) {
       const interrupt = wasUserSpeaking
         ? (priorInterrupt ?? (!res.speechActive && res.bargeIn ? this.playback.captureInterruptSnapshot() : null))
         : (res.bargeIn || this.playback.hasActivePlayback() ? this.playback.captureInterruptSnapshot() : null);
       const inputMode = priorMode ?? this.snapshot.inputMode;
+      const finalPcm = res.utterance && res.utterance.length >= MIN_UTTERANCE_SAMPLES ? res.utterance : null;
+
+      this.stream.finishTurn(myGen, finalPcm, inputMode, interrupt);
+
       if (res.speechActive) {
         this.earcons.clearThinkingPulse();
+        this.stream.clearBackchannel();
         this.userSpeaking = true;
         this.activeCaptureMode = this.snapshot.inputMode;
         if (res.bargeIn || this.playback.hasActivePlayback()) {
           this.activeCaptureInterrupt = this.playback.captureInterruptSnapshot();
           this.playback.stopPlayback();
+          this.playback.clearDeferredReplies();
         } else {
           this.activeCaptureInterrupt = null;
-          if (this.snapshot.phase === 'thinking' && !this.processingUtterance) {
+          if (this.snapshot.phase === 'thinking' && !this.stream.hasOpenOrPendingWork()) {
             this.setSnapshot({ phase: 'listening' });
           }
         }
+        this.stream.beginCapture(myGen, this.activeCaptureMode, this.activeCaptureInterrupt);
       } else {
-        if (res.bargeIn) this.playback.stopPlayback();
+        if (res.bargeIn) {
+          this.playback.stopPlayback();
+          this.playback.clearDeferredReplies();
+        }
         this.userSpeaking = false;
         this.activeCaptureInterrupt = null;
         this.activeCaptureMode = null;
-      }
-      if (res.utterance.length >= MIN_UTTERANCE_SAMPLES) {
-        this.utteranceQueue.push({ pcm16k: res.utterance, inputMode, interrupt });
-        void this.drainUtteranceQueue(myGen);
-      } else if (!res.speechActive) {
-        this.playback.flushDeferredReplies();
       }
       return;
     }
 
     if (res.bargeIn) {
       this.earcons.clearThinkingPulse();
-      this.activeCaptureInterrupt = this.playback.captureInterruptSnapshot();
-      this.activeCaptureMode = this.snapshot.inputMode;
+      this.stream.clearBackchannel();
+      const snapped = this.playback.captureInterruptSnapshot();
+      this.activeCaptureInterrupt = priorInterrupt ?? snapped;
+      this.activeCaptureMode = priorMode ?? this.snapshot.inputMode;
       this.userSpeaking = true;
       this.playback.stopPlayback();
+      this.playback.clearDeferredReplies();
+      this.stream.beginCapture(myGen, this.activeCaptureMode, this.activeCaptureInterrupt);
     } else if (!wasUserSpeaking && res.speechActive) {
       this.earcons.clearThinkingPulse();
+      this.stream.clearBackchannel();
       this.activeCaptureMode = this.snapshot.inputMode;
       if (this.playback.hasActivePlayback()) {
         this.activeCaptureInterrupt = this.playback.captureInterruptSnapshot();
         this.playback.stopPlayback();
+        this.playback.clearDeferredReplies();
       } else {
         this.activeCaptureInterrupt = null;
         if (this.snapshot.phase === 'thinking') {
@@ -923,6 +1045,7 @@ class VoiceCallController {
         }
       }
       this.userSpeaking = true;
+      this.stream.beginCapture(myGen, this.activeCaptureMode, this.activeCaptureInterrupt);
     } else {
       this.userSpeaking = res.speechActive;
     }
@@ -935,167 +1058,8 @@ class VoiceCallController {
       this.activeCaptureInterrupt = null;
       this.activeCaptureMode = null;
       this.userSpeaking = false;
+      this.stream.abortActiveCaptureIfEmpty();
       this.playback.flushDeferredReplies();
-    }
-  }
-
-  private async drainUtteranceQueue(myGen: number): Promise<void> {
-    if (this.processingUtterance) return;
-    this.processingUtterance = true;
-    try {
-      while (this.utteranceQueue.length > 0 && this.callGen === myGen && this.snapshot.active) {
-        const queued = this.utteranceQueue.shift()!;
-        await this.processCommittedUtterance(myGen, queued);
-      }
-    } finally {
-      if (this.callGen === myGen) {
-        this.processingUtterance = false;
-        this.playback.flushDeferredReplies();
-      }
-    }
-  }
-
-  private async processCommittedUtterance(myGen: number, queued: QueuedUtterance): Promise<void> {
-    const scopeKey = this.snapshot.scopeKey;
-    const target = scopeKey ? this.targets.get(scopeKey) : undefined;
-    if (!target || target.disabled) return;
-
-    const vs = useWorkbenchStore.getState().voiceSettings;
-    const locale = useWorkbenchStore.getState().orbitLocale ?? 'zh-CN';
-    const ctxInput = target.getContextInput?.() ?? {};
-    const dictCtx = buildDictationContext({
-      ...ctxInput,
-      customVocabulary: ctxInput.customVocabulary ?? vs?.customVocabulary,
-    });
-
-    this.earcons.clearThinkingPulse();
-    this.setSnapshot({ phase: 'transcribing', level: 0 });
-
-    const blob = encodeWav16kMonoBlob(queued.pcm16k);
-    const transcribeFn =
-      this.hooks.transcribeAudio ?? ((b, opts) => api.transcribeAudio(b, opts));
-
-    let transcript = '';
-    try {
-      const tr = await transcribeFn(blob, {
-        language: localeToIso639(locale),
-        prompt: dictCtx.prompt,
-        provider: vs?.provider,
-      });
-      transcript = (tr.text ?? '').trim();
-    } catch (err) {
-      if (this.callGen !== myGen) return;
-      toast(err instanceof Error ? err.message : '语音识别失败', 'err');
-      this.setSnapshot({ phase: this.snapshot.speakingEventId ? 'speaking' : 'listening' });
-      return;
-    }
-
-    if (this.callGen !== myGen || !this.snapshot.active) return;
-
-    if (transcript && shouldRunVoicePolish(vs, this.isPreviewMode())) {
-      const polishFn = this.hooks.polishAudioText ?? ((req) => api.polishAudioText(req));
-      try {
-        const polished = await polishFn({ text: transcript, context: dictCtx.prompt });
-        if (this.callGen !== myGen || !this.snapshot.active) return;
-        if (polished.text?.trim()) {
-          transcript = polished.text.trim();
-        }
-      } catch {
-        // Keep raw transcript if polish fails.
-      }
-    }
-
-    if (this.callGen !== myGen || !this.snapshot.active) return;
-
-    const classified = classifyVoiceUtterance(transcript, queued.inputMode);
-    if (classified.action === 'stop_tts') {
-      this.playEarcon('commit');
-      const activeTarget = this.snapshot.scopeKey ? this.targets.get(this.snapshot.scopeKey) : undefined;
-      const effectiveInterrupt = queued.interrupt ?? this.playback.captureInterruptSnapshot();
-      this.playback.clearDeferredReplies();
-      this.playback.stopPlayback();
-      if (activeTarget?.getBaselineSeq) {
-        const nextSeq = Math.max(0, activeTarget.getBaselineSeq());
-        if (nextSeq > this.baselineReplySeq) this.baselineReplySeq = nextSeq;
-      }
-      if (effectiveInterrupt && activeTarget?.taskId && effectiveInterrupt.taskId === activeTarget.taskId) {
-        const interruptFn =
-          this.hooks.interruptVoiceSay ?? ((tid, req) => api.interruptVoiceSay(tid, req));
-        try {
-          await interruptFn(effectiveInterrupt.taskId, {
-            eventId: effectiveInterrupt.eventId,
-            heardBody: effectiveInterrupt.heardBody,
-            ...(effectiveInterrupt.heardSpoken ? { heardSpoken: effectiveInterrupt.heardSpoken } : {}),
-          });
-          activeTarget.onVoiceInterrupted?.();
-        } catch {
-          // Best-effort truncation; local audio is already stopped.
-        }
-      }
-      if (this.callGen === myGen && this.snapshot.active) {
-        this.setSnapshot({ phase: 'listening' });
-      }
-      return;
-    }
-    if (classified.action === 'ignore') {
-      // Preserve any live prewarmed standby turn for seamless reuse by the next utterance.
-      if (this.callGen === myGen && this.snapshot.active) {
-        this.setSnapshot({ phase: this.snapshot.speakingEventId ? 'speaking' : 'listening' });
-      }
-      return;
-    }
-
-    const activeTarget = this.snapshot.scopeKey ? this.targets.get(this.snapshot.scopeKey) : undefined;
-    if (!activeTarget || activeTarget !== target || activeTarget.disabled) {
-      return;
-    }
-
-    this.playEarcon('commit');
-    const effectiveInterrupt = queued.interrupt ?? this.playback.captureInterruptSnapshot();
-    this.playback.clearDeferredReplies();
-    this.playback.resetErrorNotices();
-    this.playback.stopPlayback();
-    if (activeTarget.getBaselineSeq) {
-      const nextSeq = Math.max(0, activeTarget.getBaselineSeq());
-      if (nextSeq > this.baselineReplySeq) this.baselineReplySeq = nextSeq;
-    }
-    const voiceInterrupt: VoiceInterruptNote | undefined =
-      effectiveInterrupt && activeTarget.taskId && effectiveInterrupt.taskId === activeTarget.taskId
-        ? {
-            eventId: effectiveInterrupt.eventId,
-            heardBody: effectiveInterrupt.heardBody,
-            ...(effectiveInterrupt.heardSpoken ? { heardSpoken: effectiveInterrupt.heardSpoken } : {}),
-          }
-        : undefined;
-
-    this.setSnapshot({ phase: 'thinking' });
-    this.startThinkingPulseTimer(myGen);
-    let submitFailed = false;
-    try {
-      const submitRes = await activeTarget.onSubmitUtterance(classified.text, myGen, voiceInterrupt);
-      if (this.callGen !== myGen || !this.snapshot.active) return;
-      this.prewarmIssuedForTurn = false;
-      const nextTaskId =
-        typeof submitRes === 'string'
-          ? submitRes.trim()
-          : typeof submitRes === 'object' && submitRes
-            ? submitRes.taskId.trim()
-            : '';
-      const nextBaselineSeq =
-        typeof submitRes === 'object' && submitRes ? Math.max(0, submitRes.baselineSeq ?? 0) : 0;
-      if (nextTaskId && !activeTarget.taskId) {
-        this.prepareHandoff(nextTaskId, nextBaselineSeq, myGen);
-      }
-    } catch (err) {
-      submitFailed = true;
-      if (this.callGen !== myGen) return;
-      this.prewarmIssuedForTurn = false;
-      this.earcons.clearThinkingPulse();
-      toast(err instanceof Error ? err.message : '语音发送失败', 'err');
-    }
-
-    if (submitFailed && this.callGen === myGen && this.snapshot.active && !this.snapshot.speakingEventId) {
-      this.setSnapshot({ phase: 'listening' });
     }
   }
 
@@ -1115,10 +1079,12 @@ class VoiceCallController {
       taskId: null,
       scopeKey: null,
       inputMode: 'vad',
+      rawAudioMode: false,
       pttPressed: false,
       muted: false,
       level: 0,
       speakingEventId: null,
+      liveTranscript: '',
     };
     this.emit();
   }

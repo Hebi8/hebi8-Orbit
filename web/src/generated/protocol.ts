@@ -201,6 +201,9 @@ export type GoalAction = (typeof GoalActionValues)[number];
 export const VoiceProviderModeValues = ["native", "external"] as const;
 export type VoiceProviderMode = (typeof VoiceProviderModeValues)[number];
 
+export const VoiceStreamStageValues = ["prefix", "commit"] as const;
+export type VoiceStreamStage = (typeof VoiceStreamStageValues)[number];
+
 export const MachineMCPTransportValues = ["stdio", "http", "sse"] as const;
 export type MachineMCPTransport = (typeof MachineMCPTransportValues)[number];
 
@@ -1438,6 +1441,7 @@ export interface FollowupTaskRequest {
   verifiedAttemptId?: string;
   voiceMode?: boolean;
   voiceInterrupt?: VoiceInterruptNote | null;
+  voiceStream?: VoiceStreamNote | null;
 }
 
 export interface FollowupTaskResponse {
@@ -3127,6 +3131,12 @@ export interface VoiceInterruptNote {
   eventId: string;
   heardBody: string;
   heardSpoken?: string;
+}
+
+export interface VoiceStreamNote {
+  utteranceId: string;
+  stage: VoiceStreamStage;
+  fullText?: string;
 }
 
 export interface VoiceInterruptRequest {

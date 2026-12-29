@@ -988,10 +988,21 @@ func formatVoiceBargeInPrefix(vi *protocol.VoiceInterruptNote) string {
 	)
 }
 
-func formatVoiceInTurnPromptFields(body string, voiceMode bool, vi *protocol.VoiceInterruptNote, spokenLang string) string {
+func formatVoiceInTurnPromptFields(
+	body string,
+	voiceMode bool,
+	vi *protocol.VoiceInterruptNote,
+	vs *protocol.VoiceStreamNote,
+	spokenLang string,
+) string {
 	var prefixes []string
+	isSpecPrefix := vs != nil && vs.Stage == protocol.VoiceStreamPrefix
 	if voiceMode {
-		cue := "[Voice Mode active: reply in 1-2 short spoken bus_say sentences (<=45 chars / <=25 words per beat; send a <=15-char spoken ack before calling tools; no code blocks or tables in bus_say.body — put visual structure in detail)"
+		cue := "[Voice Mode active: reply in 1-2 short spoken bus_say sentences (<=45 chars / <=25 words per beat; "
+		if !isSpecPrefix {
+			cue += "send a <=15-char spoken ack before calling tools; "
+		}
+		cue += "no code blocks or tables in bus_say.body — put visual structure in detail)"
 		if lang := strings.TrimSpace(spokenLang); lang != "" {
 			cue += fmt.Sprintf("; write concise screen text in body and natural spoken %s in spoken when languages differ", lang)
 		}
@@ -1000,6 +1011,9 @@ func formatVoiceInTurnPromptFields(body string, voiceMode bool, vi *protocol.Voi
 	}
 	if bargeIn := formatVoiceBargeInPrefix(vi); bargeIn != "" {
 		prefixes = append(prefixes, bargeIn)
+	}
+	if specCue := formatVoiceSpeculativePrefixCue(vs); specCue != "" {
+		prefixes = append(prefixes, specCue)
 	}
 	if len(prefixes) == 0 {
 		return body
@@ -1015,7 +1029,8 @@ func formatVoiceInTurnPrompt(body string, payload map[string]any, spokenLang str
 		}
 	}
 	vi := store.ExtractVoiceInterruptNote(payload)
-	return formatVoiceInTurnPromptFields(body, voiceMode, vi, spokenLang)
+	vs := store.ExtractVoiceStreamNote(payload)
+	return formatVoiceInTurnPromptFields(body, voiceMode, vi, vs, spokenLang)
 }
 
 func (s *Server) handleVoiceInterruptTask(w http.ResponseWriter, r *http.Request) {
@@ -1033,6 +1048,7 @@ func (s *Server) handleVoiceInterruptTask(w http.ResponseWriter, r *http.Request
 			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "taskId is required")
 			return
 		}
+		s.cancelVoiceSpeculativeGate(taskID)
 		if !s.maybeCancelEmptyVoicePrewarm(r.Context(), taskID, actorFromContext(r.Context())) {
 			s.closeBusReadStandby(taskID)
 		}
@@ -1043,6 +1059,7 @@ func (s *Server) handleVoiceInterruptTask(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "eventId and heardBody are required")
 		return
 	}
+	s.cancelVoiceSpeculativeGate(taskID)
 	idem := strings.TrimSpace(req.IdempotencyKey)
 	if idem == "" {
 		idem = strings.TrimSpace(r.Header.Get("Idempotency-Key"))

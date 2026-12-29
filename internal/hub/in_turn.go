@@ -732,7 +732,7 @@ func (s *Server) handleRunnerInTurnDrain(w http.ResponseWriter, r *http.Request)
 		humanDrained, humanEvents, usedBytes, err = s.store.DrainInTurnHumanInputsWithFormatter(
 			r.Context(), req.TaskID, req.AttemptID, "agy_hook", store.MaxInTurnDrainJSONBytes,
 			func(h store.DrainedHumanInput) string {
-				return formatVoiceInTurnPromptFields(h.Body, h.VoiceMode, h.VoiceInterrupt, voiceSpokenLang)
+				return formatVoiceInTurnPromptFields(h.Body, h.VoiceMode, h.VoiceInterrupt, h.VoiceStream, voiceSpokenLang)
 			},
 		)
 		if err != nil {

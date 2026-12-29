@@ -86,6 +86,7 @@ func ExportedEnums() []EnumDef {
 		{Name: "GoalState", Values: toStrings(AllGoalStates)},
 		{Name: "GoalAction", Values: toStrings(AllGoalActions)},
 		{Name: "VoiceProviderMode", Values: toStrings(AllVoiceProviderModes)},
+		{Name: "VoiceStreamStage", Values: toStrings(AllVoiceStreamStages)},
 		{Name: "MachineMCPTransport", Values: toStrings(AllMachineMCPTransports)},
 		{Name: "BgJobState", Values: toStrings(AllBgJobStates)},
 	}
@@ -398,6 +399,7 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(AudioPolishResponse{}),
 		reflect.TypeOf(AudioSpeechRequest{}),
 		reflect.TypeOf(VoiceInterruptNote{}),
+		reflect.TypeOf(VoiceStreamNote{}),
 		reflect.TypeOf(VoiceInterruptRequest{}),
 		reflect.TypeOf(VoiceInterruptResponse{}),
 		reflect.TypeOf(VoicePrewarmRequest{}),

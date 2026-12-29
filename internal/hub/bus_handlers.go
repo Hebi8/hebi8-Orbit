@@ -691,6 +691,24 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "to and body are required")
 		return
 	}
+	// Speculative voice tail-gate check runs OUTSIDE writeGate so parked bus_say calls never block handover.
+	if req.To == "user" && !isSpoolReplay && req.EditOf == "" {
+		res := s.reconcileVoiceSpeculativeBusSay(r.Context(), req.CallerTaskID, req.CallerAttemptID, req.Body, req.Detail)
+		if res.action == "respond" {
+			writeJSON(w, http.StatusOK, res.payload)
+			return
+		}
+		if res.action == "error" {
+			writeAPIError(w, res.errStatus, res.errCode, res.errMessage)
+			return
+		}
+	}
+	if !s.enterWrite() {
+		writeAPIError(w, http.StatusServiceUnavailable, "ERR_HANDOVER_FENCED", "Hub handover in progress")
+		return
+	}
+	defer s.writeGate.RUnlock()
+
 	// Case 1: Live mid-turn message to user -> either edit an earlier to="user" bus_say bubble in place
 	// or append EventACPMessageBatch (busReply).
 	if req.To == "user" {

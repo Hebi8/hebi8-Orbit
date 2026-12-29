@@ -18,6 +18,7 @@ import type {
   TaskTimelineResponse,
   TaskTokenUsageSummary,
   VoiceInterruptNote,
+  VoiceStreamNote,
 } from '../generated/protocol';
 import { SessionAdapterValues } from '../generated/protocol';
 import { updateTaskMCPsSerialized, useTaskMCPsPending } from '../hooks/queries';
@@ -145,6 +146,8 @@ export interface StandaloneComposerProps {
     text: string,
     callGen: number,
     voiceInterrupt?: VoiceInterruptNote,
+    voiceStream?: VoiceStreamNote,
+    attachments?: PromptAttachment[],
   ) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
 }
 
@@ -551,6 +554,7 @@ function SessionComposer({
       deferToNextTurn?: boolean;
       voiceMode?: boolean;
       voiceInterrupt?: VoiceInterruptNote;
+      voiceStream?: VoiceStreamNote;
       runtime: ReturnType<typeof buildRuntimePayload>;
       attachments?: PromptAttachment[];
       referencedTaskIds?: string[];
@@ -564,6 +568,7 @@ function SessionComposer({
         deferToNextTurn: v.deferToNextTurn,
         voiceMode: v.voiceMode,
         voiceInterrupt: v.voiceInterrupt,
+        voiceStream: v.voiceStream,
         ...v.runtime,
         attachments: v.attachments && v.attachments.length > 0 ? v.attachments : undefined,
         referencedTaskIds: v.referencedTaskIds && v.referencedTaskIds.length > 0 ? v.referencedTaskIds : undefined,
@@ -583,25 +588,24 @@ function SessionComposer({
         setModeOverride((cur) => nextModeOverrideAfterSend(cur, effectiveAdapter));
       }
       const now = Date.now();
-      const inputId = 'optimistic-' + now;
+      const skipOptimistic = v.voiceStream?.stage === 'commit' && !v.message.trim();
+      const inputId = skipOptimistic ? '' : 'optimistic-' + now;
       const key = ['task-timeline', v.submittedTaskId];
       void qc.cancelQueries({ queryKey: key, exact: true });
-      qc.setQueryData<TaskTimelineResponse>(key, (tl) => {
-        if (!tl) return;
-        const payload: Record<string, unknown> = { mode: v.mode };
-        if (v.voiceMode) {
-          payload.voiceMode = true;
-        }
-        if (v.attachments && v.attachments.length > 0) {
-          payload.attachments = v.attachments;
-        }
-        const input: PendingInput = {
-          inputId, taskId: v.submittedTaskId, projectId: v.submittedProjectId, kind: 'followup',
-          source: 'human', body: v.message, payload, state: 'queued',
-          position: (tl.pendingInputs.at(-1)?.position ?? 0) + 1, createdAt: now, updatedAt: now,
-        };
-        return { ...tl, pendingInputs: [...tl.pendingInputs, input] };
-      });
+      if (!skipOptimistic) {
+        qc.setQueryData<TaskTimelineResponse>(key, (tl) => {
+          if (!tl) return;
+          const payload: Record<string, unknown> = { mode: v.mode };
+          if (v.voiceMode) payload.voiceMode = true;
+          if (v.attachments && v.attachments.length > 0) payload.attachments = v.attachments;
+          const input: PendingInput = {
+            inputId, taskId: v.submittedTaskId, projectId: v.submittedProjectId, kind: 'followup',
+            source: 'human', body: v.message, payload, state: 'queued',
+            position: (tl.pendingInputs.at(-1)?.position ?? 0) + 1, createdAt: now, updatedAt: now,
+          };
+          return { ...tl, pendingInputs: [...tl.pendingInputs, input] };
+        });
+      }
       return { submitted, stagedUiSnapshot: v.stagedUiSnapshot, inputId, key };
     },
     onSuccess: (res, v, optimistic) => {
@@ -628,7 +632,7 @@ function SessionComposer({
         setRunningSendMode('inject');
       }
       const isPASubmission = v.submittedProjectId === PA_PROJECT_ID;
-      if (res.dispatched === false && !res.pendingInput) {
+      if (res.dispatched === false && !res.pendingInput && v.voiceStream?.stage !== 'commit') {
         toast(STAGE2_LABELS.queuedUndispatched);
       } else if (res.pendingInput && v.mode === 'queue' && !isPASubmission) {
         toast('已留到下轮，本轮结束后发出');
@@ -650,7 +654,9 @@ function SessionComposer({
           orbitUiStore.restoreStaged(v.submittedTaskId, optimistic.stagedUiSnapshot);
         }
       }
-      toast(errMsg(e), 'err');
+      if (v.voiceStream?.stage !== 'prefix') {
+        toast(errMsg(e), 'err');
+      }
     },
   });
 
@@ -807,16 +813,20 @@ function SessionComposer({
   };
 
   const submitVoiceUtterance = useCallback(
-    (utterance: string, _callGen?: number, voiceInterrupt?: VoiceInterruptNote) => {
+    (utterance: string, _callGen?: number, voiceInterrupt?: VoiceInterruptNote, voiceStream?: VoiceStreamNote, voiceAttachments?: PromptAttachment[]) => {
       const msg = utterance.trim();
-      if (!msg || resting || waitingForTimeline || editing) return;
+      const allowEmptyCommit = voiceStream?.stage === 'commit';
+      if ((!msg && !allowEmptyCommit) || resting || waitingForTimeline || editing) return;
       if (needsVerifyGate) {
         toast('上一轮中途断了，请先手动查看工作区后再继续发送', 'err');
         return;
       }
-      const mode: FollowupMode = canInjectInTurn ? 'inject' : (busy ? 'steer' : 'queue');
+      const hasVoiceAttachments = Boolean(voiceAttachments && voiceAttachments.length > 0);
+      const mode: FollowupMode = hasVoiceAttachments
+        ? (busy && !canInjectInTurn ? 'steer' : 'queue')
+        : (canInjectInTurn ? 'inject' : (busy ? 'steer' : 'queue'));
       const runtime = buildRuntimePayload();
-      followup.mutate({
+      return followup.mutateAsync({
         submittedTaskId: task.taskId,
         submittedParentId: task.parentTaskId,
         submittedProjectId: task.projectId,
@@ -824,8 +834,10 @@ function SessionComposer({
         mode,
         voiceMode: true,
         voiceInterrupt,
+        voiceStream,
+        attachments: hasVoiceAttachments ? voiceAttachments : undefined,
         runtime,
-      });
+      }).then(() => undefined);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
