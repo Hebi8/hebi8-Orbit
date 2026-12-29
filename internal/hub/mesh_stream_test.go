@@ -157,6 +157,7 @@ func (noopMeshDriver) SupportsResume() bool                    { return false }
 func (noopMeshDriver) SupportsLoad() bool                      { return false }
 func (noopMeshDriver) SupportsMetaSystemPrompt() bool          { return false }
 func (noopMeshDriver) SupportsImagePrompt() bool               { return false }
+func (noopMeshDriver) SupportsAudioPrompt() bool               { return false }
 func (noopMeshDriver) IsSessionLiveInMemory(acp.SessionId) bool { return false }
 func (noopMeshDriver) NewSession(context.Context, string, string) (acp.NewSessionResponse, error) {
 	return acp.NewSessionResponse{}, nil

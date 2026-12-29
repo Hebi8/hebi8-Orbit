@@ -20,6 +20,7 @@ import (
 
 const (
 	maxInlineACPImageBytes = 20 << 20 // 20 MiB
+	maxInlineACPAudioBytes = 20 << 20 // 20 MiB
 	maxStagedNameRunes     = 120
 )
 
@@ -40,6 +41,28 @@ func isInlineACPImageMime(mimeType string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func isInlineACPAudioMime(mimeType string) bool {
+	switch protocol.NormalizePromptAttachmentMime(mimeType) {
+	case "audio/wav", "audio/wave", "audio/x-wav",
+		"audio/mpeg", "audio/mp3",
+		"audio/mp4", "audio/x-m4a",
+		"audio/aac", "audio/ogg", "audio/opus", "audio/webm", "audio/flac":
+		return true
+	default:
+		return false
+	}
+}
+
+func canonicalACPAudioMime(mimeType string) string {
+	norm := protocol.NormalizePromptAttachmentMime(mimeType)
+	switch norm {
+	case "audio/wave", "audio/x-wav":
+		return "audio/wav"
+	default:
+		return norm
 	}
 }
 
@@ -144,8 +167,12 @@ func (r *Runner) stageAttemptAttachments(
 		hasher := sha256.New()
 		writers := []io.Writer{f, hasher}
 		var memCap *limitedBuffer
-		if isInlineACPImageMime(normMime) {
+		switch {
+		case isInlineACPImageMime(normMime):
 			memCap = &limitedBuffer{max: maxInlineACPImageBytes}
+			writers = append(writers, memCap)
+		case isInlineACPAudioMime(normMime):
+			memCap = &limitedBuffer{max: maxInlineACPAudioBytes}
 			writers = append(writers, memCap)
 		}
 
@@ -210,24 +237,38 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func buildAttachmentPromptBlocks(promptText string, staged []stagedPromptAttachment, supportsImage bool) []acp.ContentBlock {
+func buildAttachmentPromptBlocks(promptText string, staged []stagedPromptAttachment, supportsImage bool, supportsAudio bool) []acp.ContentBlock {
 	if len(staged) == 0 {
 		return []acp.ContentBlock{acp.TextBlock(promptText)}
 	}
 	var manifest strings.Builder
 	manifest.WriteString("<attached_media>\n")
-	imageBlocks := make([]acp.ContentBlock, 0, len(staged))
+	mediaBlocks := make([]acp.ContentBlock, 0, len(staged))
 	for i, item := range staged {
+		name := protocol.SanitizePromptAttachmentName(item.Attachment.Name, "attachment", maxStagedNameRunes)
+		if strings.HasPrefix(item.NormalizedMime, "audio/") {
+			includeAudio := supportsAudio && len(item.InlineData) > 0 && isInlineACPAudioMime(item.NormalizedMime)
+			inlineTag := "no"
+			if includeAudio {
+				inlineTag = "yes"
+				mediaBlocks = append(mediaBlocks, acp.AudioBlock(
+					base64.StdEncoding.EncodeToString(item.InlineData),
+					canonicalACPAudioMime(item.NormalizedMime),
+				))
+			}
+			fmt.Fprintf(&manifest, "- [%d] %s (%s, %d bytes, inline_audio=%s): %s\n",
+				i+1, name, item.NormalizedMime, item.SizeBytes, inlineTag, item.LocalPath)
+			continue
+		}
 		includeInline := supportsImage && len(item.InlineData) > 0 && isInlineACPImageMime(item.NormalizedMime)
 		inlineTag := "no"
 		if includeInline {
 			inlineTag = "yes"
-			imageBlocks = append(imageBlocks, acp.ImageBlock(
+			mediaBlocks = append(mediaBlocks, acp.ImageBlock(
 				base64.StdEncoding.EncodeToString(item.InlineData),
 				item.NormalizedMime,
 			))
 		}
-		name := protocol.SanitizePromptAttachmentName(item.Attachment.Name, "attachment", maxStagedNameRunes)
 		fmt.Fprintf(&manifest, "- [%d] %s (%s, %d bytes, inline_image=%s): %s\n",
 			i+1, name, item.NormalizedMime, item.SizeBytes, inlineTag, item.LocalPath)
 	}
@@ -259,9 +300,9 @@ func buildAttachmentPromptBlocks(promptText string, staged []stagedPromptAttachm
 		finalText = strings.TrimRight(promptText, "\n") + "\n\n" + manifest.String()
 	}
 
-	blocks := make([]acp.ContentBlock, 0, 1+len(imageBlocks))
+	blocks := make([]acp.ContentBlock, 0, 1+len(mediaBlocks))
 	blocks = append(blocks, acp.TextBlock(finalText))
-	blocks = append(blocks, imageBlocks...)
+	blocks = append(blocks, mediaBlocks...)
 	return blocks
 }
 

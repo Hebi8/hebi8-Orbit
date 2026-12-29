@@ -499,6 +499,7 @@ type AcpAdapterDriver interface {
 	SupportsLoad() bool
 	SupportsMetaSystemPrompt() bool
 	SupportsImagePrompt() bool
+	SupportsAudioPrompt() bool
 	IsSessionLiveInMemory(sid acp.SessionId) bool
 	NewSession(ctx context.Context, cwd, systemPromptAppend string) (acp.NewSessionResponse, error)
 	ResumeSession(ctx context.Context, sid acp.SessionId, cwd string) (acp.ResumeSessionResponse, error)
@@ -619,6 +620,7 @@ type AgyAcpDriver struct {
 	supportsClose    bool
 	supportsMetaSP   bool
 	supportsImage    bool
+	supportsAudio    bool
 	supportsSteering bool
 
 	liveSessions    map[acp.SessionId]bool
@@ -803,6 +805,7 @@ func (d *AgyAcpDriver) Start(ctx context.Context, onUpdate SessionUpdateHandler,
 	d.supportsClose = initResp.AgentCapabilities.SessionCapabilities.Close != nil
 	d.supportsMetaSP = supportsAntigravityMetaSystemPrompt(d.cfg.Adapter, initResp.AgentCapabilities.Meta)
 	d.supportsImage = initResp.AgentCapabilities.PromptCapabilities.Image
+	d.supportsAudio = initResp.AgentCapabilities.PromptCapabilities.Audio
 	d.supportsSteering = supportsSteeringMeta(initResp.Meta)
 	return nil
 }
@@ -927,6 +930,12 @@ func (d *AgyAcpDriver) SupportsImagePrompt() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.supportsImage
+}
+
+func (d *AgyAcpDriver) SupportsAudioPrompt() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.supportsAudio
 }
 
 func (d *AgyAcpDriver) SupportsSteering() bool {

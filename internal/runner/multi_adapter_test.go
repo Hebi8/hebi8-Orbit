@@ -52,6 +52,7 @@ func (s *stubAdapterDriver) SupportsResume() bool           { return true }
 func (s *stubAdapterDriver) SupportsLoad() bool             { return true }
 func (s *stubAdapterDriver) SupportsMetaSystemPrompt() bool { return s.metaSP }
 func (s *stubAdapterDriver) SupportsImagePrompt() bool      { return false }
+func (s *stubAdapterDriver) SupportsAudioPrompt() bool      { return false }
 func (s *stubAdapterDriver) IsSessionLiveInMemory(sid acp.SessionId) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -516,7 +516,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 			agyDrv.SetCancelDrainTimeout(r.cfg.CancelDrainTimeout)
 		}
 		if len(stagedAttachments) > 0 {
-			promptResp, promptErr = drv.PromptBlocks(ctx, sid, buildAttachmentPromptBlocks(promptText, stagedAttachments, drv.SupportsImagePrompt()))
+			promptResp, promptErr = drv.PromptBlocks(ctx, sid, buildAttachmentPromptBlocks(promptText, stagedAttachments, drv.SupportsImagePrompt(), drv.SupportsAudioPrompt()))
 		} else {
 			promptResp, promptErr = drv.Prompt(ctx, sid, promptText)
 		}

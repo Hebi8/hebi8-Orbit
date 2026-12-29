@@ -39,6 +39,7 @@ func (noopACPDriver) SupportsResume() bool                    { return false }
 func (noopACPDriver) SupportsLoad() bool                      { return false }
 func (noopACPDriver) SupportsMetaSystemPrompt() bool          { return false }
 func (noopACPDriver) SupportsImagePrompt() bool               { return false }
+func (noopACPDriver) SupportsAudioPrompt() bool               { return false }
 func (noopACPDriver) IsSessionLiveInMemory(acp.SessionId) bool { return false }
 func (noopACPDriver) NewSession(context.Context, string, string) (acp.NewSessionResponse, error) {
 	return acp.NewSessionResponse{}, nil

@@ -26,14 +26,20 @@ import (
 type wireImageCapAgent struct {
 	acp.Agent
 	imageSupported bool
+	audioSupported bool
 	mu             sync.Mutex
 	receivedBlocks []acp.ContentBlock
 }
 
 func (a *wireImageCapAgent) Initialize(context.Context, acp.InitializeRequest) (acp.InitializeResponse, error) {
 	return acp.InitializeResponse{
-		ProtocolVersion:   acp.ProtocolVersionNumber,
-		AgentCapabilities: acp.AgentCapabilities{PromptCapabilities: acp.PromptCapabilities{Image: a.imageSupported}},
+		ProtocolVersion: acp.ProtocolVersionNumber,
+		AgentCapabilities: acp.AgentCapabilities{
+			PromptCapabilities: acp.PromptCapabilities{
+				Image: a.imageSupported,
+				Audio: a.audioSupported,
+			},
+		},
 	}, nil
 }
 func (a *wireImageCapAgent) Authenticate(context.Context, acp.AuthenticateRequest) (acp.AuthenticateResponse, error) {
@@ -311,5 +317,256 @@ func TestRunnerStagesPromptAttachmentsOutsideWorktreeAndVerifiesIntegrity(t *tes
 	}
 	if _, err := os.Stat(filepath.Join(dataDir, "runtime", "attachments", "att_media_tamper")); !os.IsNotExist(err) {
 		t.Fatalf("expected failed staging dir cleaned up, err=%v", err)
+	}
+}
+
+func TestAgyAcpDriverCapturesAudioCapabilityAndSendsAudioBlocks(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		imageCap bool
+		audioCap bool
+	}{
+		{name: "audio-only", imageCap: false, audioCap: true},
+		{name: "audio-disabled", imageCap: true, audioCap: false},
+		{name: "image-and-audio", imageCap: true, audioCap: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c2aR, c2aW := io.Pipe()
+			a2cR, a2cW := io.Pipe()
+			defer c2aR.Close()
+			defer c2aW.Close()
+			defer a2cR.Close()
+			defer a2cW.Close()
+
+			agent := &wireImageCapAgent{imageSupported: tc.imageCap, audioSupported: tc.audioCap}
+			_ = acp.NewAgentSideConnection(agent, a2cW, c2aR)
+
+			drv := runner.NewStreamAcpDriver(runner.AgyDriverConfig{Adapter: protocol.AdapterAgy}, c2aW, a2cR)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			if err := drv.Start(ctx, nil, nil); err != nil {
+				t.Fatalf("driver Start: %v", err)
+			}
+			defer func() { _ = drv.Close(context.Background()) }()
+
+			if drv.SupportsImagePrompt() != tc.imageCap {
+				t.Fatalf("SupportsImagePrompt()=%v, want %v", drv.SupportsImagePrompt(), tc.imageCap)
+			}
+			if drv.SupportsAudioPrompt() != tc.audioCap {
+				t.Fatalf("SupportsAudioPrompt()=%v, want %v", drv.SupportsAudioPrompt(), tc.audioCap)
+			}
+
+			sess, err := drv.NewSession(ctx, t.TempDir(), "")
+			if err != nil {
+				t.Fatalf("NewSession: %v", err)
+			}
+			wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+			blocks := []acp.ContentBlock{acp.TextBlock("listen"), acp.AudioBlock(wavB64, "audio/wav")}
+			if _, err := drv.PromptBlocks(ctx, sess.SessionId, blocks); err != nil {
+				t.Fatalf("PromptBlocks: %v", err)
+			}
+			agent.mu.Lock()
+			got := agent.receivedBlocks
+			agent.mu.Unlock()
+			if len(got) != 2 || got[0].Text == nil || got[1].Audio == nil ||
+				got[1].Audio.Data != wavB64 || got[1].Audio.MimeType != "audio/wav" {
+				t.Fatalf("unexpected wire audio content blocks: %+v", got)
+			}
+		})
+	}
+}
+
+func TestRunnerAudioAttachmentsEmitAudioBlockOrFallback(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	wtDir := t.TempDir()
+
+	wavData := []byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00runner-audio")
+	pngData := []byte("\x89PNG\r\n\x1a\nrunner-png")
+	aiffData := []byte("FORM\x00\x00\x00\x04AIFF")
+
+	sumHex := func(b []byte) string {
+		s := sha256.Sum256(b)
+		return hex.EncodeToString(s[:])
+	}
+	wavSHA := sumHex(wavData)
+	pngSHA := sumHex(pngData)
+	aiffSHA := sumHex(aiffData)
+	wavB64 := base64.StdEncoding.EncodeToString(wavData)
+	pngB64 := base64.StdEncoding.EncodeToString(pngData)
+
+	blobs := map[string][]byte{
+		wavSHA:  wavData,
+		pngSHA:  pngData,
+		aiffSHA: aiffData,
+	}
+	blobSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sha := strings.TrimPrefix(r.URL.Path, "/api/blobs/")
+		data, ok := blobs[sha]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write(data)
+	}))
+	defer blobSrv.Close()
+
+	drv := NewFakeAcpDriver()
+	var (
+		mu       sync.Mutex
+		captured []acp.ContentBlock
+	)
+	drv.OnPromptBlocks = func(_ context.Context, _ *FakeAcpDriver, _ acp.SessionId, blocks []acp.ContentBlock) (acp.PromptResponse, error) {
+		mu.Lock()
+		captured = append([]acp.ContentBlock(nil), blocks...)
+		mu.Unlock()
+		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+	}
+
+	r, err := runner.New(ctx, runner.Config{
+		MachineID: "mac-node", HubHTTPURL: blobSrv.URL, BearerToken: "tok-audio",
+		DataDir: dataDir, SocketPath: "none", Driver: drv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close(context.Background()) }()
+
+	cases := []struct {
+		name              string
+		attemptID         string
+		supportsImage     bool
+		supportsAudio     bool
+		attachments       []protocol.PromptAttachment
+		wantManifestParts []string
+		wantMediaOrder    []string // "image:<mime>" or "audio:<mime>"
+	}{
+		{
+			name:          "wav-inline-supported",
+			attemptID:     "att_audio_wav",
+			supportsImage: false,
+			supportsAudio: true,
+			attachments: []protocol.PromptAttachment{
+				{SHA256: wavSHA, Name: "voice-1.wav", MimeType: "audio/wav", SizeBytes: int64(len(wavData))},
+			},
+			wantManifestParts: []string{"1-voice-1.wav", "inline_audio=yes"},
+			wantMediaOrder:    []string{"audio:audio/wav"},
+		},
+		{
+			name:          "x-wav-canonicalized-to-audio-wav",
+			attemptID:     "att_audio_xwav",
+			supportsImage: false,
+			supportsAudio: true,
+			attachments: []protocol.PromptAttachment{
+				{SHA256: wavSHA, Name: "utterance.wav", MimeType: "audio/x-wav; codecs=1", SizeBytes: int64(len(wavData))},
+			},
+			wantManifestParts: []string{"1-utterance.wav", "inline_audio=yes"},
+			wantMediaOrder:    []string{"audio:audio/wav"},
+		},
+		{
+			name:          "wave-canonicalized-to-audio-wav",
+			attemptID:     "att_audio_wave",
+			supportsImage: false,
+			supportsAudio: true,
+			attachments: []protocol.PromptAttachment{
+				{SHA256: wavSHA, Name: "clip.wav", MimeType: "audio/wave", SizeBytes: int64(len(wavData))},
+			},
+			wantManifestParts: []string{"1-clip.wav", "inline_audio=yes"},
+			wantMediaOrder:    []string{"audio:audio/wav"},
+		},
+		{
+			name:          "audio-unsupported-falls-back-to-staged-path",
+			attemptID:     "att_audio_fallback",
+			supportsImage: true,
+			supportsAudio: false,
+			attachments: []protocol.PromptAttachment{
+				{SHA256: wavSHA, Name: "voice-2.wav", MimeType: "audio/wav", SizeBytes: int64(len(wavData))},
+			},
+			wantManifestParts: []string{"1-voice-2.wav", "inline_audio=no"},
+			wantMediaOrder:    nil,
+		},
+		{
+			name:          "unsupported-audio-mime-stays-staged-only",
+			attemptID:     "att_audio_aiff",
+			supportsImage: false,
+			supportsAudio: true,
+			attachments: []protocol.PromptAttachment{
+				{SHA256: aiffSHA, Name: "raw.aiff", MimeType: "audio/aiff", SizeBytes: int64(len(aiffData))},
+			},
+			wantManifestParts: []string{"1-raw.aiff", "inline_audio=no"},
+			wantMediaOrder:    nil,
+		},
+		{
+			name:          "mixed-image-and-audio-preserves-order",
+			attemptID:     "att_audio_mixed",
+			supportsImage: true,
+			supportsAudio: true,
+			attachments: []protocol.PromptAttachment{
+				{SHA256: pngSHA, Name: "shot.png", MimeType: "image/png", SizeBytes: int64(len(pngData))},
+				{SHA256: wavSHA, Name: "voice-mix.wav", MimeType: "audio/x-wav", SizeBytes: int64(len(wavData))},
+			},
+			wantManifestParts: []string{"1-shot.png", "inline_image=yes", "2-voice-mix.wav", "inline_audio=yes"},
+			wantMediaOrder:    []string{"image:image/png", "audio:audio/wav"},
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			drv.supportsImage = tc.supportsImage
+			drv.supportsAudio = tc.supportsAudio
+			mu.Lock()
+			captured = nil
+			mu.Unlock()
+
+			r.HandleDispatch(protocol.AttemptDispatchFrame{
+				Type: protocol.RunnerMsgAttemptDispatch, AttemptID: tc.attemptID, TaskID: "tsk_audio_1",
+				ProjectID: protocol.ScratchProjectID, LeaseToken: "lease-audio-" + string(rune('a'+i)),
+				Adapter: protocol.AdapterAgy, WBSessionID: "ses_audio_1", IsPlainFolder: true,
+				WorktreePath: wtDir, Prompt: "Check pronunciation.", Attachments: tc.attachments,
+			})
+			if err := r.WaitAttemptDone(ctx, tc.attemptID); err != nil {
+				t.Fatalf("WaitAttemptDone: %v", err)
+			}
+
+			mu.Lock()
+			got := append([]acp.ContentBlock(nil), captured...)
+			mu.Unlock()
+
+			if len(got) != 1+len(tc.wantMediaOrder) {
+				t.Fatalf("got %d blocks, want %d: %+v", len(got), 1+len(tc.wantMediaOrder), got)
+			}
+			if got[0].Text == nil {
+				t.Fatalf("expected leading text block, got %+v", got[0])
+			}
+			for _, part := range tc.wantManifestParts {
+				if !strings.Contains(got[0].Text.Text, part) {
+					t.Fatalf("manifest missing %q:\n%s", part, got[0].Text.Text)
+				}
+			}
+			for idx, spec := range tc.wantMediaOrder {
+				block := got[idx+1]
+				kind, wantMime, _ := strings.Cut(spec, ":")
+				switch kind {
+				case "image":
+					if block.Image == nil || block.Image.MimeType != wantMime || block.Image.Data != pngB64 {
+						t.Fatalf("block[%d] = %+v, want ImageBlock(%s)", idx+1, block, wantMime)
+					}
+				case "audio":
+					if block.Audio == nil || block.Audio.MimeType != wantMime || block.Audio.Data != wavB64 {
+						t.Fatalf("block[%d] = %+v, want AudioBlock(%s)", idx+1, block, wantMime)
+					}
+				}
+			}
+			if _, err := os.Stat(filepath.Join(dataDir, "runtime", "attachments", tc.attemptID)); !os.IsNotExist(err) {
+				t.Fatalf("expected staging dir removed after completion, err=%v", err)
+			}
+		})
 	}
 }

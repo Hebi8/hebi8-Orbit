@@ -37,6 +37,7 @@ type FakeAcpDriver struct {
 	supportsLoad   bool
 	supportsMetaSP bool
 	supportsImage  bool
+	supportsAudio  bool
 	nextSessSeq    int
 	liveSessions   map[acp.SessionId]bool
 	sessionCWD     map[acp.SessionId]string
@@ -66,6 +67,7 @@ func NewFakeAcpDriver() *FakeAcpDriver {
 		supportsLoad:   true,
 		supportsMetaSP: true,
 		supportsImage:  true,
+		supportsAudio:  true,
 		liveSessions:   map[acp.SessionId]bool{},
 		sessionCWD:     map[acp.SessionId]string{},
 		sessionConfig:  map[acp.SessionId]map[string]string{},
@@ -86,6 +88,7 @@ func (f *FakeAcpDriver) SupportsResume() bool           { return f.supportsResum
 func (f *FakeAcpDriver) SupportsLoad() bool             { return f.supportsLoad }
 func (f *FakeAcpDriver) SupportsMetaSystemPrompt() bool { return f.supportsMetaSP }
 func (f *FakeAcpDriver) SupportsImagePrompt() bool      { return f.supportsImage }
+func (f *FakeAcpDriver) SupportsAudioPrompt() bool      { return f.supportsAudio }
 
 func (f *FakeAcpDriver) IsSessionLiveInMemory(sid acp.SessionId) bool {
 	f.mu.Lock()
