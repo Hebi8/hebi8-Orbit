@@ -25,33 +25,41 @@ func TestDualRoundCombinedDiffAndRyugiAnnotations(t *testing.T) {
 	env := newTestEnv(t)
 	drv := NewFakeAcpDriver()
 
-	var r *runner.Runner
-	var curAttemptID atomic.Value
+	var runPtr atomic.Pointer[runner.Runner]
+	attIDCh := make(chan string, 2)
 	var round2Prompt atomic.Value
 	var roundNum atomic.Int32
 
 	drv.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
 		n := roundNum.Add(1)
 		var aid string
-		eventually(t, 2*time.Second, func() bool {
-			v, _ := curAttemptID.Load().(string)
-			if v == "" {
-				return false
+		select {
+		case aid = <-attIDCh:
+		case <-ctx.Done():
+			return acp.PromptResponse{}, ctx.Err()
+		case <-time.After(5 * time.Second):
+			t.Errorf("timed out waiting for attempt ID in round %d OnPrompt", n)
+			return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+		}
+		var worktree string
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if rec, err := env.st.GetAttemptRecord(context.Background(), aid); err == nil && rec.WorktreePath != "" && runPtr.Load() != nil {
+				worktree = rec.WorktreePath
+				break
 			}
-			rec, err := env.st.GetAttemptRecord(context.Background(), v)
-			if err == nil && rec.WorktreePath != "" {
-				aid = v
-				return true
-			}
-			return false
-		}, "attempt worktree not ready")
-		rec, _ := env.st.GetAttemptRecord(context.Background(), aid)
+			time.Sleep(10 * time.Millisecond)
+		}
+		if worktree == "" {
+			t.Errorf("attempt worktree not ready for %s in round %d", aid, n)
+			return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+		}
 
 		if n == 1 {
-			_ = os.WriteFile(filepath.Join(rec.WorktreePath, "app.go"), []byte("package main\n\nfunc Greet() string { return \"v1\" }\n"), 0o644)
-			_ = os.MkdirAll(filepath.Join(rec.WorktreePath, "docs"), 0o755)
-			_ = os.WriteFile(filepath.Join(rec.WorktreePath, "docs", "spec.ryugi.md"), []byte("# Spec v1\n"), 0o644)
-			_, err := r.HandleLocalDeliver(context.Background(), runner.LocalDeliverRequest{
+			_ = os.WriteFile(filepath.Join(worktree, "app.go"), []byte("package main\n\nfunc Greet() string { return \"v1\" }\n"), 0o644)
+			_ = os.MkdirAll(filepath.Join(worktree, "docs"), 0o755)
+			_ = os.WriteFile(filepath.Join(worktree, "docs", "spec.ryugi.md"), []byte("# Spec v1\n"), 0o644)
+			_, err := runPtr.Load().HandleLocalDeliver(context.Background(), runner.LocalDeliverRequest{
 				AttemptID: aid, Summary: "Round 1 delivery", Final: true,
 			})
 			if err != nil {
@@ -61,9 +69,9 @@ func TestDualRoundCombinedDiffAndRyugiAnnotations(t *testing.T) {
 		}
 
 		round2Prompt.Store(promptText)
-		_ = os.WriteFile(filepath.Join(rec.WorktreePath, "app.go"), []byte("package main\n\nfunc Greet() string { return \"v2-fixed\" }\n"), 0o644)
-		_ = os.WriteFile(filepath.Join(rec.WorktreePath, "docs", "spec.ryugi.md"), []byte("# Spec v2 updated\n"), 0o644)
-		_, err := r.HandleLocalDeliver(context.Background(), runner.LocalDeliverRequest{
+		_ = os.WriteFile(filepath.Join(worktree, "app.go"), []byte("package main\n\nfunc Greet() string { return \"v2-fixed\" }\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(worktree, "docs", "spec.ryugi.md"), []byte("# Spec v2 updated\n"), 0o644)
+		_, err := runPtr.Load().HandleLocalDeliver(context.Background(), runner.LocalDeliverRequest{
 			AttemptID: aid, Summary: "Round 2 fixes Diff + Ryugi", Final: true,
 		})
 		if err != nil {
@@ -72,14 +80,14 @@ func TestDualRoundCombinedDiffAndRyugiAnnotations(t *testing.T) {
 		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
 	}
 
-	r = env.startRunner("hub-node", "", "", drv, nil)
+	runPtr.Store(env.startRunner("hub-node", "", "", drv, nil))
 
 	// Round 1
 	_, raw := env.apiReq(http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{Goal: "Build v1"}, nil)
 	var c1 protocol.CreateTaskResponse
 	_ = json.Unmarshal(raw, &c1)
 	tid := c1.Task.TaskID
-	curAttemptID.Store(c1.Attempt.AttemptID)
+	attIDCh <- c1.Attempt.AttemptID
 
 	eventually(t, 10*time.Second, func() bool {
 		rec, err := env.st.GetAttemptRecord(context.Background(), c1.Attempt.AttemptID)
@@ -112,7 +120,6 @@ func TestDualRoundCombinedDiffAndRyugiAnnotations(t *testing.T) {
 	_ = json.Unmarshal(rawR, &annRyugi)
 
 	// Dispatch BOTH Diff + Ryugi annotations in ONE batch -> starts Round 2!
-	curAttemptID.Store("")
 	respDisp, rawDisp := env.apiReq(http.MethodPost, "/api/tasks/"+tid+"/dispatch-annotations", protocol.DispatchAnnotationsRequest{
 		AnnotationIDs: []string{annDiff.Annotation.AnnotationID, annRyugi.Annotation.AnnotationID},
 		Mode:          protocol.FollowupModeQueue,
@@ -125,7 +132,7 @@ func TestDualRoundCombinedDiffAndRyugiAnnotations(t *testing.T) {
 	if disp.QueuedCount != 2 || disp.Attempt == nil {
 		t.Fatalf("expected 2 annotations dispatched into Round 2 attempt, got %+v", disp)
 	}
-	curAttemptID.Store(disp.Attempt.AttemptID)
+	attIDCh <- disp.Attempt.AttemptID
 
 	eventually(t, 4*time.Second, func() bool {
 		rec, err := env.st.GetAttemptRecord(context.Background(), disp.Attempt.AttemptID)

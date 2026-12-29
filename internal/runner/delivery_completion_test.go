@@ -142,9 +142,8 @@ func TestFinalDeliverDuringInFlightPromptAndActiveWorkersIsolation(t *testing.T)
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
 
-		var r *runner.Runner
-		var att1ID string
-		var mu sync.Mutex
+		var runPtr atomic.Pointer[runner.Runner]
+		att1IDCh := make(chan string, 1)
 		deliverDone := make(chan runner.LocalDeliverResponse, 1)
 		releasePrompt1 := make(chan struct{})
 		prompt2Started := make(chan acp.SessionId, 1)
@@ -153,17 +152,34 @@ func TestFinalDeliverDuringInFlightPromptAndActiveWorkersIsolation(t *testing.T)
 		drv.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
 			if promptNum.Add(1) == 1 {
 				// Simulate agent running `orbit deliver --final` INSIDE Prompt() before returning!
-				mu.Lock()
-				aid := att1ID
-				runRef := r
-				mu.Unlock()
-				eventually(t, 2*time.Second, func() bool {
-					rec, err := env.st.GetAttemptRecord(context.Background(), aid)
-					return err == nil && rec.WorktreePath != ""
-				}, "worktree path not set")
-				rec, _ := env.st.GetAttemptRecord(context.Background(), aid)
-				_ = os.WriteFile(filepath.Join(rec.WorktreePath, "app.go"), []byte("package main\n// inflight final\nfunc main() {}\n"), 0o644)
-				resp, err := runRef.HandleLocalDeliver(context.Background(), runner.LocalDeliverRequest{
+				// Never call t.Fatalf inside OnPrompt (non-test goroutine Goexit would deadlock <-deliverDone).
+				var aid string
+				select {
+				case aid = <-att1IDCh:
+				case <-ctx.Done():
+					close(deliverDone)
+					return acp.PromptResponse{}, ctx.Err()
+				case <-time.After(5 * time.Second):
+					t.Errorf("timed out waiting for att1ID inside OnPrompt")
+					close(deliverDone)
+					return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+				}
+				var recWorktree string
+				deadline := time.Now().Add(5 * time.Second)
+				for time.Now().Before(deadline) {
+					if rec, err := env.st.GetAttemptRecord(context.Background(), aid); err == nil && rec.WorktreePath != "" && runPtr.Load() != nil {
+						recWorktree = rec.WorktreePath
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				if recWorktree == "" {
+					t.Errorf("worktree path not set for %s", aid)
+					close(deliverDone)
+					return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+				}
+				_ = os.WriteFile(filepath.Join(recWorktree, "app.go"), []byte("package main\n// inflight final\nfunc main() {}\n"), 0o644)
+				resp, err := runPtr.Load().HandleLocalDeliver(context.Background(), runner.LocalDeliverRequest{
 					AttemptID: aid, Summary: "delivered inside prompt", Final: true,
 				})
 				if err != nil {
@@ -177,20 +193,29 @@ func TestFinalDeliverDuringInFlightPromptAndActiveWorkersIsolation(t *testing.T)
 			return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
 		}
 
-		r = env.startRunner("hub-node", "", "", drv, nil)
+		runPtr.Store(env.startRunner("hub-node", "", "", drv, nil))
 		_, raw := env.apiReq(http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{Goal: "inflight test"}, nil)
 		var cr protocol.CreateTaskResponse
 		_ = json.Unmarshal(raw, &cr)
-		mu.Lock()
-		att1ID = cr.Attempt.AttemptID
-		mu.Unlock()
+		att1IDCh <- cr.Attempt.AttemptID
 
 		// Queue followup so Hub would try to dispatch immediately if att_1 finalized too early!
 		env.apiReq(http.MethodPost, "/api/tasks/"+cr.Task.TaskID+"/followup", protocol.FollowupTaskRequest{
 			Message: "turn 2", Mode: protocol.FollowupModeQueue,
 		}, nil)
 
-		dlvResp := <-deliverDone
+		var (
+			dlvResp runner.LocalDeliverResponse
+			ok      bool
+		)
+		select {
+		case dlvResp, ok = <-deliverDone:
+			if !ok {
+				t.Fatal("OnPrompt aborted before completing HandleLocalDeliver")
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for HandleLocalDeliver inside Prompt()")
+		}
 		if dlvResp.Finalized {
 			t.Fatalf("deliver --final MUST defer finalization while Prompt() is still executing, got Finalized=true")
 		}
@@ -285,22 +310,35 @@ func TestInFlightFinalCannotOverrideRefusalStopReason(t *testing.T) {
 	t.Parallel()
 	env := newTestEnv(t)
 	drv := NewFakeAcpDriver()
-	var runRef *runner.Runner
-	var attID atomic.Value
+	var runPtr atomic.Pointer[runner.Runner]
+	attIDCh := make(chan string, 1)
 
 	drv.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
-		eventually(t, 2*time.Second, func() bool {
-			id, _ := attID.Load().(string)
-			if id == "" {
-				return false
+		var id string
+		select {
+		case id = <-attIDCh:
+		case <-ctx.Done():
+			return acp.PromptResponse{}, ctx.Err()
+		case <-time.After(5 * time.Second):
+			t.Errorf("timed out waiting for attempt ID in OnPrompt")
+			return acp.PromptResponse{StopReason: acp.StopReasonRefusal}, nil
+		}
+		var worktree string
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if rec, err := env.st.GetAttemptRecord(context.Background(), id); err == nil && rec.WorktreePath != "" && runPtr.Load() != nil {
+				worktree = rec.WorktreePath
+				break
 			}
-			rec, err := env.st.GetAttemptRecord(context.Background(), id)
-			return err == nil && rec.WorktreePath != ""
-		}, "worktree not ready")
-		rec, _ := env.st.GetAttemptRecord(context.Background(), attID.Load().(string))
-		_ = os.WriteFile(filepath.Join(rec.WorktreePath, "app.go"), []byte("package main\n// refusal after deliver\nfunc main() {}\n"), 0o644)
-		if _, err := runRef.HandleLocalDeliver(context.Background(), runner.LocalDeliverRequest{
-			AttemptID: rec.AttemptID, Summary: "early final", Final: true,
+			time.Sleep(10 * time.Millisecond)
+		}
+		if worktree == "" {
+			t.Errorf("worktree not ready for %s", id)
+			return acp.PromptResponse{StopReason: acp.StopReasonRefusal}, nil
+		}
+		_ = os.WriteFile(filepath.Join(worktree, "app.go"), []byte("package main\n// refusal after deliver\nfunc main() {}\n"), 0o644)
+		if _, err := runPtr.Load().HandleLocalDeliver(context.Background(), runner.LocalDeliverRequest{
+			AttemptID: id, Summary: "early final", Final: true,
 		}); err != nil {
 			t.Errorf("HandleLocalDeliver failed: %v", err)
 		}
@@ -308,11 +346,11 @@ func TestInFlightFinalCannotOverrideRefusalStopReason(t *testing.T) {
 		return acp.PromptResponse{StopReason: acp.StopReasonRefusal}, nil
 	}
 
-	runRef = env.startRunner("hub-node", "", "", drv, nil)
+	runPtr.Store(env.startRunner("hub-node", "", "", drv, nil))
 	_, raw := env.apiReq(http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{Goal: "refusal after final"}, nil)
 	var cr protocol.CreateTaskResponse
 	_ = json.Unmarshal(raw, &cr)
-	attID.Store(cr.Attempt.AttemptID)
+	attIDCh <- cr.Attempt.AttemptID
 
 	eventually(t, 3*time.Second, func() bool {
 		rec, err := env.st.GetAttemptRecord(context.Background(), cr.Attempt.AttemptID)
