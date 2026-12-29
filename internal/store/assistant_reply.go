@@ -79,12 +79,22 @@ func (p *replyProjection) flush() {
 }
 
 func (p *replyProjection) currentAnswer() assistantReply {
-	for _, candidate := range []assistantReply{p.finalSay, p.say, p.finalText, p.prose} {
+	for _, candidate := range []assistantReply{p.finalSay, p.finalText, p.prose, p.say} {
 		if candidate.eventID != "" {
 			return candidate
 		}
 	}
 	return assistantReply{}
+}
+
+// onWorkBoundary flushes pending raw text at a tool/thought/compaction/non-human
+// queue boundary and discards pre-tool chatter whenever a current-epoch say exists.
+func (p *replyProjection) onWorkBoundary() {
+	p.flush()
+	if p.say.eventID != "" {
+		p.prose = assistantReply{}
+		p.finalText = assistantReply{}
+	}
 }
 
 // resetForHumanInput begins a fresh reply epoch after an in-turn human message.
@@ -132,7 +142,10 @@ func (p *replyProjection) append(id string, m assistantChunk) {
 					p.say = edited
 				} else if !crossAttempt && !m.Interrupted && p.say.eventID == "" {
 					p.say = edited
+				}
+				if !crossAttempt && !m.Interrupted {
 					p.prose = assistantReply{}
+					p.finalText = assistantReply{}
 				}
 			}
 			if p.fallback.eventID == targetID {
@@ -151,6 +164,7 @@ func (p *replyProjection) append(id string, m assistantChunk) {
 		p.bubbleEpoch[id] = p.epoch
 		p.bubbleDetail[id] = det
 		p.prose = assistantReply{}
+		p.finalText = assistantReply{}
 		p.say = assistantReply{eventID: id, text: text, isBusSay: true}
 		if m.Phase == protocol.PhaseFinalAnswer {
 			p.finalSay = p.say
@@ -232,7 +246,7 @@ func selectAttemptReplyDetailTx(ctx context.Context, tx *sql.Tx, attemptID strin
 			continue
 		}
 		if raw == "" {
-			p.flush()
+			p.onWorkBoundary()
 			continue
 		}
 		var chunk assistantChunk

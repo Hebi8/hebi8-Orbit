@@ -1205,13 +1205,13 @@ func (s *Store) ListAttemptRawEvents(ctx context.Context, attemptID string, afte
 	return s.ListAttemptRawEventsByKinds(ctx, attemptID, nil, afterSeq, limit)
 }
 
-// ListAttemptRawEventsByKinds returns raw_acp (plus attempt-scoped durable compact/rollover timeline) events
+// ListAttemptRawEventsByKinds returns raw_acp (plus attempt-scoped durable timeline boundary) events
 // for one attempt, optionally filtered to specific event kinds.
 func (s *Store) ListAttemptRawEventsByKinds(ctx context.Context, attemptID string, kinds []protocol.EventKind, afterSeq int64, limit int) ([]protocol.EventRecord, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 500
 	}
-	out := []protocol.EventRecord{}
+	var out []protocol.EventRecord
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
 		var exists string
 		if err := tx.QueryRowContext(ctx, `SELECT attempt_id FROM attempts WHERE attempt_id = ?`, attemptID).Scan(&exists); err != nil {
@@ -1220,39 +1220,9 @@ func (s *Store) ListAttemptRawEventsByKinds(ctx context.Context, attemptID strin
 			}
 			return err
 		}
-		query := `
-			SELECT seq, event_id, stream_id, project_id, task_id, attempt_id,
-			       actor_kind, actor_id, kind, visibility, payload_json, created_at
-			FROM events
-			WHERE attempt_id = ?
-			  AND (visibility = 'raw_acp' OR (visibility = 'timeline' AND kind IN ('acp.compact_done', 'session.rollover', 'session_context_rollover')))
-			  AND seq > ?`
-		args := []any{attemptID, afterSeq}
-		if len(kinds) > 0 {
-			placeholders := make([]string, len(kinds))
-			for i, k := range kinds {
-				placeholders[i] = "?"
-				args = append(args, string(k))
-			}
-			query += fmt.Sprintf(" AND kind IN (%s)", strings.Join(placeholders, ","))
-		}
-		query += `
-			ORDER BY seq ASC
-			LIMIT ?`
-		args = append(args, limit)
-		rows, err := tx.QueryContext(ctx, query, args...)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			ev, err := scanEventRecord(rows)
-			if err != nil {
-				return err
-			}
-			out = append(out, ev)
-		}
-		return rows.Err()
+		var pageErr error
+		out, _, pageErr = listAttemptRawEventsPageTx(ctx, tx, attemptID, kinds, afterSeq, limit, false)
+		return pageErr
 	})
 	return out, err
 }

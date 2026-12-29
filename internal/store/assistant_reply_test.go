@@ -88,41 +88,62 @@ func TestAnswerSelectionPreservesChunksAndExcludesCommentary(t *testing.T) {
 func TestBusSayOwnsEpochAndFoldsSilentCloseToken(t *testing.T) {
 	t.Parallel()
 
-	// 1. Pre-Say unclassified prose must NOT preempt a subsequent bus_say.
+	// 1. Pre-Say prose (plain or PhaseFinalAnswer) must NOT preempt a subsequent bus_say.
 	var onlySay replyProjection
 	onlySay.append("pre_prose", assistantChunk{Text: "Let me check the files first."})
+	onlySay.append("pre_final", assistantChunk{Text: "Early draft.", Phase: protocol.PhaseFinalAnswer})
 	onlySay.append("say_1", assistantChunk{Text: "All checks passed.", Source: "bus_say"})
 	if got := onlySay.answer(); got.eventID != "say_1" || got.text != "All checks passed." || !got.isBusSay {
-		t.Fatalf("expected bus_say to beat pre-say prose, got %+v", got)
+		t.Fatalf("expected bus_say to beat pre-say prose/finalText, got %+v", got)
 	}
 
-	// 2. Same-epoch bus_say (even WITHOUT end=true) beats trailing raw ACP prose, PhaseFinalAnswer, and Done.
-	var nonFinalSayWins replyProjection
-	nonFinalSayWins.append("pre_prose", assistantChunk{Text: "Checking logs..."})
-	nonFinalSayWins.append("say_lead", assistantChunk{Text: "Summary attached.", Detail: strPtr("| A | B |\n| - | - |"), Source: "bus_say"})
-	nonFinalSayWins.append("post_prose", assistantChunk{Text: "Trailing raw ACP epilogue."})
-	nonFinalSayWins.append("post_final", assistantChunk{Text: "Trailing final text.", Phase: protocol.PhaseFinalAnswer})
-	nonFinalSayWins.append("post_done", assistantChunk{Text: "Done."})
-	if got := nonFinalSayWins.answer(); got.eventID != "say_lead" || !got.isBusSay || !strings.Contains(got.text, "| A | B |") {
-		t.Fatalf("expected non-final bus_say to beat trailing raw ACP prose/final/Done., got %+v", got)
+	// 2. Non-final bus_say beats pre-tool raw chatter followed by a work boundary + Done.,
+	//    while yielding to concluding post-work native streaming Detail prose/finalText.
+	var sayBeatsPreToolChatter replyProjection
+	sayBeatsPreToolChatter.append("pre_prose", assistantChunk{Text: "Checking logs..."})
+	sayBeatsPreToolChatter.append("say_lead", assistantChunk{Text: "Investigating latency now.", Source: "bus_say"})
+	sayBeatsPreToolChatter.append("mid_chatter", assistantChunk{Text: "Running benchmark query next."})
+	sayBeatsPreToolChatter.onWorkBoundary()
+	sayBeatsPreToolChatter.append("post_done", assistantChunk{Text: "Done."})
+	if got := sayBeatsPreToolChatter.answer(); got.eventID != "say_lead" || !got.isBusSay || got.text != "Investigating latency now." {
+		t.Fatalf("expected non-final bus_say to beat pre-tool chatter + work boundary + Done., got %+v", got)
 	}
 
-	// 3. Silent edit_of without end=true beats trailing Done. and epilogue, preserving root eventID.
+	var nativeDetailWins replyProjection
+	nativeDetailWins.append("say_lead", assistantChunk{Text: "Investigating latency now.", Source: "bus_say"})
+	nativeDetailWins.append("mid_chatter", assistantChunk{Text: "Running benchmark query next."})
+	nativeDetailWins.onWorkBoundary()
+	nativeDetailWins.append("detail_prose", assistantChunk{Text: "## Latency Breakdown\n\n| A | B |\n| - | - |"})
+	if got := nativeDetailWins.answer(); got.eventID != "detail_prose" || got.isBusSay || !strings.Contains(got.text, "| A | B |") {
+		t.Fatalf("expected concluding native Detail prose to beat non-final bus_say, got %+v", got)
+	}
+	nativeDetailWins.append("detail_final", assistantChunk{Text: "## Final Table", Phase: protocol.PhaseFinalAnswer})
+	if got := nativeDetailWins.answer(); got.eventID != "detail_final" || got.isBusSay {
+		t.Fatalf("expected concluding PhaseFinalAnswer Detail to beat non-final bus_say, got %+v", got)
+	}
+
+	// 3. In-epoch non-final edit_of clears prior pre-edit prose/finalText and beats trailing Done.
+	//    while preserving root eventID, and still yields to concluding post-edit native Detail.
 	var editWithoutEnd replyProjection
 	editWithoutEnd.append("say_root", assistantChunk{Text: "Running checks...", Source: "bus_say"})
-	editWithoutEnd.append("say_rev", assistantChunk{Text: "All checks green.", Source: "bus_say", EditOf: "say_root"})
+	editWithoutEnd.append("pre_edit_prose", assistantChunk{Text: "Checking second module...", Phase: protocol.PhaseFinalAnswer})
+	editWithoutEnd.append("say_rev", assistantChunk{Text: "~~Running checks...~~ → Verified root cause.", Source: "bus_say", EditOf: "say_root"})
 	editWithoutEnd.append("tail_done", assistantChunk{Text: "Done."})
-	editWithoutEnd.append("tail_epilogue", assistantChunk{Text: "Updated silently."})
-	if got := editWithoutEnd.answer(); got.eventID != "say_root" || got.text != "All checks green." || !got.isBusSay {
-		t.Fatalf("expected edit_of without end=true to beat trailing Done./epilogue, got %+v", got)
+	if got := editWithoutEnd.answer(); got.eventID != "say_root" || got.text != "~~Running checks...~~ → Verified root cause." || !got.isBusSay {
+		t.Fatalf("expected in-epoch edit_of without end=true to clear pre-edit prose and beat Done., got %+v", got)
+	}
+	editWithoutEnd.append("post_edit_detail", assistantChunk{Text: "## Detailed Audit\n\nAll invariants verified."})
+	if got := editWithoutEnd.answer(); got.eventID != "post_edit_detail" || got.isBusSay {
+		t.Fatalf("expected concluding post-edit native Detail to beat non-final edit_of, got %+v", got)
 	}
 
-	// 4. Explicit bus_say(end=true) beats trailing model epilogue prose.
+	// 4. Explicit bus_say(end=true) / PhaseFinalAnswer beats trailing epilogue prose and PhaseFinalAnswer text.
 	var finalSayWins replyProjection
 	finalSayWins.append("say_end", assistantChunk{Text: "Fixed and verified.", Source: "bus_say", Phase: protocol.PhaseFinalAnswer})
 	finalSayWins.append("epilogue", assistantChunk{Text: "I have informed the user."})
+	finalSayWins.append("epilogue_final", assistantChunk{Text: "Closing turn.", Phase: protocol.PhaseFinalAnswer})
 	if got := finalSayWins.answer(); got.eventID != "say_end" || !got.isBusSay {
-		t.Fatalf("expected final bus_say to beat trailing epilogue, got %+v", got)
+		t.Fatalf("expected final bus_say(end=true) to beat trailing epilogue, got %+v", got)
 	}
 
 	// 5. Silent Done./done-only turns yield empty reply; real short answers are never swallowed.
@@ -152,6 +173,83 @@ func TestBusSayOwnsEpochAndFoldsSilentCloseToken(t *testing.T) {
 	postInput.append("post_real", assistantChunk{Text: "OK"})
 	if got := postInput.answer(); got.eventID != "post_real" || got.text != "OK" {
 		t.Fatalf("expected post-input real fallback prose to win fresh epoch, got %+v", got)
+	}
+
+	// 7. SQLite selectAttemptReplyDetailTx verifies work-boundary clearing (acp.tool_call &
+	//    non-human bus injection) keeps upfront bus_say over pre-boundary chatter + Done.,
+	//    then selects concluding native Detail appended afterward on the same attempt.
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "work_boundary.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	res, err := st.CreateTask(ctx, CreateTaskParams{
+		ProjectID:     protocol.ScratchProjectID,
+		Goal:          "Verify work boundary reply projection",
+		Adapter:       protocol.AdapterAgy,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	attID := res.Attempt.AttemptID
+	insertEv := func(eventID string, kind protocol.EventKind, payload map[string]any) {
+		t.Helper()
+		if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+			_, err := insertEventTx(ctx, tx, eventInsert{
+				EventID:    eventID,
+				StreamID:   "attempt:" + attID,
+				ProjectID:  protocol.ScratchProjectID,
+				TaskID:     res.Task.TaskID,
+				AttemptID:  attID,
+				ActorKind:  protocol.ActorAgent,
+				ActorID:    "agy",
+				Kind:       kind,
+				Visibility: protocol.VisibilityRawACP,
+				Payload:    payload,
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readDetail := func() attemptReplyDetail {
+		t.Helper()
+		var d attemptReplyDetail
+		if err := st.WithReadTx(ctx, func(tx *sql.Tx) error {
+			var rErr error
+			d, rErr = selectAttemptReplyDetailTx(ctx, tx, attID)
+			return rErr
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+
+	insertEv("evt_upfront_say", protocol.EventACPMessageBatch, map[string]any{"source": "bus_say", "text": "Checking files..."})
+	insertEv("evt_mid_chatter", protocol.EventACPMessageBatch, map[string]any{"text": "Let me inspect the store next."})
+	insertEv("evt_tool_1", protocol.EventACPToolCall, map[string]any{"toolCallId": "tc1", "name": "read", "status": "completed"})
+	insertEv("evt_silent_done", protocol.EventACPMessageBatch, map[string]any{"messageId": "done-1", "text": "Done."})
+
+	if d := readDetail(); !d.hasBusSay || d.reply.eventID != "evt_upfront_say" || !d.reply.isBusSay {
+		t.Fatalf("expected upfront bus_say to win over pre-tool chatter + Done., got %+v", d)
+	}
+
+	insertEv("evt_pre_bus_draft", protocol.EventACPMessageBatch, map[string]any{"messageId": "draft-1", "text": "Draft before bus injection."})
+	if _, err := st.RecordInTurnBusInjections(ctx, res.Task.TaskID, attID, "agy_hook", []InTurnBusInjectionRecord{
+		{MsgID: "msg_boundary_1", AckMode: "ack"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if d := readDetail(); !d.hasBusSay || d.reply.eventID != "evt_upfront_say" || !d.reply.isBusSay {
+		t.Fatalf("expected non-human bus injection boundary to clear draft so bus_say wins, got %+v", d)
+	}
+
+	insertEv("evt_concluding_detail", protocol.EventACPMessageBatch, map[string]any{"messageId": "detail-1", "text": "## Root Cause\n\nStreaming restored."})
+	if d := readDetail(); !d.hasBusSay || d.reply.eventID != "evt_concluding_detail" || d.reply.isBusSay || d.reply.text != "## Root Cause\n\nStreaming restored." {
+		t.Fatalf("expected concluding native Detail to win after work boundary, got %+v", d)
 	}
 }
 

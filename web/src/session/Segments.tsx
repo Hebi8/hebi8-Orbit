@@ -747,7 +747,7 @@ export function Segments({
   );
   const effectiveVoiceC2C = Boolean(isVoiceC2C);
   const effectiveHideProcess = Boolean(hideInlineProcess ?? (isPA || effectiveVoiceC2C));
-  const effectiveRenderMsgAsSay = renderMsgAsSay ?? (isPA || Boolean(effectiveVoiceC2C && !isNonHumanWakeup));
+  const effectiveRenderMsgAsSay = renderMsgAsSay ?? Boolean(effectiveVoiceC2C && !isNonHumanWakeup);
   const effectiveVoiceChat = useMemo(
     () =>
       Boolean(

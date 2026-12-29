@@ -473,8 +473,24 @@ func TestSlashCommandsTimelineLatestAttemptAdapterAndWSEventFilter(t *testing.T)
 		}
 	}
 
-	// 3. After >500 subsequent timeline events push att2's compact_done past GetTaskTimeline's 500-event window,
-	// ListAttemptRawEvents must STILL return att2's durable timeline acp.compact_done marker!
+	// 3. After >500 subsequent timeline events push att2's durable attempt-scoped timeline boundary
+	// markers (acp.compact_done, attempt.input_injected, and consumedInTurn=1 queue.updated) past
+	// GetTaskTimeline's 500-event window, ListAttemptRawEvents & inline recent raw MUST still return them
+	// (while excluding non-consumed queue.updated timeline events).
+	for _, row := range []struct {
+		id, kind, payload string
+	}{
+		{"ev_bus_inj_tl", string(protocol.EventAttemptInputInjected), `{"inputId":"inp_bus_1","source":"bus","consumedInTurn":true}`},
+		{"ev_bus_q_consumed", string(protocol.EventQueueUpdated), `{"inputId":"inp_bus_2","action":"dispatched","consumedInTurn":true}`},
+		{"ev_bus_q_queued", string(protocol.EventQueueUpdated), `{"inputId":"inp_bus_3","action":"enqueued"}`},
+	} {
+		if _, err := s.WriteDB().ExecContext(ctx, `
+			INSERT INTO events (event_id, stream_id, project_id, task_id, attempt_id, actor_kind, actor_id, kind, visibility, payload_json, created_at)
+			VALUES (?, ?, 'proj-a', ?, ?, 'agent', 'bus_read', ?, 'timeline', ?, ?)
+		`, row.id, "task:"+task.Task.TaskID, task.Task.TaskID, att2.AttemptID, row.kind, row.payload, int64(1699999999000)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for i := 0; i < 510; i++ {
 		if _, err := s.WriteDB().ExecContext(ctx, `
 			INSERT INTO events (event_id, stream_id, project_id, task_id, actor_kind, actor_id, kind, visibility, payload_json, created_at)
@@ -483,27 +499,35 @@ func TestSlashCommandsTimelineLatestAttemptAdapterAndWSEventFilter(t *testing.T)
 			t.Fatal(err)
 		}
 	}
-	tlAfterPad, err := s.GetTaskTimeline(ctx, task.Task.TaskID, 0, false)
+	tlAfterPad, err := s.GetTaskTimelineWithOptions(ctx, task.Task.TaskID, store.TimelineOptions{InlineRecentRaw: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, ev := range tlAfterPad.Events {
-		if ev.EventID == "ev_compact_tl" {
-			t.Fatal("expected ev_compact_tl to be aged out of latest 500-event GetTaskTimeline page")
+		if ev.EventID == "ev_compact_tl" || ev.EventID == "ev_bus_inj_tl" || ev.EventID == "ev_bus_q_consumed" {
+			t.Fatalf("expected %s to be aged out of latest 500-event GetTaskTimeline page", ev.EventID)
 		}
 	}
 	rawEvents, err := s.ListAttemptRawEvents(ctx, att2.AttemptID, 0, 500)
 	if err != nil {
 		t.Fatal(err)
 	}
-	foundHistoricalCompact := false
-	for _, ev := range rawEvents {
-		if ev.EventID == "ev_compact_tl" && ev.Kind == protocol.EventACPCompactDone && ev.Visibility == protocol.VisibilityTimeline {
-			foundHistoricalCompact = true
+	for label, list := range map[string][]protocol.EventRecord{
+		"ListAttemptRawEvents": rawEvents,
+		"InlineRecentRaw":      tlAfterPad.RecentAttemptRaw[att2.AttemptID],
+	} {
+		seen := map[string]bool{}
+		for _, ev := range list {
+			seen[ev.EventID] = true
 		}
-	}
-	if !foundHistoricalCompact {
-		t.Fatalf("ListAttemptRawEvents failed to return durable timeline acp.compact_done after >500 timeline events: %+v", rawEvents)
+		for _, wantID := range []string{"ev_compact_tl", "ev_bus_inj_tl", "ev_bus_q_consumed"} {
+			if !seen[wantID] {
+				t.Fatalf("%s missing durable attempt-scoped timeline boundary %s after >500 timeline events: %+v", label, wantID, list)
+			}
+		}
+		if seen["ev_bus_q_queued"] {
+			t.Fatalf("%s must not include non-consumed queue.updated event: %+v", label, list)
+		}
 	}
 }
 

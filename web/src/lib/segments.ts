@@ -26,7 +26,8 @@ export type Segment =
   | { kind: 'work'; key: string; items: WorkItem[]; startedAt: number; endedAt: number }
   | { kind: 'input'; key: string; input: InTurnInput }
   | { kind: 'msg'; key: string; seq?: number; text: string; spoken?: string; targetId?: string; eventIds?: string[];
-      messageId?: string; phase?: AssistantPhase; createdAt?: number; unsolicited?: boolean; late?: boolean }
+      messageId?: string; phase?: AssistantPhase; createdAt?: number; unsolicited?: boolean; late?: boolean;
+      boundaryAfterSeq?: number }
   | { kind: 'busReply'; key: string; eventId: string; seq: number; text: string; detail?: string; spoken?: string; createdAt: number; editedAt?: number; edits?: BusReplyEditMark[]; initialPhase?: AssistantPhase | null; interrupted?: boolean; replyTo?: string; phase?: AssistantPhase; late?: boolean }
   | { kind: 'compact'; key: string; status: string; summary: string; usedBefore?: number; usedAfter?: number }
   | { kind: 'board'; key: string; author: string; mention: string; body: string; seq: number }
@@ -55,9 +56,20 @@ export function groupReadSteps(items: WorkItem[]): (WorkItem | { kind: 'read_gro
   return rows;
 }
 
+function isAttemptTimelineBoundaryEvent(event: EventRecord): boolean {
+  if (event.payload?.late_arrival === true) return false;
+  if (event.kind === 'acp.compact_done' || event.kind === 'attempt.input_injected') return true;
+  if (event.kind === 'queue.updated') {
+    const consumed = event.payload?.consumedInTurn;
+    return consumed === true || consumed === 1;
+  }
+  return false;
+}
+
 /**
- * Merges attempt-scoped timeline `acp.compact_done` markers with raw ACP frames in O(N) time,
- * with a zero-allocation fast-path when no matching timeline events exist.
+ * Merges attempt-scoped timeline boundary markers (`acp.compact_done`, `attempt.input_injected`,
+ * and in-turn `queue.updated`) with raw ACP frames in O(N) time, with a zero-allocation
+ * fast-path when no matching timeline events exist.
  */
 export function mergeTurnSegmentEvents(
   rawEvents: readonly EventRecord[] | undefined,
@@ -67,7 +79,7 @@ export function mergeTurnSegmentEvents(
   const base = rawEvents ?? [];
   let extra: EventRecord[] | null = null;
   for (const event of timelineEvents) {
-    if (event.kind !== 'acp.compact_done' || event.attemptId !== attemptId) continue;
+    if (event.attemptId !== attemptId || !isAttemptTimelineBoundaryEvent(event)) continue;
     if (extra === null) extra = [event];
     else extra.push(event);
   }
@@ -97,9 +109,25 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
   const segs: Segment[] = [];
   const stepById = new Map<string, ToolStep>();
   const seenBusReplyIds = new Set<string>();
+  const humanInputSeqs = new Set<number>();
+  const humanInputIds = new Set<string>();
+  for (const inp of inputs) {
+    humanInputSeqs.add(inp.seq);
+    if (inp.inputId) humanInputIds.add(inp.inputId);
+  }
   let msgBreak = false;
   let epochStartSeq = -Infinity;
   const sorted = [...events, ...inputs].sort((a, b) => a.seq - b.seq);
+  const markWorkBoundary = (boundarySeq: number) => {
+    msgBreak = true;
+    for (let i = segs.length - 1; i >= 0; i--) {
+      const prev = segs[i];
+      if (prev.kind === 'input' || prev.kind === 'work' || prev.kind === 'compact' || prev.kind === 'busReply') break;
+      if (prev.kind === 'msg' && !prev.late && prev.boundaryAfterSeq === undefined) {
+        prev.boundaryAfterSeq = boundarySeq;
+      }
+    }
+  };
   const work = (ev: EventRecord) => {
     msgBreak = false;
     const last = segs[segs.length - 1];
@@ -120,7 +148,10 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
     switch (ev.kind as string) {
       case 'acp.thought_batch': {
         const t = str(p.text);
-        if (!t) break;
+        if (!t) {
+          if (p.late_arrival !== true) markWorkBoundary(ev.seq);
+          break;
+        }
         const group = work(ev);
         const tail = group.items[group.items.length - 1];
         if (tail?.kind === 'thought') tail.text += t;
@@ -209,6 +240,10 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
         const messageId = str(p.messageId) || undefined;
         const spoken = str(p.spoken).trim() || undefined;
         const unsolicited = p.unsolicited === true;
+        if (unsolicited && !t.trim()) {
+          msgBreak = true;
+          break;
+        }
         if (!msgBreak && last?.kind === 'msg' && last.unsolicited === unsolicited && last.late === late &&
             (!messageId || last.messageId === messageId) && (!phase || last.phase === phase)) {
           last.text += t;
@@ -241,11 +276,27 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
           if (str(p.title)) existing.title = str(p.title);
           if (str(p.status)) existing.status = str(p.status);
           existing.verb = toolVerb(existing.name, existing.title);
+          if (ev.kind === 'acp.tool_call' && p.late_arrival !== true) markWorkBoundary(ev.seq);
           break;
         }
         const step: ToolStep = { id, name: str(p.name), title: str(p.title) || str(p.name) || '工具调用', status: str(p.status) || 'pending', verb: toolVerb(str(p.name), str(p.title)), seq: ev.seq };
         stepById.set(id, step);
         work(ev).items.push({ kind: 'tool', key: `tc${ev.seq}`, step });
+        break;
+      }
+      case 'attempt.input_injected': {
+        if (p.late_arrival === true) break;
+        const inputId = str(p.inputId);
+        if (humanInputSeqs.has(ev.seq) || (inputId && humanInputIds.has(inputId))) break;
+        markWorkBoundary(ev.seq);
+        break;
+      }
+      case 'queue.updated': {
+        if (p.late_arrival === true) break;
+        if (p.consumedInTurn !== true && p.consumedInTurn !== 1) break;
+        const inputId = str(p.inputId);
+        if (humanInputSeqs.has(ev.seq) || (inputId && humanInputIds.has(inputId))) break;
+        markWorkBoundary(ev.seq);
         break;
       }
       case 'acp.compact_done':
@@ -305,6 +356,27 @@ function segmentSeq(s: Segment, fallbackIndex: number): number {
     const m = /^m(\d+)$/.exec(s.key);
     return m ? Number(m[1]) : fallbackIndex;
   }
+  if (s.kind === 'work') {
+    let maxSeq = -Infinity;
+    const wm = /^w(\d+)$/.exec(s.key);
+    if (wm) maxSeq = Number(wm[1]);
+    for (const item of s.items) {
+      if (item.kind === 'tool' && Number.isFinite(item.step.seq)) {
+        if (item.step.seq > maxSeq) maxSeq = item.step.seq;
+      } else if (item.kind === 'thought') {
+        const tm = /^th(\d+)/.exec(item.key);
+        if (tm) {
+          const n = Number(tm[1]);
+          if (n > maxSeq) maxSeq = n;
+        }
+      }
+    }
+    return Number.isFinite(maxSeq) ? maxSeq : fallbackIndex;
+  }
+  if (s.kind === 'compact') {
+    const cm = /^c(\d+)$/.exec(s.key);
+    return cm ? Number(cm[1]) : fallbackIndex;
+  }
   return fallbackIndex;
 }
 
@@ -324,7 +396,7 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
 
   const visitSegment = (s: Segment): Reply | undefined => {
     if (s.kind === 'input') {
-      const prev = finalSay ?? say ?? finalText ?? prose;
+      const prev = finalSay ?? finalText ?? prose ?? say;
       if (prev) fallback = prev;
       epochStartSeq = s.input.seq;
       finalSay = undefined;
@@ -333,9 +405,17 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
       say = undefined;
       return undefined;
     }
+    if (s.kind === 'work' || s.kind === 'compact') {
+      if (say) {
+        prose = undefined;
+        finalText = undefined;
+      }
+      return undefined;
+    }
     if (s.kind === 'busReply' && !s.late) {
       if (s.eventId === replyEventId && replyEventId) return s;
       prose = undefined;
+      finalText = undefined;
       const createdPhase = hasEdits && s.initialPhase !== undefined ? (s.initialPhase ?? undefined) : s.phase;
       if (createdPhase === 'final_answer') finalSay = s;
       say = s;
@@ -353,6 +433,10 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
       if (isSilentClose) return undefined;
       if (s.phase === 'final_answer') finalText = s;
       else prose = s;
+      if (s.boundaryAfterSeq !== undefined && say) {
+        prose = undefined;
+        finalText = undefined;
+      }
     }
     return undefined;
   };
@@ -370,7 +454,7 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
     let order = 0;
     for (let i = 0; i < segs.length; i++) {
       const s = segs[i];
-      if (s.kind === 'input' || s.kind === 'busReply' || s.kind === 'msg') {
+      if (s.kind === 'input' || s.kind === 'busReply' || s.kind === 'msg' || s.kind === 'work' || s.kind === 'compact') {
         steps.push({ seq: segmentSeq(s, i), order: order++, seg: s });
       }
       if (s.kind === 'busReply' && !s.late && s.edits?.length) {
@@ -391,12 +475,17 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
         }
         if (finalSay?.kind === 'busReply' && finalSay.eventId === target.eventId) {
           finalSay = target;
-        } else if (step.editPhase === 'final_answer') {
+        } else if (!step.crossAttempt && step.editPhase === 'final_answer') {
           finalSay = target;
         }
-        if ((!say && !step.crossAttempt) || (say?.kind === 'busReply' && say.eventId === target.eventId)) {
+        if (say?.kind === 'busReply' && say.eventId === target.eventId) {
           say = target;
+        } else if (!say && !step.crossAttempt) {
+          say = target;
+        }
+        if (!step.crossAttempt) {
           prose = undefined;
+          finalText = undefined;
         }
         continue;
       }
@@ -405,7 +494,7 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
     }
   }
   if (replyEventId && !matchedSilentAnchor) return undefined;
-  return finalSay ?? say ?? finalText ?? (live ? undefined : prose ?? fallback);
+  return finalSay ?? finalText ?? (live ? undefined : prose ?? say ?? fallback);
 }
 
 /** Keep human inputs, intentional Say bubbles and the answer in the transcript.
@@ -431,39 +520,31 @@ export function projectTurnMessages(
     };
   };
 
-  const nextInputSeq = (fromIndex: number): number => {
-    for (let i = fromIndex; i < segs.length; i++) {
-      const seg = segs[i];
-      if (seg.kind === 'input') return seg.input.seq;
+  const isClearedLiveMsg = (s: Extract<Segment, { kind: 'msg' }>, idx: number): boolean => {
+    if (s.boundaryAfterSeq !== undefined) return true;
+    let lastEpochStartSeq = -Infinity;
+    for (let i = idx - 1; i >= 0; i--) {
+      const prev = segs[i];
+      if (prev.kind === 'input') {
+        lastEpochStartSeq = prev.input.seq;
+        break;
+      }
     }
-    return Infinity;
-  };
-  const hasEditInEpoch = (startSeq: number, endSeq: number): boolean =>
-    segs.some(
+    const msgSeq = segmentSeq(s, idx);
+    return segs.some(
       (seg) =>
         seg.kind === 'busReply' &&
         !seg.late &&
-        seg.seq >= startSeq &&
-        Boolean(seg.edits?.some((ed) => !ed.crossAttempt && ed.seq > startSeq && ed.seq < endSeq)),
+        seg.seq >= lastEpochStartSeq &&
+        Boolean(seg.edits?.some((ed) => !ed.crossAttempt && ed.seq > msgSeq)),
     );
+  };
 
-  let epochHasSay = false;
   return segs.map((s, idx) => {
-    if (s.kind === 'input') {
-      epochHasSay = hasEditInEpoch(s.input.seq, nextInputSeq(idx + 1));
-      return s;
-    }
-    if (s.kind === 'busReply' && !s.late) {
-      epochHasSay = true;
-      return s;
-    }
     if (s.kind !== 'msg' || s.late) return s;
     if (silentBackgroundWakeup || isSilentTurnCloseText(s.text)) return foldMsg(s);
-    if (epochHasSay) {
-      return s === reply ? s : foldMsg(s);
-    }
     if (s === reply) return s;
-    if (live && !reply && s === segs.at(-1) && s.phase !== 'commentary' && !s.unsolicited) return s;
+    if (live && !reply && idx === segs.length - 1 && s.phase !== 'commentary' && !s.unsolicited && !isClearedLiveMsg(s, idx)) return s;
     return foldMsg(s);
   });
 }

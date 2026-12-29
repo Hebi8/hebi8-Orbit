@@ -279,8 +279,11 @@ test('Hebi8 keeps a pure C2C stream with explicit-link jump cards, hidden child_
     expect(t1.textContent).not.toContain('仅裸 ID 提及的会话');
     expect(t1.textContent).not.toContain('后台日志巡检分支');
 
-    // Turn 4 (plain msg, not busReply): zero paCrossDirCards even with #/t/...
-    expect(host.querySelector('#turn-pa-att-4')?.querySelectorAll('.h8-cross-card')).toHaveLength(0);
+    // Turn 4 (non-voice PA native Detail msg): renders full-width .turn-detail-card and extracts explicit #/t/... cross-dir card.
+    const t4 = host.querySelector('#turn-pa-att-4');
+    expect(t4?.querySelector('.turn-detail-card.turn-answer')).toBeTruthy();
+    expect(t4?.querySelectorAll('.h8-cross-card')).toHaveLength(1);
+    expect(t4?.querySelector('.h8-cross-card')?.textContent).toContain('普通正文提及的会话');
 
     // Turn 2 (child_result with bus_say): zero .it.u, zero WakeupRail.
     const t2 = host.querySelector('#turn-pa-att-2');

@@ -140,7 +140,7 @@ test('unified Say ownership folds trailing raw ACP prose and Done. identically a
     assert.equal(isSilentTurnCloseText(s), false, `must not swallow short real reply: ${s}`);
   }
 
-  // 1. Pre-Say unclassified prose must NOT preempt a subsequent bus_say.
+  // 1. Pre-Say prose must NOT preempt a subsequent bus_say.
   const onlySay = buildSegments([
     ev(1, 'acp.message_batch', { text: 'Let me inspect the files.' }),
     ev(2, 'acp.message_batch', { source: 'bus_say', text: 'Done and verified.' }),
@@ -152,23 +152,33 @@ test('unified Say ownership folds trailing raw ACP prose and Done. identically a
     assert.deepEqual(v1.map((s) => s.kind), ['work', 'busReply']);
   }
 
-  // 2. Non-end=true bus_say AND editOf without end=true beat & fold trailing raw ACP prose and Done.
-  //    identically for isPA=false and isPA=true, in both live=true and live=false.
-  const nonFinalSayWithTrailing = buildSegments([
-    ev(1, 'acp.message_batch', { text: 'Checking logs.' }),
-    ev(2, 'acp.message_batch', { source: 'bus_say', text: 'Working on it...', detail: '| A | B |\n| - | - |' }),
-    ev(3, 'acp.message_batch', { source: 'bus_say', editOf: 'e2', text: 'Comparison table updated.', detail: '| A | B |\n| - | - |\n| 1 | 2 |' }),
-    ev(4, 'acp.message_batch', { messageId: 'tail-prose', text: 'Trailing epilogue prose.', phase: 'final_answer' }),
-    ev(5, 'acp.message_batch', { messageId: 'tail-done', text: 'Done.' }),
+  // 2. Non-final bus_say yields to concluding post-work native Detail (live and terminal) across normal and Hebi8,
+  //    while work boundaries and in-epoch edit_of clear pre-tool/pre-edit chatter so Done. falls back to Say.
+  const sayThenNativeDetail = buildSegments([
+    ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Checking logs now.' }),
+    ev(2, 'acp.message_batch', { text: 'Pre-tool chatter.' }),
+    ev(3, 'acp.tool_call', { toolCallId: 'tc_det', name: 'read', title: 'app.log', status: 'completed' }),
+    ev(4, 'acp.message_batch', { messageId: 'detail-out', text: '## Comparison\n| A | B |\n| - | - |' }),
   ]);
   for (const isPA of [false, true]) {
+    assert.equal(selectTurnReply(sayThenNativeDetail, true), undefined);
+    assert.equal(selectTurnReply(sayThenNativeDetail, false), sayThenNativeDetail[3]);
     for (const live of [true, false]) {
-      const r = selectTurnReply(nonFinalSayWithTrailing, live);
-      assert.equal(r, nonFinalSayWithTrailing[1]);
-      const v = projectTurnMessages(nonFinalSayWithTrailing, r, live, { isPA });
-      assert.deepEqual(v.map((s) => s.kind), ['work', 'busReply', 'work', 'work']);
+      const v = projectTurnMessages(sayThenNativeDetail, selectTurnReply(sayThenNativeDetail, live), live, { isPA });
+      assert.deepEqual(v.map((s) => s.kind), ['busReply', 'work', 'work', 'msg']);
     }
   }
+  const sayWorkDone = buildSegments([
+    ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Checking logs now.' }),
+    ev(2, 'acp.message_batch', { text: 'Running command.' }),
+    ev(3, 'acp.tool_call', { toolCallId: 'tc_w', name: 'shell', title: 'go test', status: 'completed' }),
+    ev(4, 'acp.message_batch', { messageId: 'tail-done', text: 'Done.' }),
+  ]);
+  assert.equal(selectTurnReply(sayWorkDone, false), sayWorkDone[0]);
+  assert.deepEqual(
+    projectTurnMessages(sayWorkDone, selectTurnReply(sayWorkDone, false), false, { isPA: false }).map((s) => s.kind),
+    ['busReply', 'work', 'work', 'work'],
+  );
 
   // 3. Historical Done. leak turn (persisted replyEventId pointing to "Done.") recovers bus_say anchor and folds Done.
   const leakedDone = buildSegments([
@@ -308,12 +318,12 @@ test('mid-turn human input starts a fresh reply epoch and falls back only when n
     assert.deepEqual(projected.map((s) => s.kind), ['busReply', 'input', 'msg']);
   }
 
-  // Same-epoch editOf targeting a busReply created AFTER human input (target.seq >= epochStartSeq) DOES claim the epoch and fold trailing prose.
+  // Same-epoch editOf with end=true targeting a post-input busReply folds trailing epilogue prose.
   const sameEpochPostInputEdit = buildSegments(
     [
       ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Pre-input note' }),
       ev(4, 'acp.message_batch', { source: 'bus_say', text: 'Post-input draft' }),
-      ev(5, 'acp.message_batch', { source: 'bus_say', editOf: 'e4', text: 'Post-input revised' }),
+      ev(5, 'acp.message_batch', { source: 'bus_say', editOf: 'e4', phase: 'final_answer', text: 'Post-input revised' }),
       ev(6, 'acp.message_batch', { text: 'Trailing raw ACP epilogue.' }),
     ],
     [input],
@@ -380,7 +390,7 @@ test('mid-turn human input starts a fresh reply epoch and falls back only when n
   }
 });
 
-test('Hebi8 projection keeps Say-only flow, folds silent wakeup epilogues, and retains human fallback prose', () => {
+test('Hebi8 projection shares unified Say + Detail flow, folds silent wakeup epilogues, and folds post-end=true epilogues', () => {
   // Silent non-human wakeup with zero bus_say folds internal epilogue into work.
   const silent = buildSegments([
     ev(1, 'acp.thought_batch', { text: 'CI still queued' }),
@@ -389,15 +399,15 @@ test('Hebi8 projection keeps Say-only flow, folds silent wakeup epilogues, and r
   const vSilent = projectTurnMessages(silent, selectTurnReply(silent, false), false, { isPA: true, isNonHumanWakeup: true });
   assert.deepEqual(vSilent.map((s) => s.kind), ['work', 'work']);
 
-  // Any bus_say in Hebi8 folds all ordinary prose (even post-Say prose without end=true).
+  // bus_say(end=true) folds trailing epilogue prose in Hebi8.
   const paWithSay = buildSegments([
-    ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Quick update' }),
+    ev(1, 'acp.message_batch', { source: 'bus_say', phase: 'final_answer', text: 'Quick update' }),
     ev(2, 'acp.message_batch', { text: 'Internal echo' }),
   ]);
   const vSay = projectTurnMessages(paWithSay, selectTurnReply(paWithSay, false), false, { isPA: true, isNonHumanWakeup: false });
   assert.deepEqual(vSay.map((s) => s.kind), ['busReply', 'work']);
 
-  // Human turn where model forgot bus_say keeps the fallback reply visible.
+  // Human turn without bus_say keeps the native Detail reply visible.
   const humanFallback = buildSegments([ev(1, 'acp.message_batch', { text: 'Direct fallback answer' })]);
   const rFallback = selectTurnReply(humanFallback, false);
   const vFallback = projectTurnMessages(humanFallback, rFallback, false, { isPA: true, isNonHumanWakeup: false });

@@ -541,10 +541,17 @@ export const Turn = memo(function Turn({
     const cards: CrossDirSessionItem[] = [];
     const seen = new Set<string>();
 
-    // Extract cross-directory top-level sessions explicitly linked (`#/t/<taskId>`) in visible bus_say replies (body or detail).
+    // Extract cross-directory top-level sessions explicitly linked (`#/t/<taskId>`) in visible bus_say (body/detail) or native Detail replies.
     const proseLines = projectedSegs
-      .filter((s): s is Extract<typeof s, { kind: 'busReply' }> => s.kind === 'busReply' && !s.late)
-      .flatMap((s) => [s.text, s.detail ?? ''].filter(Boolean).flatMap((part) => part.split('\n')));
+      .filter(
+        (s): s is Extract<typeof s, { kind: 'busReply' | 'msg' }> =>
+          (s.kind === 'busReply' || s.kind === 'msg') && !s.late,
+      )
+      .flatMap((s) =>
+        (s.kind === 'busReply' ? [s.text, s.detail ?? ''] : [s.text])
+          .filter(Boolean)
+          .flatMap((part) => part.split('\n')),
+      );
 
     const matchedIds: { taskId: string; line?: string }[] = [];
     const hashLinkRe = /#\/t\/([A-Za-z0-9_-]+)/g;
@@ -664,7 +671,7 @@ export const Turn = memo(function Turn({
   );
   const isVoiceChat = isVoiceC2C || (isPA && isVoiceTurnContext(attempt, segs, voiceCallActiveForTask));
   const hideInlineProcess = isPA || isVoiceC2C;
-  const renderMsgAsSay = isPA || (isNativeVoice && !isNonHumanWakeup);
+  const renderMsgAsSay = isNativeVoice && !isNonHumanWakeup;
   const voicePlan = useMemo(
     () =>
       buildVoiceTimelinePlan({

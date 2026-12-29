@@ -9,7 +9,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { Sidebar } from '../src/components/Sidebar';
 import { api } from '../src/lib/api';
 import { childSessionMark, hhmm, mergeSessionMarks, sessionMark } from '../src/lib/format';
-import { projectTurnMessages } from '../src/lib/segments';
+import { buildSegments, mergeTurnSegmentEvents, projectTurnMessages, selectTurnReply } from '../src/lib/segments';
 import { PipelinesPage } from '../src/pages/PipelinesPage';
 import { githubPollMessage } from '../src/pages/pipelines/Sources';
 import { SettingsGeneralSection } from '../src/pages/settings/SettingsGeneralSection';
@@ -440,11 +440,14 @@ test('Pipelines Attention shows active standby wakeups even with 0 issues, and S
   })).toBe('304 · 内容未变化（0 配额）');
 });
 
-test('Say+Detail renders attached full-width Detail without end=true, folds trailing filler/Done., and CSS tokens match Lunar Umbra', async () => {
+test('Say+Detail unbundles end=true epilogue folding from native streaming Detail, and CSS tokens match Lunar Umbra', async () => {
   const t1Start = Date.UTC(2026, 11, 25, 11, 0);
   const t1Finish = Date.UTC(2026, 11, 25, 11, 2);
   const t2Start = Date.UTC(2026, 11, 25, 11, 5);
   const t2Finish = Date.UTC(2026, 11, 25, 11, 6);
+  const t3Start = Date.UTC(2026, 11, 25, 11, 10);
+  const t3Finish = Date.UTC(2026, 11, 25, 11, 12);
+  const t4Start = Date.UTC(2026, 11, 25, 11, 15);
 
   const tl = {
     task: {
@@ -454,16 +457,17 @@ test('Say+Detail renders attached full-width Detail without end=true, folds trai
       goal: 'Investigate latency',
       requiredCapability: 'code',
       preferredAdapter: 'agy',
-      state: 'in_review',
+      state: 'running',
+      activeAttemptId: 'att-coexist-4',
       openAnnotationCount: 0,
       deliveryCount: 0,
       queuedInputCount: 0,
       workerCount: 0,
-      version: 2,
-      readyVersion: 2,
+      version: 4,
+      readyVersion: 3,
       createdBy: 'human',
       createdAt: t1Start,
-      updatedAt: t2Finish,
+      updatedAt: t4Start,
     },
     children: [],
     attempts: [
@@ -495,6 +499,34 @@ test('Say+Detail renders attached full-width Detail without end=true, folds trai
         startedAt: t2Start,
         finishedAt: t2Finish,
       },
+      {
+        attemptId: 'att-coexist-3',
+        taskId: 'tsk_coexist',
+        projectId: 'orbit',
+        attemptNo: 3,
+        machineId: 'mac-node',
+        adapter: 'agy',
+        triggerKind: 'followup',
+        initiatorActorKind: 'human',
+        promptText: 'Stream full latency table after upfront Say',
+        state: 'succeeded',
+        startedAt: t3Start,
+        finishedAt: t3Finish,
+      },
+      {
+        attemptId: 'att-coexist-4',
+        taskId: 'tsk_coexist',
+        projectId: 'orbit',
+        attemptNo: 4,
+        machineId: 'mac-node',
+        adapter: 'agy',
+        triggerKind: 'followup',
+        initiatorActorKind: 'human',
+        promptText: 'Live stream second breakdown',
+        state: 'running',
+        startedAt: t4Start,
+        finishedAt: null,
+      },
     ],
     deliveries: [],
     annotations: [],
@@ -505,7 +537,8 @@ test('Say+Detail renders attached full-width Detail without end=true, folds trai
     events: [],
     replyEventIds: {
       'att-coexist-1': 'ev-say-detail',
-      'att-coexist-2': 'ev-say-nonfinal',
+      'att-coexist-2': 'ev-say-final-edit',
+      'att-coexist-3': 'ev-native-detail-3',
     },
   };
   qc.setQueryData(['task-goals', 'tsk_coexist'], { goalTrail: [] });
@@ -527,14 +560,14 @@ test('Say+Detail renders attached full-width Detail without end=true, folds trai
   ]);
   qc.setQueryData(['attempt-raw', 'att-coexist-2'], [
     {
-      seq: 3, eventId: 'ev-say-nonfinal', streamId: 'att-coexist-2', taskId: 'tsk_coexist', attemptId: 'att-coexist-2',
+      seq: 3, eventId: 'ev-say-final-edit', streamId: 'att-coexist-2', taskId: 'tsk_coexist', attemptId: 'att-coexist-2',
       projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch',
       visibility: 'raw_acp', payload: { source: 'bus_say', text: 'Checking deployment...' }, createdAt: t2Start + 1000,
     },
     {
       seq: 4, eventId: 'ev-say-edit', streamId: 'att-coexist-2', taskId: 'tsk_coexist', attemptId: 'att-coexist-2',
       projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch',
-      visibility: 'raw_acp', payload: { source: 'bus_say', editOf: 'ev-say-nonfinal', text: 'Fix verified and live.' }, createdAt: t2Start + 1500,
+      visibility: 'raw_acp', payload: { source: 'bus_say', editOf: 'ev-say-final-edit', phase: 'final_answer', text: 'Fix verified and live.' }, createdAt: t2Start + 1500,
     },
     {
       seq: 5, eventId: 'ev-filler', streamId: 'att-coexist-2', taskId: 'tsk_coexist', attemptId: 'att-coexist-2',
@@ -542,10 +575,44 @@ test('Say+Detail renders attached full-width Detail without end=true, folds trai
       visibility: 'raw_acp', payload: { text: 'Done closing turn.' }, createdAt: t2Start + 2000,
     },
   ]);
+  qc.setQueryData(['attempt-raw', 'att-coexist-3'], [
+    {
+      seq: 6, eventId: 'ev-upfront-3', streamId: 'att-coexist-3', taskId: 'tsk_coexist', attemptId: 'att-coexist-3',
+      projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch',
+      visibility: 'raw_acp', payload: { source: 'bus_say', text: 'Benchmarking both paths now.' }, createdAt: t3Start + 1000,
+    },
+    {
+      seq: 7, eventId: 'ev-tc-3', streamId: 'att-coexist-3', taskId: 'tsk_coexist', attemptId: 'att-coexist-3',
+      projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.tool_call',
+      visibility: 'raw_acp', payload: { toolCallId: 'tc_3', name: 'shell', title: 'go test -bench .', status: 'completed' }, createdAt: t3Start + 2000,
+    },
+    {
+      seq: 8, eventId: 'ev-native-detail-3', streamId: 'att-coexist-3', taskId: 'tsk_coexist', attemptId: 'att-coexist-3',
+      projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch',
+      visibility: 'raw_acp', payload: { text: '## Benchmark Table\n\nStreamed native Detail result.' }, createdAt: t3Start + 3000,
+    },
+  ]);
+  qc.setQueryData(['attempt-raw', 'att-coexist-4'], [
+    {
+      seq: 9, eventId: 'ev-upfront-4', streamId: 'att-coexist-4', taskId: 'tsk_coexist', attemptId: 'att-coexist-4',
+      projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch',
+      visibility: 'raw_acp', payload: { source: 'bus_say', text: 'Collecting live trace...' }, createdAt: t4Start + 1000,
+    },
+    {
+      seq: 10, eventId: 'ev-tc-4', streamId: 'att-coexist-4', taskId: 'tsk_coexist', attemptId: 'att-coexist-4',
+      projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.tool_call',
+      visibility: 'raw_acp', payload: { toolCallId: 'tc_4', name: 'read', title: 'trace.log', status: 'completed' }, createdAt: t4Start + 2000,
+    },
+    {
+      seq: 11, eventId: 'ev-live-detail-4', streamId: 'att-coexist-4', taskId: 'tsk_coexist', attemptId: 'att-coexist-4',
+      projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch',
+      visibility: 'raw_acp', payload: { text: '## Live Streaming Detail\n\nChunk 1 visible immediately.' }, createdAt: t4Start + 3000,
+    },
+  ]);
 
   await render(h(SessionConversation, { taskId: 'tsk_coexist', tl, boot, displayOnly: true }));
 
-  // Turn 1: bus_say with body + detail (without end=true) renders Say bubble + attached TurnDetailBlock; trailing Done. folds into .proc-details.
+  // Turn 1: bus_say with body + detail + trailing Done. renders Say bubble + attached TurnDetailBlock and folds Done.
   const turn1 = get('#turn-att-coexist-1');
   expect(all('.say-msg.bus-reply-seg .say-msg-body', turn1)).toHaveLength(1);
   expect(get('.say-msg.bus-reply-seg .say-msg-body', turn1)?.textContent).toContain('Found the slow query');
@@ -554,13 +621,89 @@ test('Say+Detail renders attached full-width Detail without end=true, folds trai
   expect(get('.proc-details', turn1)).toBeTruthy();
   expect(turn1.textContent).not.toContain('Done.');
 
-  // Turn 2: bus_say + silent editOf (without end=true) renders ONLY revised Say bubble; trailing epilogue folds into .proc-details.
+  // Turn 2: bus_say + editOf WITH end=true (phase='final_answer') renders ONLY revised Say bubble and folds trailing epilogue.
   const turn2 = get('#turn-att-coexist-2');
   expect(all('.say-msg.bus-reply-seg .say-msg-body', turn2)).toHaveLength(1);
   expect(get('.say-msg.bus-reply-seg .say-msg-body', turn2)?.textContent).toContain('Fix verified and live.');
   expect(all('.turn-response-card', turn2)).toHaveLength(0);
   expect(get('.proc-details', turn2)).toBeTruthy();
   expect(turn2.textContent).not.toContain('Done closing turn.');
+
+  // Turn 3: upfront non-final bus_say + work + concluding native Detail renders BOTH .say-msg and final .turn-detail-card.
+  const turn3 = get('#turn-att-coexist-3');
+  expect(all('.say-msg.bus-reply-seg .say-msg-body', turn3)).toHaveLength(1);
+  expect(get('.say-msg.bus-reply-seg .say-msg-body', turn3)?.textContent).toContain('Benchmarking both paths now.');
+  expect(all('.turn-detail-card.turn-answer[data-detail-surface="true"]', turn3)).toHaveLength(1);
+  expect(get('.turn-detail-card.turn-answer[data-detail-surface="true"]', turn3)?.textContent).toContain('Streamed native Detail result.');
+
+  // Turn 4 (live): upfront non-final bus_say + work + streaming native Detail renders BOTH .say-msg and live .turn-detail-card.turn-draft.
+  const turn4 = get('#turn-att-coexist-4');
+  expect(all('.say-msg.bus-reply-seg .say-msg-body', turn4)).toHaveLength(1);
+  expect(get('.say-msg.bus-reply-seg .say-msg-body', turn4)?.textContent).toContain('Collecting live trace...');
+  expect(all('.turn-detail-card.turn-draft[data-detail-surface="true"]', turn4)).toHaveLength(1);
+  expect(get('.turn-detail-card.turn-draft[data-detail-surface="true"]', turn4)?.textContent).toContain('Chunk 1 visible immediately.');
+
+  // Edge case A: Non-human timeline boundary events (queue.updated consumedInTurn / bus attempt.input_injected /
+  // empty acp.thought_batch) must split prose (never concatenating `draft## Result`) and clear pre-boundary draft when Say exists.
+  const mkRaw = (seq, kind, payload, attemptId = 'att-b') => ({
+    seq, eventId: `e${seq}`, streamId: attemptId, taskId: 'tsk_b', attemptId, projectId: 'orbit',
+    actorKind: 'agent', actorId: 'agy', kind, visibility: 'raw_acp', payload, createdAt: seq * 1000,
+  });
+  for (const boundaryEv of [
+    { ...mkRaw(3, 'queue.updated', { consumedInTurn: true, inputId: 'sys-q1' }), visibility: 'timeline' },
+    { ...mkRaw(3, 'attempt.input_injected', { source: 'bus', busMsgId: 'msg-1' }), visibility: 'audit' },
+    mkRaw(3, 'acp.thought_batch', { text: '' }),
+  ]) {
+    const rawPre = [
+      mkRaw(1, 'acp.message_batch', { source: 'bus_say', text: 'Checking...' }),
+      mkRaw(2, 'acp.message_batch', { text: 'draft' }),
+    ];
+    const tlBoundary = boundaryEv.visibility === 'raw_acp' ? [] : [boundaryEv];
+    const rawWithBoundary = boundaryEv.visibility === 'raw_acp' ? [...rawPre, boundaryEv] : rawPre;
+
+    // Before post-boundary prose arrives: cleared draft is folded in BOTH live=true and live=false; Say wins on completion.
+    const segsBefore = buildSegments(mergeTurnSegmentEvents(rawWithBoundary, tlBoundary, 'att-b'));
+    expect(selectTurnReply(segsBefore, false)).toBe(segsBefore[0]);
+    for (const live of [true, false]) {
+      const vis = projectTurnMessages(segsBefore, selectTurnReply(segsBefore, live), live, { isPA: false });
+      expect(vis.map((s) => s.kind)).toEqual(['busReply', 'work']);
+    }
+
+    // After post-boundary prose arrives: never concatenated with `draft`, streams live from chunk 1, and matches e4 anchor cleanly.
+    const segsAfter = buildSegments(
+      mergeTurnSegmentEvents([...rawWithBoundary, mkRaw(4, 'acp.message_batch', { text: '## Result' })], tlBoundary, 'att-b'),
+    );
+    expect(segsAfter.map((s) => s.kind)).toEqual(['busReply', 'msg', 'msg']);
+    expect(segsAfter[2].kind === 'msg' && segsAfter[2].text).toBe('## Result');
+    expect(selectTurnReply(segsAfter, false, 'e4')).toBe(segsAfter[2]);
+    for (const live of [true, false]) {
+      const vis = projectTurnMessages(segsAfter, selectTurnReply(segsAfter, live), live, { isPA: false });
+      expect(vis.map((s) => s.kind)).toEqual(['busReply', 'work', 'msg']);
+    }
+  }
+
+  // Edge case B: In-epoch non-final edit_of hides cleared pre-edit draft immediately while live=true
+  // (matching live=false), while a subsequent post-edit msg streams live from chunk 1.
+  const editClearedLive = buildSegments([
+    mkRaw(1, 'acp.message_batch', { source: 'bus_say', text: 'Checking...' }),
+    mkRaw(2, 'acp.message_batch', { text: 'stale draft' }),
+    mkRaw(3, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', text: 'Updated check' }),
+  ]);
+  for (const live of [true, false]) {
+    const vis = projectTurnMessages(editClearedLive, selectTurnReply(editClearedLive, live), live, { isPA: false });
+    expect(vis.map((s) => s.kind)).toEqual(['busReply', 'work']);
+  }
+  const editThenPostDetail = buildSegments([
+    mkRaw(1, 'acp.message_batch', { source: 'bus_say', text: 'Checking...' }),
+    mkRaw(2, 'acp.message_batch', { text: 'stale draft' }),
+    mkRaw(3, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', text: 'Updated check' }),
+    mkRaw(4, 'acp.message_batch', { text: '## Fresh Detail' }),
+  ]);
+  for (const live of [true, false]) {
+    const vis = projectTurnMessages(editThenPostDetail, selectTurnReply(editThenPostDetail, live), live, { isPA: false });
+    expect(vis.map((s) => s.kind)).toEqual(['busReply', 'work', 'msg']);
+    expect(vis[2].kind === 'msg' && vis[2].text).toBe('## Fresh Detail');
+  }
 
   // Verify real computed Say bubble max-widths across mobile and desktop viewports.
   const measureWidthsAt = (width) => {

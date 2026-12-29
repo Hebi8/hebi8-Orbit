@@ -73,7 +73,16 @@ func listAttemptRawEventsPageTx(
 		       actor_kind, actor_id, kind, visibility, payload_json, created_at
 		FROM events
 		WHERE attempt_id = ?
-		  AND (visibility = 'raw_acp' OR (visibility = 'timeline' AND kind IN ('acp.compact_done', 'session.rollover', 'session_context_rollover')))
+		  AND (
+		    visibility = 'raw_acp'
+		    OR (
+		      visibility = 'timeline'
+		      AND (
+		        kind IN ('acp.compact_done', 'session.rollover', 'session_context_rollover', 'attempt.input_injected')
+		        OR (kind = 'queue.updated' AND json_extract(payload_json, '$.consumedInTurn') = 1)
+		      )
+		    )
+		  )
 		  AND seq > ?`
 	args := []any{attemptID, afterSeq}
 	if len(kinds) > 0 {

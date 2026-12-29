@@ -312,16 +312,16 @@ func allToolDefinitions(profile string) []mcpToolDef {
 	}
 	busSayDef := mcpToolDef{
 		Name:        "bus_say",
-		Description: "Send a live message without ending your turn: to=\"user\" (timeline Say bubble and/or full-width Detail block), \"@parent\", \"@root\" (urgent leaf escalation), an authorized taskId, or fanout selector (@all/@alls/@proj:<id>/@tag:<tag>).",
+		Description: "Send a live message without ending your turn: to=\"user\" (either a short 1-3 sentence Say bubble via body OR a mid-turn/Voice full-width Detail block via detail—never bundle body + long detail together; stream concluding Text Mode Detail as final Markdown instead), \"@parent\", \"@root\" (urgent leaf escalation), an authorized taskId, or fanout selector (@all/@alls/@proj:<id>/@tag:<tag>).",
 		Annotations: coord(),
 		Meta:        alwaysLoadMeta(),
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"to":              map[string]any{"type": "string", "description": "Target: user, @parent, @root, taskId, or fanout selector"},
-				"end":             map[string]any{"type": "boolean", "description": "Optional concluding-reply hint for to=user (e.g. prevents Voice Mode TTS self-preemption on concluding beats); not required to fold trailing model output"},
-				"body":            map[string]any{"type": "string", "description": "Short conversational chat bubble (1-3 natural sentences for upfront framing in parallel with first tools, key discoveries, conclusions, or questions; spoken by TTS in Voice Mode). Optional when detail is set for to=user."},
-				"detail":          map[string]any{"type": "string", "description": "Optional full-width Detail block (to=\"user\" only; repeatable mid-turn) for structured long-form content: multi-section breakdowns, Markdown tables, code blocks, mermaid diagrams, orbit-ui controls (valid NDJSON types: seg|switch|checks|slider|input|metric|action; optional hover info supporting ~~old~~ → new; default multi-choice/commentable panels to mode=\"async\" + trailing {\"type\":\"action\",\"label\":\"...\",\"mode\":\"sync\"} instead of host blocking ask_question dialogs), or orbit-html surfaces. Keep long content here instead of bloating body."},
+				"end":             map[string]any{"type": "boolean", "description": "Mark a concluding to=\"user\" bus_say reply as the turn's final answer (folds trailing model epilogue and prevents Voice Mode TTS self-preemption); omit on upfront/mid-turn updates when concluding Detail will stream natively at turn end"},
+				"body":            map[string]any{"type": "string", "description": "Short conversational chat bubble (1-3 natural sentences for upfront framing in parallel with first tools, mid-turn pivots, short answers, or Voice Mode TTS). Never bundle with long detail or prepend as a redundant summary before Detail; omit when sending a detail-only block for to=\"user\"."},
+				"detail":          map[string]any{"type": "string", "description": "Optional full-width Detail block (to=\"user\" only; omit body to send detail-only) for mid-turn visual blocks while work continues or Voice Mode visual companions sent separately AFTER spoken bus_say(body=...). In Text Mode, stream concluding tables, code, breakdowns, mermaid diagrams, orbit-ui controls (valid NDJSON types: seg|switch|checks|slider|input|metric|action; optional hover info supporting ~~old~~ → new; default multi-choice/commentable panels to mode=\"async\" + trailing {\"type\":\"action\",\"label\":\"...\",\"mode\":\"sync\"} instead of host blocking ask_question dialogs), or orbit-html surfaces directly as final Markdown at turn end instead of wrapping in bus_say."},
 				"edit_of":         map[string]any{"type": "string", "description": "Optional event_id (evt_...) of an earlier to=\"user\" bus_say message in this session, reserved strictly for factual corrections preserving ~~strikethrough~~ → verified fact (post a new bus_say for progress or replies after a new user message; omit detail to keep prior detail, pass \"\" to clear)"},
 				"spoken":          map[string]any{"type": "string", "description": "Optional TTS spoken script (to=user only; set in Voice Mode when spoken language differs from written body, e.g. Japanese spoken line with Chinese body)"},
 				"reply_to":        map[string]any{"type": "string", "description": "Optional msg_id being replied to"},
@@ -476,7 +476,7 @@ func allToolDefinitions(profile string) []mcpToolDef {
 					"limit":        map[string]any{"type": "integer", "description": "Max messages (default 20, max 100)"},
 					"include_read": map[string]any{"type": "boolean", "description": "Include read messages (default false)"},
 					"msg_id":       map[string]any{"type": "string", "description": "Fetch exact message ID full body"},
-					"wait_ms":      map[string]any{"type": "integer", "description": "Optional bounded standby wait in ms (0..60000) when mailbox is currently empty; e.g. 45000 in Voice Mode or 20000 on brief conversational/Q&A turns (skip when delivering file edits, long detail reports, or orbit-ui panels)"},
+					"wait_ms":      map[string]any{"type": "integer", "description": "Optional bounded standby wait in ms (0..60000) when mailbox is currently empty; e.g. 45000 in Voice Mode or 20000 after a short concluding bus_say(end=true) Q&A turn (skip when delivering file edits, concluding native Detail reports, or orbit-ui panels)"},
 				},
 			},
 		},

@@ -413,7 +413,7 @@ it('does not fold Hebi8 wakeup turns while raw pagination is incomplete and pres
   }
 });
 
-it('renders Hebi8 human fallback prose in lightweight Say style without Response card and splits silent patrols across FoldDivider', () => {
+it('renders non-voice Hebi8 native Detail as full-width TurnDetailBlock with cross-dir cards, keeps Voice Mode .say-msg, and splits silent patrols across FoldDivider', () => {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   const tl = makeBaseTl({
     task: { taskId: 'pa_1', projectId: '_pa', title: 'Hebi8' },
@@ -462,6 +462,21 @@ it('renders Hebi8 human fallback prose in lightweight Say style without Response
         startedAt: 1_700_000_120_000,
         finishedAt: 1_700_000_130_000,
       },
+      {
+        attemptId: 'pa_a4',
+        taskId: 'pa_1',
+        projectId: '_pa',
+        attemptNo: 4,
+        machineId: 'mac-node',
+        adapter: 'agy',
+        triggerKind: 'followup',
+        initiatorActorKind: 'human',
+        voiceMode: true,
+        promptText: 'Quick voice question',
+        state: 'succeeded',
+        startedAt: 1_700_000_180_000,
+        finishedAt: 1_700_000_190_000,
+      },
     ],
     events: [
       {
@@ -485,7 +500,7 @@ it('renders Hebi8 human fallback prose in lightweight Say style without Response
       pa_a3: [
         {
           seq: 60,
-          eventId: 'ev_fallback_prose',
+          eventId: 'ev_native_detail_pa',
           streamId: 'pa_a3',
           projectId: '_pa',
           taskId: 'pa_1',
@@ -494,19 +509,55 @@ it('renders Hebi8 human fallback prose in lightweight Say style without Response
           actorId: 'agy',
           kind: 'acp.message_batch',
           visibility: 'raw_acp',
-          payload: { text: 'Fallback prose without bus_say' },
+          payload: { text: '## Status Breakdown\n\nSee [Build Session](#/t/tsk_pa_link) for diffs.' },
           createdAt: 1_700_000_125_000,
         },
       ],
+      pa_a4: [
+        {
+          seq: 70,
+          eventId: 'ev_voice_fallback_pa',
+          streamId: 'pa_a4',
+          projectId: '_pa',
+          taskId: 'pa_1',
+          attemptId: 'pa_a4',
+          actorKind: 'agent',
+          actorId: 'agy',
+          kind: 'acp.message_batch',
+          visibility: 'raw_acp',
+          payload: { text: 'Voice fallback spoken line' },
+          createdAt: 1_700_000_185_000,
+        },
+      ],
     },
-    attemptRawComplete: { pa_a1: true, pa_a2: true, pa_a3: true },
+    attemptRawComplete: { pa_a1: true, pa_a2: true, pa_a3: true, pa_a4: true },
   });
   for (const [aid, evs] of Object.entries(tl.recentAttemptRaw)) {
     qc.setQueryData(['attempt-raw', aid], evs);
   }
+  const extraTasks = [
+    {
+      taskId: 'tsk_pa_link',
+      projectId: 'orbit',
+      title: 'Build Session',
+      goal: 'Inspect diffs',
+      requiredCapability: 'code',
+      preferredAdapter: 'agy',
+      state: 'in_review',
+      openAnnotationCount: 0,
+      deliveryCount: 0,
+      queuedInputCount: 0,
+      workerCount: 0,
+      version: 1,
+      readyVersion: 1,
+      createdBy: 'human',
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_100_000,
+    },
+  ];
 
   const view = mountWithQuery(
-    createElement(SessionConversation, { taskId: 'pa_1', tl, displayOnly: true }),
+    createElement(SessionConversation, { taskId: 'pa_1', tl, extraTasks, displayOnly: true }),
     qc,
   );
   try {
@@ -517,11 +568,17 @@ it('renders Hebi8 human fallback prose in lightweight Say style without Response
     expect(groups[1].textContent).toContain('后台巡检 · 1 次无新动态');
     expect(view.container.querySelector('.h8-fold-divider')).toBeTruthy();
 
-    // Human PA turn fallback prose renders with lightweight `.say-msg`, never `.turn-response-card` or '答复'.
+    // Non-voice PA turn native msg renders as full-width `.turn-detail-card` (NOT `.say-msg`) with `#/t/<taskId>` cross-dir card support.
     const t3 = view.container.querySelector('#turn-pa_a3');
-    expect(t3?.querySelector('.say-msg.turn-answer')?.textContent).toContain('Fallback prose without bus_say');
-    expect(t3?.querySelector('.turn-response-card')).toBeNull();
-    expect(t3?.textContent).not.toContain('答复');
+    expect(t3?.querySelector('.turn-detail-card.turn-answer')?.textContent).toContain('Status Breakdown');
+    expect(t3?.querySelector('.say-msg')).toBeNull();
+    expect(t3?.querySelectorAll('.h8-cross-card')).toHaveLength(1);
+    expect(t3?.querySelector('.h8-cross-card')?.textContent).toContain('Build Session');
+
+    // Voice Mode PA turn keeps fallback native msg in `.say-msg`.
+    const t4 = view.container.querySelector('#turn-pa_a4');
+    expect(t4?.querySelector('.say-msg.turn-answer')?.textContent).toContain('Voice fallback spoken line');
+    expect(t4?.querySelector('.turn-detail-card')).toBeNull();
   } finally {
     view.unmount();
   }

@@ -526,9 +526,9 @@ func (s *Server) resolveWorktreeRoot(proj protocol.ProjectView, anchor protocol.
 }
 
 const topLevelConversationalUIHint = "\n\nSay vs Detail & 4-Tier Visual UI:\n" +
-	"- bus_say(to=\"user\"): short body (1-3 sentences; TTS in Voice Mode); tables/code/diagrams/UI in repeatable detail (skip orbit-ui/orbit-html in Voice Mode).\n" +
+	"- Unbundle Say/Detail: short 1-3 sentence bus_say(body=...) (Voice TTS); stream concluding Detail natively, or separate bus_say(detail=...) mid-turn/Voice (no orbit-ui/orbit-html in Voice).\n" +
 	"- 1) Inline: {{ui:seg id=m options=\"A|B*\" label=M}}, {{ui:toggle id=f label=F value=true}}, {{ui:num id=n min=1 max=9 step=1 value=4 unit=x}}, {{ui:action id=go label=Go mode=sync}} (async=stage,sync=followup,inbox=no-wake).\n" +
-	"- 2) Panel (detail): ```orbit-ui id=\"g\" mode=\"async\" NDJSON<=24 (seg|switch|checks|slider|input|metric|action; optional hover info; metric $id arith/?:+min/max/round/floor/ceil/abs, no && || !), e.g.:\n" +
+	"- 2) Panel (Detail): ```orbit-ui id=\"g\" mode=\"async\" NDJSON<=24 (seg|switch|checks|slider|input|metric|action; optional hover info; metric $id arith/?:+min/max/round/floor/ceil/abs, no && || !), e.g.:\n" +
 	"  {\"type\":\"seg\",\"id\":\"p\",\"label\":\"Plan\",\"options\":[{\"value\":\"a\",\"label\":\"A\",\"info\":\"~~old~~ → new\"}]}\n" +
 	"  {\"type\":\"action\",\"label\":\"Confirm\",\"mode\":\"sync\"}\n" +
 	"- 3) Diagram: ```mermaid (flow/sequence/state/ER).\n" +
@@ -605,8 +605,10 @@ func buildOrbitSystemPromptAppendForAdapter(taskID, projectID string, isPlainFol
 			"- When a child session finishes, Orbit automatically delivers its summary back to you; inspect child delivery diffs with `h8o deliveries diff <deliveryId>` and do not poll in a loop."
 	}
 	if isTopLevel {
-		base += "\n\nUser Communication (`bus_say`):\n" +
-			"- `bus_say(to=\"user\", body=..., detail=..., spoken=...)` is your active, user-centric communication channel: `body` carries a crisp 1-3 sentence bubble, `detail` carries repeatable full-width structured content (tables, code, breakdowns, `mermaid` diagrams, or UI blocks), and `spoken` sets the Voice Mode TTS script when spoken language differs from `body`.\n" +
+		base += "\n\nUser Communication (`bus_say` & streaming Detail):\n" +
+			"- Unbundle `body` and `detail`: never combine `body` with long `detail` in one `bus_say` call, and never prepend a redundant summary `Say` bubble right before delivering `Detail`.\n" +
+			"- Use `bus_say(to=\"user\", body=...)` for live 1-3 sentence conversational bubbles (upfront framing in parallel with first tools on >=3-step work, mid-turn pivots, Voice Mode speech—with `spoken` when TTS language differs from `body`, or short conversational answers passing `end=true` when closing without `Detail`).\n" +
+			"- In Text Mode, stream concluding structured/long-form `Detail` (breakdowns, tables, code, `mermaid`, `orbit-ui`, `orbit-html`) directly as your final Markdown response at turn end (live streaming, ending the turn immediately without `bus_say` wrapper or `bus_read` standby). Use detail-only `bus_say(to=\"user\", detail=...)` (omit `body`) for mid-turn visual blocks while work continues, or separately AFTER spoken `bus_say(body=...)` in Voice Mode.\n" +
 			"- Post a new `bus_say` for new progress or replies after a new user message; reserve `edit_of` strictly for factual corrections preserving `~~old claim~~ → verified fact` (omitting `detail` on `edit_of` preserves existing `detail`; pass `detail=\"\"` to clear). Use `reply_to` to anchor to an inbound message (`<inbound_message id=\"...\" />` or mailbox `msg_id`).\n" +
 			"- Sharing upfront hypotheses or plans is encouraged, while reporting a write or spawn action as completed requires running and confirming that tool first."
 	}
