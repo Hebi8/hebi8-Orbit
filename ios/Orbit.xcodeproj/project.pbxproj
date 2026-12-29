@@ -36,7 +36,7 @@
 		DA4D7FD885518261D3C85F7E /* HubSetupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubSetupView.swift; sourceTree = "<group>"; };
 		E8AB8868C865126BF6B34ACF /* HubConnectionParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubConnectionParser.swift; sourceTree = "<group>"; };
 		F0DEB0DB6BBF9F47246715C9 /* OrbitIOSTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = OrbitIOSTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
-		"TEMP_18BBB5E0-2619-4788-8949-162A8AC72036" /* Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Base.xcconfig; sourceTree = "<group>"; };
+		"TEMP_863709AD-1CB3-4F95-9DC1-8061B5341F25" /* Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Base.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -87,10 +87,10 @@
 			path = Tests;
 			sourceTree = "<group>";
 		};
-		"TEMP_B4228627-88C4-4015-9DC4-12B35AFFD31B" /* ios */ = {
+		"TEMP_C9872C05-AF02-4ECF-83D6-C6B5AD3AB036" /* ios */ = {
 			isa = PBXGroup;
 			children = (
-				"TEMP_18BBB5E0-2619-4788-8949-162A8AC72036" /* Base.xcconfig */,
+				"TEMP_863709AD-1CB3-4F95-9DC1-8061B5341F25" /* Base.xcconfig */,
 			);
 			path = ios;
 			sourceTree = "<group>";
@@ -218,7 +218,7 @@
 /* Begin XCBuildConfiguration section */
 		149BF5214F9E195DEBF7BABC /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_18BBB5E0-2619-4788-8949-162A8AC72036" /* Base.xcconfig */;
+			baseConfigurationReference = "TEMP_863709AD-1CB3-4F95-9DC1-8061B5341F25" /* Base.xcconfig */;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				GENERATE_INFOPLIST_FILE = YES;
@@ -235,7 +235,7 @@
 		};
 		1C3F5A8A5772DFD0CD0785E5 /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_18BBB5E0-2619-4788-8949-162A8AC72036" /* Base.xcconfig */;
+			baseConfigurationReference = "TEMP_863709AD-1CB3-4F95-9DC1-8061B5341F25" /* Base.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
@@ -251,7 +251,7 @@
 		};
 		4D4119A0F0FCD17B340EC11C /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_18BBB5E0-2619-4788-8949-162A8AC72036" /* Base.xcconfig */;
+			baseConfigurationReference = "TEMP_863709AD-1CB3-4F95-9DC1-8061B5341F25" /* Base.xcconfig */;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				GENERATE_INFOPLIST_FILE = YES;
@@ -324,7 +324,7 @@
 		};
 		73F0DFF75D6E8A438E59D6FA /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_18BBB5E0-2619-4788-8949-162A8AC72036" /* Base.xcconfig */;
+			baseConfigurationReference = "TEMP_863709AD-1CB3-4F95-9DC1-8061B5341F25" /* Base.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";

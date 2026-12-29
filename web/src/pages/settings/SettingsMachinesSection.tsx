@@ -14,7 +14,7 @@ import { WorkbenchIcon } from '../../components/WorkbenchIcon';
 import type { ArmStatusResponse, HubHostView, MachineRole, MachineView } from '../../generated/protocol';
 import { agentDisplayName } from '../../components/AgentAuthCard';
 import { DeviceRoleIcon } from '../../components/DeviceRoleIcon';
-import { api, errMsg, getHubOrigin, isDesktopShell } from '../../lib/api';
+import { api, canOpenHostSetup, errMsg, getHubOrigin } from '../../lib/api';
 import { cleanMachineName } from '../../lib/format';
 import { useImeGuard } from '../../lib/ime';
 import { navigate, paths } from '../../lib/router';
@@ -125,7 +125,7 @@ export function SettingsMachinesSection({
   const ime = useImeGuard();
   const isPreview = isPreviewSearch();
 
-  const desktopShell = isDesktopShell();
+  const desktopShell = canOpenHostSetup();
   const webAuthnAvailable =
     typeof window !== 'undefined' && typeof window.PublicKeyCredential !== 'undefined';
   const effectiveOrigin = getHubOrigin() || (typeof window !== 'undefined' ? window.location.origin : '');
@@ -207,7 +207,7 @@ export function SettingsMachinesSection({
   const handleEnrollPasskey = async () => {
     setArmBusy('enroll');
     try {
-      if (!isPreview && isDesktopShell()) {
+      if (!isPreview && canOpenHostSetup()) {
         const { setupUrl } = await api.createArmSetupLink();
         openSystemBrowserBlank(setupUrl);
         toast('已在系统浏览器打开 Passkey 绑定页，验证后自动同步');

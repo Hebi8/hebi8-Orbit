@@ -68,7 +68,7 @@ struct HubSetupView: View {
                     .padding(16).background(OrbitPalette.card).cornerRadius(14)
                     .overlay(RoundedRectangle(cornerRadius: 14).stroke(OrbitPalette.line, lineWidth: 1))
 
-                    Text("Examples:\n• https://orbit.example.ts.net\n• https://orbit.example.ts.net/#/join/K7QM-2XPA\n• h8o join https://orbit.example.ts.net K7QM-2XPA --no-runner")
+                    Text(verbatim: "Examples:\n• https://orbit.example.ts.net\n• https://orbit.example.ts.net/#/join/K7QM-2XPA\n• h8o join https://orbit.example.ts.net K7QM-2XPA --no-runner")
                         .font(.caption.monospaced()).foregroundColor(OrbitPalette.muted.opacity(0.85)).lineSpacing(4)
                 }
                 .padding(.horizontal, 20).frame(maxWidth: 520).frame(maxWidth: .infinity)

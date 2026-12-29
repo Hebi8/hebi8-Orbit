@@ -200,7 +200,7 @@ struct OrbitWebView: UIViewRepresentable {
             presentJSPanel(from: webView, message: prompt, cancelFallback: { completionHandler(nil) }) { alert, finish in
                 alert.addTextField { $0.text = defaultText }
                 alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in finish { completionHandler(nil) } })
-                alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in finish { completionHandler(alert.textFields?.first?.text) } })
+                alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak alert] _ in finish { completionHandler(alert?.textFields?.first?.text) } })
             }
         }
 

@@ -312,4 +312,61 @@ describe('SettingsMachinesSection Passkey elevation UI', () => {
       Object.defineProperty(window, 'location', { configurable: true, value: origLoc });
     }
   });
+
+  it('routes iOS WKWebView shell Passkey enroll and approval externally without calling navigator.credentials', async () => {
+    const origLoc = window.location;
+    window.__ORBIT_IOS_SHELL__ = true;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        ...origLoc,
+        hostname: 'orbit.example.ts.net',
+        origin: 'https://orbit.example.ts.net',
+        href: 'https://orbit.example.ts.net/#/settings',
+        search: '',
+      },
+    });
+    const clickedHrefs = [];
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function () {
+      clickedHrefs.push(this.getAttribute('href'));
+    });
+
+    try {
+      const machines = [makeWorkerMachine()];
+      vi.spyOn(api, 'listMachines').mockResolvedValue(machines);
+      const ceremonySpy = vi.spyOn(api, 'beginPasskeyCeremony');
+      const setupSpy = vi.spyOn(api, 'createArmSetupLink').mockResolvedValue({
+        setupUrl: 'https://orbit.example.ts.net/arm?setup=tok_ios',
+        expiresAt: Date.now() + 600_000,
+      });
+      vi.spyOn(api, 'getArmStatus').mockResolvedValue({
+        passkeyEnrolled: false,
+        rpId: 'orbit.example.ts.net',
+        pendingRequests: [
+          {
+            requestId: 'arm_ios_1',
+            machineId: 'worker-1',
+            machineName: 'Worker Node',
+            state: 'pending',
+            expiresAt: Date.now() + 60_000,
+            passkeyEnrolled: true,
+            approveUrl: 'https://orbit.example.ts.net/arm/arm_ios_1',
+          },
+        ],
+      });
+
+      await renderMachinesSection({ container, root, machines });
+      await clickEl(findButton(container, '注册 Passkey'));
+      expect(setupSpy).toHaveBeenCalledTimes(1);
+      expect(clickedHrefs).toContain('https://orbit.example.ts.net/arm?setup=tok_ios');
+
+      await clickEl(findButton(container, 'Passkey 批准'));
+      expect(clickedHrefs).toContain('https://orbit.example.ts.net/arm/arm_ios_1');
+      expect(ceremonySpy).not.toHaveBeenCalled();
+    } finally {
+      clickSpy.mockRestore();
+      delete window.__ORBIT_IOS_SHELL__;
+      Object.defineProperty(window, 'location', { configurable: true, value: origLoc });
+    }
+  });
 });
