@@ -19,6 +19,7 @@ import { useRealtimeSync } from './hooks/useRealtimeSync';
 import {
   ApiError,
   api,
+  canOpenHostSetup,
   errMsg,
   getHubOrigin,
   hasDesktopBridge,
@@ -197,7 +198,7 @@ function BootError({ error, onRetry }: { error: unknown; onRetry: () => void }) 
   const [pairErr, setPairErr] = useState('');
   const [showManual, setShowManual] = useState(!isUnauth);
   const [token, setToken] = useState('');
-  const inDesktop = isDesktopShell();
+  const canSwitchHost = canOpenHostSetup();
   const ime = useImeGuard();
 
   const submitPair = async () => {
@@ -272,7 +273,7 @@ function BootError({ error, onRetry }: { error: unknown; onRetry: () => void }) 
                 >
                   {pairing ? '验证配对码…' : '配对并进入'}
                 </button>
-                {inDesktop && (
+                {canSwitchHost && (
                   <button type="button" className="btn ghost" onClick={() => openDesktopSetup()}>
                     切换网络
                   </button>
@@ -293,7 +294,7 @@ function BootError({ error, onRetry }: { error: unknown; onRetry: () => void }) 
             <p style={{ margin: '0 0 8px' }}>连接失败：{errMsg(error)}</p>
             <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
               <button type="button" className="btn pri sm" onClick={onRetry}>重试</button>
-              {inDesktop && (
+              {canSwitchHost && (
                 <button type="button" className="btn ghost sm" onClick={() => openDesktopSetup()}>
                   切换网络
                 </button>

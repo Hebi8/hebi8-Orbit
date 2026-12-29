@@ -1,5 +1,5 @@
 SHELL := /usr/bin/env bash
-.PHONY: all gen-types build-web build build-desktop build-bus build-all test test-fast test-desktop test-bus check-privacy check-test-health check-attribution clean
+.PHONY: all gen-types build-web build build-desktop build-bus build-all build-ios-sim test test-fast test-desktop test-bus test-ios check-privacy check-test-health check-attribution clean
 
 GO ?= go
 GO_RACE_FLAGS ?= -p 2 -parallel=3
@@ -65,6 +65,12 @@ test-desktop:
 
 test-bus:
 	cd busd && $(GO) vet ./... && $(GO) test -race -count=1 ./...
+
+build-ios-sim:
+	@bash scripts/build-ios.sh sim
+
+test-ios:
+	@bash scripts/build-ios.sh test
 
 check-privacy:
 	@bash scripts/check-privacy.sh

@@ -159,6 +159,11 @@ For Codex auto-discovery without an explicit `mainCliBin` or `CODEX_PATH`, the R
 - **Desktop (`desktop/`)**：
   - `scripts/package-mac-app.sh` 同时打包 `h8o-hub`、`h8o-runner`、`h8o` 到 `hebi8-Orbit.app/Contents/Resources/bin/`，并内置 `assets/icons/AppIcon.icns`，令 `hebi8-Orbit.app` 开箱即用无外置依赖；
   - `desktop/setup.html` 采用干净两卡（使用本机工作区 / 配对加入其他网络），全流程人话文案，无内部术语泄漏。
+- **iOS Companion (`ios/`)**:
+  - Optional zero-dependency SwiftUI + `WKWebView` shell (iOS 16+) that embeds the existing `web/` mobile UI (`isIosShell()` = true, `isDesktopShell()` = false) while persisting OS microphone TCC permission across cold starts and keeping active Voice Mode calls alive in the background (`UIBackgroundModes: audio`).
+  - Native `HubSetupView` accepts a plain Hub URL, `#/join/<code>` link, or `h8o join ...` command; when a pairing code is present it redeems `POST /api/auth/pair-client` (`X-Orbit-Request: 1`) and seeds `localStorage['orbit.clientToken']` strictly on the matching Hub origin via an `atDocumentStart` main-frame script, then clears the seed script upon confirmation.
+  - Exposes `window.webkit.messageHandlers.orbitIos` (`openSetup`) and intercepts `orbit-desktop://setup` so Settings and `BootError` network-switch buttons (`canOpenHostSetup()`) return to `HubSetupView`, while external links and `/arm/*` Passkey WebAuthn paths open in Safari via `UIApplication.shared.open`.
+  - Tracked Xcode config (`ios/Base.xcconfig`, `ios/Orbit.xcodeproj`) keeps `DEVELOPMENT_TEAM` empty and uses `io.github.hebi8.orbit-ios`; local device signing lives in gitignored `ios/Local.xcconfig` (`scripts/build-ios.sh sim|test|device`).
 
 ### Desktop startup and local helpers
 

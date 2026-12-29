@@ -1,7 +1,7 @@
 import type { AudioPolishResponse, AudioTranscribeResponse, VoiceProviderMode, VoiceSettingsView } from '../generated/protocol';
 import { isPreview } from '../preview/mode';
 import { toast, useWorkbenchStore, type OrbitLocale } from '../store/useWorkbenchStore';
-import { api } from './api';
+import { api, isIosShell } from './api';
 import {
   hasAudioRecorderSupport,
   startAudioRecorder,
@@ -795,6 +795,11 @@ class VoiceDictationController {
     //    (c) Network-wide Hub native WAV fallback (when hubNativeAvailable && recorder available)
     if (!target.recognitionFactory && this.desktopStatus.available) {
       await this.startDesktopNativeEngine(myGen, locale);
+      return;
+    }
+
+    if (!target.recognitionFactory && isIosShell() && vs?.hubNativeAvailable && this.recorderAvailable()) {
+      await this.startRecorderEngine(myGen, 'hub_native_wav');
       return;
     }
 

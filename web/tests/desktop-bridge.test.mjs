@@ -1,8 +1,10 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import {
-  api, detectAndRememberDesktopShell, getDesktopHelperPort, hasDesktopBridge, isDesktopShell,
+  api, canOpenHostSetup, detectAndRememberDesktopShell, getDesktopHelperPort, hasDesktopBridge,
+  isDesktopShell, isIosShell, openDesktopSetup,
 } from '../src/lib/api';
+import { canProbeDesktopNativeSpeech } from '../src/lib/desktopSpeech';
 import {
   buildDesktopHelperEndpoint,
   parseDesktopHelperPort,
@@ -18,6 +20,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   sessionStorage.clear();
+  delete window.__ORBIT_IOS_SHELL__;
+  delete window.webkit;
   vi.unstubAllGlobals();
 });
 
@@ -122,4 +126,34 @@ test('desktop helper strict port validation, endpoint builder, and local core re
     cliPath: '/home/orbit/.local/bin/h8o',
     cliVersion: '0.3.1',
   });
+});
+
+test('iOS shell keeps isDesktopShell false, blocks desktop speech probing, and posts openSetup via webkit handler', async () => {
+  vi.stubGlobal('mygo', undefined);
+  const postMessage = vi.fn();
+  window.__ORBIT_IOS_SHELL__ = true;
+  window.webkit = { messageHandlers: { orbitIos: { postMessage } } };
+
+  expect(isIosShell()).toBe(true);
+  expect(canOpenHostSetup()).toBe(true);
+  expect(isDesktopShell()).toBe(false);
+  expect(hasDesktopBridge()).toBe(false);
+  expect(canProbeDesktopNativeSpeech()).toBe(false);
+
+  openDesktopSetup({ origin: 'https://orbit.example.ts.net', hostName: 'hub-node', discoveryId: 'disc-1' });
+  expect(postMessage).toHaveBeenCalledWith({
+    type: 'openSetup',
+    origin: 'https://orbit.example.ts.net',
+    hostName: 'hub-node',
+    discoveryId: 'disc-1',
+  });
+
+  window.history.replaceState(null, '', '/?preview=1#/');
+  vi.resetModules();
+  const preview = await import('../src/lib/api');
+  expect(preview.isIosShell()).toBe(false);
+  expect(preview.canOpenHostSetup()).toBe(false);
+  postMessage.mockClear();
+  preview.openDesktopSetup({ origin: 'https://orbit.example.ts.net' });
+  expect(postMessage).not.toHaveBeenCalled();
 });

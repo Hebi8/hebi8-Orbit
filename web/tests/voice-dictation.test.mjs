@@ -31,6 +31,8 @@ afterEach(async () => {
   host.remove();
   delete window.SpeechRecognition;
   delete window.webkitSpeechRecognition;
+  delete window.__ORBIT_IOS_SHELL__;
+  delete window.webkit;
   vi.restoreAllMocks();
 });
 
@@ -531,4 +533,40 @@ test('manual edits made while WAV transcription is pending are preserved alongsi
     await Promise.resolve();
   });
   expect(ta.value).toBe('原文补充Hebi8完成');
+});
+
+test('iOS shell bypasses webkitSpeechRecognition and routes native dictation directly to hub_native_wav', async () => {
+  window.__ORBIT_IOS_SHELL__ = true;
+  const webkitCtorSpy = vi.fn(() => createFakeRecognition());
+  window.webkitSpeechRecognition = webkitCtorSpy;
+
+  const transcribeSpy = vi.fn(async () => ({ text: 'iOS原生听写' }));
+  voiceDictationController.setTestHooks({
+    hasRecorderSupport: () => true,
+    audioRecorderFactory: async () => ({
+      stop: async () => ({
+        blob: new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/wav' }),
+        durationMs: 320,
+        usedBareFallback: false,
+        sampleCount: 5120,
+      }),
+      cancel: vi.fn(),
+      isUsedBareFallback: () => false,
+    }),
+    transcribeAudio: transcribeSpy,
+  });
+
+  store.setState({
+    voiceSettings: { provider: 'native', hubNativeAvailable: true, hasApiKey: false, polishEnabled: false },
+  });
+
+  await act(async () => { root.render(createElement(Harness, { key: 'ios-wav', initial: '前缀 ', scopeKey: 'ios-wav' })); });
+  await act(async () => host.querySelector('button[aria-label="语音输入"]').click());
+  expect(webkitCtorSpy).not.toHaveBeenCalled();
+  expect(voiceDictationController.getSnapshot().engine).toBe('hub_native_wav');
+
+  await act(async () => host.querySelector('button[aria-label="完成听写"]').click());
+  expect(transcribeSpy).toHaveBeenCalledTimes(1);
+  expect(transcribeSpy.mock.calls[0][1].provider).toBe('native');
+  expect(host.querySelector('textarea').value).toBe('前缀 iOS原生听写');
 });

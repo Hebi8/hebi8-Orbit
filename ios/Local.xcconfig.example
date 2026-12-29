@@ -1,0 +1,5 @@
+// Copy to ios/Local.xcconfig (gitignored) for local device signing.
+// Never commit real Apple Developer Team IDs or personal bundle identifiers.
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+// Optional: override bundle identifier if your team uses a custom prefix.
+// PRODUCT_BUNDLE_IDENTIFIER = io.github.example.orbit-ios

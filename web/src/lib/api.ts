@@ -166,6 +166,8 @@ const DESKTOP_HELPER_PORT_KEY = workspaceKey('orbit.desktopHelperPort');
 declare global {
   interface Window {
     mygo?: { call<T>(method: string, ...args: unknown[]): Promise<T> };
+    __ORBIT_IOS_SHELL__?: boolean;
+    webkit?: { messageHandlers?: { orbitIos?: { postMessage(msg: unknown): void } } };
   }
 }
 
@@ -231,6 +233,15 @@ export function isDesktopShell(): boolean {
   }
 }
 
+export function isIosShell(): boolean {
+  return !isPreview && typeof window !== 'undefined' &&
+    Boolean(window.__ORBIT_IOS_SHELL__ || window.webkit?.messageHandlers?.orbitIos);
+}
+
+export function canOpenHostSetup(): boolean {
+  return isDesktopShell() || isIosShell();
+}
+
 export function getHubOrigin(): string {
   return resolveEffectiveHubOrigin();
 }
@@ -254,6 +265,10 @@ export function apiCredentials(): RequestCredentials {
 
 export function openDesktopSetup(target?: { origin?: string; hostName?: string; discoveryId?: string }) {
   if (isPreview) return;
+  if (isIosShell() && typeof window.webkit?.messageHandlers?.orbitIos?.postMessage === 'function') {
+    window.webkit.messageHandlers.orbitIos.postMessage({ type: 'openSetup', ...target });
+    return;
+  }
   const q = new URLSearchParams();
   if (target?.origin) q.set('origin', target.origin);
   if (target?.hostName) q.set('host', target.hostName);

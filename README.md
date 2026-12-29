@@ -8,6 +8,7 @@ Single-user, multi-machine agent project delivery and review workbench built wit
 - **ACP Runner (`h8o-runner`)**: Thin pure-Go ACP runner supporting **`agy`**, **`claude` (`claude-agent-acp`)**, and **`codex` (`codex-acp`)** via standard ACP (`github.com/coder/acp-go-sdk`), with dynamic cross-adapter `configOptions` mapping, per-session serialization, persistent SQLite Outbox, and zero-pollution Git checkpoints.
 - **CLI (`h8o`)**: Fast terminal interface for daily workflows — `up`, `pair`, `join`, `discover`, `init`, `status`, `tasks` (`list`/`new`/`show`/`followup`/`cancel`/`retry`), `child`, `mcp-serve`, `approvals` (`list`/`allow`/`reject`), `hebi8`/`pa`, `artifacts`, `brief`, `deliver`, `agents`, `machines`, `projects`, `service`, `doctor`, `open`, `version`.
 - **Desktop Client (`desktop/` -> `h8o-client`)**: Thin pure-Go (`CGO_ENABLED=0`) desktop shell using `github.com/egoist/mygo` (`WKWebView` / `WebKitGTK` / `WebView2`) with native IDE deep-link handoff (`cursor://`, `vscode://`, `zed://`, `antigravity://`), cross-origin external link routing (Ryugi canvases), global PA shortcut (`CmdOrCtrl+Shift+O`), and built-in Hub setup screen.
+- **iOS Companion (`ios/` -> `Orbit`)**: Optional zero-dependency SwiftUI + `WKWebView` mobile shell (iOS 16+) that reuses the `web/` mobile UI while persisting OS microphone permission across launches, auto-granting Hub-origin media capture, and keeping Voice Mode audio active in the background (`UIBackgroundModes: audio`).
 
 ## Configuration Paths
 
@@ -36,6 +37,10 @@ make build-all
 
 # Verify zero private information leaks
 make check-privacy
+
+# Optional (macOS + Xcode): build and test iOS companion shell on Simulator
+make build-ios-sim
+make test-ios
 ```
 
 ## CLI Quick Start

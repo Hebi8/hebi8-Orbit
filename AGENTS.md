@@ -1,6 +1,6 @@
 # hebi8/orbit (`hebi8-Orbit`)
 
-Single-user personal ADE delivery and review workbench (`github.com/Hebi8/hebi8-Orbit`, Apache-2.0, default branch `master`). Pure-Go (`CGO_ENABLED=0`) core (`cmd/h8o-hub`, `cmd/h8o-runner`, `cmd/h8o`), standalone Session Bus (`busd/` -> `h8o-busd`), React 19 + Vite + Tailwind v4 SPA (`web/`), and pure-Go `egoist/mygo` desktop client (`desktop/` -> `h8o-client`).
+Single-user personal ADE delivery and review workbench (`github.com/Hebi8/hebi8-Orbit`, Apache-2.0, default branch `master`). Pure-Go (`CGO_ENABLED=0`) core (`cmd/h8o-hub`, `cmd/h8o-runner`, `cmd/h8o`), standalone Session Bus (`busd/` -> `h8o-busd`), React 19 + Vite + Tailwind v4 SPA (`web/`), pure-Go `egoist/mygo` desktop client (`desktop/` -> `h8o-client`), and optional native SwiftUI `WKWebView` iOS companion shell (`ios/`).
 
 Read **[FOCUS.md](FOCUS.md)** first for current **Local-first** priorities (`Now / Keep / Parked`), and check **[docs/README.md](docs/README.md)** (`docs/active/` vs `docs/parked/` vs `docs/archive/`) before changing architecture, protocol contracts, or UX.
 
@@ -8,6 +8,7 @@ Read **[FOCUS.md](FOCUS.md)** first for current **Local-first** priorities (`Now
 
 - **Frontend SPA & Visual/UX Contracts (`web/`)**: Read **[web/AGENTS.md](web/AGENTS.md)** (`Lunar Umbra` A1 tokens, unified `Say` + `Detail` timeline, OS-only subscribed notifications, unified `Composer`, sub-session v4, and `?preview=1`).
 - **Desktop Client Shell (`desktop/`)**: Read **[desktop/AGENTS.md](desktop/AGENTS.md)** (`egoist/mygo` WebView, local loopback gateway & runner identity, OS notifications, direct local IDE handoff, macOS `.app` bundle integrity).
+- **iOS Companion Shell (`ios/`)**: Read **[ios/AGENTS.md](ios/AGENTS.md)** (optional SwiftUI + `WKWebView` shell, persistent OS mic permission, on-demand `AVAudioSession`, `UIBackgroundModes: audio`, zero-dependency Apple frameworks, opt-in Xcode builds).
 - **Go Core, CLI & Session Bus (`internal/`, `cmd/`, `busd/`)**: Read **[internal/AGENTS.md](internal/AGENTS.md)** (`internal/protocol` single source, single-writer SQLite WAL, thin ACP Runner & approval lifecycle, Working View continuity, `h8o` CLI including `h8o speech`, `busd` module boundary).
 
 ## Commands
@@ -22,6 +23,8 @@ make test-bus           # go vet + go test -race ./... inside busd/
 make test-desktop       # go vet + go test -race ./... inside desktop/
 make build              # gen-types + build-web + CGO_ENABLED=0 h8o-hub / h8o-runner / h8o / h8o-busd
 make build-desktop      # CGO_ENABLED=0 h8o-client
+make build-ios-sim      # opt-in (macOS + Xcode): build ios/ Orbit app for iOS Simulator
+make test-ios           # opt-in (macOS + Xcode): run OrbitIOSTests on iOS Simulator
 make check-privacy      # REQUIRED before commit; scans index blobs & untracked files
 make check-test-health  # REQUIRED before commit; enforces file-size, test harness & anti-cement ceilings
 make check-attribution  # checks origin/master..HEAD (or BASE / TIP) for clean human git attribution

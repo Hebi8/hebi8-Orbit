@@ -1,0 +1,12 @@
+// Shared build settings for Orbit iOS (safe to commit; zero personal identifiers).
+// Override signing locally in gitignored ios/Local.xcconfig (see Local.xcconfig.example).
+PRODUCT_BUNDLE_IDENTIFIER = io.github.hebi8.orbit-ios
+DEVELOPMENT_TEAM =
+CODE_SIGN_STYLE = Automatic
+MARKETING_VERSION = 0.1.0
+CURRENT_PROJECT_VERSION = 1
+IPHONEOS_DEPLOYMENT_TARGET = 16.0
+SWIFT_VERSION = 5.0
+TARGETED_DEVICE_FAMILY = 1,2
+
+#include? "Local.xcconfig"

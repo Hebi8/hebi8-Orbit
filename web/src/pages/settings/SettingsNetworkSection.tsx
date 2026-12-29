@@ -45,6 +45,7 @@ export interface SettingsNetworkSectionProps {
   net?: NetworkSettingsView;
   clients: ClientDeviceView[];
   inDesktop: boolean;
+  canOpenHostSetup?: boolean;
   actualHubMachineId: string;
   effectiveLocalId: string;
   handover: HandoverUIState | null;
@@ -61,6 +62,7 @@ export function SettingsNetworkSection({
   net,
   clients,
   inDesktop,
+  canOpenHostSetup,
   actualHubMachineId,
   effectiveLocalId,
   handover,
@@ -71,6 +73,7 @@ export function SettingsNetworkSection({
   onCopyValue,
 }: SettingsNetworkSectionProps) {
   const qc = useQueryClient();
+  const showHostSetup = canOpenHostSetup ?? inDesktop;
 
   const dutyPriority = net?.dutyPriority ?? boot.setup?.dutyPriority ?? [];
   const activeDutyId = net?.activeDutyMachineId || boot.setup?.activeDutyMachineId || '';
@@ -842,7 +845,7 @@ export function SettingsNetworkSection({
                             <Copy size={11.5} strokeWidth={1.7} /> 复制
                           </button>
                           {!h.isSelf && (
-                            inDesktop ? (
+                            showHostSetup ? (
                               <button
                                 type="button"
                                 className="btn pri sm"

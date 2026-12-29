@@ -29,3 +29,10 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# iOS local signing & Xcode build artifacts
+ios/Local.xcconfig
+ios/build/
+DerivedData/
+xcuserdata/
+*.xcworkspace/xcuserdata/

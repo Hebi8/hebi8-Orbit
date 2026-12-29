@@ -5,7 +5,7 @@ All architecture contracts, UX specifications, parked design reserves, and histo
 ## Steering & Document Precedence
 
 1. **[../FOCUS.md](../FOCUS.md)** — Active direction and `Now / Keep / Parked` priority steering wheel (**Local-first ADE UX over LAN-first distributed complexity**).
-2. **Root & Domain `AGENTS.md` files** — Operational rules scoped by execution directory ([../AGENTS.md](../AGENTS.md), [../web/AGENTS.md](../web/AGENTS.md), [../desktop/AGENTS.md](../desktop/AGENTS.md), [../internal/AGENTS.md](../internal/AGENTS.md)).
+2. **Root & Domain `AGENTS.md` files** — Operational rules scoped by execution directory ([../AGENTS.md](../AGENTS.md), [../web/AGENTS.md](../web/AGENTS.md), [../desktop/AGENTS.md](../desktop/AGENTS.md), [../ios/AGENTS.md](../ios/AGENTS.md), [../internal/AGENTS.md](../internal/AGENTS.md)).
 3. **`docs/active/`** — Authoritative specifications currently in force (`architecture/` and `ux/`).
 4. **`docs/parked/`** — Validated design reserves intentionally frozen for the current focus cycle. Do not treat `parked/` designs as active implementation targets.
 5. **`docs/archive/`** — Superseded historical designs and audit records kept solely for decision provenance.

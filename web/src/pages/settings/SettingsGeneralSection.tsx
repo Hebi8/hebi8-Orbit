@@ -35,6 +35,7 @@ export interface SettingsGeneralSectionProps {
   workspaceName: string;
   discoveryId: string;
   inDesktop: boolean;
+  canOpenHostSetup?: boolean;
   hasCurrentClient: boolean;
   voiceSettings?: VoiceSettingsView;
   onRefreshAll: () => void;
@@ -45,11 +46,13 @@ export function SettingsGeneralSection({
   workspaceName,
   discoveryId,
   inDesktop,
+  canOpenHostSetup,
   hasCurrentClient,
   voiceSettings: voiceSettingsProp,
   onRefreshAll,
   onCopyValue,
 }: SettingsGeneralSectionProps) {
+  const showHostSetup = canOpenHostSetup ?? inDesktop;
   const orbitLocale = useWorkbenchStore((s) => s.orbitLocale);
   const setOrbitLocale = useWorkbenchStore((s) => s.setOrbitLocale);
   const storedVoiceSettings = useWorkbenchStore((s) => s.voiceSettings);
@@ -715,13 +718,13 @@ export function SettingsGeneralSection({
         </div>
       </section>
 
-      {(inDesktop || hasCurrentClient) && (
+      {(showHostSetup || hasCurrentClient) && (
         <section className="set-sec">
           <div className="set-hd">
             <h2>连接与会话</h2>
           </div>
 
-          {inDesktop && (
+          {showHostSetup && (
             <div className="set-row">
               <div className="set-k">切换网络</div>
               <div className="set-v">

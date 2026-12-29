@@ -18,7 +18,7 @@ import {
   useNetworkSettings,
   useVoiceSettings,
 } from '../hooks/queries';
-import { api, errMsg, hasDesktopBridge, isDesktopShell } from '../lib/api';
+import { api, canOpenHostSetup, errMsg, hasDesktopBridge, isDesktopShell } from '../lib/api';
 import { resolveEffectiveLocalMachineId, resolveStoredOrServerLocalMachineId } from '../lib/ide';
 import { navigate, paths, replaceHash } from '../lib/router';
 import {
@@ -75,6 +75,7 @@ export function SettingsPage({
   const voiceQ = useVoiceSettings(true);
   const clientsQ = useClientDevices(true);
   const inDesktop = isDesktopShell();
+  const canSwitchHost = canOpenHostSetup();
   const hasDesktopHelper = hasDesktopBridge();
   const localCoreQ = useDesktopLocalCore(hasDesktopHelper);
   const fleetUpdatesQ = useFleetUpdates(true);
@@ -311,6 +312,7 @@ export function SettingsPage({
                 workspaceName={workspaceName}
                 discoveryId={discoveryId}
                 inDesktop={inDesktop}
+                canOpenHostSetup={canSwitchHost}
                 hasCurrentClient={Boolean(boot.setup?.currentClientId)}
                 voiceSettings={voiceQ.data ?? boot.voiceSettings ?? undefined}
                 onRefreshAll={refreshAll}
@@ -325,6 +327,7 @@ export function SettingsPage({
                 net={net}
                 clients={clientsQ.data ?? []}
                 inDesktop={inDesktop}
+                canOpenHostSetup={canSwitchHost}
                 actualHubMachineId={actualHubMachineId}
                 effectiveLocalId={effectiveLocalId}
                 handover={handover}
