@@ -370,8 +370,8 @@ type fkViolationSample struct {
 	rowid int64
 }
 
-func snapshotForeignKeyViolationsTx(ctx context.Context, tx *sql.Tx) (map[fkViolationBucket]fkViolationSample, error) {
-	rows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+func snapshotForeignKeyViolationsQueryTx(ctx context.Context, tx *sql.Tx, query string) (map[fkViolationBucket]fkViolationSample, error) {
+	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("foreign_key_check: %w", err)
 	}
@@ -402,6 +402,39 @@ func snapshotForeignKeyViolationsTx(ctx context.Context, tx *sql.Tx) (map[fkViol
 // and unbinds hardcoded adapter IN (...) CHECK constraints on tasks, agent_sessions, attempts,
 // and machine_agent_settings to `length(trim(...)) > 0` while preserving all existing columns,
 // rows, primary/composite foreign keys, indexes, and triggers.
+func snapshotForeignKeyViolationsTx(ctx context.Context, tx *sql.Tx) (map[fkViolationBucket]fkViolationSample, error) {
+	return snapshotForeignKeyViolationsQueryTx(ctx, tx, `PRAGMA foreign_key_check`)
+}
+
+// snapshotPreV7ForeignKeyViolationsTx captures pre-existing FK anomalies before v7 rebuilds attempts.
+// On pre-v7 schemas where attempts lacks UNIQUE(attempt_id, task_id, project_id), full-DB foreign_key_check
+// reports a schema-level "foreign key mismatch" from approvals -> attempts; falling back to
+// PRAGMA foreign_key_check(attempts) still snapshots attempts' outgoing FKs while post-rebuild runs full-DB check.
+func snapshotPreV7ForeignKeyViolationsTx(ctx context.Context, tx *sql.Tx) (map[fkViolationBucket]fkViolationSample, error) {
+	snap, err := snapshotForeignKeyViolationsTx(ctx, tx)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "foreign key mismatch") {
+		return snapshotForeignKeyViolationsQueryTx(ctx, tx, `PRAGMA foreign_key_check(attempts)`)
+	}
+	return snap, err
+}
+
+func verifyNoNewForeignKeyViolationsTx(ctx context.Context, tx *sql.Tx, pre map[fkViolationBucket]fkViolationSample, label string) error {
+	post, err := snapshotForeignKeyViolationsTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	for key, postSample := range post {
+		preCnt := pre[key].count
+		if postSample.count > preCnt {
+			return fmt.Errorf(
+				"foreign key integrity violation introduced by %s migration on table %s (rowid=%d -> parent=%s, count %d > pre-%s %d)",
+				label, key.table, postSample.rowid, key.parent, postSample.count, label, preCnt,
+			)
+		}
+	}
+	return nil
+}
+
 func applyMigrationV8AdapterUnbind(ctx context.Context, db *sql.DB) (retErr error) {
 	needs, err := dbNeedsV8Migration(ctx, db)
 	if err != nil {
@@ -582,18 +615,8 @@ func applyMigrationV8AdapterUnbind(ctx context.Context, db *sql.DB) (retErr erro
 	}
 
 	// Verify zero NEW foreign key violations were introduced INSIDE the transaction BEFORE recording v8.
-	postFKViolations, err := snapshotForeignKeyViolationsTx(ctx, tx)
-	if err != nil {
+	if err := verifyNoNewForeignKeyViolationsTx(ctx, tx, preFKViolations, "v8"); err != nil {
 		return err
-	}
-	for key, postSample := range postFKViolations {
-		preCnt := preFKViolations[key].count
-		if postSample.count > preCnt {
-			return fmt.Errorf(
-				"foreign key integrity violation introduced by v8 migration on table %s (rowid=%d -> parent=%s, count %d > pre-v8 %d)",
-				key.table, postSample.rowid, key.parent, postSample.count, preCnt,
-			)
-		}
 	}
 
 	now := time.Now().UnixMilli()

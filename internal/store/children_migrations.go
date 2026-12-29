@@ -126,6 +126,11 @@ func applyMigrationV7Atomic(ctx context.Context, db *sql.DB) (retErr error) {
 	}
 	defer tx.Rollback()
 
+	preFKViolations, err := snapshotPreV7ForeignKeyViolationsTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+
 	now := time.Now().UnixMilli()
 
 	// 1. Ensure all v7 additive columns exist on tasks and board_members.
@@ -286,7 +291,7 @@ CREATE TABLE attempts_v7_rebuild (
   project_id          TEXT NOT NULL,
   attempt_no          INTEGER NOT NULL,
   machine_id          TEXT NOT NULL REFERENCES machines(machine_id),
-  adapter             TEXT NOT NULL CHECK (adapter IN (%s)),
+  adapter             TEXT NOT NULL CHECK (length(trim(adapter)) > 0),
   wb_session_id       TEXT REFERENCES agent_sessions(wb_session_id),
   trigger_kind        TEXT NOT NULL CHECK (trigger_kind IN (%s)),
   trigger_payload_json TEXT NOT NULL DEFAULT '{}',
@@ -338,7 +343,6 @@ CREATE TABLE attempts_v7_rebuild (
   UNIQUE (attempt_id, task_id, project_id)
 );
 `,
-				protocol.SQLInClause(protocol.AllAdapters),
 				protocol.SQLInClause(protocol.AllTriggerKinds),
 				protocol.SQLInClause(protocol.AllDeployPhases),
 				protocol.SQLInClause(protocol.AllAttemptStates),
@@ -395,8 +399,8 @@ CREATE INDEX IF NOT EXISTS idx_attempts_machine_active
 		}
 	}
 
-	// 4. Verify foreign key integrity INSIDE the migration transaction BEFORE committing or recording version 7.
-	if err := verifyForeignKeyIntegrityTx(ctx, tx); err != nil {
+	// 4. Verify zero NEW foreign key violations were introduced INSIDE the transaction BEFORE committing or recording version 7.
+	if err := verifyNoNewForeignKeyViolationsTx(ctx, tx, preFKViolations, "v7"); err != nil {
 		return err
 	}
 
