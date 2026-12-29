@@ -874,6 +874,12 @@ func (r *Runner) postHubDelegate(ctx context.Context, action string, forwarded [
 		client = &http.Client{Transport: transport}
 	}
 	targetURL := baseURL + "/api/runner/delegate/" + action
+	switch action {
+	case "bg-complete":
+		targetURL = baseURL + "/api/runner/bg/complete"
+	case "bg-ack":
+		targetURL = baseURL + "/api/runner/bg/ack"
+	}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(forwarded))
 	if err != nil {
 		return 0, nil, err

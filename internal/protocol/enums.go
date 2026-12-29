@@ -886,6 +886,7 @@ const (
 	RunnerMsgAgentAuthUpdate RunnerWSMessageType = "runner.agent_auth_update"
 	RunnerMsgRPCResult       RunnerWSMessageType = "runner.rpc_result"
 	RunnerMsgUpdateProgress  RunnerWSMessageType = "runner.update_progress"
+	RunnerMsgBgCancelTask    RunnerWSMessageType = "bg.cancel_task"
 )
 
 var AllRunnerWSMessageTypes = []RunnerWSMessageType{
@@ -909,6 +910,7 @@ var AllRunnerWSMessageTypes = []RunnerWSMessageType{
 	RunnerMsgRPCResult,
 	RunnerMsgUpdateProgress,
 	RunnerMsgHubMigrated,
+	RunnerMsgBgCancelTask,
 }
 
 func (v RunnerWSMessageType) IsValid() bool { return slices.Contains(AllRunnerWSMessageTypes, v) }

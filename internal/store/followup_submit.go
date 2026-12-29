@@ -435,7 +435,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 		// Bus wakeup follow-up carries forward the envelope's auto_hop_count and trace_id.
 		if p.ActorKind == protocol.ActorHuman {
 			if _, err := tx.ExecContext(ctx, `
-				UPDATE tasks SET auto_hop_count = 0, trace_id = ? WHERE task_id = ?
+				UPDATE tasks SET auto_hop_count = 0, bg_wake_jobs_json = '[]', trace_id = ? WHERE task_id = ?
 			`, newTraceID(), p.TaskID); err != nil {
 				return err
 			}
@@ -920,7 +920,7 @@ func (s *Store) SteerPendingInput(ctx context.Context, taskID, inputID, actorID 
 			return fmt.Errorf("%w: task %s", ErrTaskArchived, taskID)
 		}
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks SET auto_hop_count = 0, trace_id = ? WHERE task_id = ?
+			UPDATE tasks SET auto_hop_count = 0, bg_wake_jobs_json = '[]', trace_id = ? WHERE task_id = ?
 		`, newTraceID(), taskID); err != nil {
 			return err
 		}
@@ -1041,4 +1041,94 @@ func (s *Store) SteerPendingInput(ctx context.Context, taskID, inputID, actorID 
 		return nil
 	})
 	return promoted, activeToCancel, events, err
+}
+
+// CancelIdleTaskWithGuard atomically cancels an unarchived non-_pa idle task (no active attempt),
+// recording EventTaskCancelled and cascading review gates / downstream pipeline tasks.
+func (s *Store) CancelIdleTaskWithGuard(ctx context.Context, taskID, actorID, reason string, idemp *PAActionIdempotencySpec, guard *RunnerParentControlGuard) (CancelTaskResult, error) {
+	var res CancelTaskResult
+	now := time.Now().UnixMilli()
+	if actorID == "" {
+		actorID = "human"
+	}
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		if guard != nil {
+			if err := verifyRunnerParentControlTx(ctx, tx, guard); err != nil {
+				return err
+			}
+			if ok, err := isDirectChildTaskTx(ctx, tx, guard.ParentTaskID, taskID); err != nil {
+				return err
+			} else if !ok {
+				return fmt.Errorf("%w: task %s is not a direct child of top-level parent %s", ErrForbidden, taskID, guard.ParentTaskID)
+			}
+		}
+		if prev, found, err := lookupPAActionReceiptTx(ctx, tx, idemp); err != nil {
+			return err
+		} else if found {
+			res.ReplayedReceipt = prev
+			return nil
+		}
+		var activeAttID sql.NullString
+		var archivedAt sql.NullInt64
+		var projectID, stateStr string
+		if err := tx.QueryRowContext(ctx, `SELECT project_id, state, active_attempt_id, archived_at FROM tasks WHERE task_id = ?`, taskID).Scan(&projectID, &stateStr, &activeAttID, &archivedAt); errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+		} else if err != nil {
+			return err
+		}
+		if (activeAttID.Valid && activeAttID.String != "") || archivedAt.Valid || projectID == protocol.PAProjectID {
+			return fmt.Errorf("%w: task %s cannot be idle-cancelled", ErrConflict, taskID)
+		}
+		if protocol.TaskState(stateStr) != protocol.TaskStateCancelled {
+			cancelReason := strings.TrimSpace(reason)
+			if cancelReason == "" {
+				cancelReason = "cancelled"
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks
+				SET state = 'cancelled', waiting_reason = ?, pending_queue_drain = 0, pending_steer_input_id = NULL,
+				    version = version + 1, updated_at = ?
+				WHERE task_id = ? AND active_attempt_id IS NULL
+			`, cancelReason, now, taskID); err != nil {
+				return err
+			}
+			ev, err := insertEventTx(ctx, tx, eventInsert{
+				StreamID: "task:" + taskID, ProjectID: projectID, TaskID: taskID,
+				ActorKind: protocol.ActorHuman, ActorID: actorID, Kind: protocol.EventTaskCancelled,
+				Visibility: protocol.VisibilityTimeline, Payload: map[string]any{"reason": cancelReason}, CreatedAt: now,
+			})
+			if err != nil {
+				return err
+			}
+			res.Events = append(res.Events, ev)
+			if err := touchHumanParticipatedEventTx(ctx, tx, taskID, ev.Seq, "已取消: "+cancelReason); err != nil {
+				return err
+			}
+			escalated, err := closeReviewGatesOnTasksRemovedTx(ctx, tx, []string{taskID}, false, cancelReason, now)
+			if err != nil {
+				return err
+			}
+			if err := skipChildParentNotificationsForTasksTx(ctx, tx, []string{taskID}, "", cancelReason, now); err != nil {
+				return err
+			}
+			seeds := append([]string{taskID}, escalated...)
+			cascaded, cEvs, err := cancelDownstreamPipelineTasksTx(ctx, tx, seeds, taskID, cancelReason, now, true)
+			if err != nil {
+				return err
+			}
+			res.Events = append(res.Events, cEvs...)
+			res.AffectedTaskIDs = dedupeStrings(append(seeds, cascaded...))
+		} else {
+			res.AffectedTaskIDs = []string{taskID}
+		}
+		res.CancelledNow = true
+		if idemp != nil && strings.TrimSpace(idemp.Key) != "" {
+			receipt := protocol.PAActionResult{Action: idemp.Action, Status: "ok", Summary: fmt.Sprintf("已取消空闲任务 %s", taskID), Data: map[string]any{"taskId": taskID}}
+			if err := savePAActionReceiptTx(ctx, tx, idemp, receipt, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return res, err
 }

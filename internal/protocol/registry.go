@@ -87,6 +87,7 @@ func ExportedEnums() []EnumDef {
 		{Name: "GoalAction", Values: toStrings(AllGoalActions)},
 		{Name: "VoiceProviderMode", Values: toStrings(AllVoiceProviderModes)},
 		{Name: "MachineMCPTransport", Values: toStrings(AllMachineMCPTransports)},
+		{Name: "BgJobState", Values: toStrings(AllBgJobStates)},
 	}
 }
 
@@ -357,6 +358,22 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(OutboxItem{}),
 		reflect.TypeOf(AttemptOutboxBatchFrame{}),
 		reflect.TypeOf(HubOutboxAckFrame{}),
+		reflect.TypeOf(BgCancelTaskFrame{}),
+		// Runner-managed background job DTOs
+		reflect.TypeOf(BgJobView{}),
+		reflect.TypeOf(BgRunRequest{}),
+		reflect.TypeOf(BgRunResponse{}),
+		reflect.TypeOf(BgListRequest{}),
+		reflect.TypeOf(BgListResponse{}),
+		reflect.TypeOf(BgStatusRequest{}),
+		reflect.TypeOf(BgLogsRequest{}),
+		reflect.TypeOf(BgLogsResponse{}),
+		reflect.TypeOf(BgKillRequest{}),
+		reflect.TypeOf(BgKillResponse{}),
+		reflect.TypeOf(RunnerBgCompleteRequest{}),
+		reflect.TypeOf(RunnerBgCompleteResponse{}),
+		reflect.TypeOf(RunnerBgAckRequest{}),
+		reflect.TypeOf(RunnerBgAckResponse{}),
 		// ES256 Passkey temporary elevation DTOs
 		reflect.TypeOf(ArmRequestView{}),
 		reflect.TypeOf(ArmedMachineView{}),

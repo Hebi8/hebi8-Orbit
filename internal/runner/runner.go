@@ -308,6 +308,7 @@ type Runner struct {
 	coalescer                  *ChunkCoalescer
 
 	sockSrv      *localSocketServer
+	bgMgr        *BgJobManager
 	httpClient   *http.Client
 	bundleClient *http.Client
 	deliverMu    sync.Mutex
@@ -548,6 +549,7 @@ func New(ctx context.Context, cfg Config) (*Runner, error) {
 			r.agentAuth.cfg.OnAuthenticated = r.reprobeAdapterAfterAuth
 		}
 	}
+	r.bgMgr = newBgJobManager(r)
 	r.coalescer = NewChunkCoalescer(cfg.ChunkCoalesceWindow, r.flushCoalescedChunk)
 	r.registerDefaultMeshHandlers()
 	return r, nil
@@ -616,7 +618,7 @@ func (r *Runner) Start(ctx context.Context) error {
 	}
 
 	if r.cfg.SocketPath != "" && r.cfg.SocketPath != "none" {
-		sockSrv, err := startLocalSocketServer(r.cfg.SocketPath, r.HandleLocalDeliver, r.HandleLocalDelegate, r.HandleAgyHookDrain)
+		sockSrv, err := startLocalSocketServer(r.cfg.SocketPath, r.HandleLocalDeliver, r.HandleLocalDelegate, r.HandleAgyHookDrain, r.HandleLocalBg)
 		if err != nil {
 			_ = r.closeAllDrivers(ctx)
 			return err
@@ -705,6 +707,9 @@ func (r *Runner) closeAllDrivers(ctx context.Context) error {
 
 // Close gracefully terminates WS connections, active attempts, local socket, ACP subprocesses, and SQLite outbox.
 func (r *Runner) Close(ctx context.Context) error {
+	if r.bgMgr != nil {
+		r.bgMgr.CancelAll("runner shutting down")
+	}
 	if r.runCancel != nil {
 		r.runCancel()
 	}
@@ -737,6 +742,9 @@ func (r *Runner) Close(ctx context.Context) error {
 
 	r.closeActiveWS(websocket.StatusGoingAway, "runner shutting down")
 	r.wg.Wait()
+	if r.bgMgr != nil {
+		r.bgMgr.Wait()
+	}
 	r.discardStagedBundle()
 	r.bundleClient.CloseIdleConnections()
 

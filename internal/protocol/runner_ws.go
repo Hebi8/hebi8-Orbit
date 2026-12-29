@@ -309,6 +309,7 @@ type RunnerHeartbeatFrame struct {
 	Adapters               []Adapter                `json:"adapters,omitempty"`
 	AvailableMCPs          []string                 `json:"availableMcps,omitempty"`
 	LiveAttemptLeaseTokens []LiveAttemptLease       `json:"liveAttemptLeaseTokens"`
+	ActiveBgTaskIDs        []string                 `json:"activeBgTaskIds,omitempty"`
 	Resources              map[string]ResourceState `json:"resources"`
 	WorkerRssMb            int                      `json:"workerRssMb"`
 	BusSpoolPending        *int                     `json:"busSpoolPending,omitempty"`

@@ -801,6 +801,168 @@ func (s *Store) RaiseTaskAutoHopCount(ctx context.Context, taskID string, hopCou
 	})
 }
 
+// ClaimTaskBgWakeSlot atomically claims a consecutive background-job wakeup slot for (taskID, jobID)
+// up to maxConsecutive without altering cross-session auto_hop_count.
+// Replays of an already-recorded jobID are idempotent and return alreadySeen=true.
+func (s *Store) ClaimTaskBgWakeSlot(ctx context.Context, taskID, jobID string, maxConsecutive int) (allowWake bool, count int, alreadySeen bool, err error) {
+	taskID = strings.TrimSpace(taskID)
+	jobID = strings.TrimSpace(jobID)
+	if taskID == "" || jobID == "" {
+		return false, 0, false, fmt.Errorf("%w: taskID and jobID are required", ErrInvalidInput)
+	}
+	if maxConsecutive <= 0 {
+		maxConsecutive = 8
+	}
+	err = s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var raw string
+		qErr := tx.QueryRowContext(ctx, `SELECT COALESCE(bg_wake_jobs_json, '[]') FROM tasks WHERE task_id = ?`, taskID).Scan(&raw)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+		}
+		if qErr != nil {
+			return qErr
+		}
+		var jobs []string
+		if strings.TrimSpace(raw) != "" {
+			_ = json.Unmarshal([]byte(raw), &jobs)
+		}
+		for i, existing := range jobs {
+			if existing == jobID {
+				alreadySeen = true
+				count = i + 1
+				allowWake = i < maxConsecutive
+				return nil
+			}
+		}
+		if len(jobs) < maxConsecutive {
+			jobs = append(jobs, jobID)
+			encoded, mErr := json.Marshal(jobs)
+			if mErr != nil {
+				return mErr
+			}
+			if _, uErr := tx.ExecContext(ctx, `UPDATE tasks SET bg_wake_jobs_json = ? WHERE task_id = ?`, string(encoded), taskID); uErr != nil {
+				return uErr
+			}
+			allowWake = true
+			count = len(jobs)
+			return nil
+		}
+		allowWake = false
+		count = len(jobs) + 1
+		return nil
+	})
+	return allowWake, count, alreadySeen, err
+}
+
+// ReleaseTaskBgWakeSlot removes jobID from tasks.bg_wake_jobs_json when a task consumes its
+// background job completion mid-turn via `h8o bg status/logs` before sleeping.
+func (s *Store) ReleaseTaskBgWakeSlot(ctx context.Context, taskID, jobID string) error {
+	taskID = strings.TrimSpace(taskID)
+	jobID = strings.TrimSpace(jobID)
+	if taskID == "" || jobID == "" {
+		return nil
+	}
+	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var raw string
+		qErr := tx.QueryRowContext(ctx, `SELECT COALESCE(bg_wake_jobs_json, '[]') FROM tasks WHERE task_id = ?`, taskID).Scan(&raw)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return nil
+		}
+		if qErr != nil {
+			return qErr
+		}
+		var jobs []string
+		if strings.TrimSpace(raw) != "" {
+			_ = json.Unmarshal([]byte(raw), &jobs)
+		}
+		filtered := make([]string, 0, len(jobs))
+		removed := false
+		for _, existing := range jobs {
+			if existing == jobID {
+				removed = true
+				continue
+			}
+			filtered = append(filtered, existing)
+		}
+		if !removed {
+			return nil
+		}
+		encoded, mErr := json.Marshal(filtered)
+		if mErr != nil {
+			return mErr
+		}
+		_, uErr := tx.ExecContext(ctx, `UPDATE tasks SET bg_wake_jobs_json = ? WHERE task_id = ?`, string(encoded), taskID)
+		return uErr
+	})
+}
+
+// ListBgAbortTaskIDs checks a Runner's reported activeBgTaskIds against Hub SQLite and returns
+// every taskID that is deleted, archived, or cancelled so the Runner can reap orphan bg jobs.
+func (s *Store) ListBgAbortTaskIDs(ctx context.Context, taskIDs []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(taskIDs))
+	unique := make([]string, 0, len(taskIDs))
+	for _, id := range taskIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	var abortIDs []string
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		placeholders := make([]string, len(unique))
+		args := make([]any, len(unique))
+		for i, id := range unique {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		rows, qErr := tx.QueryContext(ctx, `
+			SELECT task_id, state, archived_at
+			FROM tasks
+			WHERE task_id IN (`+strings.Join(placeholders, ",")+`)
+		`, args...)
+		if qErr != nil {
+			return qErr
+		}
+		defer rows.Close()
+
+		type taskStatus struct {
+			state    protocol.TaskState
+			archived bool
+		}
+		found := make(map[string]taskStatus, len(unique))
+		for rows.Next() {
+			var tid, st string
+			var arch sql.NullInt64
+			if err := rows.Scan(&tid, &st, &arch); err != nil {
+				return err
+			}
+			found[tid] = taskStatus{
+				state:    protocol.TaskState(st),
+				archived: arch.Valid,
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, tid := range unique {
+			info, ok := found[tid]
+			if !ok || info.archived || info.state == protocol.TaskStateCancelled {
+				abortIDs = append(abortIDs, tid)
+			}
+		}
+		return nil
+	})
+	return abortIDs, err
+}
+
 // ListBusFanoutTasks resolves hierarchical bus fanout selectors:
 //   - "@all": all unarchived, non-cancelled, non-_pa top-level sessions
 //   - "@alls": all unarchived, non-cancelled, non-_pa top-level + child worker sessions

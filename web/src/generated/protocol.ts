@@ -120,7 +120,7 @@ export type WSMessageType = (typeof WSMessageTypeValues)[number];
 export const WSClientMessageTypeValues = ["watch_attempts", "ping"] as const;
 export type WSClientMessageType = (typeof WSClientMessageTypeValues)[number];
 
-export const RunnerWSMessageTypeValues = ["runner.hello", "hub.welcome", "attempt.dispatch", "attempt.cancel", "attempt.inject", "approval.decision", "session.close", "runner.heartbeat", "hub.heartbeat_ack", "attempt.outbox_batch", "hub.outbox_ack", "runner.config", "runner.rpc", "runner.agents_report", "runner.quotas_report", "runner.session_title", "runner.agent_auth_update", "runner.rpc_result", "runner.update_progress", "hub.migrated"] as const;
+export const RunnerWSMessageTypeValues = ["runner.hello", "hub.welcome", "attempt.dispatch", "attempt.cancel", "attempt.inject", "approval.decision", "session.close", "runner.heartbeat", "hub.heartbeat_ack", "attempt.outbox_batch", "hub.outbox_ack", "runner.config", "runner.rpc", "runner.agents_report", "runner.quotas_report", "runner.session_title", "runner.agent_auth_update", "runner.rpc_result", "runner.update_progress", "hub.migrated", "bg.cancel_task"] as const;
 export type RunnerWSMessageType = (typeof RunnerWSMessageTypeValues)[number];
 
 export const OutboxFrameTypeValues = ["events", "state", "approval_request", "approval_ack", "delivery_published", "board_message", "board_member", "board_message_ack", "input_injected"] as const;
@@ -203,6 +203,9 @@ export type VoiceProviderMode = (typeof VoiceProviderModeValues)[number];
 
 export const MachineMCPTransportValues = ["stdio", "http", "sse"] as const;
 export type MachineMCPTransport = (typeof MachineMCPTransportValues)[number];
+
+export const BgJobStateValues = ["running", "exited", "timed_out", "killed"] as const;
+export type BgJobState = (typeof BgJobStateValues)[number];
 
 export interface APIError {
   code: string;
@@ -2786,6 +2789,7 @@ export interface RunnerHeartbeatFrame {
   adapters?: Adapter[];
   availableMcps?: string[];
   liveAttemptLeaseTokens: LiveAttemptLease[];
+  activeBgTaskIds?: string[];
   resources: Record<string, ResourceState>;
   workerRssMb: number;
   busSpoolPending?: number | null;
@@ -2799,6 +2803,7 @@ export interface HubHeartbeatAckFrame {
   leaseTtlMs: number;
   renewedUntilByAttempt?: Record<string, number>;
   expiredAttemptIds?: string[];
+  abortBgTaskIds?: string[];
 }
 
 export interface OutboxItem {
@@ -2823,6 +2828,126 @@ export interface HubOutboxAckFrame {
   attemptId: string;
   ackedOutboxSeq: number;
   acceptedMode: OutboxAcceptedMode;
+}
+
+export interface BgCancelTaskFrame {
+  type: RunnerWSMessageType;
+  taskId: string;
+  reason?: string;
+}
+
+export interface BgJobView {
+  jobId: string;
+  taskId: string;
+  attemptId: string;
+  label?: string;
+  command: string[];
+  cwd: string;
+  state: BgJobState;
+  pid?: number;
+  exitCode?: number | null;
+  startedAt: number;
+  finishedAt?: number | null;
+  durationMs: number;
+  timeoutSec: number;
+  logPath: string;
+  totalBytes: number;
+  logTruncated?: boolean;
+  error?: string;
+}
+
+export interface BgRunRequest {
+  taskId?: string;
+  cwd?: string;
+  command: string[];
+  label?: string;
+  timeoutSec?: number;
+}
+
+export interface BgRunResponse {
+  job: BgJobView;
+}
+
+export interface BgListRequest {
+  taskId?: string;
+  cwd?: string;
+}
+
+export interface BgListResponse {
+  taskId: string;
+  jobs: BgJobView[];
+}
+
+export interface BgStatusRequest {
+  taskId?: string;
+  cwd?: string;
+  jobId: string;
+}
+
+export interface BgLogsRequest {
+  taskId?: string;
+  cwd?: string;
+  jobId: string;
+  tail?: number;
+}
+
+export interface BgLogsResponse {
+  jobId: string;
+  taskId: string;
+  state: BgJobState;
+  logPath: string;
+  totalBytes: number;
+  logTruncated?: boolean;
+  tailLines: number;
+  content: string;
+}
+
+export interface BgKillRequest {
+  taskId?: string;
+  cwd?: string;
+  jobId: string;
+  reason?: string;
+}
+
+export interface BgKillResponse {
+  job: BgJobView;
+  alreadyStopped?: boolean;
+}
+
+export interface RunnerBgCompleteRequest {
+  taskId: string;
+  attemptId: string;
+  jobId: string;
+  label?: string;
+  command?: string;
+  state: BgJobState;
+  exitCode: number;
+  durationMs: number;
+  logPath: string;
+  totalBytes: number;
+  logTruncated?: boolean;
+  summary: string;
+}
+
+export interface RunnerBgCompleteResponse {
+  delivered: boolean;
+  deduplicated?: boolean;
+  wakeAllowed: boolean;
+  wakeCount?: number;
+  circuitTripped?: boolean;
+  msgId?: string;
+  wakeTicketId?: string;
+}
+
+export interface RunnerBgAckRequest {
+  taskId: string;
+  attemptId: string;
+  jobId: string;
+}
+
+export interface RunnerBgAckResponse {
+  markedRead: number;
+  skippedTickets?: number;
 }
 
 export interface ArmRequestView {

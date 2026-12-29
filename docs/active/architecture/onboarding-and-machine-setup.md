@@ -144,6 +144,7 @@ The Codex probe and driver both honor an explicit `CODEX_PATH`. Otherwise the Ru
   - `h8o machines [ls|rename|rm]`
   - `h8o projects add [dir] [--machine <id>] [--name <name>]`
   - `h8o service [install|uninstall|status] [hub|runner]`（支持 Linux systemd user `h8o-hub.service`/`h8o-runner.service` 与 macOS LaunchAgent `io.github.hebi8.h8o-hub`/`io.github.hebi8.h8o-runner`）
+  - `h8o bg [run|ls|status|logs|kill]`：在活跃会话中启动并管理 Runner 托管后台进程组（支持 `--timeout` / `--label` / `--tail`，退出后自动单次唤醒原会话）
   - `h8o init`：向后保留所有旧 flag，交互菜单收敛为 `[1] 本机起跑` / `[2] 加入已有网络` / `[3] 添加项目`
 - **Desktop (`desktop/`)**：
   - `scripts/package-mac-app.sh` 同时打包 `h8o-hub`、`h8o-runner`、`h8o` 到 `hebi8-Orbit.app/Contents/Resources/bin/`，并内置 `assets/icons/AppIcon.icns`，令 `hebi8-Orbit.app` 开箱即用无外置依赖；

@@ -50,7 +50,7 @@ LEGACY_PROD_FILE_CEILINGS: dict[str, int] = {
     "internal/hub/passkey_elevation.go": 1400,
     "internal/hub/runner_gateway.go": 1350,
     "internal/hub/ryugi.go": 1550,
-    "internal/hub/scheduler.go": 1900,
+    "internal/hub/scheduler.go": 1850,
     "internal/hub/server.go": 1650,
     "internal/hub/working_view.go": 1600,
     "internal/mcpserver/server.go": 1450,

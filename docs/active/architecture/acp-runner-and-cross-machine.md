@@ -178,7 +178,7 @@ Hub 扫描超时后锁定可能已执行的会话并保留 `provider_session_id`
 | 维度 | `agy` | `claude-agent-acp` | `codex-acp` |
 |---|---|---|---|
 | **启动命令** | `agy acp --stdio --process-per-session` | `claude-agent-acp`（`@agentclientprotocol/claude-agent-acp`） | `codex-acp`（`@agentclientprotocol/codex-acp`） |
-| **进程模型** | 单前置进程按会话 fork `--worker`（~230 MB/会话），`session/close` 秒回收 | 按会话独立子进程（关闭即退出） | 同左，按会话独立子进程 |
+| **进程模型** | 单前置进程按会话 fork `--worker`（~230 MB/会话），`session/close` 秒回收 | 按会话独立子进程（关闭即退出） | 共享 `codex app-server` 进程模型（按会话复用连接） |
 | **冷恢复** | `session/resume` (0 回放) → `session/load` → `session/new` | 按 `initialize` 能力探测选 `resume` 或 `load` | 同左 |
 | **配置映射** | 固定 `model` / `thought_level` / `mode` | 按 `configOptions[].category` 动态映射 | 同左 |
 | **契约注入** | `session/new._meta.antigravity.systemPrompt.append` | 首轮 prompt 前置 `<orbit_contract>` | 同左 |
@@ -392,4 +392,11 @@ Runner captures `available_commands_update` during the capability probe and live
 - **Codex & Claude Code**：Runner 探测 `InitializeResponse._meta.steering.supported`；Hub 对非 AGY 活跃尝试推送 `attempt.inject` 后，Runner 调用 `_session/steering`（`idleBehavior: "promptRequired"`）。返回 `injected` 时先刷出 coalescer 缓冲块再落本地 Outbox `input_injected` 帧，由 Hub 原子消费 `task_pending_inputs` 或结清 Bus 回执并广播 `attempt.input_injected`；返回 `promptRequired` 时保持原位留待下轮。
 - **AGY 单阶段原子 Drain（零镜像队列）**：Runner 通过进程私有 `--add-dir <dataDir>/runtime/agy-bridge` 挂载 `h8o bus agy-hook`（`PreInvocation` `invocationNum >= 1` 输出 `injectSteps`，`Stop` `NO_TOOL_CALL` 输出 `decision: "continue"`，`<=150ms` 硬超时 Fail-Open `{}`）。Runner 不维护 AGY 内存镜像队列、也不做两阶段 `popToken/ack`；钩子触发时经本地 Unix socket `/in-turn/agy-drain` 向 Hub `POST /api/runner/in-turn/drain` 执行单阶段原子取出（Hub SQLite `task_pending_inputs` + `busd` 唯一真源），使 AGY 注入前的编辑、撤回与重排天然保持单点一致。
 - **回显去重与 Bus 焦点保护**：Runner 统一忽略回显的 `user_message_chunk`；人类插话纯净原文直注；跨会话 Bus 直达短消息（`<=600` 字且无显式 `claim_check`）单行直注并标读，长消息或重负载仅注入 `<=80` 字摘要指针并保留 `bus_read(msg_id=...)` 按需取回。
+
+### 7.3 Runner 托管后台命令与单次唤醒（`h8o bg`）
+
+- **统一 CLI 与本机 Socket 门禁**：跨 `agy`、`claude-agent-acp`、`codex-acp` 及后续标准 ACP 适配器统一通过 `h8o bg [run|ls|status|logs|kill]`（零新增 MCP 工具，保住内置 9 工具预算）调用 `ORBIT_RUNNER_SOCK` 上的 `POST /bg/{run,list,status,logs,kill}`。Runner 校验 `cwd` 与可选 `taskId` 归属同一活跃 Attempt（防止跨 Task 伪造与越出 `worktreePath`），在 `plan` / `read-only` 模式下对 `run` / `kill` 返回 `403`（保留 `list` / `status` / `logs` 只读查询），并为子进程注入 `ORBIT_RUNNER_SOCK`、前置 `OrbitBinDir` 与 `ProjectEnv` 同时显式剔除 `ORBIT_DELEGATE_TOKEN`。
+- **脱离单轮上下文的独立进程组与有界日志**：作业使用 `Runner.runCtx` 与跨平台 `managedProcessTree`（Unix `Setpgid: true`，Windows Job Object `CREATE_SUSPENDED` 绑定），在会话 `end_turn` 休眠后持续运行；每 Task 默认上限 `4` 并发、默认超时 `30m`（上限 `4h`）。stdout/stderr 合并写入 `<dataDir>/bg/<taskId>/<jobId>.log`（目录 `0700`、文件 `0600`，严禁落入 `worktreePath`），磁盘硬上限 `16 MiB`（超限后停止落盘、置 `logTruncated = true` 并继续无阻塞写入 `16 KiB` 内存环形尾缓冲，零管道死锁）。
+- **退出单次唤醒、离线 `bus_spool` 与 Worktree 自动交付联动**：主动 `bg kill` / `bg.cancel_task` / 心跳回收 / Runner 关闭前原子置 `wakeSuppressed = true` 不发唤醒；自然退出或超时生成 `< 1,200` runes 摘要（含退出码、耗时、日志路径、截断标记与末尾 `<= 20` 行 / `<= 1 KiB` 尾段）投递 Hub `POST /api/runner/bg/complete`，瞬态失败写入 `bus_spool`（`action="bg-complete"`, `idempotencyKey="bg_exit:<jobId>"`）离线补发；`/bg/status` 或 `/bg/logs` 读到终态作业后异步调 `POST /api/runner/bg/ack` 消票。后台运行过的 Task 在下次 `end_turn` 自动交付检查时跳过 `after == preTurn` 早退，按 `after.tree != baseTree` 自动打包 Checkpoint Delivery。
+- **防孤儿回收双通道**：Hub 在取消（含非 `_pa` 未归档 `idle` 任务取消）、归档或删除任务时向在线 Runner 广播 `bg.cancel_task` 帧；Runner 心跳上报 `activeBgTaskIds`，Hub 对账已取消/归档/删除任务后通过 `hub.heartbeat_ack.abortBgTaskIds` 兜底回收孤儿进程组。
 

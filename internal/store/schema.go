@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   goal                TEXT NOT NULL,
   tags_json           TEXT NOT NULL DEFAULT '[]',
   auto_hop_count      INTEGER NOT NULL DEFAULT 0,
+  bg_wake_jobs_json   TEXT NOT NULL DEFAULT '[]',
   trace_id            TEXT NOT NULL DEFAULT '',
   delta_floor_attempt_no INTEGER NOT NULL DEFAULT 0,
   delta_floor_event_seq  INTEGER NOT NULL DEFAULT 0,

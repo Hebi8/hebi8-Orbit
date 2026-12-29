@@ -37,4 +37,5 @@ type HubHeartbeatAckFrame struct {
 	LeaseTtlMs            int64               `json:"leaseTtlMs"`
 	RenewedUntilByAttempt map[string]int64    `json:"renewedUntilByAttempt,omitempty"`
 	ExpiredAttemptIDs     []string            `json:"expiredAttemptIds,omitempty"`
+	AbortBgTaskIDs        []string            `json:"abortBgTaskIds,omitempty"`
 }

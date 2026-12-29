@@ -752,7 +752,11 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 			chkErr  error
 		)
 		if !hasDelivery {
-			changed, chkErr = worktreeHasChanges(ctx, worktreePath, baseSHA, preTurn)
+			baseSnap := preTurn
+			if r.bgMgr != nil && r.bgMgr.ConsumePendingWorktreeCheck(dispatch.TaskID) {
+				baseSnap = worktreeSnapshot{}
+			}
+			changed, chkErr = worktreeHasChanges(ctx, worktreePath, baseSHA, baseSnap)
 		} else {
 			curFP, fpErr := worktreeStateFingerprint(ctx, worktreePath)
 			if fpErr != nil {

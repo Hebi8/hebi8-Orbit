@@ -537,6 +537,9 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if err := ensureColumnTx(ctx, tx, "tasks", "auto_hop_count", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "bg_wake_jobs_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return err
+	}
 	if err := ensureColumnTx(ctx, tx, "tasks", "trace_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}

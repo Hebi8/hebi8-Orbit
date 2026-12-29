@@ -456,7 +456,7 @@ func (s *Store) DecideApproval(ctx context.Context, p DecideApprovalParams) (Dec
 		}
 		if p.DecidedBy == protocol.ApprovalDecidedByHuman {
 			if _, err := tx.ExecContext(ctx, `
-				UPDATE tasks SET auto_hop_count = 0 WHERE task_id = ?
+				UPDATE tasks SET auto_hop_count = 0, bg_wake_jobs_json = '[]' WHERE task_id = ?
 			`, ap.TaskID); err != nil {
 				return err
 			}

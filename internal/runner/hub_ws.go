@@ -543,6 +543,15 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 					r.handleRunnerRPC(connCtx, req)
 				}(f)
 			}
+		case protocol.RunnerMsgBgCancelTask:
+			var f protocol.BgCancelTaskFrame
+			if json.Unmarshal(data, &f) == nil && r.bgMgr != nil {
+				ioWG.Add(1)
+				go func(tid, reason string) {
+					defer ioWG.Done()
+					r.bgMgr.CancelTaskBgJobs(tid, reason)
+				}(f.TaskID, f.Reason)
+			}
 		}
 	}
 
@@ -1208,6 +1217,7 @@ func (r *Runner) buildHeartbeat(ctx context.Context) protocol.RunnerHeartbeatFra
 		Adapters:               r.supportedAdapters(),
 		AvailableMCPs:          r.AvailableMCPNames(),
 		LiveAttemptLeaseTokens: leases,
+		ActiveBgTaskIDs:        r.bgMgr.ActiveTaskIDs(),
 		Resources:              resources,
 		BusSpoolPending:        busPending,
 		OutboxPending:          outboxPending,

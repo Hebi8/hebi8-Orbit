@@ -55,6 +55,11 @@ func (r *Runner) handleHubHeartbeatAck(ack protocol.HubHeartbeatAckFrame) {
 	for _, expiredID := range ack.ExpiredAttemptIDs {
 		r.markAttemptLeaseLostByID(expiredID)
 	}
+	if r.bgMgr != nil {
+		for _, abortTaskID := range ack.AbortBgTaskIDs {
+			r.bgMgr.CancelTaskBgJobs(abortTaskID, "hub heartbeat reconcile")
+		}
+	}
 	// Only apply clock sync and positive renewals when the heartbeat sequence matches an active
 	// connection send timestamp (or on synthetic seq==0 unit tests), preventing evicted/stale
 	// pre-sleep ACKs without a matched send anchor from corrupting clock sync or lease deadlines.

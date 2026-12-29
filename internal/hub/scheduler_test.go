@@ -22,10 +22,21 @@ func TestPerAttemptPresencePromptContract(t *testing.T) {
 	}
 
 	topPrompt := buildOrbitSystemPromptAppend("tsk_1", "demo-app", false, "", "", "")
-	for _, want := range []string{"bus_say", "bus_read", "orbit_spawn_child"} {
+	for _, want := range []string{"bus_say", "bus_read", "orbit_spawn_child", "h8o bg run"} {
 		if !strings.Contains(topPrompt, want) {
 			t.Fatalf("expected top-level prompt to expose structural identifier %q:\n%s", want, topPrompt)
 		}
+	}
+	if strings.Contains(paPrompt, "h8o bg run") {
+		t.Fatalf("PA prompt must not include h8o bg run guidance:\n%s", paPrompt)
+	}
+	childWorkerPrompt := buildOrbitSystemPromptAppend("tsk_c1", "demo-app", false, "", "tsk_1", "worker")
+	if !strings.Contains(childWorkerPrompt, "h8o bg run") {
+		t.Fatalf("child worker prompt should include h8o bg run guidance:\n%s", childWorkerPrompt)
+	}
+	reviewerPrompt := buildOrbitSystemPromptAppend("tsk_r1", "demo-app", false, "", "tsk_1", "reviewer")
+	if strings.Contains(reviewerPrompt, "h8o bg run") {
+		t.Fatalf("read-only reviewer prompt must NOT include h8o bg run guidance:\n%s", reviewerPrompt)
 	}
 
 	if strings.Contains(topPrompt, "attempt=") || strings.Contains(paPrompt, "attempt=") {

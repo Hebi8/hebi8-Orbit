@@ -1501,6 +1501,13 @@ func (s *Server) cancelTaskInternalWithGuards(ctx context.Context, taskID, actor
 	// Calling CancelTaskActiveAttemptWithGuard directly ensures replays succeed even after active_attempt_id is cleared,
 	// and enforces live runner parent control + descendant scope inside the write transaction.
 	res, err := s.store.CancelTaskActiveAttemptWithGuard(ctx, taskID, actorID, reason, false, paIdemp, runnerGuard)
+	if errors.Is(err, store.ErrConflict) {
+		if idleRes, idleErr := s.store.CancelIdleTaskWithGuard(ctx, taskID, actorID, reason, paIdemp, runnerGuard); idleErr == nil {
+			res, err = idleRes, nil
+		} else if !errors.Is(idleErr, store.ErrConflict) {
+			err = idleErr
+		}
+	}
 	if errors.Is(err, store.ErrForbidden) {
 		return resp, nil, http.StatusForbidden, "ERR_FORBIDDEN", err
 	}
@@ -1522,6 +1529,7 @@ func (s *Server) cancelTaskInternalWithGuards(ctx context.Context, taskID, actor
 		s.closeBusReadStandby(sid)
 		s.clearBusReadPendingAckForTask(sid)
 	}
+	s.broadcastBgCancelTasks(append([]string{taskID}, res.AffectedTaskIDs...), reason)
 	if len(res.Events) > 0 {
 		s.broker.Broadcast(res.Events...)
 		s.notifyChildTaskProgressAsync(res.Events)
@@ -2058,6 +2066,7 @@ func (s *Server) handleArchiveTask(w http.ResponseWriter, r *http.Request) {
 				s.closeBusReadStandby(sid)
 				s.clearBusReadPendingAckForTask(sid)
 			}
+			s.broadcastBgCancelTasks(append([]string{taskID}, cancelRes.AffectedTaskIDs...), "归档前自动取消")
 			if len(cancelRes.Events) > 0 {
 				s.broker.Broadcast(cancelRes.Events...)
 			}
@@ -2125,6 +2134,7 @@ func (s *Server) handleArchiveTask(w http.ResponseWriter, r *http.Request) {
 		s.closeBusReadStandby(aid)
 		s.clearBusReadPendingAckForTask(aid)
 	}
+	s.broadcastBgCancelTasks(affectedIDs, "task archived")
 	s.syncBusTaskTreeFromStore(r.Context(), affectedIDs)
 	for _, aid := range affectedIDs {
 		s.idleCloseSettledReviewGateHelpersForTask(r.Context(), aid)
@@ -2189,6 +2199,7 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 		s.notifyChildTaskProgressAsync(events)
 	}
 	syncIDs := append(append([]string(nil), deletedIDs...), cascadedIDs...)
+	s.broadcastBgCancelTasks(syncIDs, "task deleted")
 	s.syncBusTaskTreeFromStore(r.Context(), syncIDs)
 	s.triggerChildNotificationDrainAsync()
 	writeJSON(w, http.StatusOK, protocol.DeleteTaskResponse{

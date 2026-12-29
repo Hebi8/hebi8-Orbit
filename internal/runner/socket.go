@@ -45,6 +45,9 @@ type LocalDeliverResponse struct {
 // LocalDelegateHandler proxies per-session authenticated delegation calls from MCP/CLI to Hub.
 type LocalDelegateHandler func(ctx context.Context, action, delegateToken string, rawBody []byte) (statusCode int, respBody []byte, err error)
 
+// LocalBgHandler serves Runner-managed background command actions on ORBIT_RUNNER_SOCK.
+type LocalBgHandler func(ctx context.Context, action string, rawBody []byte) (statusCode int, respBody []byte, err error)
+
 type localSocketServer struct {
 	sockPath string
 	listener net.Listener
@@ -56,6 +59,7 @@ func startLocalSocketServer(
 	deliverHandler func(ctx context.Context, req LocalDeliverRequest) (LocalDeliverResponse, error),
 	delegateHandler LocalDelegateHandler,
 	agyDrainHandler func(ctx context.Context, req AgyHookDrainRequest) AgyHookDrainResponse,
+	bgHandler LocalBgHandler,
 ) (*localSocketServer, error) {
 	if sockPath == "" {
 		return nil, nil
@@ -168,6 +172,48 @@ func startLocalSocketServer(
 		}
 		_ = json.NewEncoder(w).Encode(agyDrainHandler(r.Context(), req))
 	})
+
+	handleBgAction := func(act string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if bgHandler == nil {
+				w.WriteHeader(http.StatusNotImplemented)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "background jobs not enabled"})
+				return
+			}
+			rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "read body failed: " + err.Error()})
+				return
+			}
+			status, respBody, err := bgHandler(r.Context(), act, rawBody)
+			if err != nil {
+				if status == 0 {
+					status = http.StatusBadRequest
+				}
+				w.WriteHeader(status)
+				if len(respBody) > 0 {
+					_, _ = w.Write(respBody)
+				} else {
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+				}
+				return
+			}
+			if status == 0 {
+				status = http.StatusOK
+			}
+			w.WriteHeader(status)
+			_, _ = w.Write(respBody)
+		}
+	}
+	for _, action := range []string{"run", "list", "status", "logs", "kill"} {
+		mux.HandleFunc("/bg/"+action, handleBgAction(action))
+	}
 
 	srv := &http.Server{
 		Handler:           mux,

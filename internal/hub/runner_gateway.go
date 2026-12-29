@@ -1041,8 +1041,8 @@ func (s *Server) publishRunnerReconcileEvents(events []protocol.EventRecord) []s
 	return taskIDs
 }
 
-func (s *Server) sendHeartbeatAck(rc *runnerConn, seq, now int64, renewed map[string]int64, expired []string) {
-	if rc.hasCapability(protocol.RunnerCapLeaseV2) {
+func (s *Server) sendHeartbeatAck(rc *runnerConn, seq, now int64, renewed map[string]int64, expired []string, abortBgTaskIDs []string) {
+	if rc.hasCapability(protocol.RunnerCapLeaseV2) || len(abortBgTaskIDs) > 0 {
 		_ = rc.sendJSON(protocol.HubHeartbeatAckFrame{
 			Type:                  protocol.RunnerMsgHeartbeatAck,
 			HeartbeatSeq:          seq,
@@ -1050,6 +1050,7 @@ func (s *Server) sendHeartbeatAck(rc *runnerConn, seq, now int64, renewed map[st
 			LeaseTtlMs:            s.leaseTTL.Milliseconds(),
 			RenewedUntilByAttempt: renewed,
 			ExpiredAttemptIDs:     expired,
+			AbortBgTaskIDs:        abortBgTaskIDs,
 		})
 	}
 }
@@ -1062,7 +1063,7 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 			if kind == protocol.RunnerMsgHeartbeat {
 				var hb protocol.RunnerHeartbeatFrame
 				if json.Unmarshal(data, &hb) == nil {
-					s.sendHeartbeatAck(rc, hb.HeartbeatSeq, time.Now().UnixMilli(), nil, nil)
+					s.sendHeartbeatAck(rc, hb.HeartbeatSeq, time.Now().UnixMilli(), nil, nil, nil)
 				}
 			}
 			return
@@ -1096,7 +1097,13 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 			s.leaseTTL.Milliseconds(),
 		)
 		if err == nil {
-			s.sendHeartbeatAck(rc, hb.HeartbeatSeq, hbNow, renewRes.RenewedUntilByAttempt, renewRes.ExpiredAttemptIDs)
+			var abortBgTaskIDs []string
+			if len(hb.ActiveBgTaskIDs) > 0 {
+				if aborts, bErr := s.store.ListBgAbortTaskIDs(ctx, hb.ActiveBgTaskIDs); bErr == nil {
+					abortBgTaskIDs = aborts
+				}
+			}
+			s.sendHeartbeatAck(rc, hb.HeartbeatSeq, hbNow, renewRes.RenewedUntilByAttempt, renewRes.ExpiredAttemptIDs, abortBgTaskIDs)
 			// B10: Re-deliver attempt.cancel BEFORE any approval decisions for live attempts with cancel_requested=1
 			for _, cid := range renewRes.CancelAttemptIDs {
 				if attRec, err := s.store.GetAttemptRecord(ctx, cid); err == nil {

@@ -120,6 +120,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runChild(ctx, args[1:], stdout, stderr)
 	case "bus":
 		return runBus(ctx, args[1:], stdout, stderr)
+	case "bg":
+		return runBg(ctx, args[1:], stdout, stderr)
 	case "speech":
 		return runSpeech(ctx, args[1:], os.Stdin, stdout, stderr)
 	case "mcp-serve":
@@ -178,6 +180,7 @@ func printUsage(w io.Writer) {
   h8o tasks [list|new|show|followup|cancel|retry] ...
   h8o child [spawn|ls|show|send|cancel] ...               Manage delegated child sessions
   h8o bus [status|say|read|news|subscribe|ingest|rss|schedule|hook-check] ... Session bus & event wakeup CLI
+  h8o bg [run|ls|status|logs|kill] ...                    Run and inspect Runner-managed background commands with one-shot wakeup
   h8o speech [status|transcribe|listen|config] ...        Native macOS & Hub voice dictation CLI
   h8o mcp-serve [--profile top|child|reviewer|pa]         Run hebi8/orbit stdio MCP server (scoped sub-session & bus tools)
   h8o deliveries [show|diff] <deliveryId> ...             Inspect immutable delivery metadata and git diffs

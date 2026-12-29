@@ -283,7 +283,7 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 		}
 		if p.ActorKind == protocol.ActorHuman {
 			if _, err := tx.ExecContext(ctx, `
-				UPDATE tasks SET auto_hop_count = 0, trace_id = ? WHERE task_id = ?
+				UPDATE tasks SET auto_hop_count = 0, bg_wake_jobs_json = '[]', trace_id = ? WHERE task_id = ?
 			`, newTraceID(), p.TaskID); err != nil {
 				return err
 			}

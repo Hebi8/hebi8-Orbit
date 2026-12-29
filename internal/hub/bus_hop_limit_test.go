@@ -144,6 +144,161 @@ func TestHopTTLCircuitBreakerAndClaimCheckTruncation(t *testing.T) {
 	if err != nil || bctx.AutoHopCount != 0 {
 		t.Fatalf("expected human followup to reset auto_hop_count to 0, got %+v (err=%v)", bctx, err)
 	}
+
+	// 4. Real h8o-busd E2E for h8o bg: 8 consecutive wakeups crossing 5-hop ceiling without modifying bus_bridge_wake.go,
+	//    9th trips circuit breaker, human followup resets budget, fast-exit during running wakes via turn_end_unread,
+	//    and /api/runner/bg/ack suppresses duplicate wakeups after mid-turn inspection!
+	t.Run("BgJobExitConsecutive8WakeCapAndAckDedup", func(t *testing.T) {
+		postRunnerBg := func(path string, payload any) (int, []byte) {
+			t.Helper()
+			return env.doAPI(t, http.MethodPost, path, payload, map[string]string{
+				"X-Orbit-Machine-Id": "hub-node",
+				"Authorization":      "Bearer " + env.runnerToken,
+			})
+		}
+
+		// Create a dedicated idle Task C so its wake budget starts cleanly at 0.
+		cCode, cRaw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+			Title: "Bg Wake Target",
+			Goal:  "Test bg wakeups",
+		}, nil)
+		if cCode != http.StatusCreated {
+			t.Fatalf("create task C = %d: %s", cCode, string(cRaw))
+		}
+		var respC protocol.CreateTaskResponse
+		_ = json.Unmarshal(cRaw, &respC)
+		taskC := respC.Task.TaskID
+		dfC := env.waitDispatchForTask(t, taskC, 5*time.Second)
+		finishAttemptWithReply(t, env, dfC, "prov_c_1", "sleeping for bg", protocol.AttemptSucceeded)
+		lastAttID := dfC.AttemptID
+
+		// Jobs 1..8 sequentially wake idle Task C (crossing 5-hop ceiling with untouched bus_bridge_wake.go!).
+		for i := 1; i <= 8; i++ {
+			jobID := fmt.Sprintf("bg_e2e_%d", i)
+			code, raw := postRunnerBg("/api/runner/bg/complete", protocol.RunnerBgCompleteRequest{
+				TaskID:    taskC,
+				AttemptID: lastAttID,
+				JobID:     jobID,
+				Label:     fmt.Sprintf("step-%d", i),
+				State:     protocol.BgJobExited,
+				ExitCode:  0,
+				LogPath:   fmt.Sprintf("/home/orbit/bg/%s/%s.log", taskC, jobID),
+				Summary:   fmt.Sprintf("BG_E2E_EXIT_%d", i),
+			})
+			if code != http.StatusOK {
+				t.Fatalf("bg complete #%d = %d: %s", i, code, string(raw))
+			}
+			woken := env.waitDispatchForTask(t, taskC, 5*time.Second)
+			if !strings.Contains(woken.Prompt, fmt.Sprintf("BG_E2E_EXIT_%d", i)) {
+				t.Fatalf("expected wake #%d prompt to include BG_E2E_EXIT_%d, got:\n%s", i, i, woken.Prompt)
+			}
+			lastAttID = woken.AttemptID
+			finishAttemptWithReply(t, env, woken, "prov_c_1", fmt.Sprintf("handled bg %d", i), protocol.AttemptSucceeded)
+		}
+
+		// Job #9 MUST trip the 8-wake circuit breaker: NoWake + task_blocked inbox alert + NO dispatch!
+		code, raw := postRunnerBg("/api/runner/bg/complete", protocol.RunnerBgCompleteRequest{
+			TaskID:    taskC,
+			AttemptID: lastAttID,
+			JobID:     "bg_e2e_9",
+			State:     protocol.BgJobExited,
+			ExitCode:  0,
+			LogPath:   fmt.Sprintf("/home/orbit/bg/%s/bg_e2e_9.log", taskC),
+			Summary:   "BG_E2E_EXIT_9_BLOCKED",
+		})
+		if code != http.StatusOK {
+			t.Fatalf("bg complete #9 = %d: %s", code, string(raw))
+		}
+		var comp9 protocol.RunnerBgCompleteResponse
+		_ = json.Unmarshal(raw, &comp9)
+		if comp9.WakeAllowed || !comp9.CircuitTripped {
+			t.Fatalf("expected job #9 circuit tripped, got %+v", comp9)
+		}
+		assertNoDispatchForTask(t, env, taskC, 450*time.Millisecond)
+		var bgAlertCnt int
+		_ = env.st.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_items WHERE task_id = ? AND category = 'task_blocked' AND state = 'open'`, taskC).Scan(&bgAlertCnt)
+		if bgAlertCnt == 0 {
+			t.Fatalf("expected open task_blocked inbox alert on 9th bg wake")
+		}
+
+		// Human followup resets bg wake counter -> Task C runs and returns idle; Job #10 wakes cleanly!
+		code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskC+"/followup", protocol.FollowupTaskRequest{
+			Message: "Human resets bg wake budget",
+		}, nil)
+		if code != http.StatusCreated {
+			t.Fatalf("human followup C = %d: %s", code, string(raw))
+		}
+		dfReset := env.waitDispatchForTask(t, taskC, 5*time.Second)
+
+		// Post-reset replay of an old pre-reset job (bg_e2e_1) MUST be deduplicated by real h8o-busd
+		// AND release its newly claimed slot so the next fresh job starts at WakeCount=1!
+		code, raw = postRunnerBg("/api/runner/bg/complete", protocol.RunnerBgCompleteRequest{
+			TaskID:    taskC,
+			AttemptID: dfReset.AttemptID,
+			JobID:     "bg_e2e_1",
+			State:     protocol.BgJobExited,
+			ExitCode:  0,
+			LogPath:   fmt.Sprintf("/home/orbit/bg/%s/bg_e2e_1.log", taskC),
+			Summary:   "STALE_REPLAY_AFTER_RESET",
+		})
+		var staleE2E protocol.RunnerBgCompleteResponse
+		_ = json.Unmarshal(raw, &staleE2E)
+		if code != http.StatusOK || !staleE2E.Deduplicated || staleE2E.WakeCount != 0 {
+			t.Fatalf("expected post-reset stale replay deduplicated with wakeCount=0, got %d %+v", code, staleE2E)
+		}
+
+		// While Task C is RUNNING (dfReset):
+		// Case A: Fast-exiting Job #10 completes during running -> end_turn triggers turn_end_unread wakeup (zero drop)!
+		code, raw = postRunnerBg("/api/runner/bg/complete", protocol.RunnerBgCompleteRequest{
+			TaskID:    taskC,
+			AttemptID: dfReset.AttemptID,
+			JobID:     "bg_e2e_fast_10",
+			State:     protocol.BgJobExited,
+			ExitCode:  0,
+			LogPath:   fmt.Sprintf("/home/orbit/bg/%s/bg_e2e_fast_10.log", taskC),
+			Summary:   "BG_E2E_FAST_EXIT_10",
+		})
+		var fast10 protocol.RunnerBgCompleteResponse
+		_ = json.Unmarshal(raw, &fast10)
+		if code != http.StatusOK || !fast10.WakeAllowed || fast10.WakeCount != 1 {
+			t.Fatalf("bg complete fast #10 = %d %+v (want wakeCount=1)", code, fast10)
+		}
+		finishAttemptWithReply(t, env, dfReset, "prov_c_1", "ending turn before reading fast bg 10", protocol.AttemptSucceeded)
+		dfFastWake := env.waitDispatchForTask(t, taskC, 5*time.Second)
+		if !strings.Contains(dfFastWake.Prompt, "BG_E2E_FAST_EXIT_10") {
+			t.Fatalf("expected turn_end_unread wake with BG_E2E_FAST_EXIT_10, got:\n%s", dfFastWake.Prompt)
+		}
+
+		// Case B: While dfFastWake is RUNNING, Job #11 exits AND task reads it via /api/runner/bg/ack ->
+		//         when dfFastWake finishes end_turn, Task C MUST NOT wake a second time!
+		code, raw = postRunnerBg("/api/runner/bg/complete", protocol.RunnerBgCompleteRequest{
+			TaskID:    taskC,
+			AttemptID: dfFastWake.AttemptID,
+			JobID:     "bg_e2e_acked_11",
+			State:     protocol.BgJobExited,
+			ExitCode:  0,
+			LogPath:   fmt.Sprintf("/home/orbit/bg/%s/bg_e2e_acked_11.log", taskC),
+			Summary:   "BG_E2E_ACKED_11",
+		})
+		if code != http.StatusOK {
+			t.Fatalf("bg complete #11 = %d: %s", code, string(raw))
+		}
+		code, raw = postRunnerBg("/api/runner/bg/ack", protocol.RunnerBgAckRequest{
+			TaskID:    taskC,
+			AttemptID: dfFastWake.AttemptID,
+			JobID:     "bg_e2e_acked_11",
+		})
+		if code != http.StatusOK {
+			t.Fatalf("bg ack #11 = %d: %s", code, string(raw))
+		}
+		var ack11 protocol.RunnerBgAckResponse
+		_ = json.Unmarshal(raw, &ack11)
+		if ack11.MarkedRead != 1 {
+			t.Fatalf("expected markedRead=1 on bg ack #11, got %+v", ack11)
+		}
+		finishAttemptWithReply(t, env, dfFastWake, "prov_c_1", "already inspected bg 11", protocol.AttemptSucceeded)
+		assertNoDispatchForTask(t, env, taskC, 500*time.Millisecond)
+	})
 }
 
 // TestMixedHopWakeSubsetAckDeferOnlyAndClaimCheckMsgID covers Fixes #4, #5, and #6 end-to-end:

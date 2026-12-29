@@ -235,6 +235,7 @@ Webhook administration stores [typed spawn options](data-model-and-contracts.md#
    - **子会话回执**。Hub 在 `child_parent_notifications` 固定单次或批次的 `receipt_batch_key`，用同一键向父信箱幂等投递，并在 Hub 写事务内确认通知、追加 `task.child_receipt`。总线暂时不可用时保留待投递项。显式关闭总线的部署沿用直接追问路径。
      - 运行中只提示未读和消息引用。空闲时，仅有子回执的票据合并为一次 `child_result`，混有其他消息时沿用 `followup`。Agent 可用 `bus_read(msg_id=...)` 取回完整内容，时间线可独立展开。
      - 用户停止时以 `attempts.cancel_requested` 和 `cancel_reason_kind='human'` 为准，保留普通回执并禁止自动唤醒。按回合序号找到下一次普通回合，以 Hub 的 `started_at` 区分恢复前后的回执。Steer 不计为用户停止。
+   - **Runner 托管后台命令单次唤醒（`h8o bg`，零改动 `busd/`）**：`h8o-runner` 托管的长耗时后台命令退出或超时后经 `POST /api/runner/bg/complete` 投递单条幂等直达消息（`from_mailbox_id="system:bg_job"`, `idempotency_key="bg_exit:<jobId>"`, `meta.kind="bg_job_exit"`）到 `task:<taskId>`。Hub 在 `tasks.bg_wake_jobs_json` 独立追踪连续后台唤醒上限（**`8` 次**，人类追问/Steer/重试/审批决定重置为 `[]`），并将系统信封 `auto_hop_count` 钳制在 `[1, 4]`（保留原有跨会话跳数而不误判为 `0`），在不改动 `busd/` 与 `WakeClaimLoop` 核心 5 跳熔断逻辑的前提下放行第 1..8 次后台唤醒、在第 9 次置 `no_wake=true` 并记录 `task_blocked` 告警；任务运行期通过 `h8o bg status/logs` 读取终态作业时由 Runner 调 `POST /api/runner/bg/ack` 标读消票并释放对应额度，避免 `running -> idle` 重复唤醒。
 
 ### 6.2 构建、跨平台发布与 Fleet 自更新联动
 
