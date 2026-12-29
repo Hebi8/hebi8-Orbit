@@ -78,6 +78,8 @@ type Server struct {
 	projects          protocol.ProjectsConfig
 	machines          protocol.MachinesConfig
 	dynNet            store.DynamicNetworkSettings
+	cachedDiscoveryID atomic.Pointer[string]
+	discoveryIDMu     sync.Mutex
 	sshCfgOpts        sshcfg.MatchOptions
 
 	tsCacheMu    sync.Mutex
@@ -304,6 +306,9 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 	if err := s.ryugi.CalibrateActiveBindings(ctx); err != nil {
 		return nil, err
 	}
+	if seq, err := opts.Store.MaxEventSeq(ctx); err == nil {
+		broker.AdvanceSeq(seq)
+	}
 
 	s.lifeCtx, s.lifeCancel = context.WithCancel(ctx)
 	s.initUpdates(opts.HubVersion, opts.Executable, opts.Restart)
@@ -418,6 +423,35 @@ func (s *Server) hubConfigSnapshot() protocol.HubConfig {
 	return s.hubCfg
 }
 
+func (s *Server) setCachedDiscoveryID(id string) {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		s.cachedDiscoveryID.Store(nil)
+		return
+	}
+	s.cachedDiscoveryID.Store(&trimmed)
+}
+
+func (s *Server) ensureDiscoveryID(ctx context.Context) (string, error) {
+	if p := s.cachedDiscoveryID.Load(); p != nil && *p != "" {
+		return *p, nil
+	}
+	s.discoveryIDMu.Lock()
+	defer s.discoveryIDMu.Unlock()
+	if p := s.cachedDiscoveryID.Load(); p != nil && *p != "" {
+		return *p, nil
+	}
+	id, err := s.store.EnsureDiscoveryID(ctx)
+	if err != nil {
+		return "", err
+	}
+	trimmed := strings.TrimSpace(id)
+	if trimmed != "" {
+		s.setCachedDiscoveryID(trimmed)
+	}
+	return trimmed, nil
+}
+
 // ReloadConfig loads projects.yaml and machines.yaml from ConfigDir and syncs them into SQLite.
 func (s *Server) ReloadConfig(ctx context.Context) (protocol.ReloadConfigResponse, error) {
 	cfg := s.hubConfigSnapshot()
@@ -499,11 +533,12 @@ func (s *Server) buildRouter() http.Handler {
 
 	// Unauthenticated lightweight health probe (exposes only opaque discoveryId — never projects/tasks/names)
 	r.Get("/api/health", func(w http.ResponseWriter, r *http.Request) {
-		discID, _ := s.store.EnsureDiscoveryID(r.Context())
+		discID, _ := s.ensureDiscoveryID(r.Context())
 		ver := "dev"
 		if s.updates != nil && strings.TrimSpace(s.updates.version) != "" {
 			ver = strings.TrimSpace(s.updates.version)
 		}
+		w.Header().Set("X-Orbit-Hub-Seq", strconv.FormatInt(s.broker.LatestSeq(), 10))
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":          true,
 			"service":     "hebi8-orbit-hub",
@@ -1543,6 +1578,7 @@ type hubSeqHeaderResponseWriter struct {
 	http.ResponseWriter
 	ctx      context.Context
 	store    *store.Store
+	broker   *EventBroker
 	stamped  bool
 	hijacked bool
 }
@@ -1556,6 +1592,7 @@ func (rw *hubSeqHeaderResponseWriter) stampSeq() {
 		return
 	}
 	if seq, err := rw.store.MaxEventSeq(rw.ctx); err == nil {
+		rw.broker.AdvanceSeq(seq)
 		rw.Header().Set("X-Orbit-Hub-Seq", strconv.FormatInt(seq, 10))
 	}
 }
@@ -1600,6 +1637,7 @@ func (s *Server) hubSeqHeaderMiddleware(next http.Handler) http.Handler {
 			ResponseWriter: w,
 			ctx:            r.Context(),
 			store:          s.store,
+			broker:         s.broker,
 		}
 		next.ServeHTTP(rw, r)
 	})

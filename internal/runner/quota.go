@@ -251,6 +251,7 @@ func (c *QuotaCollector) collectAgy(ctx context.Context) protocol.AgentQuotaSnap
 		return empty
 	}
 	pgid := processGroupID(cmd)
+	lowerChildProcessGroupPriority(cmd, pgid)
 	// Close parent's write ends immediately so EOF reflects child/process-group exit.
 	_ = outW.Close()
 	_ = errW.Close()
@@ -416,6 +417,7 @@ func (c *QuotaCollector) collectCodex(ctx context.Context) protocol.AgentQuotaSn
 		return empty
 	}
 	pgid := processGroupID(cmd)
+	lowerChildProcessGroupPriority(cmd, pgid)
 
 	type rpcReadResult struct {
 		raw json.RawMessage

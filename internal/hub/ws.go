@@ -46,6 +46,7 @@ type EventBroker struct {
 	mu          sync.RWMutex
 	subs        map[*brokerSub]struct{}
 	attemptSubs map[string]map[*brokerSub]struct{}
+	latestSeq   atomic.Int64
 }
 
 func NewEventBroker() *EventBroker {
@@ -53,6 +54,30 @@ func NewEventBroker() *EventBroker {
 		subs:        map[*brokerSub]struct{}{},
 		attemptSubs: map[string]map[*brokerSub]struct{}{},
 	}
+}
+
+// AdvanceSeq monotonically advances the broker's in-memory high-water event sequence.
+func (b *EventBroker) AdvanceSeq(seq int64) {
+	if b == nil || seq <= 0 {
+		return
+	}
+	for {
+		cur := b.latestSeq.Load()
+		if seq <= cur {
+			return
+		}
+		if b.latestSeq.CompareAndSwap(cur, seq) {
+			return
+		}
+	}
+}
+
+// LatestSeq returns the highest event sequence observed in memory by the broker.
+func (b *EventBroker) LatestSeq() int64 {
+	if b == nil {
+		return 0
+	}
+	return b.latestSeq.Load()
 }
 
 func (b *EventBroker) Subscribe() (<-chan struct{}, func()) {
@@ -217,6 +242,9 @@ func isBusSayEditEvent(ev protocol.EventRecord) bool {
 // bus_say editOf revision) was committed, and selectively wakes clients watching a specific attemptId
 // when raw_acp streaming events arrive.
 func (b *EventBroker) Broadcast(events ...protocol.EventRecord) {
+	for _, ev := range events {
+		b.AdvanceSeq(ev.Seq)
+	}
 	var watchedAttemptIDs map[string]struct{}
 	for _, ev := range events {
 		if ev.Visibility != protocol.VisibilityRawACP ||

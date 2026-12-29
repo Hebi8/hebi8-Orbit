@@ -64,8 +64,27 @@ test('the dial uses a fixed pointer, takes a rest, stops when hidden and catches
   expect(host.querySelector('.tryment-date').textContent).toContain('DecembeR 15, 2026');
   expect(host.querySelector('.tryment-date').textContent).not.toMatch(/\d+:\d+/);
   const angle = outer.style.transform;
-  await act(async () => store.setState({ hubLatency: 900 }));
+  // Local-first invariant: on localhost with a live WS, high RTT stays in-orbit rather than false coasting.
+  await act(async () => store.setState({ wsStatus: 'live', hubLatency: 900 }));
+  expect(svg.querySelector('circle').getAttribute('stroke-dasharray')).toBeNull();
+  await act(async () => store.setState({ hubLatency: 2500 }));
+  expect(svg.querySelector('circle').getAttribute('stroke-dasharray')).toBeNull();
+  // True coasting on loopback: reconnecting WS or failed probe (hubLatency === null).
+  await act(async () => store.setState({ wsStatus: 'reconnecting', hubLatency: 22 }));
   expect(svg.querySelector('circle').getAttribute('stroke-dasharray')).toBe('4 6');
+  await act(async () => store.setState({ wsStatus: 'live', hubLatency: null }));
+  expect(svg.querySelector('circle').getAttribute('stroke-dasharray')).toBe('4 6');
+  // Remote Hub origin via desktop gateway meta tag still enters coasting on high RTT (>800ms).
+  const hubOriginMeta = document.createElement('meta');
+  hubOriginMeta.setAttribute('name', 'orbit-hub-origin');
+  hubOriginMeta.setAttribute('content', 'https://orbit.example.ts.net');
+  document.head.appendChild(hubOriginMeta);
+  try {
+    await act(async () => store.setState({ wsStatus: 'live', hubLatency: 900 }));
+    expect(svg.querySelector('circle').getAttribute('stroke-dasharray')).toBe('4 6');
+  } finally {
+    hubOriginMeta.remove();
+  }
   await act(async () => store.setState({ previewPhase: 'umbra' }));
   await vi.advanceTimersByTimeAsync(5000);
   expect(outer.style.transform).toBe(angle);

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -951,5 +953,87 @@ func TestOpenReadOnlyEnforcesQueryOnly(t *testing.T) {
 	}
 	if _, err := roStore.ReadDB().ExecContext(ctx, `INSERT INTO hub_settings (key, value_json, updated_at) VALUES ('ro_probe', '{}', 1)`); err == nil {
 		t.Fatal("expected OpenReadOnly pool to reject write statements via query_only(1)")
+	}
+}
+
+func TestReadPoolLimitsAndConcurrency(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		numCPU      int
+		wantMaxOpen int
+		wantMaxIdle int
+	}{
+		{numCPU: 0, wantMaxOpen: 8, wantMaxIdle: 4},
+		{numCPU: 1, wantMaxOpen: 8, wantMaxIdle: 4},
+		{numCPU: 4, wantMaxOpen: 8, wantMaxIdle: 4},
+		{numCPU: 6, wantMaxOpen: 12, wantMaxIdle: 6},
+		{numCPU: 8, wantMaxOpen: 16, wantMaxIdle: 8},
+		{numCPU: 10, wantMaxOpen: 20, wantMaxIdle: 8},
+		{numCPU: 12, wantMaxOpen: 24, wantMaxIdle: 8},
+		{numCPU: 32, wantMaxOpen: 24, wantMaxIdle: 8},
+	}
+	for _, tc := range cases {
+		gotOpen, gotIdle := store.ReadPoolLimits(tc.numCPU)
+		if gotOpen != tc.wantMaxOpen || gotIdle != tc.wantMaxIdle {
+			t.Fatalf("ReadPoolLimits(%d) = (%d, %d), want (%d, %d)",
+				tc.numCPU, gotOpen, gotIdle, tc.wantMaxOpen, tc.wantMaxIdle)
+		}
+	}
+
+	s := openTestStore(t)
+	wantOpen, _ := store.ReadPoolLimits(runtime.NumCPU())
+	if got := s.ReadDB().Stats().MaxOpenConnections; got != wantOpen {
+		t.Fatalf("ReadDB().Stats().MaxOpenConnections = %d, want %d", got, wantOpen)
+	}
+	if got := s.WriteDB().Stats().MaxOpenConnections; got != 1 {
+		t.Fatalf("WriteDB().Stats().MaxOpenConnections = %d, want 1", got)
+	}
+
+	// Verify 5 simultaneous read-only transactions can be held open without starving the ro pool.
+	const concurrentReaders = 5
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	entered := make(chan struct{}, concurrentReaders)
+	release := make(chan struct{})
+	errCh := make(chan error, concurrentReaders)
+	var wg sync.WaitGroup
+	for range concurrentReaders {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errCh <- s.WithReadTx(ctx, func(tx *sql.Tx) error {
+				var count int
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks`).Scan(&count); err != nil {
+					return err
+				}
+				entered <- struct{}{}
+				select {
+				case <-release:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			})
+		}()
+	}
+
+	for i := range concurrentReaders {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			close(release)
+			wg.Wait()
+			t.Fatalf("timed out waiting for concurrent read tx %d/%d (read pool starved)", i+1, concurrentReaders)
+		}
+	}
+	close(release)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent WithReadTx failed: %v", err)
+		}
 	}
 }

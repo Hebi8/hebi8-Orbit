@@ -12,7 +12,7 @@ import {
 } from '../lib/seenStorage';
 import { recordObservedHubSeq } from '../lib/freshness';
 import { agentAuthSessionKey, mergeAgentAuthSession } from '../lib/v41';
-import { defaultCurfew, isCurfewActive, orbitPhase, type CurfewCutoff, type OrbitPhase } from '../lib/orbit';
+import { defaultCurfew, isCurfewActive, isLoopbackHubOrigin, orbitPhase, type CurfewCutoff, type OrbitPhase } from '../lib/orbit';
 import { isValidIDEScheme } from '../lib/ide';
 import { isPreview, workspaceKey } from '../preview/mode';
 
@@ -22,7 +22,7 @@ export type OrbitLocale = 'zh-CN' | 'ja-JP' | 'en-US';
 export const ORBIT_LOCALES: readonly OrbitLocale[] = ['zh-CN', 'ja-JP', 'en-US'];
 export const ORBIT_LOCALE_KEY = 'orbit.locale.v1';
 export const ORBIT_DESKTOP_NOTIFICATIONS_KEY = 'orbit.desktopNotifications.v1';
-export type WSConnectionStatus = 'connecting' | 'live' | 'reconnecting';
+export type WSConnectionStatus = 'connecting' | 'live' | 'reconnecting' | 'offline';
 export type ReviewTab = 'code' | 'art';
 export type ReviewCodeScope = 'step' | 'total';
 
@@ -665,8 +665,16 @@ export function toast(text: string, tone: 'info' | 'err' = 'info', action?: Toas
 }
 
 export function selectOrbitPhase(s: WorkbenchState): OrbitPhase {
-  return orbitPhase(s.curfewActive || s.previewPhase === 'umbra',
-    s.wsStatus === 'reconnecting' || s.previewPhase === 'coasting', s.hubLatency);
+  const rest = s.curfewActive || s.previewPhase === 'umbra';
+  const reconnecting = s.wsStatus === 'reconnecting' || s.wsStatus === 'offline' || s.previewPhase === 'coasting';
+  const localLive =
+    !rest &&
+    !reconnecting &&
+    typeof s.hubLatency === 'number' &&
+    s.hubLatency > 800 &&
+    s.wsStatus === 'live' &&
+    isLoopbackHubOrigin();
+  return orbitPhase(rest, reconnecting, s.hubLatency, localLive);
 }
 
 export function useResting() {

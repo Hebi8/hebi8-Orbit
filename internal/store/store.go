@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -139,6 +140,11 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	return s, nil
 }
 
+// ReadPoolLimits computes bounded WAL read-only pool limits from the CPU count.
+func ReadPoolLimits(numCPU int) (maxOpen, maxIdle int) {
+	return max(8, min(24, numCPU*2)), max(4, min(8, numCPU))
+}
+
 // OpenReadOnly opens an existing database without a writer, schema migration or repair.
 func OpenReadOnly(ctx context.Context, dbPath string) (*Store, error) {
 	absPath, err := filepath.Abs(dbPath)
@@ -159,8 +165,9 @@ func OpenReadOnly(ctx context.Context, dbPath string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open read sqlite pool: %w", err)
 	}
-	ro.SetMaxOpenConns(4)
-	ro.SetMaxIdleConns(2)
+	maxOpen, maxIdle := ReadPoolLimits(runtime.NumCPU())
+	ro.SetMaxOpenConns(maxOpen)
+	ro.SetMaxIdleConns(maxIdle)
 
 	if err := ro.PingContext(ctx); err != nil {
 		_ = ro.Close()

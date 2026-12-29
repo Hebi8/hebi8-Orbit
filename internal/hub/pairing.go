@@ -267,7 +267,7 @@ func (s *Server) handleCreatePairingCode(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	discID, _ := s.store.EnsureDiscoveryID(r.Context())
+	discID, _ := s.ensureDiscoveryID(r.Context())
 	fp := derivePairingFingerprint(normalized, discID)
 	_, tsShared, tsOrigin, _, _ := s.probeTailscaleState(r.Context())
 	if tsShared && tsOrigin != "" {

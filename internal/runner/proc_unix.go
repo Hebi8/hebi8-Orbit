@@ -4,11 +4,31 @@ package runner
 
 import (
 	"errors"
+	"os"
 	"os/exec"
 	"sync"
 	"syscall"
 	"time"
 )
+
+const childWorkerNice = 10
+
+func lowerChildProcessGroupPriority(cmd *exec.Cmd, pgid int) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	pid := cmd.Process.Pid
+	if pid <= 0 || pid == os.Getpid() {
+		return
+	}
+	selfPgrp := syscall.Getpgrp()
+	if pgid > 0 && pgid != selfPgrp {
+		if err := syscall.Setpriority(syscall.PRIO_PGRP, pgid, childWorkerNice); err == nil {
+			return
+		}
+	}
+	_ = syscall.Setpriority(syscall.PRIO_PROCESS, pid, childWorkerNice)
+}
 
 func setProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -62,9 +82,11 @@ func startManagedProcessTree(cmd *exec.Cmd) (*managedProcessTree, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	pgid := processGroupID(cmd)
+	lowerChildProcessGroupPriority(cmd, pgid)
 	return &managedProcessTree{
 		cmd:  cmd,
-		pgid: processGroupID(cmd),
+		pgid: pgid,
 	}, nil
 }
 

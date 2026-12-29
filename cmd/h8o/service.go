@@ -198,6 +198,70 @@ WantedBy=default.target
 	return nil
 }
 
+const launchAgentAssociatedBundleID = "io.github.hebi8.h8o-client"
+
+func renderLaunchAgentPlist(kind, label, binPath, cfgDir, logDir, home, curPath string) string {
+	argsXML := fmt.Sprintf("    <string>%s</string>\n    <string>--config-dir</string>\n    <string>%s</string>\n", binPath, cfgDir)
+	if kind == "runner" {
+		argsXML += fmt.Sprintf("    <string>--h8o-bin-dir</string>\n    <string>%s</string>\n", filepath.Dir(binPath))
+	}
+	pathParts := []string{
+		filepath.Dir(binPath),
+		filepath.Join(home, ".local", "bin"),
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+		"/usr/bin",
+		"/bin",
+	}
+	if trimmed := strings.TrimSpace(curPath); trimmed != "" {
+		pathParts = append(pathParts, strings.Split(trimmed, ":")...)
+	}
+	seenPath := map[string]struct{}{}
+	dedupPath := make([]string, 0, len(pathParts))
+	for _, p := range pathParts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, ok := seenPath[p]; ok {
+			continue
+		}
+		seenPath[p] = struct{}{}
+		dedupPath = append(dedupPath, p)
+	}
+	pathEnv := strings.Join(dedupPath, ":")
+	logPath := filepath.Join(logDir, kind+".log")
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>%s</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>%s</string>
+  </array>
+  <key>ProgramArguments</key>
+  <array>
+%s  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>%s</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>%s</string>
+  <key>StandardErrorPath</key>
+  <string>%s</string>
+</dict>
+</plist>
+`, label, launchAgentAssociatedBundleID, argsXML, pathEnv, logPath, logPath)
+}
+
 func installLaunchAgent(ctx context.Context, kind, cfgDir, dataDir, _ string, force bool, w io.Writer) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -220,60 +284,7 @@ func installLaunchAgent(ctx context.Context, kind, cfgDir, dataDir, _ string, fo
 		if err := os.MkdirAll(agentsDir, 0o755); err != nil {
 			return err
 		}
-		argsXML := fmt.Sprintf("    <string>%s</string>\n    <string>--config-dir</string>\n    <string>%s</string>\n", binPath, cfgDir)
-		if kind == "runner" {
-			argsXML += fmt.Sprintf("    <string>--h8o-bin-dir</string>\n    <string>%s</string>\n", filepath.Dir(binPath))
-		}
-		pathParts := []string{
-			filepath.Dir(binPath),
-			filepath.Join(home, ".local", "bin"),
-			"/opt/homebrew/bin",
-			"/usr/local/bin",
-			"/usr/bin",
-			"/bin",
-		}
-		if curPath := strings.TrimSpace(os.Getenv("PATH")); curPath != "" {
-			pathParts = append(pathParts, strings.Split(curPath, ":")...)
-		}
-		seenPath := map[string]struct{}{}
-		dedupPath := make([]string, 0, len(pathParts))
-		for _, p := range pathParts {
-			p = strings.TrimSpace(p)
-			if p == "" {
-				continue
-			}
-			if _, ok := seenPath[p]; ok {
-				continue
-			}
-			seenPath[p] = struct{}{}
-			dedupPath = append(dedupPath, p)
-		}
-		pathEnv := strings.Join(dedupPath, ":")
-		plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>%s</string>
-  <key>ProgramArguments</key>
-  <array>
-%s  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key>
-    <string>%s</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>%s</string>
-  <key>StandardErrorPath</key>
-  <string>%s</string>
-</dict>
-</plist>
-`, label, argsXML, pathEnv, filepath.Join(logDir, kind+".log"), filepath.Join(logDir, kind+".log"))
+		plist := renderLaunchAgentPlist(kind, label, binPath, cfgDir, logDir, home, os.Getenv("PATH"))
 		if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
 			return err
 		}

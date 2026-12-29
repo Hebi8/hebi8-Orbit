@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
+import { ApiError, assertWorkWrite, workOffline } from '../src/lib/api';
 import { createImeGuardController, IME_TRAILING_ENTER_WINDOW_MS } from '../src/lib/ime';
-import { defaultCurfew, isCurfewActive, orbitPhase } from '../src/lib/orbit';
+import { defaultCurfew, isCurfewActive, isLoopbackHubOrigin, orbitPhase } from '../src/lib/orbit';
+import { useWorkbenchStore } from '../src/store/useWorkbenchStore';
 
 test('local curfew includes the start, crosses midnight, releases at resume, and prioritizes rest over roaming', () => {
   const cutoff = { enabled: true, timeHHMM: '23:30' };
@@ -25,6 +27,84 @@ test('local curfew includes the start, crosses midnight, releases at resume, and
   assert.equal(orbitPhase(false, false, null), 'coasting');
   assert.equal(orbitPhase(false, true, 10), 'coasting');
   assert.equal(orbitPhase(true, true, null), 'umbra');
+
+  const phaseCases: Array<{
+    rest: boolean;
+    reconnecting: boolean;
+    latency: number | null | undefined;
+    localLive: boolean;
+    want: 'in-orbit' | 'coasting' | 'umbra';
+  }> = [
+    { rest: false, reconnecting: false, latency: 900, localLive: true, want: 'in-orbit' },
+    { rest: false, reconnecting: false, latency: 2500, localLive: true, want: 'in-orbit' },
+    { rest: false, reconnecting: false, latency: 900, localLive: false, want: 'coasting' },
+    { rest: false, reconnecting: false, latency: null, localLive: true, want: 'coasting' },
+    { rest: false, reconnecting: true, latency: 12, localLive: true, want: 'coasting' },
+    { rest: true, reconnecting: false, latency: 12, localLive: true, want: 'umbra' },
+  ];
+  for (const tc of phaseCases) {
+    assert.equal(orbitPhase(tc.rest, tc.reconnecting, tc.latency, tc.localLive), tc.want);
+  }
+});
+
+test('isLoopbackHubOrigin distinguishes loopback from remote origins and assertWorkWrite allows high loopback latency', () => {
+  const originCases: Array<[string, boolean]> = [
+    ['http://127.0.0.1:4310', true],
+    ['https://127.0.0.2:4310', true],
+    ['http://127.255.255.1', true],
+    ['127.0.0.1:4310', true],
+    ['http://localhost:5173', true],
+    ['http://LOCALHOST.:4310', true],
+    ['localhost', true],
+    ['http://[::1]:4310', true],
+    ['http://[0:0:0:0:0:0:0:1]:4310', true],
+    ['::1', true],
+    ['[::1]', true],
+    ['[::1]:4310', true],
+    ['https://orbit.example.ts.net', false],
+    ['http://192.0.2.20:4310', false],
+    ['http://198.51.100.10:4310', false],
+    ['https://localhost.example.com', false],
+    ['https://127.0.0.1.nip.io', false],
+    ['http://localhost@example.com', false],
+    ['file://localhost/tmp', false],
+    ['', false],
+    ['not a url', false],
+  ];
+  for (const [origin, want] of originCases) {
+    assert.equal(isLoopbackHubOrigin(origin), want, `isLoopbackHubOrigin(${JSON.stringify(origin)})`);
+  }
+
+  const prev = useWorkbenchStore.getState();
+  try {
+    useWorkbenchStore.setState({
+      curfewCutoff: defaultCurfew,
+      curfewActive: false,
+      previewPhase: null,
+      wsStatus: 'live',
+      hubLatency: 2500,
+    });
+    assert.doesNotThrow(() => assertWorkWrite(true));
+    assert.equal(workOffline(useWorkbenchStore.getState()), false);
+
+    useWorkbenchStore.setState({ wsStatus: 'offline' });
+    assert.equal(workOffline(useWorkbenchStore.getState()), true);
+
+    useWorkbenchStore.setState({ wsStatus: 'live', previewPhase: 'coasting' });
+    assert.equal(workOffline(useWorkbenchStore.getState()), true);
+    assert.throws(
+      () => assertWorkWrite(true),
+      (err: unknown) => err instanceof ApiError && err.code === 'OFFLINE',
+    );
+  } finally {
+    useWorkbenchStore.setState({
+      curfewCutoff: prev.curfewCutoff,
+      curfewActive: prev.curfewActive,
+      previewPhase: prev.previewPhase,
+      wsStatus: prev.wsStatus,
+      hubLatency: prev.hubLatency,
+    });
+  }
 });
 
 test('IME guard blocks only synchronous 25ms one-shot trailing Enter and never swallows independent Enter or Arrow/Esc', () => {

@@ -25,6 +25,8 @@ func setProcessGroup(cmd *exec.Cmd) {
 	}
 }
 
+func lowerChildProcessGroupPriority(_ *exec.Cmd, _ int) {}
+
 // processGroupID is strictly allocation-free and handle-free so existing callers
 // (such as quota probes) never leak OS handles on normal exit.
 func processGroupID(cmd *exec.Cmd) int {

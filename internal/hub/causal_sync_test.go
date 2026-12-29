@@ -15,6 +15,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
 
 func dialClientWS(t *testing.T, tsURL, query string) *websocket.Conn {
@@ -352,5 +353,89 @@ func TestRollbackDispatchedAttemptEmitsCompensatingEvent(t *testing.T) {
 		if _, exists := rbEv.Payload["dispatchedAt"]; !exists || rbEv.Payload["dispatchedAt"] != nil {
 			t.Fatalf("expected dispatchedAt=nil in compensating event payload, got %+v", rbEv.Payload)
 		}
+	}
+}
+
+func TestHealthEndpointInMemoryZeroSQLite(t *testing.T) {
+	t.Parallel()
+	env := setupLightHubEnv(t)
+	ctx := context.Background()
+
+	type healthPayload struct {
+		OK          bool   `json:"ok"`
+		Service     string `json:"service"`
+		Version     string `json:"version"`
+		DiscoveryID string `json:"discoveryId"`
+	}
+	getHealth := func() (healthPayload, int64) {
+		t.Helper()
+		resp, raw := causalJSONReq(t, http.MethodGet, env.ts.URL+"/api/health", nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/health status=%d body=%s", resp.StatusCode, string(raw))
+		}
+		seq := parseHubSeqHeader(t, resp)
+		var body healthPayload
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatalf("unmarshal /api/health: %v (raw=%s)", err, string(raw))
+		}
+		if !body.OK || body.Service != "hebi8-orbit-hub" {
+			t.Fatalf("unexpected /api/health payload: %+v", body)
+		}
+		return body, seq
+	}
+
+	// 1. First /api/health warms discoveryId and returns X-Orbit-Hub-Seq.
+	h1, seq1 := getHealth()
+	if strings.TrimSpace(h1.DiscoveryID) == "" {
+		t.Fatalf("expected non-empty discoveryId on initial /api/health, got %+v", h1)
+	}
+
+	// 2. Creating a task advances /api/health's X-Orbit-Hub-Seq.
+	rCreate, rawCreate := causalJSONReq(t, http.MethodPost, env.ts.URL+"/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:   "health-seq-advance-task",
+		Goal:    "advance broker seq",
+		Adapter: "agy",
+	})
+	if rCreate.StatusCode != http.StatusCreated && rCreate.StatusCode != http.StatusOK {
+		t.Fatalf("POST create task status=%d body=%s", rCreate.StatusCode, string(rawCreate))
+	}
+	createSeq := parseHubSeqHeader(t, rCreate)
+	h2, seq2 := getHealth()
+	if seq2 < createSeq || seq2 <= seq1 {
+		t.Fatalf("expected /api/health X-Orbit-Hub-Seq to advance: initial=%d create=%d health=%d", seq1, createSeq, seq2)
+	}
+	if h2.DiscoveryID != h1.DiscoveryID {
+		t.Fatalf("expected stable discoveryId %q, got %q", h1.DiscoveryID, h2.DiscoveryID)
+	}
+
+	// 3. Updating network_settings discoveryId + refreshEffectiveRegistry (via ReloadConfig) updates /api/health.
+	const updatedDiscoveryID = "orb-reloaded-cache-01"
+	if _, _, err := env.st.UpdateDynamicNetworkSettings(ctx, "test", func(cur *store.DynamicNetworkSettings) error {
+		cur.DiscoveryID = updatedDiscoveryID
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateDynamicNetworkSettings: %v", err)
+	}
+	if _, err := env.srv.ReloadConfig(ctx); err != nil {
+		t.Fatalf("ReloadConfig: %v", err)
+	}
+	h3, seq3 := getHealth()
+	if h3.DiscoveryID != updatedDiscoveryID {
+		t.Fatalf("expected updated discoveryId %q after refreshEffectiveRegistry, got %q", updatedDiscoveryID, h3.DiscoveryID)
+	}
+	if seq3 < seq2 {
+		t.Fatalf("expected monotonic X-Orbit-Hub-Seq >= %d, got %d", seq2, seq3)
+	}
+
+	// 4. Closing SQLite read pool proves cached GET /api/health executes ZERO SQLite queries.
+	if err := env.st.ReadDB().Close(); err != nil {
+		t.Fatalf("close ReadDB: %v", err)
+	}
+	h4, seq4 := getHealth()
+	if h4.DiscoveryID != updatedDiscoveryID {
+		t.Fatalf("expected cached discoveryId %q with closed ReadDB, got %q", updatedDiscoveryID, h4.DiscoveryID)
+	}
+	if seq4 < seq3 {
+		t.Fatalf("expected monotonic X-Orbit-Hub-Seq >= %d with closed ReadDB, got %d", seq3, seq4)
 	}
 }

@@ -85,6 +85,7 @@ func (r *Runner) handleMeshPTY(ctx context.Context, mc *protocol.MeshConn, spec 
 	_ = pts.Close()
 
 	ptyPGID := cmd.Process.Pid
+	lowerChildProcessGroupPriority(cmd, ptyPGID)
 	ptyCtx, cancelPTY := context.WithCancel(ctx)
 	defer cancelPTY()
 

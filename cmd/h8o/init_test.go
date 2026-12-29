@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"flag"
 	"net/http"
 	"net/http/httptest"
@@ -462,6 +463,45 @@ func TestDetectLocalAdaptersDefaultIdleCloseSeconds(t *testing.T) {
 		}
 		if cfg.IdleCloseSeconds != 14400 {
 			t.Fatalf("adapter %q IdleCloseSeconds=%d, want 14400", name, cfg.IdleCloseSeconds)
+		}
+	}
+}
+
+func TestRenderLaunchAgentPlistAssociatedBundleID(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		kind          string
+		wantLabel     string
+		wantH8oBinDir bool
+	}{
+		{kind: "hub", wantLabel: "io.github.hebi8.h8o-hub", wantH8oBinDir: false},
+		{kind: "runner", wantLabel: "io.github.hebi8.h8o-runner", wantH8oBinDir: true},
+	} {
+		plist := renderLaunchAgentPlist(
+			tc.kind,
+			tc.wantLabel,
+			"/home/orbit/.local/bin/h8o-"+tc.kind,
+			"/home/orbit/.config/hebi8-orbit",
+			"/home/orbit/.local/share/hebi8-orbit/logs",
+			"/home/orbit",
+			"/usr/bin:/bin",
+		)
+		if !strings.Contains(plist, "<key>AssociatedBundleIdentifiers</key>") {
+			t.Fatalf("%s plist missing AssociatedBundleIdentifiers key:\n%s", tc.kind, plist)
+		}
+		if !strings.Contains(plist, "<string>io.github.hebi8.h8o-client</string>") {
+			t.Fatalf("%s plist missing io.github.hebi8.h8o-client bundle identifier:\n%s", tc.kind, plist)
+		}
+		if !strings.Contains(plist, "<string>"+tc.wantLabel+"</string>") {
+			t.Fatalf("%s plist missing label %q:\n%s", tc.kind, tc.wantLabel, plist)
+		}
+		if hasFlag := strings.Contains(plist, "<string>--h8o-bin-dir</string>"); hasFlag != tc.wantH8oBinDir {
+			t.Fatalf("%s plist --h8o-bin-dir=%v, want %v", tc.kind, hasFlag, tc.wantH8oBinDir)
+		}
+		var doc any
+		if err := xml.Unmarshal([]byte(plist), &doc); err != nil {
+			t.Fatalf("%s plist is not valid XML: %v", tc.kind, err)
 		}
 	}
 }

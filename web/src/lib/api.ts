@@ -1,7 +1,7 @@
 import { isPreview, workspaceKey } from '../preview/mode';
 import { blobPath, cachedBlob, putCachedBlob, saveBlob } from './blobCache';
 import { nextHttpRequestStamp, parseHubSeqHeader, recordHttpHubSeq } from './freshness';
-import { isCurfewActive } from './orbit';
+import { isCurfewActive, resolveEffectiveHubOrigin } from './orbit';
 import { registerSeenSyncTransport, useWorkbenchStore } from '../store/useWorkbenchStore';
 import type {
   GateInput, GitHubPollResult, GitHubSource, GitHubSourceInput, RSSInput, RSSPollResult, RSSSource,
@@ -228,12 +228,7 @@ export function isDesktopShell(): boolean {
 }
 
 export function getHubOrigin(): string {
-  if (typeof document !== 'undefined') {
-    const meta = document.querySelector<HTMLMetaElement>('meta[name="orbit-hub-origin"]');
-    const val = meta?.content?.trim();
-    if (val) return val.replace(/\/+$/, '');
-  }
-  return typeof window !== 'undefined' ? window.location.origin : '';
+  return resolveEffectiveHubOrigin();
 }
 
 /**
@@ -279,7 +274,12 @@ type FetchOptions = Omit<RequestInit, 'body'> & {
 };
 
 export function workOffline(s: ReturnType<typeof useWorkbenchStore.getState>) {
-  return s.wsStatus === 'reconnecting' || s.hubLatency === null || s.previewPhase === 'coasting';
+  return (
+    s.wsStatus === 'reconnecting' ||
+    s.wsStatus === 'offline' ||
+    s.hubLatency === null ||
+    s.previewPhase === 'coasting'
+  );
 }
 
 export function assertWorkWrite(requireOnline = true) {

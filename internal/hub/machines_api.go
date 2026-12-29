@@ -91,6 +91,9 @@ func (s *Server) refreshEffectiveRegistry(ctx context.Context) error {
 	}
 	s.dynNet = dynNet
 	s.mu.Unlock()
+	s.discoveryIDMu.Lock()
+	s.setCachedDiscoveryID(dynNet.DiscoveryID)
+	s.discoveryIDMu.Unlock()
 	return nil
 }
 
@@ -324,7 +327,7 @@ func (s *Server) buildSetupStatus(ctx context.Context, machines []protocol.Machi
 		}
 	}
 	ts := s.setupTailscaleState()
-	discID, _ := s.store.EnsureDiscoveryID(ctx)
+	discID, _ := s.ensureDiscoveryID(ctx)
 	dutyPriority, activeDuty := s.effectiveDutyPriority(machines)
 	host := s.buildHubHostView(machines)
 	s.mu.RLock()
@@ -1322,7 +1325,7 @@ func formatTailscaleOrigin(dnsName string, port int) string {
 }
 
 func (s *Server) handleDiscoverNetwork(w http.ResponseWriter, r *http.Request) {
-	discID, _ := s.store.EnsureDiscoveryID(r.Context())
+	discID, _ := s.ensureDiscoveryID(r.Context())
 	boot, err := s.store.Bootstrap(r.Context(), s.effectiveYAMLMachines())
 	if err != nil {
 		writeAPIError(w, 500, "ERR_NETWORK_DISCOVERY", err.Error())
@@ -1526,7 +1529,7 @@ func (s *Server) buildNetworkSettingsView(ctx context.Context, refresh bool) pro
 		dyn = s.dynNet
 		s.mu.RUnlock()
 	}
-	discID, _ := s.store.EnsureDiscoveryID(ctx)
+	discID, _ := s.ensureDiscoveryID(ctx)
 	boot, _ := s.store.Bootstrap(ctx, s.effectiveYAMLMachines())
 	dutyPriority, activeDuty := s.effectiveDutyPriority(boot.Machines)
 	host := s.buildHubHostView(boot.Machines)
