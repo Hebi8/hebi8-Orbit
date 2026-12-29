@@ -6,12 +6,14 @@ import { expect, it, vi } from 'vitest';
 import { seedTimelineAttemptRaw } from '../src/hooks/queries';
 import { api } from '../src/lib/api';
 import { buildSegments } from '../src/lib/segments';
+import { voiceCallController } from '../src/lib/voiceCall';
 import { Segments } from '../src/session/Segments';
 import { SessionConversation } from '../src/session/SessionConversation';
 import { Turn } from '../src/session/Turn';
 import { extractBusReplyCandidates } from '../src/session/VoiceCallControls';
 import { createPreviewApi } from '../src/preview/api';
 import { mountWithQuery } from './support/queryView.mjs';
+import { createVoiceCallHarness, feedUtterance, LOUD_FRAME, setVoiceSettings } from './support/voiceCallHarness.mjs';
 
 function makeBaseTl(overrides = {}) {
   return {
@@ -991,6 +993,358 @@ it('renders ground-truth ContextInjectionRail only when attempt.state_changed ca
       expect(warmTurn?.querySelector('details.ctx-inj-rail')).toBeNull();
     } finally {
       view.unmount();
+    }
+  }
+});
+
+it('promotes oversized and structured bus_say and voiceMode msg to full-width Detail while keeping metadata and PA cross-dir cards', () => {
+  const promotedCases = [
+    ['over-280 chars', '长'.repeat(281)],
+    ['5+ non-empty lines', '第一行\n第二行\n第三行\n第四行\n第五行'],
+    ['GFM table', '| 指标 | 数值 |\n| --- | --- |\n| p95 | 12ms |'],
+    ['code fence', '```ts\nexport const ok = true;\n```'],
+    ['heading', '### 阶段结论\n已通过验证。'],
+    ['4+ list items', '- 一\n- 二\n- 三\n- 四'],
+  ];
+
+  // 1. Short conversational Say remains `.say-msg`; forced-Detail `bus_say(body)` promotes with anchor/edited/interrupted/runTrigger intact.
+  const shortView = mountWithQuery(
+    createElement(Segments, {
+      segs: [{ kind: 'busReply', key: 'br-short', eventId: 'evt-short', seq: 1, text: '简短口语答复。', createdAt: 1_700_000_000_000 }],
+      taskId: 'tsk_promo',
+    }),
+  );
+  try {
+    expect(shortView.container.querySelectorAll('.say-msg.bus-reply-seg')).toHaveLength(1);
+    expect(shortView.container.querySelectorAll('.turn-detail-card[data-detail-surface="true"]')).toHaveLength(0);
+  } finally {
+    shortView.unmount();
+  }
+
+  for (const [label, body] of promotedCases) {
+    const onJump = vi.fn();
+    const view = mountWithQuery(
+      createElement(Segments, {
+        segs: [{
+          kind: 'busReply',
+          key: `br-${label}`,
+          eventId: `evt-${label}`,
+          seq: 2,
+          text: body,
+          createdAt: 1_700_000_001_000,
+          editedAt: 1_700_000_002_000,
+          interrupted: label === 'heading',
+          replyTo: 'msg_ref_1',
+        }],
+        taskId: 'tsk_promo',
+        isPA: true,
+        onJumpToAnchor: onJump,
+        jumpFallbackByEventId: { [`evt-${label}`]: '原始提问摘要' },
+        runInspectorTrigger: createElement('button', { type: 'button', className: 'pa-run-btn' }, '查看运行'),
+      }),
+    );
+    try {
+      expect(view.container.querySelectorAll('.say-msg'), label).toHaveLength(0);
+      const card = view.container.querySelector('.turn-detail-card.bus-reply-seg.bus-detail-only[data-detail-surface="true"]');
+      expect(card, label).toBeTruthy();
+      expect(card?.getAttribute('data-event-id'), label).toBe(`evt-${label}`);
+      expect(card?.querySelector('.bus-reply-ref-fallback')?.textContent, label).toContain('原始提问摘要');
+      expect(card?.querySelector('.pa-run-btn')?.textContent, label).toBe('查看运行');
+      if (label === 'heading') {
+        expect(card?.getAttribute('data-interrupted')).toBe('true');
+        expect(card?.textContent).toContain('已打断');
+      } else {
+        expect(card?.textContent).toContain('已编辑');
+      }
+      act(() => card?.querySelector('.bus-reply-anchor')?.click());
+      expect(onJump).toHaveBeenCalledWith('msg_ref_1', `evt-${label}`);
+    } finally {
+      view.unmount();
+    }
+  }
+
+  // 2. Dual full-width Detail when forced-Detail body also carries attached detail (zero narrow `.say-msg`).
+  const dualView = mountWithQuery(
+    createElement(Segments, {
+      segs: [{
+        kind: 'busReply',
+        key: 'br-dual',
+        eventId: 'evt-dual',
+        seq: 3,
+        text: '### 主体结构\n第一段说明。',
+        detail: '| 列 | 值 |\n| --- | --- |\n| ok | 1 |',
+        createdAt: 1_700_000_003_000,
+      }],
+      taskId: 'tsk_promo',
+      isPA: true,
+      runInspectorTrigger: createElement('button', { type: 'button', className: 'pa-run-btn' }, '查看运行'),
+    }),
+  );
+  try {
+    expect(dualView.container.querySelectorAll('.say-msg')).toHaveLength(0);
+    const cards = [...dualView.container.querySelectorAll('.turn-detail-card[data-detail-surface="true"]')];
+    expect(cards).toHaveLength(2);
+    expect(cards[0].getAttribute('data-event-id')).toBe('evt-dual');
+    expect(cards[0].textContent).toContain('主体结构');
+    expect(cards[1].classList.contains('is-attached')).toBe(true);
+    expect(cards[1].getAttribute('data-detail-of')).toBe('evt-dual');
+    expect(cards[1].querySelector('.pa-run-btn')?.textContent).toBe('查看运行');
+  } finally {
+    dualView.unmount();
+  }
+
+  // 3. Voice Mode `msg` (`renderMsgAsSay=true`) keeps short & late messages in `.say-msg`, while promoting structured/long `msg`.
+  const voiceMsgView = mountWithQuery(
+    createElement(Segments, {
+      segs: [
+        { kind: 'msg', key: 'm-struct', seq: 10, targetId: 'evt-vm-struct', text: '### 语音对照表\n| A | B |\n| --- | --- |\n| 1 | 2 |', createdAt: 1_700_000_010_000 },
+        { kind: 'msg', key: 'm-late', seq: 11, targetId: 'evt-vm-late', text: '### 迟到标题', late: true, createdAt: 1_700_000_011_000 },
+      ],
+      taskId: 'tsk_promo',
+      isVoiceC2C: true,
+      renderMsgAsSay: true,
+      voiceMode: true,
+      runInspectorTrigger: createElement('button', { type: 'button', className: 'pa-run-btn' }, '查看推理'),
+    }),
+  );
+  try {
+    const detail = voiceMsgView.container.querySelector('.turn-detail-card[data-event-id="evt-vm-struct"][data-detail-surface="true"]');
+    expect(detail).toBeTruthy();
+    expect(detail?.textContent).toContain('语音对照表');
+    expect(voiceMsgView.container.querySelector('.say-msg.is-late[data-event-id="evt-vm-late"]')).toBeTruthy();
+    expect(voiceMsgView.container.querySelector('.pa-run-btn')?.textContent).toBe('查看推理');
+  } finally {
+    voiceMsgView.unmount();
+  }
+
+  // 4. Promoted Hebi8 (`_pa`) bus_say preserves `#/t/<taskId>` cross-directory jump card (`paCrossDirCards`).
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const paRaw = [{
+    seq: 1,
+    eventId: 'evt_pa_promo',
+    streamId: 'att_pa_promo',
+    projectId: '_pa',
+    taskId: 'tsk_pa_promo',
+    attemptId: 'att_pa_promo',
+    actorKind: 'agent',
+    actorId: 'agy',
+    kind: 'acp.message_batch',
+    visibility: 'raw_acp',
+    payload: {
+      source: 'bus_say',
+      phase: 'final_answer',
+      text: '### 跨目录进展\n\n已整理 [目标会话](#/t/tsk_target_jump) 的全部回归结果。',
+    },
+    createdAt: 1_700_000_020_000,
+  }];
+  qc.setQueryData(['attempt-raw', 'att_pa_promo'], paRaw);
+  const paTl = makeBaseTl({
+    task: { taskId: 'tsk_pa_promo', projectId: '_pa', title: 'Hebi8' },
+    attempts: [{
+      attemptId: 'att_pa_promo', taskId: 'tsk_pa_promo', projectId: '_pa', attemptNo: 1,
+      machineId: 'mac-node', adapter: 'agy', triggerKind: 'initial', initiatorActorKind: 'human',
+      promptText: '汇报进展', state: 'succeeded', startedAt: 1_700_000_019_000, finishedAt: 1_700_000_025_000,
+    }],
+    replyEventIds: { att_pa_promo: 'evt_pa_promo' },
+    recentAttemptRaw: { att_pa_promo: paRaw },
+    attemptRawComplete: { att_pa_promo: true },
+  });
+  const extraTasks = [{
+    taskId: 'tsk_target_jump', projectId: 'orbit', title: '目标会话', goal: 'Jump test',
+    requiredCapability: 'code', preferredAdapter: 'agy', state: 'in_review',
+    openAnnotationCount: 0, deliveryCount: 0, queuedInputCount: 0, workerCount: 0,
+    version: 1, readyVersion: 1, createdBy: 'human', createdAt: 1_700_000_000_000, updatedAt: 1_700_000_000_000,
+  }];
+  const paView = mountWithQuery(createElement(SessionConversation, { taskId: 'tsk_pa_promo', tl: paTl, extraTasks, displayOnly: true }), qc);
+  try {
+    const t = paView.container.querySelector('#turn-att_pa_promo');
+    expect(t?.querySelectorAll('.say-msg')).toHaveLength(0);
+    expect(t?.querySelectorAll('.turn-detail-card[data-detail-surface="true"]')).toHaveLength(1);
+    expect(t?.querySelectorAll('.h8-cross-card')).toHaveLength(1);
+    expect(t?.querySelector('.h8-cross-card')?.textContent).toContain('目标会话');
+  } finally {
+    paView.unmount();
+  }
+});
+
+it('skips TTS for forced-Detail bus_say without valid spoken, speaks explicit short spoken, and avoids /voice-interrupt truncation on promoted Detail', async () => {
+  const mkEv = (seq, eventId, payload) => ({
+    seq, eventId, streamId: 'att_tts', projectId: 'orbit', taskId: 'tsk_tts_gate', attemptId: 'att_tts',
+    actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch', visibility: 'raw_acp',
+    payload: { source: 'bus_say', ...payload }, createdAt: 1_700_000_000_000 + seq * 1000,
+  });
+
+  // 1. extractBusReplyCandidates filtering & editOf clearing.
+  const cands = extractBusReplyCandidates([
+    mkEv(1, 'e_skip_table', { text: '| A | B |\n| --- | --- |\n| 1 | 2 |' }),
+    mkEv(2, 'e_skip_long', { text: '字'.repeat(281) }),
+    mkEv(3, 'e_skip_big_spoken', { text: '### 标题\n正文', spoken: '话'.repeat(281) }),
+    mkEv(4, 'e_spoken_ok', { text: '### 对照表\n| A | B |\n| --- | --- |\n| 1 | 2 |', spoken: '对照表已经整理好了。' }),
+    mkEv(5, 'e_short_then_edited', { text: '先说一句短的。' }),
+    mkEv(6, 'e_edit_to_detail', { editOf: 'e_short_then_edited', text: '```ts\nconst x = 1;\n```' }),
+  ]);
+  expect(cands).toHaveLength(1);
+  expect(cands[0].eventId).toBe('e_spoken_ok');
+  expect(cands[0].text).toBe('');
+  expect(cands[0].spoken).toBe('对照表已经整理好了。');
+
+  // 2. Direct voiceCallController.observeBusReplies gating & barge-in protection (no /voice-interrupt on promoted Detail).
+  voiceCallController.resetForTests();
+  const submitted = [];
+  const h = createVoiceCallHarness({
+    transcribeAudio: async () => ({ text: '停' }),
+  });
+  setVoiceSettings({ ttsModel: 'tts-1', ttsVoice: 'alloy' });
+  const unreg = voiceCallController.registerTarget({
+    scopeKey: 'call:tsk_tts_gate',
+    taskId: 'tsk_tts_gate',
+    isBusy: () => false,
+    onSubmitUtterance: (text, _gen, voiceInterrupt) => { submitted.push({ text, voiceInterrupt }); },
+  });
+  try {
+    await voiceCallController.start('call:tsk_tts_gate', [], 0);
+    await act(async () => {
+      voiceCallController.observeBusReplies('tsk_tts_gate', [
+        { eventId: 'd_nospeak', seq: 1, text: '### 标题\n| A | B |\n| --- | --- |\n| 1 | 2 |' },
+        { eventId: 'd_bigspoken', seq: 2, text: '```js\n1+1\n```', spoken: '长'.repeat(281) },
+        { eventId: 'd_withspoken', seq: 3, text: '### 详细报告\n- 1\n- 2\n- 3\n- 4', spoken: '详细报告已经生成，请直接在屏幕上查看。' },
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(h.synthCalls.join('')).toBe('详细报告已经生成，请直接在屏幕上查看。');
+    expect(voiceCallController.getSnapshot().speakingEventId).toBe('d_withspoken');
+
+    // Barging in stops local playback immediately without issuing /voice-interrupt to truncate the promoted Detail body.
+    await act(async () => {
+      await feedUtterance(4, 20, LOUD_FRAME, 20);
+    });
+    expect(h.abortedPlayback).toBe(true);
+    expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
+    expect(h.interruptCalls).toHaveLength(0);
+    expect(submitted).toHaveLength(0);
+  } finally {
+    unreg();
+    voiceCallController.resetForTests();
+  }
+});
+
+it('prevents an in-flight short Say playback cursor from overwriting Detail when editOf promotes it (with or without spoken, before or during barge-in)', async () => {
+  const mkEv = (seq, eventId, payload) => ({
+    seq, eventId, streamId: 'att_edit_promo', projectId: 'orbit', taskId: 'tsk_edit_promo', attemptId: 'att_edit_promo',
+    actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch', visibility: 'raw_acp',
+    payload: { source: 'bus_say', ...payload }, createdAt: 1_700_000_000_000 + seq * 1000,
+  });
+
+  const detailMarkdown = '### 完整指标对照表\n| 指标 | 当前 |\n| --- | --- |\n| p95 | 12ms |';
+  const cases = [
+    {
+      label: 'editOf without spoken + stop_tts barge-in after promotion',
+      editPayload: { editOf: 'e_live', text: detailMarkdown },
+      userSpeech: '停',
+      timing: 'edit_before_barge_in',
+      expectSubmit: false,
+    },
+    {
+      label: 'editOf without spoken + follow-up send barge-in after promotion',
+      editPayload: { editOf: 'e_live', text: detailMarkdown },
+      userSpeech: '顺便把延迟趋势也列出来',
+      timing: 'edit_before_barge_in',
+      expectSubmit: true,
+    },
+    {
+      label: 'editOf with valid short spoken + stop_tts barge-in after promotion',
+      editPayload: { editOf: 'e_live', text: detailMarkdown, spoken: '指标对照表已经整理好了。' },
+      userSpeech: '停',
+      timing: 'edit_before_barge_in',
+      expectSubmit: false,
+    },
+    {
+      label: 'editOf with valid short spoken + follow-up send barge-in after promotion',
+      editPayload: { editOf: 'e_live', text: detailMarkdown, spoken: '指标对照表已经整理好了。' },
+      userSpeech: '帮我对比一下上周的数据',
+      timing: 'edit_before_barge_in',
+      expectSubmit: true,
+    },
+    {
+      label: 'editOf without spoken arriving mid-ASR after barge-in started',
+      editPayload: { editOf: 'e_live', text: detailMarkdown },
+      userSpeech: '停',
+      timing: 'edit_during_asr',
+      expectSubmit: false,
+    },
+    {
+      label: 'editOf with valid short spoken arriving mid-ASR before follow-up send commits',
+      editPayload: { editOf: 'e_live', text: detailMarkdown, spoken: '对照表已更新。' },
+      userSpeech: '再帮我看一眼异常项',
+      timing: 'edit_during_asr',
+      expectSubmit: true,
+    },
+  ];
+
+  for (const tc of cases) {
+    voiceCallController.resetForTests();
+    const submitted = [];
+    let releaseAsr;
+    const h = createVoiceCallHarness({
+      transcribeAudio: () =>
+        tc.timing === 'edit_during_asr'
+          ? new Promise((resolve) => { releaseAsr = () => resolve({ text: tc.userSpeech }); })
+          : Promise.resolve({ text: tc.userSpeech }),
+    });
+    setVoiceSettings({ ttsModel: 'tts-1', ttsVoice: 'alloy' });
+    const unreg = voiceCallController.registerTarget({
+      scopeKey: 'call:tsk_edit_promo',
+      taskId: 'tsk_edit_promo',
+      isBusy: () => false,
+      onSubmitUtterance: (text, _gen, voiceInterrupt) => { submitted.push({ text, voiceInterrupt }); },
+    });
+    try {
+      await voiceCallController.start('call:tsk_edit_promo', [], 0);
+      const ev1 = mkEv(1, 'e_live', { text: '正在整理完整指标对照表，稍候马上为你展示。' });
+      const ev2 = mkEv(2, 'e_live_edit', tc.editPayload);
+
+      // Step 1: Short Say starts playing and acquires active playback cursor.
+      await act(async () => {
+        voiceCallController.observeBusReplies('tsk_edit_promo', extractBusReplyCandidates([ev1]));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(voiceCallController.getSnapshot().speakingEventId, tc.label).toBe('e_live');
+
+      if (tc.timing === 'edit_before_barge_in') {
+        // Step 2: editOf promotes the playing short Say to Detail before barge-in.
+        await act(async () => {
+          voiceCallController.observeBusReplies('tsk_edit_promo', extractBusReplyCandidates([ev1, ev2]));
+          await Promise.resolve();
+        });
+        await act(async () => {
+          await feedUtterance(4, 20, LOUD_FRAME, 20);
+        });
+      } else {
+        // Step 2: User barges in while short Say is still un-edited; editOf arrives during ASR before commit.
+        await act(async () => {
+          await feedUtterance(4, 20, LOUD_FRAME, 0);
+          voiceCallController.observeBusReplies('tsk_edit_promo', extractBusReplyCandidates([ev1, ev2]));
+          releaseAsr?.();
+          await new Promise((r) => setTimeout(r, 20));
+        });
+      }
+
+      expect(h.abortedPlayback, tc.label).toBe(true);
+      expect(voiceCallController.getSnapshot().speakingEventId, tc.label).toBeNull();
+      expect(h.interruptCalls, tc.label).toHaveLength(0);
+      if (tc.expectSubmit) {
+        expect(submitted, tc.label).toHaveLength(1);
+        expect(submitted[0].text, tc.label).toBe(tc.userSpeech);
+        expect(submitted[0].voiceInterrupt, tc.label).toBeUndefined();
+      } else {
+        expect(submitted, tc.label).toHaveLength(0);
+      }
+    } finally {
+      unreg();
+      voiceCallController.resetForTests();
     }
   }
 });

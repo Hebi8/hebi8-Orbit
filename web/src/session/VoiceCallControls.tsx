@@ -9,7 +9,9 @@ import type {
   VoiceInterruptNote,
   VoiceStreamNote,
 } from '../generated/protocol';
+import { shouldForceDetailSurface } from '../lib/segments';
 import {
+  attachNonInterruptibleReplyIds,
   voiceCallController,
   type VoiceCallPhase,
   type VoiceCallSubmitResult,
@@ -29,6 +31,7 @@ export function extractBusReplyCandidates(
   const out: VoiceReplyCandidate[] = [];
   const byRootId = new Map<string, VoiceReplyCandidate>();
   const revToRoot = new Map<string, string>();
+  const nonInterruptibleIds = new Set<string>();
   const seenEventIds = new Set<string>();
 
   for (const ev of sorted) {
@@ -43,7 +46,11 @@ export function extractBusReplyCandidates(
     const detail = typeof p.detail === 'string' ? p.detail.trim() : '';
     if (!text && !detail) continue;
 
+    const isNonInterruptible = !text || shouldForceDetailSurface(text);
     const spoken = typeof p.spoken === 'string' ? p.spoken.trim() || undefined : undefined;
+    const validSpoken = spoken && !shouldForceDetailSurface(spoken) ? spoken : undefined;
+    const speakableBody = text && !shouldForceDetailSurface(text) ? text : '';
+    const hasSpeakable = speakableBody.length > 0 || Boolean(text && validSpoken);
     const phase = p.phase === 'final_answer' || p.phase === 'commentary' ? p.phase : undefined;
     const late = p.late_arrival === true;
     const interrupted = p.interrupted === true;
@@ -52,19 +59,21 @@ export function extractBusReplyCandidates(
     if (rawEditOf) {
       const rootId = revToRoot.get(rawEditOf) ?? rawEditOf;
       revToRoot.set(evId, rootId);
+      if (isNonInterruptible) nonInterruptibleIds.add(rootId);
+      else nonInterruptibleIds.delete(rootId);
       const existing = byRootId.get(rootId);
       if (existing) {
-        existing.text = text;
-        existing.spoken = text ? spoken : undefined;
+        existing.text = speakableBody;
+        existing.spoken = text ? validSpoken : undefined;
         if (phase) existing.phase = phase;
         existing.edited = true;
         existing.interrupted = interrupted;
-      } else if (text) {
+      } else if (hasSpeakable) {
         const entry: VoiceReplyCandidate = {
           eventId: rootId,
           seq: ev.seq,
-          text,
-          ...(spoken ? { spoken } : {}),
+          text: speakableBody,
+          ...(validSpoken ? { spoken: validSpoken } : {}),
           ...(phase ? { phase } : {}),
           edited: true,
           ...(interrupted ? { interrupted: true } : {}),
@@ -76,7 +85,8 @@ export function extractBusReplyCandidates(
       continue;
     }
 
-    if (!text) continue;
+    if (isNonInterruptible) nonInterruptibleIds.add(evId);
+    if (!hasSpeakable) continue;
     const existing = byRootId.get(evId);
     if (existing) {
       if (ev.seq < existing.seq) existing.seq = ev.seq;
@@ -85,8 +95,8 @@ export function extractBusReplyCandidates(
     const entry: VoiceReplyCandidate = {
       eventId: evId,
       seq: ev.seq,
-      text,
-      ...(spoken ? { spoken } : {}),
+      text: speakableBody,
+      ...(validSpoken ? { spoken: validSpoken } : {}),
       ...(phase ? { phase } : {}),
       ...(interrupted ? { interrupted: true } : {}),
       late,
@@ -94,7 +104,9 @@ export function extractBusReplyCandidates(
     byRootId.set(evId, entry);
     out.push(entry);
   }
-  return out.filter((c) => c.text.length > 0);
+  const result = out.filter((c) => c.text.length > 0 || Boolean(c.spoken));
+  attachNonInterruptibleReplyIds(result, nonInterruptibleIds);
+  return result;
 }
 
 function callPhaseLabel(phase: VoiceCallPhase, muted: boolean, inputMode: 'vad' | 'ptt', pttPressed: boolean): string {

@@ -276,7 +276,8 @@ test('6-gate auto-open blocks replay, occupied right dock, busy composer, and di
       taskId: 'tsk-gate',
     })));
     expect(htmlSurfaceStore.getSnapshot().rightStageByTask['tsk-gate']).toBeUndefined();
-    expect(host.querySelector('.html-surface-launcher.is-bubble')).not.toBeNull();
+    expect(host.querySelector('.turn-detail-card[data-detail-surface="true"] .html-surface-launcher.is-right-card')).not.toBeNull();
+    expect(host.querySelector('.say-msg')).toBeNull();
     expect(host.querySelectorAll('iframe')).toHaveLength(0);
 
     unregReturned();

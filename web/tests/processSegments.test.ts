@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import type { EventRecord } from '../src/generated/protocol.ts';
-import { buildSegments, groupReadSteps, isSilentTurnCloseText, mergeTurnSegmentEvents, projectTurnMessages, selectTurnReply } from '../src/lib/segments.ts';
+import { buildSegments, groupReadSteps, isSilentTurnCloseText, mergeTurnSegmentEvents, projectTurnMessages, selectTurnReply, shouldForceDetailSurface } from '../src/lib/segments.ts';
 import { cleanWakeupPrompt } from '../src/lib/wakeup.ts';
 import { latestThoughtParagraph, thoughtExcerpt, thoughtParagraphs, validThoughtParagraph } from '../src/lib/thoughtPreview.ts';
 
@@ -612,4 +612,60 @@ test('buildSegments separates mid-turn bus_say into independent chronological bu
   assert.equal(m2.targetId, 'e8');
   assert.deepEqual(m2.eventIds, ['e8']);
   assert.equal(m2.text, '收尾段落。');
+});
+
+test('shouldForceDetailSurface enforces deterministic length, line, Markdown, and GenUI boundaries', () => {
+  const cases: readonly [string, string, boolean][] = [
+    ['empty', '', false],
+    ['whitespace only', '   \n\t  \r\n ', false],
+    ['short conversational say', '已核对暗色与浅色下的 1px 细边，可以继续下一步。', false],
+    ['multi-paragraph short say (3 non-empty lines)', '第一句说明。\n\n第二句补充 `inline` 与 **加粗**。\n\n第三句收尾。', false],
+    ['exactly 4 non-empty lines with blank gaps', 'Line 1\n\nLine 2\nLine 3\n\nLine 4', false],
+    ['5 non-empty lines', 'Line 1\nLine 2\nLine 3\nLine 4\nLine 5', true],
+    ['5 non-empty lines with CRLF', 'A\r\nB\r\nC\r\nD\r\nE', true],
+    ['exact 280 ASCII code points', 'a'.repeat(280), false],
+    ['280 ASCII code points with surrounding whitespace', `  ${'a'.repeat(280)}\n `, false],
+    ['281 ASCII code points', 'a'.repeat(281), true],
+    ['exact 280 CJK code points', '汉'.repeat(280), false],
+    ['281 CJK code points', '汉'.repeat(281), true],
+    ['exact 280 surrogate-pair emoji code points (560 UTF-16 units)', '😀'.repeat(280), false],
+    ['281 surrogate-pair emoji code points', '😀'.repeat(281), true],
+    ['h1 heading', '# Summary', true],
+    ['h2 heading', '## Findings', true],
+    ['h3 heading', '### Details', true],
+    ['h6 heading', '###### Footnote', true],
+    ['indented heading', '   ### Indented', true],
+    ['hashtag without space', '#release ready now', false],
+    ['7 hashes not a heading', '####### Not a heading', false],
+    ['hash with trailing spaces only', '###   ', false],
+    ['GFM table separator standard', '| --- | --- |', true],
+    ['GFM table separator aligned without outer pipes', ':---: | ---:', true],
+    ['GFM table separator 2-dash', '| -- | -- |', true],
+    ['GFM consecutive pipe rows', '| A | B |\n| 1 | 2 |', true],
+    ['GFM single-dash header + separator rows', '| A | B |\n| - | - |', true],
+    ['single pipe row alone', '| single cell |', false],
+    ['non-consecutive pipe rows separated by blank line', '| a | b |\n\n| c | d |', false],
+    ['backtick code fence', '```ts\nconst x = 1;\n```', true],
+    ['backtick orbit-ui fence', '```orbit-ui id="g"\n{"type":"switch","id":"s"}\n```', true],
+    ['backtick orbit-html fence', '```orbit-html id="h"\n<div>hi</div>\n```', true],
+    ['backtick mermaid fence', '```mermaid\ngraph LR\nA-->B\n```', true],
+    ['tilde fence', '~~~\ncode\n~~~', true],
+    ['inline backticks stay say', 'Run `pnpm test` and check ``ok``.', false],
+    ['horizontal rule dashes', '---', true],
+    ['horizontal rule spaced asterisks', '  * * *  ', true],
+    ['horizontal rule underscores', '____', true],
+    ['two dashes not hr', '--', false],
+    ['bold emphasis not hr', '***bold***', false],
+    ['3 unordered list items stay say', '- one\n- two\n- three', false],
+    ['4 unordered list items promote', '- one\n* two\n+ three\n- four', true],
+    ['3 ordered list items stay say', '1. one\n2. two\n3. three', false],
+    ['4 ordered dot list items promote', '1. one\n2. two\n3. three\n4. four', true],
+    ['4 ordered paren list items promote', '1) one\n2) two\n3) three\n4) four', true],
+    ['inline orbit-ui tag promotes', '切换 {{ui:toggle id="pre" label="预取" value=true}}', true],
+    ['non-ui curly brace text stays say', 'format {ui:toggle} stays plain text', false],
+  ];
+
+  for (const [label, input, expected] of cases) {
+    assert.equal(shouldForceDetailSurface(input), expected, label);
+  }
 });

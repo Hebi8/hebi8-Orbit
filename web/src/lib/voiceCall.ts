@@ -15,6 +15,7 @@ import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { api } from './api';
 import { hasAudioRecorderSupport, startPcmCaptureStream, type PcmCaptureHandle } from './audioRecorder';
 import { localeToIso639, type DictationContextInput } from './dictationContext';
+import { shouldForceDetailSurface } from './segments';
 import { voiceDictationController } from './voiceDictation';
 import { encodeWav16kMonoBlob } from './voiceDsp';
 import { VoiceEarconController, type VoiceEarconKind } from './voice/earcons';
@@ -134,6 +135,21 @@ export interface VoiceReplyCandidate {
   late?: boolean;
 }
 
+const nonInterruptibleReplyIdsByBatch = new WeakMap<readonly VoiceReplyCandidate[], ReadonlySet<string>>();
+
+/**
+ * Associates non-interruptible root `eventId`s (detail-only or forced-Detail via `shouldForceDetailSurface`,
+ * including `editOf` promotions whose speakable candidate was filtered out) with a candidate batch.
+ */
+export function attachNonInterruptibleReplyIds(
+  batch: readonly VoiceReplyCandidate[],
+  ids: ReadonlySet<string>,
+): void {
+  if (ids.size > 0) {
+    nonInterruptibleReplyIdsByBatch.set(batch, ids);
+  }
+}
+
 export interface VoiceCallTestHooks {
   previewMode?: boolean | null;
   previewSpeakMs?: number;
@@ -226,6 +242,7 @@ class VoiceCallController {
 
   // Bus reply deduplication for active Voice Call session
   private seenReplyIds = new Set<string>();
+  private nonInterruptibleReplyIds = new Set<string>();
   private baselineReplySeq = 0;
   private handoffTaskId: string | null = null;
   private handoffBaselineSeq = 0;
@@ -241,6 +258,7 @@ class VoiceCallController {
       getPhase: () => this.snapshot.phase,
       isPreviewMode: () => this.isPreviewMode(),
       isUserCaptureOrTranscribeActive: () => this.isUserCaptureOrTranscribeActive(),
+      isEventNonInterruptible: (id) => this.nonInterruptibleReplyIds.has(id),
       getHooks: () => this.hooks,
       clearThinkingPulse: () => this.earcons.clearThinkingPulse(),
       onStateChange: (patch) => this.setSnapshot(patch),
@@ -257,6 +275,7 @@ class VoiceCallController {
       isUserCaptureOrTranscribeActive: () => this.isUserCaptureOrTranscribeActive(),
       hasActivePlayback: () => this.playback.hasActivePlayback(),
       captureInterruptSnapshot: () => this.playback.captureInterruptSnapshot(),
+      isEventNonInterruptible: (id) => this.nonInterruptibleReplyIds.has(id),
       clearDeferredReplies: () => this.playback.clearDeferredReplies(),
       resetErrorNotices: () => this.playback.resetErrorNotices(),
       stopPlayback: () => this.playback.stopPlayback(),
@@ -333,6 +352,7 @@ class VoiceCallController {
     this.handoffTaskId = nextTaskId;
     this.handoffBaselineSeq = nextBaseline;
     this.seenReplyIds.clear();
+    this.nonInterruptibleReplyIds.clear();
     this.baselineReplySeq = nextBaseline;
 
     for (const binding of this.targets.values()) {
@@ -707,9 +727,20 @@ class VoiceCallController {
 
   seedExistingReplies(replies: readonly VoiceReplyCandidate[], baselineSeq = 0): void {
     this.seenReplyIds.clear();
+    this.nonInterruptibleReplyIds.clear();
+    const batchNonInterruptible = nonInterruptibleReplyIdsByBatch.get(replies);
+    if (batchNonInterruptible) {
+      for (const id of batchNonInterruptible) this.nonInterruptibleReplyIds.add(id);
+    }
     let maxSeq = Math.max(0, baselineSeq);
     for (const r of replies) {
-      if (r.eventId) this.seenReplyIds.add(r.eventId);
+      if (r.eventId) {
+        this.seenReplyIds.add(r.eventId);
+        const bodyText = r.text.trim();
+        if (!bodyText || shouldForceDetailSurface(bodyText)) {
+          this.nonInterruptibleReplyIds.add(r.eventId);
+        }
+      }
       if (r.seq > maxSeq) maxSeq = r.seq;
     }
     this.baselineReplySeq = maxSeq;
@@ -719,6 +750,33 @@ class VoiceCallController {
     if (!this.snapshot.active || !taskId || this.snapshot.taskId !== taskId) return;
     const vs = useWorkbenchStore.getState().voiceSettings;
     const locale = useWorkbenchStore.getState().orbitLocale ?? 'zh-CN';
+
+    const batchNonInterruptible = nonInterruptibleReplyIdsByBatch.get(replies);
+    const speakableNonInterruptibleIds = new Set<string>();
+    const promotedNonInterruptibleIds = new Set<string>(batchNonInterruptible);
+    for (const r of replies) {
+      if (!r.eventId) continue;
+      const bodyText = r.text.trim();
+      const rawSpoken = r.spoken?.trim() || undefined;
+      const spokenText = rawSpoken && !shouldForceDetailSurface(rawSpoken) ? rawSpoken : undefined;
+      if (!bodyText || shouldForceDetailSurface(bodyText)) {
+        promotedNonInterruptibleIds.add(r.eventId);
+        if (spokenText) {
+          speakableNonInterruptibleIds.add(r.eventId);
+        }
+      } else if (!batchNonInterruptible?.has(r.eventId)) {
+        this.nonInterruptibleReplyIds.delete(r.eventId);
+      }
+    }
+    for (const id of promotedNonInterruptibleIds) {
+      this.nonInterruptibleReplyIds.add(id);
+      if (this.activeCaptureInterrupt?.eventId === id) {
+        this.activeCaptureInterrupt = null;
+      }
+      this.playback.markReplyNonInterruptible(id, {
+        dropUnstarted: !speakableNonInterruptibleIds.has(id),
+      });
+    }
 
     const fresh = [...replies]
       .filter(
@@ -734,8 +792,11 @@ class VoiceCallController {
     for (const r of fresh) {
       this.seenReplyIds.add(r.eventId);
       if (r.seq > this.baselineReplySeq) this.baselineReplySeq = r.seq;
-      const spokenText = r.spoken?.trim() || undefined;
+      const rawSpoken = r.spoken?.trim() || undefined;
+      const spokenText = rawSpoken && !shouldForceDetailSurface(rawSpoken) ? rawSpoken : undefined;
       const bodyText = r.text.trim();
+      const nonInterruptible = !bodyText || shouldForceDetailSurface(bodyText);
+      if (!spokenText && nonInterruptible) continue;
       const script = spokenText || bodyText;
       if (!stripSpeakableMarkdown(script)) continue;
       this.stream.clearBackchannel();
@@ -751,6 +812,7 @@ class VoiceCallController {
         text: script,
         phase: r.phase,
         lang,
+        ...(nonInterruptible ? { nonInterruptible: true } : {}),
       });
     }
   }
@@ -881,6 +943,7 @@ class VoiceCallController {
     this.removeKeyListeners();
     this.vad.reset();
     this.seenReplyIds.clear();
+    this.nonInterruptibleReplyIds.clear();
     this.baselineReplySeq = 0;
 
     if (this.snapshot.active || this.snapshot.phase !== 'idle') {

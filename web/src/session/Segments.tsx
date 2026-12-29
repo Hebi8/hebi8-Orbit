@@ -4,7 +4,7 @@ import type { PendingInput } from '../generated/protocol';
 import { Md, MdLinkContext, type MdSurfaceContext } from '../components/Md';
 import { hhmm, type TurnTokenMeta } from '../lib/format';
 import { useHtmlSurfaceSnapshot } from '../lib/htmlSurface';
-import { groupReadSteps, selectTurnReply, projectTurnMessages, type Segment, type ToolStep, type WorkItem } from '../lib/segments';
+import { groupReadSteps, selectTurnReply, projectTurnMessages, shouldForceDetailSurface, type Segment, type ToolStep, type WorkItem } from '../lib/segments';
 import { latestThoughtParagraph, thoughtExcerpt } from '../lib/thoughtPreview';
 import { voiceCallController } from '../lib/voiceCall';
 import { VoicePendingActions, VoiceReadTick } from './QueueBubbles';
@@ -329,6 +329,7 @@ function TurnDetailBlock({
   eventIds,
   busReplySeq,
   detailOf,
+  interrupted,
   header,
   footer,
 }: {
@@ -340,6 +341,7 @@ function TurnDetailBlock({
   eventIds?: string;
   busReplySeq?: number;
   detailOf?: string;
+  interrupted?: boolean;
   header?: ReactNode;
   footer?: ReactNode;
 }) {
@@ -352,6 +354,7 @@ function TurnDetailBlock({
       data-event-ids={eventIds || undefined}
       data-bus-reply-seq={busReplySeq}
       data-detail-of={detailOf || undefined}
+      data-interrupted={interrupted ? 'true' : undefined}
     >
       {header}
       <Md text={text} surfaceContext={surfaceContext} />
@@ -392,6 +395,8 @@ function MsgSegmentRow({
   const eventIdsAttr = segment.eventIds && segment.eventIds.length > 1 ? segment.eventIds.join(' ') : undefined;
   const keySeqMatch = /^m(\d+)$/.exec(segment.key);
   const orderSeq = keySeqMatch ? Number(keySeqMatch[1]) : undefined;
+  const effectiveRenderAsSay =
+    renderAsSay && (Boolean(segment.late) || !shouldForceDetailSurface(segment.text));
   const surfaceContext = useMemo<MdSurfaceContext | undefined>(
     () =>
       taskId
@@ -399,16 +404,16 @@ function MsgSegmentRow({
             taskId,
             rootMessageId,
             eventIds: segment.eventIds,
-            isBubble: renderAsSay,
+            isBubble: effectiveRenderAsSay,
             streaming,
             isLatestTurn,
             orderSeq,
             createdAt: segment.createdAt,
           }
         : undefined,
-    [taskId, rootMessageId, segment.eventIds, renderAsSay, streaming, isLatestTurn, orderSeq, segment.createdAt],
+    [taskId, rootMessageId, segment.eventIds, effectiveRenderAsSay, streaming, isLatestTurn, orderSeq, segment.createdAt],
   );
-  if (renderAsSay) {
+  if (effectiveRenderAsSay) {
     const timeEl =
       segment.createdAt !== undefined && segment.createdAt > 0 ? (
         <div className="say-msg-time mono">{hhmm(segment.createdAt)}</div>
@@ -513,6 +518,7 @@ function BusReplyRow({
   const hasText = segment.text.trim().length > 0;
   const detailText = segment.detail?.trim() ?? '';
   const hasDetail = detailText.length > 0;
+  const forceBodyDetail = hasText && shouldForceDetailSurface(segment.text);
   const spokenRail = !answer && !segment.late;
   const isEdited = segment.editedAt !== undefined;
   const surfaceContext = useMemo<MdSurfaceContext | undefined>(
@@ -522,7 +528,7 @@ function BusReplyRow({
             taskId,
             rootMessageId: segment.eventId,
             eventIds: [segment.eventId],
-            isBubble: true,
+            isBubble: !forceBodyDetail,
             streaming,
             isLatestTurn,
             isEdited,
@@ -530,7 +536,7 @@ function BusReplyRow({
             createdAt: segment.createdAt,
           }
         : undefined,
-    [taskId, segment.eventId, streaming, isLatestTurn, isEdited, segment.seq, segment.createdAt],
+    [taskId, segment.eventId, forceBodyDetail, streaming, isLatestTurn, isEdited, segment.seq, segment.createdAt],
   );
   const detailSurfaceContext = useMemo<MdSurfaceContext | undefined>(
     () =>
@@ -582,23 +588,25 @@ function BusReplyRow({
     </>
   ) : null;
 
+  const detailTimeEl = (
+    <div className="turn-response-time mono" title={timeTitle}>
+      {hhmm(segment.createdAt)}
+      {isInterrupted ? (
+        <span className="say-msg-edited"> · 已打断</span>
+      ) : (
+        segment.editedAt !== undefined && <span className="say-msg-edited"> · 已编辑</span>
+      )}
+    </div>
+  );
+
   if (!hasText && hasDetail) {
-    const detailTimeEl = (
-      <div className="turn-response-time mono" title={timeTitle}>
-        {hhmm(segment.createdAt)}
-        {isInterrupted ? (
-          <span className="say-msg-edited"> · 已打断</span>
-        ) : (
-          segment.editedAt !== undefined && <span className="say-msg-edited"> · 已编辑</span>
-        )}
-      </div>
-    );
     return (
       <TurnDetailBlock
         className={`bus-reply-seg bus-detail-only${answer ? ' turn-answer' : ''}${segment.late ? ' is-late' : ''}`}
         ariaLabel={segment.late ? '迟到记录' : answer ? '最终答复' : '详细内容'}
         eventId={segment.eventId}
         busReplySeq={segment.seq}
+        interrupted={isInterrupted}
         header={metaHeader}
         text={detailText}
         surfaceContext={detailSurfaceContext}
@@ -613,6 +621,47 @@ function BusReplyRow({
           )
         }
       />
+    );
+  }
+
+  if (forceBodyDetail) {
+    const primaryDetailEl = (
+      <TurnDetailBlock
+        className={`bus-reply-seg bus-detail-only${answer ? ' turn-answer' : ''}${segment.late ? ' is-late' : ''}`}
+        ariaLabel={segment.late ? '迟到记录' : answer ? '最终答复' : '详细内容'}
+        eventId={segment.eventId}
+        busReplySeq={segment.seq}
+        interrupted={isInterrupted}
+        header={metaHeader}
+        text={segment.text}
+        surfaceContext={surfaceContext}
+        footer={
+          !hasDetail && runTrigger ? (
+            <div className="turn-detail-foot is-with-action">
+              {runTrigger}
+              {detailTimeEl}
+            </div>
+          ) : (
+            detailTimeEl
+          )
+        }
+      />
+    );
+    if (!hasDetail) {
+      return primaryDetailEl;
+    }
+    return (
+      <>
+        {primaryDetailEl}
+        <TurnDetailBlock
+          className={`is-attached${segment.late ? ' is-late' : ''}`}
+          ariaLabel="详细内容"
+          detailOf={segment.eventId}
+          text={detailText}
+          surfaceContext={detailSurfaceContext}
+          footer={runTrigger ? <div className="turn-detail-foot">{runTrigger}</div> : null}
+        />
+      </>
     );
   }
 

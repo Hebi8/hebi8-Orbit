@@ -216,7 +216,14 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
           '| 正常在轨 | 实线轨道环 | 即时渲染并按摘要缓存 | 正常提交 |\n' +
           '| 弱网漫游 | 虚线过渡态 | 保留已读正文与原图地址 | 暂存待恢复 |\n' +
           '| 夜间休眠 | 静止表盘 | 保持完整阅读与跳转 | 锁定写入 |\n\n' +
-          '连接状态移到了右侧轨道环，切网时不会重置阅读位置。',
+          '连接状态移到了右侧轨道环，切网时不会重置阅读位置。' +
+          '如果想顺手微调弱网参数，可以直接在句中切换 {{ui:seg id="conc" options="2|4*|6" label="并发" info="~~旧上限 2 路~~ → **默认 4 路并发**\\n弱网时会自动降级至 `2`"}} 并开启或关闭 {{ui:toggle id="prefetch" label="漫游预取" value=true info="~~仅切换时拉取~~ → **提前预热近 3 轮** `blob` 缓存"}}：\n\n' +
+          '```orbit-ui id="roaming-tune" mode="async"\n' +
+          '{"type":"seg","id":"evict","label":"淘汰策略","value":"balanced","info":"选择弱网缓存替换规则，支持悬停查看旧方案对照","options":[{"value":"strict","label":"保守省流","info":"~~全量预取~~ → **仅缓存当前可见消息**\\n适合按流量计费网络"},{"value":"balanced","label":"均衡（推荐）","info":"~~固定 128 MB~~ → **按 LRU 自动淘汰** `> 7d` 旧缓存"}]}\n' +
+          '{"type":"slider","id":"mem","label":"本地 Blob 缓存上限","min":64,"max":512,"step":32,"value":256,"unit":"MB","info":"~~旧默认 128 MB~~ → **推荐 256 MB**\\n超限时按 `LRU` 顺序淘汰"}\n' +
+          '{"type":"metric","id":"est","items":[{"label":"预计冷启","expr":"round(320 / $conc + ($mem > 256 ? 15 : 0))","unit":"ms"},{"label":"预估命中率","expr":"min(99, round(86 + $mem / 32 + ($prefetch ? 2 : 0)))","unit":"%"}]}\n' +
+          '{"type":"action","id":"apply_tune","label":"按此参数直接验证","mode":"sync"}\n' +
+          '```',
         source: 'bus_say',
       });
       event('acp.message_batch', { text: 'Done.' });
@@ -465,15 +472,7 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
       event('acp.thought_batch', { text: '核对暗色与浅色语义 token 下的卡片边界与 Say 间距。' });
       event('acp.tool_call', { toolCallId: `step-${attempt.attemptId}-1`, name: 'read', title: 'web/src/index.css', status: 'completed' });
       const sayEv = event('acp.message_batch', {
-        text:
-          '都核对过了：暗色与浅色下的 `1px` 细边已经对齐，Say 对话流不再套多余卡片框。' +
-          '如果想顺手微调弱网参数，可以直接在句中切换 {{ui:seg id="conc" options="2|4*|6" label="并发" info="~~旧上限 2 路~~ → **默认 4 路并发**\\n弱网时会自动降级至 `2`"}} 并开启或关闭 {{ui:toggle id="prefetch" label="漫游预取" value=true info="~~仅切换时拉取~~ → **提前预热近 3 轮** `blob` 缓存"}}：\n\n' +
-          '```orbit-ui id="roaming-tune" mode="async"\n' +
-          '{"type":"seg","id":"evict","label":"淘汰策略","value":"balanced","info":"选择弱网缓存替换规则，支持悬停查看旧方案对照","options":[{"value":"strict","label":"保守省流","info":"~~全量预取~~ → **仅缓存当前可见消息**\\n适合按流量计费网络"},{"value":"balanced","label":"均衡（推荐）","info":"~~固定 128 MB~~ → **按 LRU 自动淘汰** `> 7d` 旧缓存"}]}\n' +
-          '{"type":"slider","id":"mem","label":"本地 Blob 缓存上限","min":64,"max":512,"step":32,"value":256,"unit":"MB","info":"~~旧默认 128 MB~~ → **推荐 256 MB**\\n超限时按 `LRU` 顺序淘汰"}\n' +
-          '{"type":"metric","id":"est","items":[{"label":"预计冷启","expr":"round(320 / $conc + ($mem > 256 ? 15 : 0))","unit":"ms"},{"label":"预估命中率","expr":"min(99, round(86 + $mem / 32 + ($prefetch ? 2 : 0)))","unit":"%"}]}\n' +
-          '{"type":"action","id":"apply_tune","label":"按此参数直接验证","mode":"sync"}\n' +
-          '```',
+        text: '都核对过了：暗色与浅色下的 `1px` 细边已经对齐，Say 对话流不再套多余卡片框。',
         spoken: 'はい、両方とも確認済みです。ダークもライトも細い枠線とカードのトーンがきれいに揃っているので、そのままレビューできますよ。',
         source: 'bus_say',
         phase: 'final_answer',

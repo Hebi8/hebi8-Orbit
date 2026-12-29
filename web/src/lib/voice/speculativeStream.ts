@@ -118,6 +118,7 @@ export interface SpeculativeStreamHost {
   isUserCaptureOrTranscribeActive: () => boolean;
   hasActivePlayback: () => boolean;
   captureInterruptSnapshot: () => CapturedUtteranceInterrupt | null;
+  isEventNonInterruptible?: (eventId: string) => boolean;
   clearDeferredReplies: () => void;
   resetErrorNotices: () => void;
   stopPlayback: () => void;
@@ -430,6 +431,13 @@ export class VoiceSpeculativeStream {
     }
   }
 
+  private filterValidInterrupt(
+    intr: CapturedUtteranceInterrupt | null,
+  ): CapturedUtteranceInterrupt | null {
+    if (!intr || this.host.isEventNonInterruptible?.(intr.eventId)) return null;
+    return intr;
+  }
+
   private async maybePolish(session: UtteranceStreamSession, rawText: string): Promise<string> {
     const text = rawText.trim();
     if (!text) return '';
@@ -468,7 +476,7 @@ export class VoiceSpeculativeStream {
     session.prefixSent = true;
     session.prefixClauseCount = session.clauses.length;
 
-    const consumedInterrupt = session.interrupt;
+    const consumedInterrupt = this.filterValidInterrupt(session.interrupt);
     session.prefixInterrupt = consumedInterrupt;
     session.interrupt = null;
     this.host.clearDeferredReplies();
@@ -602,7 +610,9 @@ export class VoiceSpeculativeStream {
     const classified = classifyVoiceUtterance(transcript, session.inputMode);
     if (classified.action === 'stop_tts') {
       this.host.playEarcon('commit');
-      const effectiveInterrupt = session.interrupt ?? this.host.captureInterruptSnapshot();
+      const effectiveInterrupt = this.filterValidInterrupt(
+        session.interrupt ?? this.host.captureInterruptSnapshot(),
+      );
       this.host.clearDeferredReplies();
       this.host.stopPlayback();
       if (activeTarget.getBaselineSeq) {
@@ -662,7 +672,9 @@ export class VoiceSpeculativeStream {
     }
 
     this.host.playEarcon('commit');
-    const effectiveInterrupt = session.interrupt ?? this.host.captureInterruptSnapshot();
+    const effectiveInterrupt = this.filterValidInterrupt(
+      session.interrupt ?? this.host.captureInterruptSnapshot(),
+    );
     this.host.clearDeferredReplies();
     this.host.resetErrorNotices();
     this.host.stopPlayback();

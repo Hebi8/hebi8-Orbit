@@ -1,6 +1,7 @@
 import type { AudioSpeechRequest, VoiceInterruptNote } from '../../generated/protocol';
 import { toast, useWorkbenchStore } from '../../store/useWorkbenchStore';
 import { api, ApiError } from '../api';
+import { shouldForceDetailSurface } from '../segments';
 import {
   canUseExternalTts,
   computeInterruptedSayPrefix,
@@ -19,6 +20,7 @@ export interface QueuedSpeechItem {
   phase?: 'commentary' | 'final_answer';
   lang?: string;
   ephemeral?: boolean;
+  nonInterruptible?: boolean;
 }
 
 export interface ActivePlaybackCursor {
@@ -28,6 +30,7 @@ export interface ActivePlaybackCursor {
   spokenText?: string;
   phase?: 'commentary' | 'final_answer';
   ephemeral?: boolean;
+  nonInterruptible?: boolean;
   sentences: string[];
   currentChunkIndex: number;
   chunkStartedAt: number;
@@ -57,6 +60,7 @@ export interface TtsPlaybackHost {
   getPhase: () => string;
   isPreviewMode: () => boolean;
   isUserCaptureOrTranscribeActive: () => boolean;
+  isEventNonInterruptible?: (eventId: string) => boolean;
   getHooks: () => TtsPlaybackHooks;
   clearThinkingPulse: () => void;
   onStateChange: (patch: { speakingEventId: string | null; phase?: 'idle' | 'listening' | 'speaking' }) => void;
@@ -96,6 +100,29 @@ export class VoiceTtsPlayback {
 
   clearDeferredReplies(): void {
     this.deferredReplies = [];
+  }
+
+  /**
+   * Marks any active, queued, or deferred playback cursor for `eventId` non-interruptible
+   * when an `editOf` revision promotes the root message to a Detail surface; optionally
+   * drops unstarted queued/deferred copies when the promoted revision has no speakable `spoken`.
+   */
+  markReplyNonInterruptible(eventId: string, opts?: { dropUnstarted?: boolean }): void {
+    if (!eventId) return;
+    if (this.activePlayback && this.activePlayback.eventId === eventId) {
+      this.activePlayback.nonInterruptible = true;
+    }
+    if (opts?.dropUnstarted) {
+      this.speechQueue = this.speechQueue.filter((item) => item.eventId !== eventId);
+      this.deferredReplies = this.deferredReplies.filter((item) => item.eventId !== eventId);
+    } else {
+      for (const item of this.speechQueue) {
+        if (item.eventId === eventId) item.nonInterruptible = true;
+      }
+      for (const item of this.deferredReplies) {
+        if (item.eventId === eventId) item.nonInterruptible = true;
+      }
+    }
   }
 
   enqueueIncomingReply(item: QueuedSpeechItem): void {
@@ -275,6 +302,14 @@ export class VoiceTtsPlayback {
     if (!this.host.isCallActive() || !ap || !ap.taskId || !ap.audioStarted || ap.ephemeral) {
       return null;
     }
+    if (
+      ap.nonInterruptible ||
+      this.host.isEventNonInterruptible?.(ap.eventId) ||
+      !ap.bodyText ||
+      shouldForceDetailSurface(ap.bodyText)
+    ) {
+      return null;
+    }
     const hooks = this.host.getHooks();
     if (
       this.activeAudio &&
@@ -354,6 +389,7 @@ export class VoiceTtsPlayback {
       spokenText: item.spokenText,
       phase: item.phase,
       ephemeral: item.ephemeral,
+      nonInterruptible: item.nonInterruptible,
       sentences,
       currentChunkIndex: 0,
       chunkStartedAt: 0,

@@ -351,13 +351,22 @@ test('orbit-ui enforces frameless visual & safety invariants, live pure arithmet
   expect(host.querySelectorAll('.orbit-ui-flow')).toHaveLength(0);
   expect(host.querySelectorAll('pre.md-code-pre')).toHaveLength(2);
 
-  // De-boxed orbit-html bubble launcher & right-stage anchor render as inline filaments.
+  // busReply carrying orbit-html is promoted to full-width Detail (.turn-detail-card -> .html-surface-card),
+  // while <Md surfaceContext={{ isBubble: true }}> still renders de-boxed inline filament launcher.
+  const htmlBubbleMd = '```orbit-html id="bub-sim" title="Bubble Sim"\n<div>hi</div>\n```';
   await act(async () => root.render(createElement(Segments, {
     segs: [{
       kind: 'busReply', key: 'br-html', eventId: 'evt-html-bub', seq: 30, createdAt: 3000,
-      text: '```orbit-html id="bub-sim" title="Bubble Sim"\n<div>hi</div>\n```',
+      text: htmlBubbleMd,
     }],
     taskId: 'tsk-safe',
+  })));
+  expect(host.querySelector('.turn-detail-card[data-detail-surface="true"] .html-surface-card')).not.toBeNull();
+  expect(host.querySelector('.say-msg')).toBeNull();
+
+  await act(async () => root.render(createElement(Md, {
+    text: htmlBubbleMd,
+    surfaceContext: { taskId: 'tsk-safe', rootMessageId: 'evt-html-bub-md', isBubble: true, streaming: false },
   })));
   expect(host.querySelector('.html-surface-launcher.is-bubble')?.getAttribute('data-filament')).toBe('true');
 

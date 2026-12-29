@@ -36,6 +36,62 @@ export type Segment =
 const str = (v: unknown) => (typeof v === 'string' ? v : '');
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
 
+const HEADING_LINE_RE = /^\s*#{1,6}\s+\S/;
+const TABLE_SEP_LINE_RE = /^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*(?::?-{2,}:?\s*)?$/;
+const TABLE_ROW_LINE_RE = /^\s*\|.+\|\s*$/;
+const FENCE_LINE_RE = /^\s*(?:`{3,}|~{3,})/;
+const HR_LINE_RE = /^[ \t]*(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const LIST_ITEM_LINE_RE = /^\s*(?:[-*+]|\d+[.)])\s+\S/;
+const INLINE_UI_RE = /\{\{ui:/;
+const MAX_SAY_CODE_POINTS = 280;
+const MIN_DETAIL_NON_EMPTY_LINES = 5;
+const MIN_DETAIL_LIST_ITEMS = 4;
+
+/**
+ * Deterministic promotion gate forcing long prose or block-level structured Markdown / GenUI
+ * out of narrow `.say-msg` bubbles onto full-width `TurnDetailBlock` surfaces.
+ */
+export function shouldForceDetailSurface(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (INLINE_UI_RE.test(trimmed)) return true;
+  if (
+    trimmed.length > MAX_SAY_CODE_POINTS * 2 ||
+    (trimmed.length > MAX_SAY_CODE_POINTS && Array.from(trimmed).length > MAX_SAY_CODE_POINTS)
+  ) {
+    return true;
+  }
+
+  const lines = trimmed.split(/\r?\n/);
+  let nonEmptyLines = 0;
+  let listItems = 0;
+  let prevWasTableRow = false;
+
+  for (const line of lines) {
+    if (line.trim().length > 0) {
+      nonEmptyLines += 1;
+      if (nonEmptyLines >= MIN_DETAIL_NON_EMPTY_LINES) return true;
+    }
+    if (
+      HEADING_LINE_RE.test(line) ||
+      TABLE_SEP_LINE_RE.test(line) ||
+      FENCE_LINE_RE.test(line) ||
+      HR_LINE_RE.test(line)
+    ) {
+      return true;
+    }
+    const isTableRow = TABLE_ROW_LINE_RE.test(line);
+    if (isTableRow && prevWasTableRow) return true;
+    prevWasTableRow = isTableRow;
+
+    if (LIST_ITEM_LINE_RE.test(line)) {
+      listItems += 1;
+      if (listItems >= MIN_DETAIL_LIST_ITEMS) return true;
+    }
+  }
+  return false;
+}
+
 /** Consecutive completed reads become one directory row, retaining stable first-step identity. */
 export function groupReadSteps(items: WorkItem[]): (WorkItem | { kind: 'read_group'; key: string; steps: ToolStep[] })[] {
   const rows: (WorkItem | { kind: 'read_group'; key: string; steps: ToolStep[] })[] = [];
