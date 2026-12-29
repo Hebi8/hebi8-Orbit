@@ -492,6 +492,9 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 			"worktreePath":      worktreePath,
 			"baseSha":           baseSHA,
 		}
+		if obs := observedOriginRepoIdentity(ctx, dispatch, worktreePath); obs != "" {
+			runningPayload["observedRepoIdentity"] = obs
+		}
 		att.mu.Lock()
 		resetReason := att.sessionResetReason
 		att.mu.Unlock()

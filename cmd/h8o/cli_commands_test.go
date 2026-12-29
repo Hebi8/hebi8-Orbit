@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/testutil"
 )
 
 func TestCLICommands_VersionTasksApprovalsPAArtifactsDoctor(t *testing.T) {
@@ -794,5 +796,82 @@ func TestTasksShowTokenUsage(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Fatalf("expected %q in tasks show output:\n%s", want, got)
 		}
+	}
+}
+
+func TestTasksNewFromPAWorktreeStampsPAHeadersAndDelegationWithoutWatch(t *testing.T) {
+	ctx := context.Background()
+
+	sockPath := filepath.Join(testutil.TempDir(t), "pa-whoami.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	whoamiSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/delegate/whoami" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"matched":    true,
+			"task_id":    "tsk_pa_main",
+			"attempt_id": "att_pa_1",
+			"project_id": protocol.PAProjectID,
+		})
+	})}
+	go func() { _ = whoamiSrv.Serve(ln) }()
+	defer func() { _ = whoamiSrv.Close(); _ = ln.Close() }()
+
+	var (
+		gotActorKind string
+		gotAttemptID string
+		gotReq       protocol.CreateTaskRequest
+	)
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/projects/demo-app/tasks" {
+			http.NotFound(w, r)
+			return
+		}
+		gotActorKind = r.Header.Get("X-Orbit-Actor-Kind")
+		gotAttemptID = r.Header.Get("X-Orbit-Attempt-Id")
+		_ = json.NewDecoder(r.Body).Decode(&gotReq)
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(protocol.CreateTaskResponse{
+			Task: protocol.TaskSummary{
+				TaskID:           "tsk_from_pa",
+				ProjectID:        "demo-app",
+				State:            protocol.TaskStateQueued,
+				PreferredAdapter: protocol.AdapterAgy,
+			},
+			Created: true,
+		})
+	}))
+	defer hubSrv.Close()
+
+	t.Setenv("ORBIT_RUNNER_SOCK", sockPath)
+	t.Setenv("ORBIT_ACTOR_KIND", "")
+	t.Setenv("ORBIT_ATTEMPT_ID", "")
+	t.Setenv("ORBIT_TASK_ID", "")
+
+	var out, errBuf bytes.Buffer
+	if err := run(ctx, []string{
+		"tasks", "new",
+		"--hub", hubSrv.URL,
+		"--project", "demo-app",
+		"--goal", "Investigate build failure",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("tasks new failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	if gotActorKind != string(protocol.ActorPA) {
+		t.Fatalf("expected X-Orbit-Actor-Kind=%q, got %q", protocol.ActorPA, gotActorKind)
+	}
+	if gotAttemptID != "att_pa_1" {
+		t.Fatalf("expected X-Orbit-Attempt-Id=att_pa_1, got %q", gotAttemptID)
+	}
+	if gotReq.DelegatedByTaskID != "tsk_pa_main" {
+		t.Fatalf("expected delegatedByTaskId=tsk_pa_main, got %q", gotReq.DelegatedByTaskID)
+	}
+	if gotReq.NotifyUpstream {
+		t.Fatalf("expected notifyUpstream=false when --watch is omitted")
 	}
 }

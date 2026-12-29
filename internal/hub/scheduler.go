@@ -1341,31 +1341,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 	}
 
-	var selectedPart *protocol.ProjectPartView
-	if att.PartID != "" {
-		for i := range proj.Parts {
-			if proj.Parts[i].PartID == att.PartID {
-				selectedPart = &proj.Parts[i]
-				break
-			}
-		}
-	}
-	if selectedPart == nil && att.LocationID != "" {
-		for i := range proj.Parts {
-			for _, loc := range proj.Parts[i].Locations {
-				if loc.LocationID == att.LocationID {
-					selectedPart = &proj.Parts[i]
-					break
-				}
-			}
-			if selectedPart != nil {
-				break
-			}
-		}
-	}
-	if selectedPart == nil && len(proj.Parts) == 1 {
-		selectedPart = &proj.Parts[0]
-	}
+	selectedPart := selectProjectPart(proj, att.PartID, att.LocationID)
 
 	isPlainFolder := strings.HasPrefix(strings.ToLower(strings.TrimSpace(proj.RepoIdentity)), "folder:")
 	repoIdentity := strings.TrimSpace(proj.RepoIdentity)
@@ -1504,6 +1480,15 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 		}
 		anchor = route.Anchor
 	}
+	if upgradedProj, uErr := s.maybeUpgradeLocalRepoIdentityForRoute(ctx, proj, att.MachineID, att.PartID, att.LocationID, anchor.RepoPath); errors.Is(uErr, store.ErrRepoIdentityConflict) {
+		log.Printf("hub scheduler: aborting dispatch for attempt %s (ERR_REPO_IDENTITY_MISMATCH): %v", att.AttemptID, uErr)
+		if failErr := s.failUndispatchedAttemptDetached(ctx, att.AttemptID, "ERR_REPO_IDENTITY_MISMATCH", uErr.Error()); failErr != nil {
+			log.Printf("hub scheduler: failed to mark undispatched attempt %s failed: %v", att.AttemptID, failErr)
+		}
+		return false
+	} else if uErr == nil {
+		proj = upgradedProj
+	}
 	frame, seenPresenceAt, hebi8InboxShownSeqs, turnMode, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, meta, task.ParentTaskID, task.DelegatedRole)
 	if err != nil {
 		code := "ERR_HEBI8_OPENING"
@@ -1569,6 +1554,48 @@ func (s *Server) dispatchPendingLeasedForMachine(ctx context.Context, machineID 
 	}
 	for _, att := range atts {
 		s.dispatchAttemptRecord(ctx, att, "", 0)
+	}
+}
+
+func (s *Server) recoverFinalizedExpiredAndOrchestrationAsync() {
+	s.startBG(func() {
+		if !s.enterWrite() {
+			return
+		}
+		defer s.writeGate.RUnlock()
+		ctx, cancel := context.WithTimeout(s.lifeCtx, 20*time.Second)
+		defer cancel()
+		s.mirrorUnsettledExpiredFailuresToHebi8(ctx)
+		s.RecoverPendingOrchestration(ctx)
+	})
+}
+
+func (s *Server) mirrorUnsettledExpiredFailuresToHebi8(ctx context.Context) {
+	if s.bus == nil || !s.bus.Enabled() || s.fenced.Load() {
+		return
+	}
+	unsettled, err := s.store.ListUnsettledAttempts(ctx)
+	if err != nil || len(unsettled) == 0 {
+		return
+	}
+	var evs []protocol.EventRecord
+	for _, u := range unsettled {
+		if u.State != protocol.AttemptExpired || u.ProjectID == protocol.PAProjectID {
+			continue
+		}
+		evs = append(evs, protocol.EventRecord{
+			ProjectID: u.ProjectID,
+			TaskID:    u.TaskID,
+			AttemptID: u.AttemptID,
+			Kind:      protocol.EventAttemptFinished,
+			Payload: map[string]any{
+				"state":     protocol.AttemptExpired,
+				"errorCode": "RUNNER_FINALIZED_EXPIRED",
+			},
+		})
+	}
+	if len(evs) > 0 {
+		s.mirrorHebi8ParticipatedEventsToBus(ctx, evs)
 	}
 }
 
@@ -1814,6 +1841,7 @@ func (s *Server) StartMaintenance(ctx context.Context, wg *sync.WaitGroup) {
 				// B9: Recover any durable pending_queue_drain tasks across Hub restarts.
 				s.drainPendingQueues(ctx)
 				// Recover interrupted Wave 2 pipeline handoffs, review-gate steps, and undelivered busd wakeups.
+				s.mirrorUnsettledExpiredFailuresToHebi8(ctx)
 				s.RecoverPendingOrchestration(ctx)
 				// P1 #5: Recover & retry any durable pending child_parent_notifications across restarts / transient errors.
 				s.ProcessPendingChildNotifications(ctx)

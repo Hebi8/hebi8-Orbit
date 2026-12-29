@@ -1404,9 +1404,10 @@ func (s *Server) ensureHebi8BusInboxSubscription(ctx context.Context) (string, e
 		TopicID:         busHebi8InboxTopicID,
 		TopicKind:       "custom",
 		TopicTitle:      "Hebi8 Participated Tasks Inbox",
-		WakeMode:        "never",
+		WakeMode:        "match",
+		WakeFilter:      `"state":"failed"`,
 		Active:          &activeTrue,
-		CreateIfMissing: true,
+		CreateIfMissing: false,
 	}, nil); err != nil {
 		return "", err
 	}
@@ -1533,7 +1534,8 @@ func (s *Server) advanceHebi8BusInboxCursor(ctx context.Context, upToSeq int64) 
 			TopicID:         busHebi8InboxTopicID,
 			TopicKind:       "custom",
 			TopicTitle:      "Hebi8 Participated Tasks Inbox",
-			WakeMode:        "never",
+			WakeMode:        "match",
+			WakeFilter:      `"state":"failed"`,
 			CursorSeq:       &maxConsumedItemSeq,
 			Active:          &activeTrue,
 			CreateIfMissing: false,
@@ -1580,17 +1582,44 @@ func isHebi8InboxMirrorEvent(ev protocol.EventRecord) bool {
 	}
 }
 
+func isTerminalFailureMirrorEvent(ev protocol.EventRecord) bool {
+	switch ev.Kind {
+	case protocol.EventAttemptFinished:
+		st := extractEventAttemptState(ev.Payload)
+		if st == protocol.AttemptFailed {
+			return true
+		}
+		if st == protocol.AttemptExpired {
+			// Provisional passive lease expiries remain recoverable until the Runner proves the attempt
+			// is gone (handled on definitive settlement); never falsely wake Hebi8 during a brief disconnect.
+			errCode, _ := ev.Payload["errorCode"].(string)
+			return errCode != "LEASE_EXPIRED_POSSIBLY_EXECUTED"
+		}
+		return false
+	case protocol.EventTaskStateChanged:
+		if st, ok := ev.Payload["state"].(protocol.TaskState); ok {
+			return st == protocol.TaskStateFailed
+		}
+		if st, ok := ev.Payload["state"].(string); ok {
+			return st == string(protocol.TaskStateFailed)
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 func (s *Server) mirrorHebi8ParticipatedEventsToBus(ctx context.Context, events []protocol.EventRecord) {
 	if s.bus == nil || !s.bus.Enabled() || len(events) == 0 {
 		return
 	}
 	ensuredSub := false
 	for _, ev := range events {
-		if !isHebi8InboxMirrorEvent(ev) {
+		if !isHebi8InboxMirrorEvent(ev) || ev.ProjectID == protocol.PAProjectID {
 			continue
 		}
 		item, found, err := s.store.GetHumanParticipatedTask(ctx, ev.TaskID)
-		if err != nil || !found {
+		if err != nil || !found || item.ProjectID == protocol.PAProjectID {
 			continue
 		}
 		if !ensuredSub {
@@ -1613,6 +1642,10 @@ func (s *Server) mirrorHebi8ParticipatedEventsToBus(ctx context.Context, events 
 		if summary == "" {
 			summary = fmt.Sprintf("事件 %s (state=%s)", ev.Kind, item.State)
 		}
+		evSeq := ev.Seq
+		if evSeq <= 0 {
+			evSeq = item.LastEventSeq
+		}
 		payloadBytes, _ := json.Marshal(map[string]any{
 			"task_id":            item.TaskID,
 			"project_id":         item.ProjectID,
@@ -1620,20 +1653,29 @@ func (s *Server) mirrorHebi8ParticipatedEventsToBus(ctx context.Context, events 
 			"parent_task_id":     item.ParentTaskID,
 			"state":              item.State,
 			"latest_delivery_id": item.LatestDeliveryID,
-			"event_seq":          ev.Seq,
+			"event_seq":          evSeq,
 			"event_kind":         ev.Kind,
 		})
+		isFailedWake := !item.IsChild && item.State == protocol.TaskStateFailed && isTerminalFailureMirrorEvent(ev)
+		dedupKey := fmt.Sprintf("h8inbox:%s:%d", ev.TaskID, evSeq)
+		if isFailedWake {
+			if attID := strings.TrimSpace(ev.AttemptID); attID != "" {
+				dedupKey = fmt.Sprintf("h8inbox:fail:%s:%s", ev.TaskID, attID)
+			} else {
+				dedupKey = fmt.Sprintf("h8inbox:fail:%s:seq:%d", ev.TaskID, evSeq)
+			}
+		}
 		_ = s.bus.doJSON(ctx, nil, http.MethodPost, "/v1/events/ingest", busIngestEventRequest{
 			TopicID:      busHebi8InboxTopicID,
 			TopicKind:    "custom",
 			TopicTitle:   "Hebi8 Participated Tasks Inbox",
-			DedupKey:     fmt.Sprintf("h8inbox:%s:%d", ev.TaskID, ev.Seq),
+			DedupKey:     dedupKey,
 			Title:        title,
 			Summary:      summary,
 			URL:          "#/t/" + item.TaskID,
 			Severity:     sev,
 			Payload:      payloadBytes,
-			SuppressWake: true,
+			SuppressWake: !isFailedWake,
 		}, nil)
 	}
 }

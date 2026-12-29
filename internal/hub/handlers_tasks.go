@@ -345,6 +345,15 @@ func (s *Server) createTaskInternal(
 	if err != nil {
 		return resp, nil, http.StatusBadRequest, "ERR_ROUTE_FAILED", err
 	}
+	if !route.IsPlainFolder {
+		upgradedProj, uErr := s.maybeUpgradeLocalRepoIdentityForRoute(ctx, proj, route.MachineID, route.PartID, route.LocationID, route.Anchor.RepoPath)
+		if errors.Is(uErr, store.ErrRepoIdentityConflict) {
+			return resp, nil, http.StatusConflict, "ERR_REPO_IDENTITY_MISMATCH", uErr
+		}
+		if uErr == nil {
+			proj = upgradedProj
+		}
+	}
 	if err := enforceChildNoDeployGuard(req.ParentTaskID, route); err != nil {
 		return resp, nil, http.StatusForbidden, "ERR_DEPLOY_FORBIDDEN", err
 	}
@@ -674,8 +683,19 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
 		return
 	}
+	actorKind := actorKindFromContext(r.Context())
+	if actorKind == protocol.ActorAgent {
+		if attID := strings.TrimSpace(r.Header.Get("X-Orbit-Attempt-Id")); attID != "" {
+			if att, err := s.store.GetAttemptRecord(r.Context(), attID); err == nil && att.ProjectID == protocol.PAProjectID {
+				actorKind = protocol.ActorPA
+				if strings.TrimSpace(req.ParentTaskID) == "" && strings.TrimSpace(req.DelegatedByTaskID) == "" {
+					req.DelegatedByTaskID = att.TaskID
+				}
+			}
+		}
+	}
 	resp, _, status, code, err := s.createTaskInternal(r.Context(), projectID, req, createTaskOptions{
-		ActorKind:   actorKindFromContext(r.Context()),
+		ActorKind:   actorKind,
 		ActorID:     actorFromContext(r.Context()),
 		IdempHeader: r.Header.Get("Idempotency-Key"),
 		FastReturn:  true,

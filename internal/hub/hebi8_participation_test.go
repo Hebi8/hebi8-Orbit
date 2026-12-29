@@ -18,7 +18,9 @@ import (
 // TestHebi8ImplicitParticipationInboxFullFlow verifies the complete Hebi8 implicit
 // human-participation Inbox lifecycle:
 //   - Human top-level tasks + human-interacted child C1 are enrolled; pure background agent child C2 is excluded.
-//   - Zero empty wakes on Hebi8; busd hebi8:inbox stays wake_mode="never".
+//   - Zero empty wakes on Hebi8 for non-failed states; busd hebi8:inbox stays wake_mode="match" (`"state":"failed"`).
+//   - Hebi8-initiated top-level tasks failing (via FailUndispatchedAttempt or Runner AttemptFailed)
+//     wake Hebi8 at most once per failed attempt in hebi8_patrol mode; _pa self-failures never self-wake.
 //   - <hebi8_participated_inbox> injection is priority-ordered and strictly <= 2400 runes.
 //   - hebi8_ack_seq advances ONLY when Hebi8 attempt enters running (using MIN(last_event_seq, H)
 //     so concurrent H+1 events are preserved for next turn while already-read items clear to 0).
@@ -192,7 +194,7 @@ func TestHebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
 		t.Fatalf("expected updatedTopLevelTaskCount=3, got %d", mainBefore.UpdatedTopLevelTaskCount)
 	}
 
-	// Verify busd hebi8:inbox subscription is wake_mode="never" and received mirrored items (excluding C2).
+	// Verify busd hebi8:inbox subscription is wake_mode="match" with wake_filter="\"state\":\"failed\"".
 	waitForCondition(t, 5*time.Second, "busd hebi8:inbox subscription and mirrored items", func() bool {
 		c, r := env.doAPI(t, http.MethodPost, "/api/v1/bus/subscribe", map[string]any{
 			"action":     "list",
@@ -203,15 +205,16 @@ func TestHebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
 		}
 		var subResp struct {
 			Subscriptions []struct {
-				TopicID  string `json:"topic_id"`
-				WakeMode string `json:"wake_mode"`
+				TopicID    string `json:"topic_id"`
+				WakeMode   string `json:"wake_mode"`
+				WakeFilter string `json:"wake_filter"`
 			} `json:"subscriptions"`
 		}
 		if json.Unmarshal(r, &subResp) != nil {
 			return false
 		}
 		for _, sub := range subResp.Subscriptions {
-			if sub.TopicID == "hebi8:inbox" && sub.WakeMode == "never" {
+			if sub.TopicID == "hebi8:inbox" && sub.WakeMode == "match" && sub.WakeFilter == `"state":"failed"` {
 				return true
 			}
 		}
@@ -339,6 +342,119 @@ func TestHebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
 	if err := env.st.ReadDB().QueryRowContext(ctx, `SELECT active FROM human_participated_tasks WHERE task_id = ?`, childC1.Task.TaskID).Scan(&c1Active); err != nil || c1Active != 1 {
 		t.Fatalf("expected active=1 on unarchived C1, got %d err=%v", c1Active, err)
 	}
+
+	// 7. Hebi8-initiated top-level task (X-Orbit-Actor-Kind: pa) failing via FailUndispatchedAttempt
+	//    (which emits BOTH EventAttemptFinished and EventTaskStateChanged(failed)) MUST wake Hebi8
+	//    at most ONCE in hebi8_patrol mode with the failure summary!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:           "Hebi8 PA Pre-Dispatch Fail",
+		Goal:            "Run build on missing delivery",
+		Adapter:         protocol.AdapterAgy,
+		InputDeliveryID: "dlv_missing_trigger_undisp_fail",
+	}, map[string]string{"X-Orbit-Actor-Kind": string(protocol.ActorPA)})
+	if code != http.StatusCreated {
+		t.Fatalf("create PA undisp-fail task = %d: %s", code, string(raw))
+	}
+	var paFailUndisp protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &paFailUndisp)
+	waitForCondition(t, 5*time.Second, "PA undisp-fail task failed", func() bool {
+		tk, err := env.st.GetTask(ctx, paFailUndisp.Task.TaskID)
+		return err == nil && tk.State == protocol.TaskStateFailed
+	})
+	dfPatrol1 := col.waitTask(t, hebi8TaskID, 8*time.Second)
+	patrolAtt1, err := env.st.GetAttemptRecord(ctx, dfPatrol1.AttemptID)
+	if err != nil || patrolAtt1.TurnPresenceMode != protocol.TurnPresenceHebi8Patrol {
+		t.Fatalf("expected hebi8_patrol wake on FailUndispatchedAttempt, got mode=%q err=%v", patrolAtt1.TurnPresenceMode, err)
+	}
+	if !strings.Contains(dfPatrol1.Prompt, "[Bus Wakeup · feed_alert]") || !strings.Contains(dfPatrol1.Prompt, "Hebi8 PA Pre-Dispatch Fail") {
+		t.Fatalf("expected failure summary in Hebi8 patrol wake prompt, got:\n%s", dfPatrol1.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfPatrol1, "prov-hebi8-patrol-1", "Noted pre-dispatch failure.", protocol.AttemptSucceeded)
+	// Confirm deduplication: no second wake for the same failed attempt!
+	col.assertNoTask(t, hebi8TaskID, 400*time.Millisecond)
+
+	// 8. Hebi8-initiated top-level task via agent + X-Orbit-Attempt-Id from _pa (handleCreateTask promotion)
+	//    failing via Runner AttemptFailed MUST wake Hebi8 ONCE in hebi8_patrol mode!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:   "Hebi8 PA Runner Crash",
+		Goal:    "Execute flaky task",
+		Adapter: protocol.AdapterAgy,
+	}, map[string]string{
+		"X-Orbit-Actor-Kind": string(protocol.ActorAgent),
+		"X-Orbit-Attempt-Id": dfHebi8.AttemptID,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create PA runner-fail task = %d: %s", code, string(raw))
+	}
+	var paFailRunner protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &paFailRunner)
+	dfRunnerFail := col.waitTask(t, paFailRunner.Task.TaskID, 5*time.Second)
+	sendRunnerJSON(t, ctx, env.runnerConn, protocol.AttemptOutboxBatchFrame{
+		Type:       protocol.RunnerMsgOutboxBatch,
+		AttemptID:  dfRunnerFail.AttemptID,
+		LeaseToken: dfRunnerFail.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{
+				OutboxSeq: 1,
+				EventID:   "evt_pa_rf_run",
+				FrameType: protocol.OutboxFrameState,
+				Payload:   map[string]any{"state": string(protocol.AttemptRunning)},
+				TS:        time.Now().UnixMilli(),
+			},
+			{
+				OutboxSeq: 2,
+				EventID:   "evt_pa_rf_fail",
+				FrameType: protocol.OutboxFrameState,
+				Payload: map[string]any{
+					"state":       string(protocol.AttemptFailed),
+					"errorCode":   "RUNNER_CRASH",
+					"errorDetail": "simulated runner terminal failure",
+				},
+				TS: time.Now().UnixMilli() + 1,
+			},
+		},
+	})
+	dfPatrol2 := col.waitTask(t, hebi8TaskID, 8*time.Second)
+	patrolAtt2, err := env.st.GetAttemptRecord(ctx, dfPatrol2.AttemptID)
+	if err != nil || patrolAtt2.TurnPresenceMode != protocol.TurnPresenceHebi8Patrol {
+		t.Fatalf("expected hebi8_patrol wake on Runner AttemptFailed, got mode=%q err=%v", patrolAtt2.TurnPresenceMode, err)
+	}
+	if !strings.Contains(dfPatrol2.Prompt, "[Bus Wakeup · feed_alert]") || !strings.Contains(dfPatrol2.Prompt, "Hebi8 PA Runner Crash") {
+		t.Fatalf("expected runner crash summary in Hebi8 patrol wake prompt, got:\n%s", dfPatrol2.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfPatrol2, "prov-hebi8-patrol-2", "Noted runner crash.", protocol.AttemptSucceeded)
+	col.assertNoTask(t, hebi8TaskID, 400*time.Millisecond)
+
+	// 9. Failure on _pa (Hebi8) itself MUST NEVER self-wake Hebi8!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Trigger self failure check",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("followup hebi8 self-fail = %d: %s", code, string(raw))
+	}
+	dfHebi8SelfFail := col.waitTask(t, hebi8TaskID, 5*time.Second)
+	sendRunnerJSON(t, ctx, env.runnerConn, protocol.AttemptOutboxBatchFrame{
+		Type:       protocol.RunnerMsgOutboxBatch,
+		AttemptID:  dfHebi8SelfFail.AttemptID,
+		LeaseToken: dfHebi8SelfFail.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 1,
+			EventID:   "evt_hebi8_self_fail",
+			FrameType: protocol.OutboxFrameState,
+			Payload: map[string]any{
+				"state":       string(protocol.AttemptFailed),
+				"errorCode":   "SELF_CRASH",
+				"errorDetail": "hebi8 self failure",
+			},
+			TS: time.Now().UnixMilli(),
+		}},
+	})
+	waitForCondition(t, 5*time.Second, "hebi8 self-fail reached failed", func() bool {
+		tk, err := env.st.GetTask(ctx, hebi8TaskID)
+		return err == nil && tk.State == protocol.TaskStateFailed
+	})
+	col.assertNoTask(t, hebi8TaskID, 500*time.Millisecond)
 }
 
 // TestHebi8InboxHumanOnlyExactFoldedAckAndDurableCrashSafe verifies:

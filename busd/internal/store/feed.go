@@ -487,7 +487,6 @@ func ingestFeedItemTx(
 		  AND s.active = 1
 		  AND s.wake_mode != 'never'
 		  AND m.lifecycle = 'active'
-		  AND m.presence = 'idle'
 		  AND m.wake_policy != 'passive'
 	`, in.TopicID)
 	if err != nil {
@@ -565,7 +564,9 @@ func ingestFeedItemTx(
 		}
 		if t != nil {
 			ticketIDs = append(ticketIDs, t.TicketID)
-			hostSet[sm.mb.HostID] = struct{}{}
+			if sm.mb.Presence != model.PresenceRunning {
+				hostSet[sm.mb.HostID] = struct{}{}
+			}
 		}
 	}
 

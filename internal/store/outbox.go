@@ -37,6 +37,7 @@ type IngestOutboxResult struct {
 	AutoConsumeQueue           bool
 	SteerInputID               string
 	CancelRequested            bool
+	ProjectRegistryChanged     bool
 	Hebi8InboxAckedBusSeq      int64
 	InjectedHumanInputIDs      []string
 	InjectedBusReceipts        []InjectedBusReceipt
@@ -82,6 +83,21 @@ func (s *Store) IngestOutboxBatch(
 			WHERE t.task_id = ?
 		`, att.TaskID).Scan(&activeAttemptID, &repoIdentity, &mirrorBarePath); err != nil {
 			return err
+		}
+		effectivePartID := strings.TrimSpace(att.PartID)
+		if effectivePartID == "" && strings.TrimSpace(att.LocationID) != "" {
+			_ = tx.QueryRowContext(ctx, `SELECT part_id FROM project_locations WHERE location_id = ?`, strings.TrimSpace(att.LocationID)).Scan(&effectivePartID)
+		}
+		isFolderPart := false
+		if effectivePartID != "" {
+			var partKind, partRepoIdentity string
+			if qErr := tx.QueryRowContext(ctx, `SELECT kind, repo_identity FROM project_parts WHERE part_id = ?`, effectivePartID).Scan(&partKind, &partRepoIdentity); qErr == nil {
+				if partKind == string(protocol.ProjectPartFolder) {
+					isFolderPart = true
+				} else if trimmed := strings.TrimSpace(partRepoIdentity); trimmed != "" {
+					repoIdentity = trimmed
+				}
+			}
 		}
 
 		// B4 + Wave 3C: Enforce lease expiration inside the SAME BEGIN IMMEDIATE transaction even if scanner hasn't run yet,
@@ -135,6 +151,19 @@ func (s *Store) IngestOutboxBatch(
 				}
 			} else {
 				sawActive = true
+				if !isFolderPart && gitops.IsLocalPlaceholderRepoIdentity(repoIdentity) {
+					if obsRepo := strings.TrimSpace(stringField(item.Payload, "observedRepoIdentity")); obsRepo != "" {
+						if upgradedID, evProj, upgraded, uErr := upgradeLocalProjectRepoIdentityTx(ctx, tx, att.ProjectID, effectivePartID, obsRepo, att.MachineID, now); uErr == nil && upgraded {
+							repoIdentity = upgradedID
+							if evProj != nil {
+								res.Events = append(res.Events, *evProj)
+							}
+							res.ProjectRegistryChanged = true
+						} else if uErr != nil && !errors.Is(uErr, ErrRepoIdentityConflict) && !errors.Is(uErr, ErrInvalidInput) {
+							return uErr
+						}
+					}
+				}
 				if err := applyActiveOutboxItemTx(ctx, tx, &att, repoIdentity, mirrorBarePath, runnerInstanceID, item, ts, &res); err != nil {
 					return err
 				}

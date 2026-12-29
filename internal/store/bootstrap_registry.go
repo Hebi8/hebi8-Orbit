@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Hebi8/hebi8-Orbit/internal/gitops"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"path/filepath"
 	"sort"
@@ -72,6 +73,17 @@ func (s *Store) SyncRegistry(ctx context.Context, dataDir string, projects proto
 		for projectID, p := range projects.Projects {
 			if protocol.IsVirtualProjectID(projectID) {
 				continue
+			}
+			if gitops.IsLocalPlaceholderRepoIdentity(p.RepoIdentity) {
+				var existingRepoID string
+				if qErr := tx.QueryRowContext(ctx, `SELECT repo_identity FROM projects WHERE project_id = ?`, projectID).Scan(&existingRepoID); qErr == nil {
+					existingRepoID = strings.TrimSpace(existingRepoID)
+					if existingRepoID != "" &&
+						!gitops.IsLocalPlaceholderRepoIdentity(existingRepoID) &&
+						!strings.HasPrefix(strings.ToLower(existingRepoID), "folder:") {
+						p.RepoIdentity = existingRepoID
+					}
+				}
 			}
 			branch := p.DefaultBranch
 			if branch == "" {
@@ -535,6 +547,275 @@ func (s *Store) GetProject(ctx context.Context, projectID string) (protocol.Proj
 		return nil
 	})
 	return pv, err
+}
+
+// ListProjectRepoIdentities returns non-archived project repo_identity values keyed by project_id.
+func (s *Store) ListProjectRepoIdentities(ctx context.Context) (map[string]string, error) {
+	out := map[string]string{}
+	rows, err := s.ro.QueryContext(ctx, `
+		SELECT project_id, repo_identity FROM projects
+		WHERE archived = 0 AND project_id NOT IN (?, ?)
+	`, protocol.ScratchProjectID, protocol.PAProjectID)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, repoID string
+		if err := rows.Scan(&id, &repoID); err != nil {
+			return out, err
+		}
+		out[id] = strings.TrimSpace(repoID)
+	}
+	return out, rows.Err()
+}
+
+// UpgradeLocalProjectRepoIdentity atomically upgrades a local:* placeholder repoIdentity on
+// projectID / partID to observedRepoIdentity while refusing to overwrite an established remote
+// identity or collide with another active Orbit project.
+func (s *Store) UpgradeLocalProjectRepoIdentity(
+	ctx context.Context,
+	projectID, partID, observedRepoIdentity, actorID string,
+) (protocol.ProjectView, *protocol.EventRecord, bool, error) {
+	var ev *protocol.EventRecord
+	var upgraded bool
+	now := time.Now().UnixMilli()
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var uErr error
+		_, ev, upgraded, uErr = upgradeLocalProjectRepoIdentityTx(ctx, tx, projectID, partID, observedRepoIdentity, actorID, now)
+		return uErr
+	})
+	if err != nil {
+		return protocol.ProjectView{}, nil, false, err
+	}
+	pv, gErr := s.GetProject(ctx, strings.TrimSpace(projectID))
+	if gErr != nil {
+		return protocol.ProjectView{}, ev, upgraded, gErr
+	}
+	return pv, ev, upgraded, nil
+}
+
+func upgradeLocalProjectRepoIdentityTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	projectID, partID, observedRepoIdentity, actorID string,
+	now int64,
+) (string, *protocol.EventRecord, bool, error) {
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" || protocol.IsVirtualProjectID(projectID) {
+		return "", nil, false, fmt.Errorf("%w: invalid projectId %q", ErrInvalidInput, projectID)
+	}
+	rawObs := strings.TrimSpace(observedRepoIdentity)
+	if rawObs == "" || strings.HasPrefix(strings.ToLower(rawObs), "folder:") {
+		return "", nil, false, fmt.Errorf("%w: invalid remote repoIdentity %q", ErrInvalidInput, observedRepoIdentity)
+	}
+	newRepoID := gitops.CanonicalRepoIdentity(rawObs)
+	if newRepoID == "" ||
+		gitops.IsLocalPlaceholderRepoIdentity(newRepoID) ||
+		strings.HasPrefix(newRepoID, "folder:") ||
+		strings.HasPrefix(newRepoID, "/") ||
+		!strings.Contains(newRepoID, "/") {
+		return "", nil, false, fmt.Errorf("%w: invalid remote repoIdentity %q", ErrInvalidInput, observedRepoIdentity)
+	}
+
+	var projRepoID, cfgJSON string
+	var archived int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT repo_identity, config_json, archived FROM projects WHERE project_id = ?
+	`, projectID).Scan(&projRepoID, &cfgJSON, &archived); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil, false, fmt.Errorf("%w: project %s", ErrNotFound, projectID)
+		}
+		return "", nil, false, err
+	}
+	if archived != 0 {
+		return "", nil, false, fmt.Errorf("%w: project %s is archived", ErrNotFound, projectID)
+	}
+
+	type partRow struct {
+		partID       string
+		kind         string
+		repoIdentity string
+	}
+	var parts []partRow
+	nonFolderCount := 0
+	pRows, err := tx.QueryContext(ctx, `
+		SELECT part_id, kind, repo_identity
+		FROM project_parts
+		WHERE project_id = ?
+		ORDER BY sort_order ASC, created_at ASC
+	`, projectID)
+	if err != nil {
+		return "", nil, false, err
+	}
+	for pRows.Next() {
+		var pr partRow
+		if err := pRows.Scan(&pr.partID, &pr.kind, &pr.repoIdentity); err != nil {
+			pRows.Close()
+			return "", nil, false, err
+		}
+		parts = append(parts, pr)
+		if pr.kind != string(protocol.ProjectPartFolder) {
+			nonFolderCount++
+		}
+	}
+	if err := pRows.Err(); err != nil {
+		pRows.Close()
+		return "", nil, false, err
+	}
+	pRows.Close()
+
+	var targetPart *partRow
+	reqPartID := strings.TrimSpace(partID)
+	if reqPartID != "" {
+		for i := range parts {
+			if parts[i].partID == reqPartID {
+				targetPart = &parts[i]
+				break
+			}
+		}
+		if targetPart == nil {
+			return "", nil, false, fmt.Errorf("%w: part %s", ErrNotFound, reqPartID)
+		}
+		if targetPart.kind == string(protocol.ProjectPartFolder) {
+			return "", nil, false, fmt.Errorf("%w: cannot upgrade repoIdentity on folder part %s", ErrInvalidInput, reqPartID)
+		}
+	} else {
+		for i := range parts {
+			if parts[i].kind != string(protocol.ProjectPartFolder) && gitops.IsLocalPlaceholderRepoIdentity(parts[i].repoIdentity) {
+				targetPart = &parts[i]
+				break
+			}
+		}
+		if targetPart == nil && nonFolderCount == 1 {
+			for i := range parts {
+				if parts[i].kind != string(protocol.ProjectPartFolder) {
+					targetPart = &parts[i]
+					break
+				}
+			}
+		}
+		if targetPart == nil {
+			for i := range parts {
+				if parts[i].kind != string(protocol.ProjectPartFolder) && gitops.RepoIdentitiesMatch(parts[i].repoIdentity, newRepoID) {
+					targetPart = &parts[i]
+					break
+				}
+			}
+		}
+		if targetPart == nil && nonFolderCount > 1 {
+			return "", nil, false, fmt.Errorf("%w: project %s has multiple Git parts with no matching local placeholder for %q", ErrRepoIdentityConflict, projectID, newRepoID)
+		}
+	}
+
+	curTargetID := strings.TrimSpace(projRepoID)
+	if targetPart != nil && strings.TrimSpace(targetPart.repoIdentity) != "" {
+		curTargetID = strings.TrimSpace(targetPart.repoIdentity)
+	}
+	if curTargetID != "" && !gitops.IsLocalPlaceholderRepoIdentity(curTargetID) {
+		if gitops.RepoIdentitiesMatch(curTargetID, newRepoID) {
+			projNeedsSync := (gitops.IsLocalPlaceholderRepoIdentity(projRepoID) || strings.TrimSpace(projRepoID) == "") && nonFolderCount <= 1
+			partNeedsSync := targetPart != nil && (gitops.IsLocalPlaceholderRepoIdentity(targetPart.repoIdentity) || strings.TrimSpace(targetPart.repoIdentity) == "")
+			if !projNeedsSync && !partNeedsSync {
+				return newRepoID, nil, false, nil
+			}
+		} else {
+			return "", nil, false, fmt.Errorf("%w: project %s repoIdentity %q conflicts with observed %q", ErrRepoIdentityConflict, projectID, curTargetID, newRepoID)
+		}
+	}
+	if targetPart != nil && gitops.IsLocalPlaceholderRepoIdentity(targetPart.repoIdentity) && nonFolderCount <= 1 {
+		projTrim := strings.TrimSpace(projRepoID)
+		if projTrim != "" && !gitops.IsLocalPlaceholderRepoIdentity(projTrim) && !strings.HasPrefix(strings.ToLower(projTrim), "folder:") && !gitops.RepoIdentitiesMatch(projTrim, newRepoID) {
+			return "", nil, false, fmt.Errorf("%w: project %s repoIdentity %q conflicts with observed %q", ErrRepoIdentityConflict, projectID, projTrim, newRepoID)
+		}
+	}
+
+	// Cross-project conflict guard across all other active non-virtual projects and their parts.
+	oRows, err := tx.QueryContext(ctx, `
+		SELECT project_id, repo_identity
+		FROM projects
+		WHERE archived = 0 AND project_id != ? AND project_id NOT IN (?, ?)
+		UNION ALL
+		SELECT pp.project_id, pp.repo_identity
+		FROM project_parts pp
+		JOIN projects p ON p.project_id = pp.project_id
+		WHERE p.archived = 0 AND pp.project_id != ? AND pp.project_id NOT IN (?, ?)
+	`, projectID, protocol.ScratchProjectID, protocol.PAProjectID,
+		projectID, protocol.ScratchProjectID, protocol.PAProjectID)
+	if err != nil {
+		return "", nil, false, err
+	}
+	for oRows.Next() {
+		var otherProjID, otherRepoID string
+		if err := oRows.Scan(&otherProjID, &otherRepoID); err != nil {
+			oRows.Close()
+			return "", nil, false, err
+		}
+		otherID := strings.TrimSpace(otherRepoID)
+		if otherID == "" || gitops.IsLocalPlaceholderRepoIdentity(otherID) || strings.HasPrefix(strings.ToLower(otherID), "folder:") {
+			continue
+		}
+		if gitops.RepoIdentitiesMatch(otherID, newRepoID) {
+			oRows.Close()
+			return "", nil, false, fmt.Errorf("%w: repoIdentity %q conflicts with project %s", ErrRepoIdentityConflict, newRepoID, otherProjID)
+		}
+	}
+	if err := oRows.Err(); err != nil {
+		oRows.Close()
+		return "", nil, false, err
+	}
+	oRows.Close()
+
+	if targetPart != nil {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE project_parts SET repo_identity = ?, updated_at = ? WHERE part_id = ?
+		`, newRepoID, now, targetPart.partID); err != nil {
+			return "", nil, false, err
+		}
+	}
+	if gitops.IsLocalPlaceholderRepoIdentity(projRepoID) || strings.TrimSpace(projRepoID) == "" || nonFolderCount <= 1 {
+		var cfg protocol.ProjectConfig
+		if strings.TrimSpace(cfgJSON) != "" {
+			_ = json.Unmarshal([]byte(cfgJSON), &cfg)
+		}
+		cfg.RepoIdentity = newRepoID
+		updatedCfg, err := json.Marshal(cfg)
+		if err != nil {
+			return "", nil, false, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE projects SET repo_identity = ?, config_json = ?, updated_at = ? WHERE project_id = ?
+		`, newRepoID, string(updatedCfg), now, projectID); err != nil {
+			return "", nil, false, err
+		}
+	}
+
+	actor := strings.TrimSpace(actorID)
+	if actor == "" {
+		actor = "system"
+	}
+	payload := map[string]any{
+		"projectId":    projectID,
+		"action":       "repo_identity_upgraded",
+		"repoIdentity": newRepoID,
+	}
+	if targetPart != nil {
+		payload["partId"] = targetPart.partID
+	}
+	ev, err := insertEventTx(ctx, tx, eventInsert{
+		StreamID:   "global",
+		ProjectID:  projectID,
+		ActorKind:  protocol.ActorSystem,
+		ActorID:    actor,
+		Kind:       protocol.EventProjectChanged,
+		Visibility: protocol.VisibilityTimeline,
+		Payload:    payload,
+		CreatedAt:  now,
+	})
+	if err != nil {
+		return "", nil, false, err
+	}
+	return newRepoID, &ev, true, nil
 }
 
 // StateHashEntry tracks both the latest content hash and monotonic revision number

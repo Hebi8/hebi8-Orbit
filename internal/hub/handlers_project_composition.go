@@ -541,13 +541,31 @@ func (s *Server) handleRefreshProjectLocations(w http.ResponseWriter, r *http.Re
 		writeAPIError(w, http.StatusInternalServerError, "ERR_PROJECT_LOOKUP", err.Error())
 		return
 	}
+	registryChanged := false
 	for _, part := range pv.Parts {
+		partNeedsUpgrade := part.Kind == protocol.ProjectPartGit &&
+			(gitops.IsLocalPlaceholderRepoIdentity(part.RepoIdentity) || gitops.IsLocalPlaceholderRepoIdentity(pv.RepoIdentity))
 		for _, loc := range part.Locations {
 			insp, _, _, iErr := s.inspectMachineDirectory(r.Context(), loc.MachineID, loc.AbsPath)
 			if iErr == nil {
 				_ = s.store.UpsertLocationRuntimeState(r.Context(), loc.LocationID, *checkRepoToRuntimeState(insp))
+				if partNeedsUpgrade && insp.Valid && insp.IsGit && insp.RepoIdentity != "" && !gitops.IsLocalPlaceholderRepoIdentity(insp.RepoIdentity) {
+					if upgradedPV, ev, upgraded, uErr := s.store.UpgradeLocalProjectRepoIdentity(
+						r.Context(), projectID, part.PartID, insp.RepoIdentity, actorFromContext(r.Context()),
+					); uErr == nil && upgraded {
+						pv = upgradedPV
+						partNeedsUpgrade = false
+						registryChanged = true
+						if ev != nil {
+							s.broker.Broadcast(*ev)
+						}
+					}
+				}
 			}
 		}
+	}
+	if registryChanged {
+		_ = s.refreshEffectiveRegistry(context.WithoutCancel(r.Context()))
 	}
 	updated, err := s.store.GetProject(r.Context(), projectID)
 	if err != nil {
@@ -555,6 +573,102 @@ func (s *Server) handleRefreshProjectLocations(w http.ResponseWriter, r *http.Re
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"project": updated})
+}
+
+func selectProjectPart(proj protocol.ProjectView, partID, locationID string) *protocol.ProjectPartView {
+	if pid := strings.TrimSpace(partID); pid != "" {
+		for i := range proj.Parts {
+			if proj.Parts[i].PartID == pid {
+				return &proj.Parts[i]
+			}
+		}
+	}
+	if lid := strings.TrimSpace(locationID); lid != "" {
+		for i := range proj.Parts {
+			for _, loc := range proj.Parts[i].Locations {
+				if loc.LocationID == lid {
+					return &proj.Parts[i]
+				}
+			}
+		}
+	}
+	if len(proj.Parts) == 1 {
+		return &proj.Parts[0]
+	}
+	return nil
+}
+
+// maybeUpgradeLocalRepoIdentityForRoute checks whether a local:* placeholder Git route has
+// acquired its first remote origin and atomically upgrades it before dispatch.
+// Non-placeholder and plain-folder routes return immediately with zero I/O.
+func (s *Server) maybeUpgradeLocalRepoIdentityForRoute(
+	ctx context.Context,
+	proj protocol.ProjectView,
+	machineID, partID, locationID, repoPath string,
+) (protocol.ProjectView, error) {
+	if protocol.IsVirtualProjectID(proj.ProjectID) || strings.TrimSpace(machineID) == "" || strings.TrimSpace(repoPath) == "" {
+		return proj, nil
+	}
+	targetPart := selectProjectPart(proj, partID, locationID)
+
+	resolvedPartID := strings.TrimSpace(partID)
+	effectiveIdentity := strings.TrimSpace(proj.RepoIdentity)
+	if targetPart != nil {
+		if targetPart.Kind == protocol.ProjectPartFolder || strings.HasPrefix(strings.ToLower(strings.TrimSpace(targetPart.RepoIdentity)), "folder:") {
+			return proj, nil
+		}
+		resolvedPartID = targetPart.PartID
+		if strings.TrimSpace(targetPart.RepoIdentity) != "" {
+			effectiveIdentity = strings.TrimSpace(targetPart.RepoIdentity)
+		}
+	}
+	if !gitops.IsLocalPlaceholderRepoIdentity(effectiveIdentity) {
+		return proj, nil
+	}
+
+	s.mu.RLock()
+	mCfg, exists := s.machines.Machines[machineID]
+	s.mu.RUnlock()
+	if !exists {
+		return proj, nil
+	}
+
+	var insp protocol.CheckRepoResponse
+	inspected := false
+	if mCfg.Transport == protocol.TransportLocalWS {
+		expanded := protocol.ExpandPath(strings.TrimSpace(repoPath))
+		if fi, statErr := os.Stat(expanded); statErr == nil && fi.IsDir() {
+			allowedRoots := s.store.GetMachineAllowedRoots(ctx, machineID)
+			allowedRoots = append(allowedRoots, expanded)
+			insp = gitops.InspectDirectory(ctx, expanded, allowedRoots)
+			inspected = true
+		}
+	}
+	if !inspected && s.runners.IsConnected(machineID) &&
+		(s.runners.HasCapability(machineID, protocol.RunnerCapFSPlainV1) || s.runners.HasCapability(machineID, protocol.RunnerCapFSV1)) {
+		if out, _, _, iErr := s.inspectMachineDirectory(ctx, machineID, repoPath); iErr == nil {
+			insp = out
+			inspected = true
+		}
+	}
+	if !inspected || !insp.Valid || !insp.IsGit || strings.TrimSpace(insp.RepoIdentity) == "" || gitops.IsLocalPlaceholderRepoIdentity(insp.RepoIdentity) {
+		return proj, nil
+	}
+
+	upgradedPV, ev, upgraded, err := s.store.UpgradeLocalProjectRepoIdentity(ctx, proj.ProjectID, resolvedPartID, insp.RepoIdentity, "hub")
+	if err != nil {
+		if errors.Is(err, store.ErrRepoIdentityConflict) {
+			return proj, err
+		}
+		return proj, nil
+	}
+	if upgraded {
+		_ = s.refreshEffectiveRegistry(context.WithoutCancel(ctx))
+		if ev != nil {
+			s.broker.Broadcast(*ev)
+		}
+	}
+	return upgradedPV, nil
 }
 
 func (s *Server) handleGetProjectSuggestions(w http.ResponseWriter, r *http.Request) {

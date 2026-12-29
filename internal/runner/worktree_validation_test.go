@@ -471,3 +471,135 @@ func TestRunnerPrepareWorktreeDirtyReuseAndBranchAdvance(t *testing.T) {
 		t.Fatalf("expected ERR_WORKTREE_REPO_MISMATCH even with ReuseWorktree=true, got %v", err)
 	}
 }
+
+func TestPrepareWorktreeLocalPlaceholderUpgradeAndExplicitMismatch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "my-app")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runG := func(args ...string) string {
+		t.Helper()
+		out, err := runGitCmdTrim(ctx, repo, append([]string{"-c", "user.name=Orbit Test", "-c", "user.email=user@example.com"}, args...)...)
+		if err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return out
+	}
+	runG("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runG("add", ".")
+	runG("commit", "-m", "init")
+	baseSHA := runG("rev-parse", "HEAD")
+
+	// User adds their first origin remote after initial local registration.
+	runG("remote", "add", "origin", "https://github.com/example/repo-b.git")
+
+	// 1. Both local:<slug> and sanitized local/<slug> placeholders allow fresh worktree creation AND reuse.
+	for _, placeholder := range []string{"local:my-app", "local/my-app"} {
+		wtPath := filepath.Join(tmp, "wt-"+strings.ReplaceAll(placeholder, ":", "-"))
+		gotWT, gotBase, err := PrepareWorktree(ctx, protocol.AttemptDispatchFrame{
+			ProjectID:    "my-app",
+			TaskID:       "tsk_loc",
+			AttemptID:    "att_1",
+			RepoPath:     repo,
+			RepoIdentity: placeholder,
+			WorktreePath: wtPath,
+			BaseSHA:      baseSHA,
+		}, tmp)
+		if err != nil || canonicalPath(gotWT) != canonicalPath(wtPath) || gotBase != baseSHA {
+			t.Fatalf("PrepareWorktree(%s) fresh failed: wt=%s base=%s err=%v", placeholder, gotWT, gotBase, err)
+		}
+		// Existing worktree reuse with local placeholder MUST also pass validateExistingWorktree.
+		reusedWT, _, err := PrepareWorktree(ctx, protocol.AttemptDispatchFrame{
+			ProjectID:          "my-app",
+			TaskID:             "tsk_loc",
+			AttemptID:          "att_2",
+			RepoPath:           repo,
+			RepoIdentity:       placeholder,
+			WorktreePath:       wtPath,
+			ExpectedSessionCWD: wtPath,
+			ReuseWorktree:      true,
+			BaseSHA:            baseSHA,
+		}, tmp)
+		if err != nil || canonicalPath(reusedWT) != canonicalPath(wtPath) {
+			t.Fatalf("PrepareWorktree(%s) reuse failed: wt=%s err=%v", placeholder, reusedWT, err)
+		}
+		// observedOriginRepoIdentity extracts canonical remote identity for local placeholder dispatches.
+		if obs := observedOriginRepoIdentity(ctx, protocol.AttemptDispatchFrame{RepoIdentity: placeholder}, wtPath); obs != "github.com/example/repo-b" {
+			t.Fatalf("observedOriginRepoIdentity(%s) = %q, want github.com/example/repo-b", placeholder, obs)
+		}
+	}
+
+	// 2. Explicit non-placeholder repoIdentity (repo-a) MUST strictly reject repo-b on both fresh and reuse paths!
+	wtStrict := filepath.Join(tmp, "wt-strict")
+	if _, _, err := PrepareWorktree(ctx, protocol.AttemptDispatchFrame{
+		ProjectID:    "repo-a",
+		TaskID:       "tsk_strict",
+		AttemptID:    "att_strict_1",
+		RepoPath:     repo,
+		RepoIdentity: "github.com/example/repo-a",
+		WorktreePath: wtStrict,
+		BaseSHA:      baseSHA,
+	}, tmp); err == nil || !strings.Contains(err.Error(), "ERR_REPO_IDENTITY_MISMATCH") {
+		t.Fatalf("expected ERR_REPO_IDENTITY_MISMATCH for explicit repo-a vs repo-b, got %v", err)
+	}
+	// Create a valid worktree first, then validateExistingWorktree against mismatched explicit repoIdentity.
+	runG("worktree", "add", "--detach", wtStrict, baseSHA)
+	if _, err := validateExistingWorktree(ctx, wtStrict, repo, baseSHA, protocol.AttemptDispatchFrame{
+		ProjectID:    "repo-a",
+		TaskID:       "tsk_strict",
+		AttemptID:    "att_strict_2",
+		RepoPath:     repo,
+		RepoIdentity: "github.com/example/repo-a",
+	}); err == nil || !strings.Contains(err.Error(), "ERR_WORKTREE_IDENTITY_MISMATCH") {
+		t.Fatalf("expected ERR_WORKTREE_IDENTITY_MISMATCH for explicit repo-a vs repo-b, got %v", err)
+	}
+
+	// 3. Port-bearing remote identity must match identically and reject same-host numeric path collisions.
+	runG("remote", "set-url", "origin", "ssh://git@example.org:2222/team/service.git")
+	wtPort := filepath.Join(tmp, "wt-port")
+	if _, _, err := PrepareWorktree(ctx, protocol.AttemptDispatchFrame{
+		ProjectID:    "port-proj",
+		TaskID:       "tsk_port",
+		AttemptID:    "att_port_1",
+		RepoPath:     repo,
+		RepoIdentity: "example.org:2222/team/service",
+		WorktreePath: wtPort,
+		BaseSHA:      baseSHA,
+	}, tmp); err != nil {
+		t.Fatalf("expected matching port-bearing identity to succeed, got %v", err)
+	}
+	runG("remote", "set-url", "origin", "https://example.org/2222/team/service.git")
+	if _, _, err := PrepareWorktree(ctx, protocol.AttemptDispatchFrame{
+		ProjectID:    "port-proj",
+		TaskID:       "tsk_port",
+		AttemptID:    "att_port_2",
+		RepoPath:     repo,
+		RepoIdentity: "example.org:2222/team/service",
+		WorktreePath: filepath.Join(tmp, "wt-port-mismatch"),
+		BaseSHA:      baseSHA,
+	}, tmp); err == nil || !strings.Contains(err.Error(), "ERR_REPO_IDENTITY_MISMATCH") {
+		t.Fatalf("expected ERR_REPO_IDENTITY_MISMATCH between host:2222/path and host/2222/path, got %v", err)
+	}
+	// Bare userless SCP with numeric first path segment (default SSH port 22, path 2222/team/service)
+	// MUST NOT be conflated with ssh://example.org:2222/team/service, with or without .git suffix.
+	for _, bareSCP := range []string{"example.org:2222/team/service.git", "example.org:2222/team/service"} {
+		runG("remote", "set-url", "origin", bareSCP)
+		if _, _, err := PrepareWorktree(ctx, protocol.AttemptDispatchFrame{
+			ProjectID:    "port-proj",
+			TaskID:       "tsk_port",
+			AttemptID:    "att_port_scp",
+			RepoPath:     repo,
+			RepoIdentity: "example.org:2222/team/service",
+			WorktreePath: filepath.Join(tmp, "wt-scp-mismatch"),
+			BaseSHA:      baseSHA,
+		}, tmp); err == nil || !strings.Contains(err.Error(), "ERR_REPO_IDENTITY_MISMATCH") {
+			t.Fatalf("expected ERR_REPO_IDENTITY_MISMATCH for userless SCP %q vs port-bearing identity, got %v", bareSCP, err)
+		}
+	}
+}

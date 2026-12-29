@@ -327,6 +327,21 @@ func runTasksNew(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	if *watch && delegBy == "" {
 		delegBy = strings.TrimSpace(os.Getenv("ORBIT_TASK_ID"))
 	}
+	var extraHeaders map[string]string
+	if strings.TrimSpace(*parentID) == "" && strings.TrimSpace(os.Getenv("ORBIT_RUNNER_SOCK")) != "" {
+		if who, ok := resolveActiveWorktreeIdentity(ctx); ok && who.Matched && who.ProjectID == protocol.PAProjectID {
+			if delegBy == "" {
+				delegBy = strings.TrimSpace(who.TaskID)
+			}
+			extraHeaders = map[string]string{}
+			if strings.TrimSpace(os.Getenv("ORBIT_ACTOR_KIND")) == "" {
+				extraHeaders["X-Orbit-Actor-Kind"] = string(protocol.ActorPA)
+			}
+			if attID := strings.TrimSpace(who.AttemptID); attID != "" {
+				extraHeaders["X-Orbit-Attempt-Id"] = attID
+			}
+		}
+	}
 	req := protocol.CreateTaskRequest{
 		Title:                strings.TrimSpace(*title),
 		Goal:                 goalText,
@@ -364,7 +379,7 @@ func runTasksNew(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	}
 
 	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
-	raw, err := c.doJSON(ctx, http.MethodPost, "/api/projects/"+url.PathEscape(pid)+"/tasks", req)
+	raw, err := c.doJSONWithHeaders(ctx, http.MethodPost, "/api/projects/"+url.PathEscape(pid)+"/tasks", req, extraHeaders)
 	if err != nil {
 		return err
 	}

@@ -665,6 +665,11 @@ func (b *BusBridge) processSpawnWakeTicket(ctx context.Context, leaseOwner strin
 
 	for _, m := range validMsgs {
 		spawnCfg := extractSpawnConfigFromMeta(m.Meta)
+		if fromID, ok := parseTaskMailboxID(m.FromMailboxID); spawnCfg.DelegatedByTaskID == "" && ok {
+			if env, ok := parseBusMessageEnvelope(m.Meta); ok && env.ProjectID == protocol.PAProjectID {
+				spawnCfg.DelegatedByTaskID = fromID
+			}
+		}
 		// Hard guard: scheduled/event spawn:<projectId> can NEVER bypass human deploy approval via ssh_deploy.
 		// Reject only this illegal message and continue processing remaining valid items in the same ticket.
 		if spawnCfg.Adapter == protocol.AdapterSSHDeploy {

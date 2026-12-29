@@ -1787,3 +1787,57 @@ func TestMarkedReadIDsAndCreateIfMissingSubscription(t *testing.T) {
 		t.Fatalf("CreateIfMissing must preserve existing subscription config, got %+v", sub2)
 	}
 }
+
+func TestFeedAlertWhileRunningSkipsIfConsumedOrWakesOnIdle(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	if _, err := st.UpsertMailbox(ctx, model.UpsertMailboxRequest{
+		MailboxID: "task:hebi8", HostID: strPtr("orbit-hub"), Presence: strPtr(model.PresenceRunning),
+	}); err != nil {
+		t.Fatalf("upsert running mailbox: %v", err)
+	}
+	if _, err := st.UpsertSubscription(ctx, model.UpsertSubscriptionRequest{
+		MailboxID: "task:hebi8", TopicID: "hebi8:inbox", WakeMode: model.WakeModeMatch, WakeFilter: `"state":"failed"`,
+	}); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	// 1. Alert while running creates pending ticket, NOT claimable while running, and skipped if consumed in-turn.
+	_, _, w1, err := st.IngestFeedItem(ctx, FeedItemInput{
+		TopicID: "hebi8:inbox", DedupKey: "fail-1", Title: "Failed 1", Severity: model.SeverityUrgent,
+		Payload: []byte(`{"state":"failed","task_id":"tsk_1"}`),
+	})
+	if err != nil || len(w1) != 1 {
+		t.Fatalf("ingest while running: wakes=%v err=%v", w1, err)
+	}
+	if claimed, err := st.ClaimWakeTickets(ctx, model.ClaimWakeRequest{HostID: "orbit-hub", LeaseOwner: "hub-1", Limit: 4}); err != nil || len(claimed) != 0 {
+		t.Fatalf("running mailbox must not claim feed_alert: %+v err=%v", claimed, err)
+	}
+	if news, err := st.PullNews(ctx, model.PullNewsRequest{MailboxID: "task:hebi8", TopicID: "hebi8:inbox"}); err != nil || len(news.Items) != 1 {
+		t.Fatalf("pull news: %+v err=%v", news, err)
+	}
+	if _, err := st.UpdatePresence(ctx, model.UpdatePresenceRequest{MailboxID: "task:hebi8", Presence: model.PresenceIdle}); err != nil {
+		t.Fatalf("set idle after pull: %v", err)
+	}
+	if claimed, err := st.ClaimWakeTickets(ctx, model.ClaimWakeRequest{HostID: "orbit-hub", LeaseOwner: "hub-1", Limit: 4}); err != nil || len(claimed) != 0 {
+		t.Fatalf("consumed feed_alert must stay skipped on idle: %+v err=%v", claimed, err)
+	}
+	// 2. Unconsumed alert while running becomes claimable immediately when presence transitions running -> idle.
+	if _, err := st.UpdatePresence(ctx, model.UpdatePresenceRequest{MailboxID: "task:hebi8", Presence: model.PresenceRunning}); err != nil {
+		t.Fatalf("set running 2: %v", err)
+	}
+	_, _, w2, err := st.IngestFeedItem(ctx, FeedItemInput{
+		TopicID: "hebi8:inbox", DedupKey: "fail-2", Title: "Failed 2", Severity: model.SeverityUrgent,
+		Payload: []byte(`{"state":"failed","task_id":"tsk_2"}`),
+	})
+	if err != nil || len(w2) != 1 {
+		t.Fatalf("ingest unconsumed while running: wakes=%v err=%v", w2, err)
+	}
+	if _, err := st.UpdatePresence(ctx, model.UpdatePresenceRequest{MailboxID: "task:hebi8", Presence: model.PresenceIdle}); err != nil {
+		t.Fatalf("set idle 2: %v", err)
+	}
+	if claimed, err := st.ClaimWakeTickets(ctx, model.ClaimWakeRequest{HostID: "orbit-hub", LeaseOwner: "hub-1", Limit: 4}); err != nil || len(claimed) != 1 || claimed[0].Reason != model.WakeReasonFeedAlert {
+		t.Fatalf("expected unconsumed feed_alert claimed on running->idle, got %+v err=%v", claimed, err)
+	}
+}

@@ -47,6 +47,7 @@ func (s *Server) refreshEffectiveRegistry(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	projectRepoIDs, _ := s.store.ListProjectRepoIdentities(ctx)
 
 	removedSet := map[string]bool{}
 	for _, id := range dynNet.RemovedMachines {
@@ -77,6 +78,13 @@ func (s *Server) refreshEffectiveRegistry(ctx context.Context) error {
 		mergedProjects[id] = p
 	}
 	for id, p := range s.yamlProjects.Projects {
+		if gitops.IsLocalPlaceholderRepoIdentity(p.RepoIdentity) {
+			if upgraded := strings.TrimSpace(projectRepoIDs[id]); upgraded != "" &&
+				!gitops.IsLocalPlaceholderRepoIdentity(upgraded) &&
+				!strings.HasPrefix(strings.ToLower(upgraded), "folder:") {
+				p.RepoIdentity = upgraded
+			}
+		}
 		mergedProjects[id] = p
 	}
 

@@ -292,24 +292,172 @@ func SanitizeGitRemoteIdentity(raw string) string {
 		if err != nil || u.Host == "" {
 			return ""
 		}
-		p := strings.TrimSuffix(strings.TrimPrefix(u.Path, "/"), ".git")
+		p := strings.TrimSuffix(strings.Trim(u.Path, "/"), ".git")
 		p = strings.Trim(p, "/")
 		if p == "" {
 			return ""
 		}
 		return strings.ToLower(u.Host) + "/" + p
 	}
-	// SCP-like SSH syntax: [user@]host:org/repo.git
-	if colonIdx := strings.Index(rem, ":"); colonIdx > 0 && !strings.HasPrefix(rem, "/") {
-		hostPart := rem[:colonIdx]
-		if atIdx := strings.LastIndex(hostPart, "@"); atIdx >= 0 {
-			hostPart = hostPart[atIdx+1:]
+	// SCP-like SSH syntax: [user@]host:org/repo.git or [user@][ipv6]:org/repo.git.
+	// Note: raw Git SCP syntax never carries a port; numeric first path segments (e.g.
+	// example.org:2222/team/service.git) connect on default SSH port 22 to path 2222/team/service.git.
+	if !strings.HasPrefix(rem, "/") {
+		hostCandidate := rem
+		if slashIdx := strings.Index(rem, "/"); slashIdx > 0 {
+			hostCandidate = rem[:slashIdx]
 		}
-		pathPart := strings.TrimSuffix(strings.TrimPrefix(rem[colonIdx+1:], "/"), ".git")
-		pathPart = strings.Trim(pathPart, "/")
-		if hostPart != "" && pathPart != "" {
-			return strings.ToLower(hostPart) + "/" + pathPart
+		if atIdx := strings.Index(hostCandidate, "@"); atIdx >= 0 && strings.HasPrefix(rem[atIdx+1:], "[") {
+			rest := rem[atIdx+1:]
+			if closeIdx := strings.Index(rest, "]:"); closeIdx > 1 {
+				hostPart := rest[:closeIdx+1]
+				pathPart := strings.Trim(strings.TrimSuffix(strings.Trim(rest[closeIdx+2:], "/"), ".git"), "/")
+				if pathPart != "" {
+					return strings.ToLower(hostPart) + "/" + pathPart
+				}
+			}
+			return ""
+		}
+		if strings.HasPrefix(rem, "[") {
+			if closeIdx := strings.Index(rem, "]:"); closeIdx > 1 {
+				hostPart := rem[:closeIdx+1]
+				pathPart := strings.Trim(strings.TrimSuffix(strings.Trim(rem[closeIdx+2:], "/"), ".git"), "/")
+				if pathPart != "" {
+					return strings.ToLower(hostPart) + "/" + pathPart
+				}
+			}
+			return ""
+		}
+		if colonIdx := strings.Index(rem, ":"); colonIdx > 0 {
+			hostPart := rem[:colonIdx]
+			if strings.Contains(hostPart, "/") {
+				return ""
+			}
+			if atIdx := strings.LastIndex(hostPart, "@"); atIdx >= 0 {
+				hostPart = hostPart[atIdx+1:]
+			}
+			if strings.ContainsAny(hostPart, "[]") {
+				return ""
+			}
+			pathPart := strings.Trim(strings.TrimSuffix(strings.Trim(rem[colonIdx+1:], "/"), ".git"), "/")
+			if hostPart != "" && pathPart != "" {
+				return strings.ToLower(hostPart) + "/" + pathPart
+			}
 		}
 	}
 	return ""
+}
+
+func isNumericPort(s string) bool {
+	if len(s) == 0 || len(s) > 5 {
+		return false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		n = n*10 + int(s[i]-'0')
+	}
+	return n >= 1 && n <= 65535
+}
+
+func canonicalStoredHostPortIdentity(trimmed string) string {
+	slashIdx := strings.Index(trimmed, "/")
+	if slashIdx <= 0 {
+		return ""
+	}
+	hostPort := trimmed[:slashIdx]
+	pathPart := strings.Trim(trimmed[slashIdx+1:], "/")
+	if pathPart == "" {
+		return ""
+	}
+	if strings.HasPrefix(hostPort, "[") {
+		closeIdx := strings.Index(hostPort, "]:")
+		if closeIdx > 1 && isNumericPort(hostPort[closeIdx+2:]) {
+			return strings.ToLower(hostPort) + "/" + strings.ToLower(pathPart)
+		}
+		return ""
+	}
+	if colonIdx := strings.Index(hostPort, ":"); colonIdx > 0 && !strings.Contains(hostPort[colonIdx+1:], ":") {
+		if isNumericPort(hostPort[colonIdx+1:]) {
+			return strings.ToLower(hostPort) + "/" + strings.ToLower(pathPart)
+		}
+	}
+	return ""
+}
+
+func extractLocalPlaceholderSlug(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case strings.HasPrefix(s, "local:"):
+		slug := strings.Trim(strings.TrimSpace(strings.TrimPrefix(s, "local:")), "/")
+		if slug == "" {
+			return "", false
+		}
+		return slug, true
+	case strings.HasPrefix(s, "local/"):
+		slug := strings.Trim(strings.TrimSpace(strings.TrimPrefix(s, "local/")), "/")
+		if slug == "" {
+			return "", false
+		}
+		return slug, true
+	default:
+		return "", false
+	}
+}
+
+// IsLocalPlaceholderRepoIdentity reports whether raw is a local-only placeholder
+// ("local:<slug>" or its sanitized "local/<slug>" form) followed by a non-empty slug.
+func IsLocalPlaceholderRepoIdentity(raw string) bool {
+	_, ok := extractLocalPlaceholderSlug(raw)
+	return ok
+}
+
+// CanonicalRepoIdentity normalizes a Git remote URL or stored repo identity to a
+// credential-free canonical form while keeping "local:<slug>" and non-Git Orbit schemes intact.
+func CanonicalRepoIdentity(raw string) string {
+	if slug, ok := extractLocalPlaceholderSlug(raw); ok {
+		return "local:" + slug
+	}
+	trimmed := strings.TrimSpace(raw)
+	lowerTrim := strings.ToLower(trimmed)
+	if strings.HasPrefix(lowerTrim, "folder:") || lowerTrim == "scratch:local" || lowerTrim == "pa:local" {
+		return lowerTrim
+	}
+	// Preserve already-sanitized stored host:port/path and [ipv6]:port/path identities idempotently
+	// without re-parsing raw Git SCP remotes (which carry '@' or end with '.git').
+	if !strings.Contains(trimmed, "://") && !strings.Contains(trimmed, "@") && !strings.HasSuffix(lowerTrim, ".git") {
+		if hp := canonicalStoredHostPortIdentity(trimmed); hp != "" {
+			return hp
+		}
+	}
+	if s := SanitizeGitRemoteIdentity(trimmed); s != "" {
+		return strings.ToLower(s)
+	}
+	s := trimmed
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	s = strings.TrimPrefix(s, "ssh://")
+	s = strings.TrimSuffix(s, "/")
+	s = strings.TrimSuffix(s, ".git")
+	s = strings.TrimSuffix(s, "/")
+	return strings.ToLower(s)
+}
+
+// RepoIdentitiesMatch compares two Git repository identities after canonicalization.
+// Local placeholders ("local:<slug>" / "local/<slug>") only match identical local placeholders.
+func RepoIdentitiesMatch(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	na := CanonicalRepoIdentity(a)
+	nb := CanonicalRepoIdentity(b)
+	if na == "" || nb == "" {
+		return false
+	}
+	if IsLocalPlaceholderRepoIdentity(na) || IsLocalPlaceholderRepoIdentity(nb) {
+		return na == nb
+	}
+	return na == nb || strings.HasSuffix(na, "/"+nb) || strings.HasSuffix(nb, "/"+na)
 }

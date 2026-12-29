@@ -789,6 +789,9 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 	if len(reconciledTaskIDs) > 0 {
 		s.syncBusTaskTreeFromStore(r.Context(), reconciledTaskIDs)
 	}
+	if recRes.FinalizedExpiredCount > 0 {
+		s.recoverFinalizedExpiredAndOrchestrationAsync()
+	}
 	for _, wid := range recRes.EscalatedReviewGateWorkers {
 		s.idleCloseSettledReviewGateHelpersForTask(r.Context(), wid)
 	}
@@ -941,24 +944,27 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// 5. Auto-consume any steered tasks whose cancelled attempts settled during reconcile (B9),
-	//    drain any durable pending_queue_drain tasks (B9 crash recovery), and dispatch leased attempts.
-	for _, notice := range recRes.SteerTasksToConsume {
-		s.consumeAndDispatchNextPendingInput(ctx, notice.TaskID, notice.SteerInputID)
-	}
-	s.drainPendingQueues(ctx)
-	s.dispatchPendingLeasedForMachine(ctx, hello.MachineID)
-
-	// Re-sync busd presence after queue drain / pending leased dispatch on reconnect.
-	if recRes.FinalizedExpiredCount > 0 {
-		s.triggerDeferredOrchestrationRecoveryAsync()
-	}
-	if len(reconciledTaskIDs) > 0 {
-		s.syncBusTaskTreeFromStore(ctx, reconciledTaskIDs)
-	}
-
 	s.writeGate.RUnlock()
 	setupLocked = false
+
+	// 5. Auto-consume steered tasks, drain pending queues, and dispatch leased attempts asynchronously
+	//    so the WebSocket read loop below starts immediately and can serve runner RPCs (e.g. inspect_dir).
+	steerNotices := recRes.SteerTasksToConsume
+	helloMachineID := hello.MachineID
+	s.startBG(func() {
+		if !s.enterWrite() {
+			return
+		}
+		defer s.writeGate.RUnlock()
+		for _, notice := range steerNotices {
+			s.consumeAndDispatchNextPendingInput(ctx, notice.TaskID, notice.SteerInputID)
+		}
+		s.drainPendingQueues(ctx)
+		s.dispatchPendingLeasedForMachine(ctx, helloMachineID)
+		if len(reconciledTaskIDs) > 0 {
+			s.syncBusTaskTreeFromStore(ctx, reconciledTaskIDs)
+		}
+	})
 	// 6. Read loop for runner.heartbeat and attempt.outbox_batch
 	// WebSocket Ping waits for the runner's Pong while the read loop continues to serve frames.
 	go func() {
@@ -1122,7 +1128,7 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 				s.syncBusTaskTreeFromStore(ctx, s.publishRunnerReconcileEvents(renewRes.Events))
 			}
 			if renewRes.FinalizedExpiredCount > 0 {
-				s.triggerDeferredOrchestrationRecoveryAsync()
+				s.recoverFinalizedExpiredAndOrchestrationAsync()
 			}
 		}
 
@@ -1135,6 +1141,9 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 		if err != nil {
 			log.Printf("hub: ingest outbox batch for attempt %s (%s) rejected: %v", batch.AttemptID, rc.machineID, err)
 			return
+		}
+		if ingestRes.ProjectRegistryChanged {
+			_ = s.refreshEffectiveRegistry(context.WithoutCancel(ctx))
 		}
 		if len(ingestRes.Events) > 0 {
 			s.broker.Broadcast(ingestRes.Events...)
@@ -1171,7 +1180,7 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 			}
 		}
 		if ingestRes.FinalizedExpired {
-			s.triggerDeferredOrchestrationRecoveryAsync()
+			s.recoverFinalizedExpiredAndOrchestrationAsync()
 		}
 
 		// B10: If an active attempt sending outbox frames has persisted cancel_requested=1, re-send cancel.
@@ -1214,13 +1223,25 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 			}
 		}
 
-		// Normal attempt finished: pop queued inputs FIRST (B9), then sync mailbox presence if idle.
+		// Normal attempt finished: pop queued inputs FIRST (B9) off the WS read loop so remote
+		// pre-dispatch RPCs (e.g. inspect_dir) never deadlock, then sync mailbox presence if idle.
 		if ingestRes.TaskID != "" {
-			consumed := false
 			if ingestRes.AutoConsumeQueue {
-				consumed = s.consumeAndDispatchNextPendingInput(ctx, ingestRes.TaskID, ingestRes.SteerInputID)
-			}
-			if !consumed && ingestRes.TerminalAttemptID != "" {
+				taskID, steerID, termAttID := ingestRes.TaskID, ingestRes.SteerInputID, ingestRes.TerminalAttemptID
+				if !s.startBG(func() {
+					if !s.enterWrite() {
+						return
+					}
+					defer s.writeGate.RUnlock()
+					bgCtx, bgCancel := context.WithTimeout(s.lifeCtx, 20*time.Second)
+					defer bgCancel()
+					if !s.consumeAndDispatchNextPendingInput(bgCtx, taskID, steerID) && termAttID != "" {
+						s.syncBusTaskPresenceFromStore(bgCtx, taskID)
+					}
+				}) && termAttID != "" {
+					s.syncBusTaskPresenceFromStore(ctx, taskID)
+				}
+			} else if ingestRes.TerminalAttemptID != "" {
 				s.syncBusTaskPresenceFromStore(ctx, ingestRes.TaskID)
 			}
 		}

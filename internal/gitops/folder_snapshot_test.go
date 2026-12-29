@@ -138,3 +138,99 @@ func TestCaptureAndDiffFolderSnapshots(t *testing.T) {
 		t.Fatal("expected traversal rejection")
 	}
 }
+
+func TestRepoIdentityHelpers(t *testing.T) {
+	t.Parallel()
+
+	localCases := []struct {
+		raw  string
+		want bool
+	}{
+		{"", false},
+		{"   ", false},
+		{"local:", false},
+		{"local/", false},
+		{"local:   ", false},
+		{"local:my-repo", true},
+		{"LOCAL:My-Repo", true},
+		{"local/my-repo", true},
+		{"local/my-repo/", true},
+		{"scratch:local", false},
+		{"pa:local", false},
+		{"folder:designs", false},
+		{"github.com/example/repo", false},
+		{"host.local/example/repo", false},
+	}
+	for _, tc := range localCases {
+		if got := IsLocalPlaceholderRepoIdentity(tc.raw); got != tc.want {
+			t.Errorf("IsLocalPlaceholderRepoIdentity(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+
+	canonCases := []struct {
+		raw  string
+		want string
+	}{
+		{"local:My-Repo", "local:my-repo"},
+		{"local/My-Repo", "local:my-repo"},
+		{"local/my-repo/", "local:my-repo"},
+		{"folder:Designs", "folder:designs"},
+		{"scratch:local", "scratch:local"},
+		{"pa:local", "pa:local"},
+		{"https://user:secret@Example.com/Example/Repo.git", "example.com/example/repo"},
+		{"https://GitHub.com/Example/Repo.git/", "github.com/example/repo"},
+		{"git@example.com:Example/Repo.git", "example.com/example/repo"},
+		{"ssh://git@example.org:2222/Team/Service.git", "example.org:2222/team/service"},
+		{"example.org:2222/team/service", "example.org:2222/team/service"},
+		{"ssh://git@[::1]:2222/Team/Service.git", "[::1]:2222/team/service"},
+		{"[::1]:2222/team/service", "[::1]:2222/team/service"},
+		{"https://example.org/2222/team/service.git", "example.org/2222/team/service"},
+		{"git@example.org:2222/repo.git", "example.org/2222/repo"},
+		{"example.org:2222/team/service.git", "example.org/2222/team/service"},
+		{"git@[::1]:Team/Service.git", "[::1]/team/service"},
+		{"https://example.com/org/app/", "example.com/org/app"},
+		{"demo-app.git", "demo-app"},
+	}
+	for _, tc := range canonCases {
+		got := CanonicalRepoIdentity(tc.raw)
+		if got != tc.want {
+			t.Errorf("CanonicalRepoIdentity(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+		// Canonicalization must be strictly idempotent.
+		if again := CanonicalRepoIdentity(got); again != got {
+			t.Errorf("CanonicalRepoIdentity(CanonicalRepoIdentity(%q)) = %q, want %q", tc.raw, again, got)
+		}
+	}
+	if got := SanitizeGitRemoteIdentity("example.org:2222/team/service"); got != "example.org/2222/team/service" {
+		t.Errorf("SanitizeGitRemoteIdentity(userless SCP numeric path) = %q, want example.org/2222/team/service", got)
+	}
+	if got := SanitizeGitRemoteIdentity("[::1]:2222/team/service.git"); got != "[::1]/2222/team/service" {
+		t.Errorf("SanitizeGitRemoteIdentity(userless IPv6 SCP numeric path) = %q, want [::1]/2222/team/service", got)
+	}
+
+	matchCases := []struct {
+		a, b string
+		want bool
+	}{
+		{"", "github.com/example/repo", false},
+		{"github.com/example/repo", "", false},
+		{"local:app", "local/app", true},
+		{"local:app", "LOCAL:APP", true},
+		{"local:app", "local:other", false},
+		{"local:app", "github.com/example/app", false},
+		{"local/app", "github.com/example/app", false},
+		{"https://user:tok@example.com/Example/Repo.git", "git@example.com:example/repo.git", true},
+		{"ssh://git@example.org:2222/team/service.git", "example.org:2222/team/service", true},
+		{"ssh://git@example.org:2222/team/service.git", "https://example.org/2222/team/service.git", false},
+		{"example.org:2222/team/service", "example.org/2222/team/service", false},
+		{"github.com/example/repo", "example/repo", true},
+		{"example/repo", "github.com/example/repo", true},
+		{"github.com/example/repo-a", "github.com/example/repo-b", false},
+		{"folder:app", "github.com/example/app", false},
+	}
+	for _, tc := range matchCases {
+		if got := RepoIdentitiesMatch(tc.a, tc.b); got != tc.want {
+			t.Errorf("RepoIdentitiesMatch(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
+	}
+}

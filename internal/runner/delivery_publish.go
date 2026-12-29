@@ -326,6 +326,9 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 		"summary":    pd.Summary,
 		"manifest":   pd.Manifest,
 	}
+	if obs := observedOriginRepoIdentity(ctx, dispatch, worktreePath); obs != "" {
+		dlvPayload["observedRepoIdentity"] = obs
+	}
 
 	var finalPayload map[string]any
 	sessionLocked := false
@@ -560,6 +563,9 @@ func (r *Runner) autoDeliverWorktree(
 		"gitRef":     "refs/orbit/deliveries/" + pd.DeliveryID,
 		"summary":    pd.Summary,
 		"manifest":   pd.Manifest,
+	}
+	if obs := observedOriginRepoIdentity(ctx, dispatch, worktreePath); obs != "" {
+		dlvPayload["observedRepoIdentity"] = obs
 	}
 
 	if termState == protocol.AttemptNeedsVerification {

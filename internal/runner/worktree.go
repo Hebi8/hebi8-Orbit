@@ -85,14 +85,14 @@ func prepareWorktree(ctx context.Context, dispatch protocol.AttemptDispatchFrame
 		}
 	}
 
-	// If gitSource defines an origin remote and dispatch declares RepoIdentity, verify they match
-	// using the shared credential-stripping identity sanitizer (never log raw remote URLs!).
-	if wantID := strings.TrimSpace(dispatch.RepoIdentity); wantID != "" {
+	// If gitSource defines an origin remote and dispatch declares a non-placeholder RepoIdentity,
+	// verify they match using the shared credential-stripping identity sanitizer (never log raw remote URLs!).
+	// Local-only placeholders ("local:<slug>" / "local/<slug>") allow the first origin binding to proceed.
+	if wantID := strings.TrimSpace(dispatch.RepoIdentity); wantID != "" && !gitops.IsLocalPlaceholderRepoIdentity(wantID) {
 		if srcOrigin, err := runGitCmdTrim(ctx, gitSource, "remote", "get-url", "origin"); err == nil && srcOrigin != "" {
-			normSrc := canonicalRepoIdentity(srcOrigin)
-			normWant := canonicalRepoIdentity(wantID)
-			if normSrc != normWant && !strings.HasSuffix(normSrc, "/"+normWant) && !strings.HasSuffix(normWant, "/"+normSrc) {
-				return "", "", fmt.Errorf("ERR_REPO_IDENTITY_MISMATCH: source repo identity %q != project repoIdentity %q", normSrc, normWant)
+			normSrc := sanitizeOriginRemoteIdentity(srcOrigin)
+			if !gitops.RepoIdentitiesMatch(normSrc, wantID) {
+				return "", "", fmt.Errorf("ERR_REPO_IDENTITY_MISMATCH: source repo identity %q != project repoIdentity %q", normSrc, canonicalRepoIdentity(wantID))
 			}
 		}
 	}
@@ -257,17 +257,16 @@ func validateExistingWorktree(ctx context.Context, absWorktree, gitSource, baseS
 	// If both worktree and dispatch carry an origin URL / repoIdentity, ensure no conflict
 	// using the shared credential-stripping identity sanitizer (never log raw remote URLs!).
 	if wtOrigin, err := runGitCmdTrim(ctx, absWorktree, "remote", "get-url", "origin"); err == nil && wtOrigin != "" {
-		normWT := canonicalRepoIdentity(wtOrigin)
+		normWT := sanitizeOriginRemoteIdentity(wtOrigin)
 		if srcOrigin, err := runGitCmdTrim(ctx, gitSource, "remote", "get-url", "origin"); err == nil && srcOrigin != "" {
-			normSrc := canonicalRepoIdentity(srcOrigin)
+			normSrc := sanitizeOriginRemoteIdentity(srcOrigin)
 			if normWT != normSrc {
 				return "", fmt.Errorf("ERR_WORKTREE_IDENTITY_MISMATCH: origin %q != source %q", normWT, normSrc)
 			}
 		}
-		if wantID := strings.TrimSpace(dispatch.RepoIdentity); wantID != "" {
-			normWant := canonicalRepoIdentity(wantID)
-			if normWT != normWant && !strings.HasSuffix(normWT, "/"+normWant) && !strings.HasSuffix(normWant, "/"+normWT) {
-				return "", fmt.Errorf("ERR_WORKTREE_IDENTITY_MISMATCH: worktree origin %q != project repoIdentity %q", normWT, normWant)
+		if wantID := strings.TrimSpace(dispatch.RepoIdentity); wantID != "" && !gitops.IsLocalPlaceholderRepoIdentity(wantID) {
+			if !gitops.RepoIdentitiesMatch(normWT, wantID) {
+				return "", fmt.Errorf("ERR_WORKTREE_IDENTITY_MISMATCH: worktree origin %q != project repoIdentity %q", normWT, canonicalRepoIdentity(wantID))
 			}
 		}
 	}
@@ -382,20 +381,6 @@ func resolveGitPath(baseDir, raw string) string {
 	return canonicalPath(filepath.Join(baseDir, raw))
 }
 
-func normalizeRepoIdentity(raw string) string {
-	s := strings.TrimSpace(raw)
-	s = strings.TrimSuffix(s, ".git")
-	s = strings.TrimSuffix(s, "/")
-	if strings.HasPrefix(s, "git@") {
-		s = strings.TrimPrefix(s, "git@")
-		s = strings.Replace(s, ":", "/", 1)
-	}
-	s = strings.TrimPrefix(s, "https://")
-	s = strings.TrimPrefix(s, "http://")
-	s = strings.TrimPrefix(s, "ssh://")
-	return strings.ToLower(s)
-}
-
 func runGitCmd(ctx context.Context, dir string, args ...string) (string, error) {
 	return runGitWithEnv(ctx, dir, nil, args...)
 }
@@ -416,10 +401,35 @@ func runGitWithEnv(ctx context.Context, dir string, env []string, args ...string
 }
 
 func canonicalRepoIdentity(raw string) string {
-	if sanitized := gitops.SanitizeGitRemoteIdentity(raw); sanitized != "" {
+	return gitops.CanonicalRepoIdentity(raw)
+}
+
+func sanitizeOriginRemoteIdentity(rawOrigin string) string {
+	if sanitized := gitops.SanitizeGitRemoteIdentity(rawOrigin); sanitized != "" {
 		return strings.ToLower(sanitized)
 	}
-	return normalizeRepoIdentity(raw)
+	return gitops.CanonicalRepoIdentity(rawOrigin)
+}
+
+// observedOriginRepoIdentity returns the canonical remote identity when a local:* placeholder
+// project now has a real remote origin configured on worktreePath.
+func observedOriginRepoIdentity(ctx context.Context, dispatch protocol.AttemptDispatchFrame, worktreePath string) string {
+	if !gitops.IsLocalPlaceholderRepoIdentity(dispatch.RepoIdentity) || strings.TrimSpace(worktreePath) == "" {
+		return ""
+	}
+	rawOrigin, err := runGitCmdTrim(ctx, worktreePath, "remote", "get-url", "origin")
+	if err != nil || rawOrigin == "" {
+		return ""
+	}
+	sanitized := gitops.SanitizeGitRemoteIdentity(rawOrigin)
+	if sanitized == "" {
+		return ""
+	}
+	obs := strings.ToLower(sanitized)
+	if obs == "" || gitops.IsLocalPlaceholderRepoIdentity(obs) || strings.HasPrefix(obs, "folder:") {
+		return ""
+	}
+	return obs
 }
 
 func runGitCmdTrim(ctx context.Context, dir string, args ...string) (string, error) {

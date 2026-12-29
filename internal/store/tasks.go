@@ -282,13 +282,14 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 			barrierGroup = "default"
 		}
 
+		var delegProjectID string
 		if p.ParentTaskID == "" {
 			if afterTaskID != "" || p.ReviewGate != nil {
 				return fmt.Errorf("%w: afterTaskId and reviewGate are only supported on child tasks", ErrInvalidInput)
 			}
 			if delegBy := strings.TrimSpace(p.DelegatedByTaskID); delegBy != "" {
 				var delegArchived sql.NullInt64
-				if err := tx.QueryRowContext(ctx, `SELECT archived_at FROM tasks WHERE task_id = ?`, delegBy).Scan(&delegArchived); err != nil {
+				if err := tx.QueryRowContext(ctx, `SELECT project_id, archived_at FROM tasks WHERE task_id = ?`, delegBy).Scan(&delegProjectID, &delegArchived); err != nil {
 					if errors.Is(err, sql.ErrNoRows) {
 						return fmt.Errorf("%w: delegatedByTaskId %s", ErrNotFound, delegBy)
 					}
@@ -691,11 +692,14 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 		res.Events = append(res.Events, evTask)
 
 		// Implicitly enroll human-created top-level sessions (including _pa for human OS notifications,
-		// plus direct human REST child sessions); pure agent-spawned background children stay excluded.
-		if p.RunnerParentGuard == nil && p.ReviewGateBind == nil && p.ReviewGateArbiterBind == nil && isHumanCreatedBy(p.CreatedBy) {
-			isTopHuman := p.ParentTaskID == "" && (p.ActorKind == "" || p.ActorKind == protocol.ActorHuman)
-			isDirectHumanChild := p.ParentTaskID != "" && p.ActorKind == protocol.ActorHuman
-			if isTopHuman || isDirectHumanChild {
+		// plus direct human REST child sessions) and Hebi8-initiated top-level non-_pa sessions;
+		// pure background bus:spawn:* tasks without _pa origin and pure agent-spawned children stay excluded.
+		if p.RunnerParentGuard == nil && p.ReviewGateBind == nil && p.ReviewGateArbiterBind == nil {
+			isTopHuman := isHumanCreatedBy(p.CreatedBy) && p.ParentTaskID == "" && (p.ActorKind == "" || p.ActorKind == protocol.ActorHuman)
+			isDirectHumanChild := isHumanCreatedBy(p.CreatedBy) && p.ParentTaskID != "" && p.ActorKind == protocol.ActorHuman
+			isTopHebi8 := p.ParentTaskID == "" && p.ProjectID != protocol.PAProjectID &&
+				(p.ActorKind == protocol.ActorPA || p.CreatedBy == protocol.TaskCreatedByPA || delegProjectID == protocol.PAProjectID)
+			if isTopHuman || isDirectHumanChild || isTopHebi8 {
 				if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
 					return err
 				}
