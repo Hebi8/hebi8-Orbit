@@ -33,6 +33,7 @@ type ChildResultContext struct {
 	ChildWorktreePath     string
 	AttemptState          protocol.AttemptState
 	Reply                 string
+	ErrorCode             string
 	ErrorDetail           string
 	DeliveryID            string
 	DeliverySummary       string
@@ -52,6 +53,24 @@ type ChildResultContext struct {
 	BoundaryViolations    []string
 	DeliveryAnatomy       string
 	FailedDownstreamNotes []string
+}
+
+// FormatAttemptError formats an attempt error code and detail into a single concise summary.
+func FormatAttemptError(errorCode, errorDetail string) string {
+	code := strings.TrimSpace(errorCode)
+	detail := strings.TrimSpace(errorDetail)
+	switch {
+	case code == "" && detail == "":
+		return ""
+	case code == "":
+		return detail
+	case detail == "":
+		return code
+	case strings.Contains(detail, code):
+		return detail
+	default:
+		return fmt.Sprintf("[%s] %s", code, detail)
+	}
 }
 
 func truncateRunes(s string, max int) string {
@@ -565,13 +584,13 @@ func loadAttemptChildResultContextTx(ctx context.Context, tx *sql.Tx, childTaskI
 		out.ChildRole = role.String
 	}
 
-	var stateStr, machIDStr, wtPathStr string
+	var stateStr, machIDStr, wtPathStr, errCodeStr string
 	var errDetail, outDlv, fcJSON sql.NullString
 	isSyntheticStartupFail := false
 	if err := tx.QueryRowContext(ctx, `
-		SELECT attempt_id, COALESCE(machine_id, ''), COALESCE(worktree_path, ''), state, error_detail, output_delivery_id, folder_changes_json
+		SELECT attempt_id, COALESCE(machine_id, ''), COALESCE(worktree_path, ''), state, COALESCE(error_code, ''), error_detail, output_delivery_id, folder_changes_json
 		FROM attempts WHERE attempt_id = ? AND task_id = ?
-	`, attemptID, childTaskID).Scan(&out.AttemptID, &machIDStr, &wtPathStr, &stateStr, &errDetail, &outDlv, &fcJSON); err != nil {
+	`, attemptID, childTaskID).Scan(&out.AttemptID, &machIDStr, &wtPathStr, &stateStr, &errCodeStr, &errDetail, &outDlv, &fcJSON); err != nil {
 		if errors.Is(err, sql.ErrNoRows) && strings.HasPrefix(attemptID, PipelineStartFailedNotifPrefix) {
 			var taskWaitReason sql.NullString
 			if tErr := tx.QueryRowContext(ctx, `SELECT waiting_reason FROM tasks WHERE task_id = ?`, childTaskID).Scan(&taskWaitReason); tErr != nil {
@@ -580,11 +599,12 @@ func loadAttemptChildResultContextTx(ctx context.Context, tx *sql.Tx, childTaskI
 			isSyntheticStartupFail = true
 			out.AttemptID = attemptID
 			out.AttemptState = protocol.AttemptFailed
+			out.ErrorCode = "ERR_PIPELINE_START"
+			rawDetail := "downstream pipeline child failed to start"
 			if taskWaitReason.Valid && strings.TrimSpace(taskWaitReason.String) != "" {
-				out.ErrorDetail = strings.TrimSpace(taskWaitReason.String)
-			} else {
-				out.ErrorDetail = "downstream pipeline child failed to start"
+				rawDetail = strings.TrimSpace(taskWaitReason.String)
 			}
+			out.ErrorDetail = FormatAttemptError(out.ErrorCode, rawDetail)
 		} else if errors.Is(err, sql.ErrNoRows) {
 			return out, fmt.Errorf("%w: attempt %s", ErrNotFound, attemptID)
 		} else {
@@ -594,9 +614,12 @@ func loadAttemptChildResultContextTx(ctx context.Context, tx *sql.Tx, childTaskI
 		out.ChildMachineID = strings.TrimSpace(machIDStr)
 		out.ChildWorktreePath = strings.TrimSpace(wtPathStr)
 		out.AttemptState = protocol.AttemptState(stateStr)
+		out.ErrorCode = strings.TrimSpace(errCodeStr)
+		rawDetail := ""
 		if errDetail.Valid {
-			out.ErrorDetail = errDetail.String
+			rawDetail = errDetail.String
 		}
+		out.ErrorDetail = FormatAttemptError(out.ErrorCode, rawDetail)
 		if outDlv.Valid {
 			out.DeliveryID = outDlv.String
 		}
@@ -758,6 +781,34 @@ func (s *Store) GetLatestSucceededAttemptForTask(ctx context.Context, taskID str
 		return nil
 	})
 	return attID, dlvID, found, err
+}
+
+// GetLatestTerminalAttemptForTask returns the latest non-rollover, non-prewarm-release terminal
+// attempt ID and state for taskID (if any).
+func (s *Store) GetLatestTerminalAttemptForTask(ctx context.Context, taskID string) (attemptID string, state protocol.AttemptState, found bool, err error) {
+	var stStr string
+	err = s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		qErr := tx.QueryRowContext(ctx, `
+			SELECT attempt_id, state
+			FROM attempts
+			WHERE task_id = ?
+			  AND state IN ('succeeded', 'failed', 'expired', 'cancelled', 'needs_verification')
+			  AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+			  AND COALESCE(cancel_reason_kind, '') != 'prewarm_release'
+			ORDER BY attempt_no DESC
+			LIMIT 1
+		`, taskID).Scan(&attemptID, &stStr)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return nil
+		}
+		if qErr != nil {
+			return qErr
+		}
+		found = true
+		state = protocol.AttemptState(stStr)
+		return nil
+	})
+	return attemptID, state, found, err
 }
 
 // ClaimChildParentNotification atomically claims the right to wake childTaskID's parent

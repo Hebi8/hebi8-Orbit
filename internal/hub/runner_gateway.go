@@ -790,7 +790,7 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 		s.syncBusTaskTreeFromStore(r.Context(), reconciledTaskIDs)
 	}
 	if recRes.FinalizedExpiredCount > 0 {
-		s.recoverFinalizedExpiredAndOrchestrationAsync()
+		s.triggerDeferredOrchestrationRecoveryAsync()
 	}
 	for _, wid := range recRes.EscalatedReviewGateWorkers {
 		s.idleCloseSettledReviewGateHelpersForTask(r.Context(), wid)
@@ -1135,7 +1135,7 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 				s.syncBusTaskTreeFromStore(ctx, s.publishRunnerReconcileEvents(renewRes.Events))
 			}
 			if renewRes.FinalizedExpiredCount > 0 {
-				s.recoverFinalizedExpiredAndOrchestrationAsync()
+				s.triggerDeferredOrchestrationRecoveryAsync()
 			}
 		}
 
@@ -1187,7 +1187,7 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 			}
 		}
 		if ingestRes.FinalizedExpired {
-			s.recoverFinalizedExpiredAndOrchestrationAsync()
+			s.triggerDeferredOrchestrationRecoveryAsync()
 		}
 
 		// B10: If an active attempt sending outbox frames has persisted cancel_requested=1, re-send cancel.

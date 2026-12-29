@@ -129,7 +129,15 @@ func (s *Server) settleTerminalAttempt(ctx context.Context, tev terminalAttemptE
 	if !s.handlePipelineEdgesOnAttemptFinished(ctx, tev) {
 		ok = false
 	}
-	_, triggeredGates, err := s.signalWakeGateFact(ctx, fmt.Sprintf("task:%s=%s", tev.TaskID, tev.State), fmt.Sprintf("attempt %s ended with %s", tev.AttemptID, tev.State))
+	evidence := fmt.Sprintf("attempt %s ended with %s", tev.AttemptID, tev.State)
+	if tev.State != protocol.AttemptSucceeded && strings.TrimSpace(tev.AttemptID) != "" {
+		if att, aErr := s.store.GetAttemptRecord(ctx, tev.AttemptID); aErr == nil {
+			if errSummary := store.FormatAttemptError(att.ErrorCode, att.ErrorDetail); errSummary != "" {
+				evidence = fmt.Sprintf("attempt %s ended with %s: %s", tev.AttemptID, tev.State, errSummary)
+			}
+		}
+	}
+	_, triggeredGates, err := s.signalWakeGateFact(ctx, fmt.Sprintf("task:%s=%s", tev.TaskID, tev.State), evidence)
 	if err != nil {
 		log.Printf("hub dag: signalWakeGateFact(task:%s=%s) failed: %v", tev.TaskID, tev.State, err)
 		ok = false
@@ -1350,8 +1358,11 @@ func (s *Server) deliverFiredDelegationEdge(ctx context.Context, edge store.Wake
 	attID := strings.TrimSpace(edgeMeta.AttemptID)
 	termState := edgeMeta.TerminalState
 	if attID == "" {
-		if latestAtt, _, ok, _ := s.store.GetLatestSucceededAttemptForTask(ctx, fromTask.TaskID); ok {
+		if latestAtt, latestState, ok, _ := s.store.GetLatestTerminalAttemptForTask(ctx, fromTask.TaskID); ok {
 			attID = latestAtt
+			if termState == "" {
+				termState = latestState
+			}
 		}
 	}
 	if termState == "" {
@@ -1397,6 +1408,12 @@ func (s *Server) deliverFiredDelegationEdge(ctx context.Context, edge store.Wake
 	extraMeta := map[string]any{
 		"delegation_terminal_state": string(termState),
 		"delegated_task_id":         fromTask.TaskID,
+	}
+	if resCtx.ErrorCode != "" {
+		extraMeta["error_code"] = resCtx.ErrorCode
+	}
+	if resCtx.ErrorDetail != "" {
+		extraMeta["error_detail"] = resCtx.ErrorDetail
 	}
 	if termState == protocol.AttemptSucceeded {
 		gateID, sup, waitForSettlement, sErr := s.store.InspectSingleReturnMilestoneGate(ctx, fromTask.TaskID, toTask.TaskID, attID)

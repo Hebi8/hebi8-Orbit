@@ -4,9 +4,209 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
+
+func wakeGateIsShortCircuited(meta json.RawMessage) bool {
+	var doc map[string]any
+	if len(meta) == 0 || json.Unmarshal(meta, &doc) != nil {
+		return false
+	}
+	v, _ := doc["short_circuited"].(bool)
+	return v
+}
+
+func parseTaskTerminalFailureFact(fact string) (taskID, failState string, ok bool) {
+	rest, hasPrefix := strings.CutPrefix(fact, "task:")
+	if !hasPrefix {
+		return "", "", false
+	}
+	eq := strings.LastIndexByte(rest, '=')
+	if eq <= 0 || eq == len(rest)-1 {
+		return "", "", false
+	}
+	taskID, failState = strings.TrimSpace(rest[:eq]), strings.TrimSpace(rest[eq+1:])
+	switch failState {
+	case string(protocol.AttemptFailed), string(protocol.AttemptExpired), string(protocol.AttemptCancelled):
+		return taskID, failState, taskID != ""
+	}
+	return "", "", false
+}
+
+func parseWakeGateSuccessFactTaskID(fact string) (string, bool) {
+	if rest, ok := strings.CutPrefix(fact, "task:"); ok {
+		if id, ok := strings.CutSuffix(rest, "=succeeded"); ok {
+			id = strings.TrimSpace(id)
+			return id, id != ""
+		}
+	}
+	if rest, ok := strings.CutPrefix(fact, "review:"); ok {
+		if id, ok := strings.CutSuffix(rest, "=approved"); ok {
+			id = strings.TrimSpace(id)
+			return id, id != ""
+		}
+	}
+	return "", false
+}
+
+func wakeGateHasUnsatisfiedSuccessFactForTask(g WakeGateRecord, taskID string) bool {
+	wantTask, wantReview := "task:"+taskID+"=succeeded", "review:"+taskID+"=approved"
+	for _, req := range g.RequiredFacts {
+		if req == wantTask || req == wantReview {
+			if _, sat := g.SatisfiedFacts[req]; !sat {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func wakeGateTargetTaskID(targetMailbox string) string {
+	mb := strings.TrimSpace(targetMailbox)
+	if id, ok := strings.CutPrefix(mb, "task:"); ok {
+		return strings.TrimSpace(id)
+	}
+	if strings.Contains(mb, ":") {
+		return ""
+	}
+	return mb
+}
+
+func currentWorkspacePresenceTx(ctx context.Context, tx *sql.Tx) protocol.WorkspacePresenceStatus {
+	var presStr string
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM workspace_presence WHERE id = 'default'`).Scan(&presStr); err == nil && presStr != "" {
+		return protocol.WorkspacePresenceStatus(presStr)
+	}
+	return protocol.WorkspacePresenceOnline
+}
+
+func taskBlocksWakeGateShortCircuitTx(ctx context.Context, tx *sql.Tx, taskID, attemptID string) (bool, error) {
+	var blocked int
+	attemptID = strings.TrimSpace(attemptID)
+	err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+		SELECT EXISTS (
+			SELECT 1 FROM tasks t WHERE t.task_id = ? AND (
+				(t.active_attempt_id IS NOT NULL AND t.active_attempt_id != '')
+				OR (t.pending_steer_input_id IS NOT NULL AND t.pending_steer_input_id != '')
+				OR (t.pending_queue_drain != 0 AND EXISTS (SELECT 1 FROM task_pending_inputs pi WHERE pi.task_id = t.task_id AND pi.state = 'queued'))
+				OR EXISTS (SELECT 1 FROM attempts a WHERE a.task_id = t.task_id AND (a.state IN (%s) OR %s))
+				OR EXISTS (SELECT 1 FROM task_review_gates rg WHERE rg.worker_task_id = t.task_id AND rg.state IN ('active', 'in_review', 'revising', 'arbitrating'))
+			)
+		) OR (? != '' AND EXISTS (
+			SELECT 1 FROM (
+				SELECT attempt_id, state FROM attempts
+				WHERE task_id = ?
+				  AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+				  AND COALESCE(cancel_reason_kind, '') != 'prewarm_release'
+				ORDER BY attempt_no DESC LIMIT 1
+			) latest
+			WHERE latest.attempt_id != ?
+			   OR latest.state NOT IN ('failed', 'expired', 'cancelled')
+		))
+	`, protocol.SQLInClause(protocol.ActiveAttemptStates), recoverableExpiredAttemptSQL("a")), taskID, attemptID, taskID, attemptID).Scan(&blocked)
+	return blocked != 0, err
+}
+
+func hasDirectFailureWakePathTx(ctx context.Context, tx *sql.Tx, sourceTaskID, targetTaskID, attemptID string) (bool, error) {
+	sourceTaskID, targetTaskID, attemptID = strings.TrimSpace(sourceTaskID), strings.TrimSpace(targetTaskID), strings.TrimSpace(attemptID)
+	if sourceTaskID == "" || targetTaskID == "" || sourceTaskID == targetTaskID {
+		return false, nil
+	}
+	var exists int
+	err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM tasks t
+			WHERE t.task_id = ? AND t.parent_task_id = ? AND t.archived_at IS NULL AND t.notify_parent_on_finish = 1
+		) OR EXISTS (
+			SELECT 1 FROM wakeup_edges e
+			WHERE e.from_task_id = ? AND e.to_task_id = ? AND e.kind = 'delegation'
+			  AND (
+				e.state = 'active'
+				OR (e.state = 'fired' AND ? != '' AND json_valid(e.payload_json) AND json_extract(e.payload_json, '$.attemptId') = ?)
+			  )
+		)
+	`, sourceTaskID, targetTaskID, sourceTaskID, targetTaskID, attemptID, attemptID).Scan(&exists)
+	return exists != 0, err
+}
+
+func loadTerminalAttemptErrorForTaskTx(ctx context.Context, tx *sql.Tx, taskID, attemptID string) (errCode, errDetail string) {
+	var c, d string
+	if attemptID = strings.TrimSpace(attemptID); attemptID != "" {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(error_code, ''), COALESCE(error_detail, '') FROM attempts WHERE attempt_id = ? AND task_id = ?`, attemptID, taskID).Scan(&c, &d); err == nil {
+			return strings.TrimSpace(c), strings.TrimSpace(d)
+		}
+	}
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(error_code, ''), COALESCE(error_detail, '') FROM attempts
+		WHERE task_id = ? AND state IN ('succeeded', 'failed', 'expired', 'cancelled', 'needs_verification')
+		  AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew') AND COALESCE(cancel_reason_kind, '') != 'prewarm_release'
+		ORDER BY attempt_no DESC LIMIT 1
+	`, taskID).Scan(&c, &d); err == nil {
+		return strings.TrimSpace(c), strings.TrimSpace(d)
+	}
+	return "", ""
+}
+
+func prepareWakeGateShortCircuitTx(
+	ctx context.Context, tx *sql.Tx,
+	targetMailbox string, existingMeta json.RawMessage, satFacts map[string]string,
+	fact, taskID, attemptID, failState, rawEvidence, errCode, errDetail string,
+) (satJSON string, metaRaw json.RawMessage, metaStr string, err error) {
+	errCode, errDetail = strings.TrimSpace(errCode), strings.TrimSpace(errDetail)
+	errSummary := FormatAttemptError(errCode, errDetail)
+	evVal := strings.TrimSpace(rawEvidence)
+	if errSummary != "" {
+		if evVal == "" || evVal == "ok" {
+			evVal = errSummary
+		} else if !strings.Contains(evVal, errSummary) {
+			evVal = evVal + ": " + errSummary
+		}
+	}
+	if evVal == "" {
+		evVal = failState
+	}
+	evVal = truncateRunes(evVal, 500)
+	if errSummary == "" {
+		errSummary = evVal
+	}
+	satFacts[fact] = evVal
+	satBytes, err := json.Marshal(satFacts)
+	if err != nil {
+		return "", nil, "", err
+	}
+	noWake, err := hasDirectFailureWakePathTx(ctx, tx, taskID, wakeGateTargetTaskID(targetMailbox), attemptID)
+	if err != nil {
+		return "", nil, "", err
+	}
+	doc := map[string]any{}
+	if len(existingMeta) > 0 {
+		_ = json.Unmarshal(existingMeta, &doc)
+		if doc == nil {
+			doc = map[string]any{}
+		}
+	}
+	doc["short_circuited"] = true
+	doc["short_circuit_fact"] = fact
+	doc["short_circuit_task_id"] = taskID
+	doc["short_circuit_state"] = failState
+	doc["short_circuit_error"] = errSummary
+	doc["short_circuit_no_wake"] = noWake
+	if errCode != "" {
+		doc["error_code"] = errCode
+	}
+	if errDetail != "" {
+		doc["error_detail"] = errDetail
+	}
+	b, err := json.Marshal(doc)
+	if err != nil {
+		return "", nil, "", err
+	}
+	return string(satBytes), json.RawMessage(b), string(b), nil
+}
 
 func wakeGateMetaSuppressesSingleReturn(meta RawJSONOrBytes) bool {
 	if len(meta) == 0 {

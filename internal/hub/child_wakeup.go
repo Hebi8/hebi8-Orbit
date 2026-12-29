@@ -174,7 +174,7 @@ func (s *Server) triggerDeferredOrchestrationRecoveryAsync() {
 			return
 		}
 		defer s.writeGate.RUnlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(s.lifeCtx, 20*time.Second)
 		defer cancel()
 		s.RecoverPendingOrchestration(ctx)
 	})

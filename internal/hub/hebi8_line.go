@@ -1404,8 +1404,8 @@ func (s *Server) ensureHebi8BusInboxSubscription(ctx context.Context) (string, e
 		TopicID:         busHebi8InboxTopicID,
 		TopicKind:       "custom",
 		TopicTitle:      "Hebi8 Participated Tasks Inbox",
-		WakeMode:        "match",
-		WakeFilter:      `"state":"failed"`,
+		WakeMode:        "never",
+		WakeFilter:      "",
 		Active:          &activeTrue,
 		CreateIfMissing: false,
 	}, nil); err != nil {
@@ -1534,8 +1534,8 @@ func (s *Server) advanceHebi8BusInboxCursor(ctx context.Context, upToSeq int64) 
 			TopicID:         busHebi8InboxTopicID,
 			TopicKind:       "custom",
 			TopicTitle:      "Hebi8 Participated Tasks Inbox",
-			WakeMode:        "match",
-			WakeFilter:      `"state":"failed"`,
+			WakeMode:        "never",
+			WakeFilter:      "",
 			CursorSeq:       &maxConsumedItemSeq,
 			Active:          &activeTrue,
 			CreateIfMissing: false,
@@ -1567,6 +1567,9 @@ func isHebi8InboxMirrorEvent(ev protocol.EventRecord) bool {
 	case protocol.EventAttemptStateChanged:
 		return extractEventAttemptState(ev.Payload) == protocol.AttemptWaitingResource
 	case protocol.EventTaskStateChanged:
+		if strings.TrimSpace(ev.AttemptID) != "" {
+			return false
+		}
 		if st, ok := ev.Payload["state"].(protocol.TaskState); ok {
 			return st == protocol.TaskStateFailed || st == protocol.TaskStateWaitingResource
 		}
@@ -1577,33 +1580,6 @@ func isHebi8InboxMirrorEvent(ev protocol.EventRecord) bool {
 	case protocol.EventQueueUpdated:
 		act, _ := ev.Payload["action"].(string)
 		return act == "dispatch_blocked"
-	default:
-		return false
-	}
-}
-
-func isTerminalFailureMirrorEvent(ev protocol.EventRecord) bool {
-	switch ev.Kind {
-	case protocol.EventAttemptFinished:
-		st := extractEventAttemptState(ev.Payload)
-		if st == protocol.AttemptFailed {
-			return true
-		}
-		if st == protocol.AttemptExpired {
-			// Provisional passive lease expiries remain recoverable until the Runner proves the attempt
-			// is gone (handled on definitive settlement); never falsely wake Hebi8 during a brief disconnect.
-			errCode, _ := ev.Payload["errorCode"].(string)
-			return errCode != "LEASE_EXPIRED_POSSIBLY_EXECUTED"
-		}
-		return false
-	case protocol.EventTaskStateChanged:
-		if st, ok := ev.Payload["state"].(protocol.TaskState); ok {
-			return st == protocol.TaskStateFailed
-		}
-		if st, ok := ev.Payload["state"].(string); ok {
-			return st == string(protocol.TaskStateFailed)
-		}
-		return false
 	default:
 		return false
 	}
@@ -1646,6 +1622,9 @@ func (s *Server) mirrorHebi8ParticipatedEventsToBus(ctx context.Context, events 
 		if evSeq <= 0 {
 			evSeq = item.LastEventSeq
 		}
+		if evSeq <= 0 || evSeq > item.LastEventSeq {
+			continue
+		}
 		payloadBytes, _ := json.Marshal(map[string]any{
 			"task_id":            item.TaskID,
 			"project_id":         item.ProjectID,
@@ -1656,26 +1635,17 @@ func (s *Server) mirrorHebi8ParticipatedEventsToBus(ctx context.Context, events 
 			"event_seq":          evSeq,
 			"event_kind":         ev.Kind,
 		})
-		isFailedWake := !item.IsChild && item.State == protocol.TaskStateFailed && isTerminalFailureMirrorEvent(ev)
-		dedupKey := fmt.Sprintf("h8inbox:%s:%d", ev.TaskID, evSeq)
-		if isFailedWake {
-			if attID := strings.TrimSpace(ev.AttemptID); attID != "" {
-				dedupKey = fmt.Sprintf("h8inbox:fail:%s:%s", ev.TaskID, attID)
-			} else {
-				dedupKey = fmt.Sprintf("h8inbox:fail:%s:seq:%d", ev.TaskID, evSeq)
-			}
-		}
 		_ = s.bus.doJSON(ctx, nil, http.MethodPost, "/v1/events/ingest", busIngestEventRequest{
 			TopicID:      busHebi8InboxTopicID,
 			TopicKind:    "custom",
 			TopicTitle:   "Hebi8 Participated Tasks Inbox",
-			DedupKey:     dedupKey,
+			DedupKey:     fmt.Sprintf("h8inbox:%s:%d", ev.TaskID, evSeq),
 			Title:        title,
 			Summary:      summary,
 			URL:          "#/t/" + item.TaskID,
 			Severity:     sev,
 			Payload:      payloadBytes,
-			SuppressWake: !isFailedWake,
+			SuppressWake: true,
 		}, nil)
 	}
 }

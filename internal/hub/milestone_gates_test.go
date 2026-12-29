@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,6 +89,8 @@ func TestMilestoneWakeGateSuppressesSingleReturnButNotFailure(t *testing.T) {
 	if code != http.StatusCreated && code != http.StatusOK {
 		t.Fatalf("create milestone wake gate C = %d: %s", code, string(raw))
 	}
+	var gateC store.WakeGateRecord
+	_ = json.Unmarshal(raw, &gateC)
 
 	// 1. Worker A succeeds alone -> single-return parent wakeup MUST be suppressed (parent stays at 1 attempt)!
 	env.finishAttempt(t, dfA, protocol.AttemptSucceeded)
@@ -115,10 +118,45 @@ func TestMilestoneWakeGateSuppressesSingleReturnButNotFailure(t *testing.T) {
 		t.Fatalf("expected exactly 2 parent attempts (initial + 1 milestone wakeup), got %d", len(tlAfterAB.Attempts))
 	}
 
-	// 3. Worker C FAILS -> failure notification MUST NOT be suppressed by milestone gate and wakes parent immediately!
-	env.finishAttempt(t, dfC, protocol.AttemptFailed)
+	// 3. Worker C FAILS -> failure notification MUST NOT be suppressed by milestone gate, wakes parent ONCE
+	//    with errorCode + errorDetail, and short-circuits Milestone Gate C cleanly without double-waking!
+	nowC := time.Now().UnixMilli()
+	sendRunnerJSON(t, ctx, env.runnerConn, protocol.AttemptOutboxBatchFrame{
+		Type:       protocol.RunnerMsgOutboxBatch,
+		AttemptID:  dfC.AttemptID,
+		LeaseToken: dfC.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{OutboxSeq: 1, EventID: "evt_c_run_" + dfC.AttemptID, FrameType: protocol.OutboxFrameState, Payload: map[string]any{"state": string(protocol.AttemptRunning)}, TS: nowC},
+			{OutboxSeq: 2, EventID: "evt_c_fail_" + dfC.AttemptID, FrameType: protocol.OutboxFrameState, Payload: map[string]any{"state": string(protocol.AttemptFailed), "errorCode": "ERR_WORKER_C_BOOM", "errorDetail": "worker C runtime failure"}, TS: nowC + 1},
+		},
+	})
 	dfFailWake := env.waitDispatchForTask(t, parentID, 5*time.Second)
+	if !strings.Contains(dfFailWake.Prompt, "ERR_WORKER_C_BOOM") || !strings.Contains(dfFailWake.Prompt, "worker C runtime failure") {
+		t.Fatalf("expected child failure wake prompt to surface errorCode and errorDetail, got:\n%s", dfFailWake.Prompt)
+	}
 	env.finishAttempt(t, dfFailWake, protocol.AttemptSucceeded)
+
+	// Confirm Milestone Gate C transitioned to triggered (no zombie armed gate) and did NOT double-wake parent!
+	waitForCondition(t, 5*time.Second, "milestone gate C short-circuited to triggered", func() bool {
+		gates, gErr := env.st.ListWakeGates(ctx, "triggered")
+		if gErr != nil {
+			return false
+		}
+		for _, g := range gates {
+			if g.GateID == gateC.GateID && g.BusDelivered {
+				return true
+			}
+		}
+		return false
+	})
+	time.Sleep(350 * time.Millisecond)
+	tlAfterC, err := env.st.GetTaskTimeline(ctx, parentID, 0, false)
+	if err != nil {
+		t.Fatalf("GetTaskTimeline after C: %v", err)
+	}
+	if len(tlAfterC.Attempts) != 3 {
+		t.Fatalf("expected exactly 3 parent attempts (no double wake on milestone failure short-circuit), got %d", len(tlAfterC.Attempts))
+	}
 }
 
 func TestTriggeredMilestoneDoesNotSuppressLaterFollowup(t *testing.T) {
@@ -444,6 +482,299 @@ func TestMilestoneGatesTopLevelDelegation(t *testing.T) {
 	dfRootWake := env.waitDispatchForTask(t, rootID, 5*time.Second)
 	env.finishAttempt(t, dfRootWake, protocol.AttemptSucceeded)
 	waitAttemptTerminalLocal(t, env.st, dfRootWake.AttemptID)
+
+	// 2. Top-level delegation + suppress_single_return milestone gate encountering AttemptFailed MUST NOT be suppressed:
+	//    delegation edge wakes root ONCE with errorCode + errorDetail, and the milestone gate advances to triggered with no double wake.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:             "Delegated Failure Worker",
+		Goal:              "Fail under milestone gate",
+		Adapter:           protocol.AdapterAgy,
+		DelegatedByTaskID: rootID,
+		NotifyUpstream:    true,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create delegated fail worker = %d: %s", code, string(raw))
+	}
+	var delegFailResp protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &delegFailResp)
+	delegFailID := delegFailResp.Task.TaskID
+	dfDelegFail := env.waitDispatchForTask(t, delegFailID, 5*time.Second)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/gates", map[string]any{
+		"target_mailbox": "task:" + rootID,
+		"title":          "Delegation Failure Milestone",
+		"required_facts": []string{"task:" + delegFailID + "=succeeded", "manual:never_arrives=ok"},
+		"wake_prompt":    "Delegation failure milestone ready",
+		"meta":           map[string]any{"milestone_preset": true, "suppress_single_return": true},
+	}, nil)
+	if code != http.StatusCreated && code != http.StatusOK {
+		t.Fatalf("create delegFail gate = %d: %s", code, string(raw))
+	}
+	var delegFailGate store.WakeGateRecord
+	_ = json.Unmarshal(raw, &delegFailGate)
+
+	nowDF := time.Now().UnixMilli()
+	sendRunnerJSON(t, ctx, env.runnerConn, protocol.AttemptOutboxBatchFrame{
+		Type:       protocol.RunnerMsgOutboxBatch,
+		AttemptID:  dfDelegFail.AttemptID,
+		LeaseToken: dfDelegFail.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{OutboxSeq: 1, EventID: "evt_df_run_" + dfDelegFail.AttemptID, FrameType: protocol.OutboxFrameState, Payload: map[string]any{"state": string(protocol.AttemptRunning)}, TS: nowDF},
+			{OutboxSeq: 2, EventID: "evt_df_fail_" + dfDelegFail.AttemptID, FrameType: protocol.OutboxFrameState, Payload: map[string]any{"state": string(protocol.AttemptFailed), "errorCode": "ERR_DELEG_CRASH", "errorDetail": "delegated worker failed"}, TS: nowDF + 1},
+		},
+	})
+	dfRootDelegFail := env.waitDispatchForTask(t, rootID, 5*time.Second)
+	if !strings.Contains(dfRootDelegFail.Prompt, "ERR_DELEG_CRASH") || !strings.Contains(dfRootDelegFail.Prompt, "delegated worker failed") {
+		t.Fatalf("expected delegation failure wake to carry errorCode and errorDetail, got:\n%s", dfRootDelegFail.Prompt)
+	}
+	env.finishAttempt(t, dfRootDelegFail, protocol.AttemptSucceeded)
+	waitAttemptTerminalLocal(t, env.st, dfRootDelegFail.AttemptID)
+	waitForCondition(t, 5*time.Second, "delegation milestone gate triggered", func() bool {
+		gates, gErr := env.st.ListWakeGates(ctx, "triggered")
+		if gErr != nil {
+			return false
+		}
+		for _, g := range gates {
+			if g.GateID == delegFailGate.GateID && g.BusDelivered {
+				return true
+			}
+		}
+		return false
+	})
+	time.Sleep(350 * time.Millisecond)
+	tlAfterDelegFail, err := env.st.GetTaskTimeline(ctx, rootID, 0, false)
+	if err != nil {
+		t.Fatalf("GetTaskTimeline after delegFail: %v", err)
+	}
+	if len(tlAfterDelegFail.Attempts) != 3 {
+		t.Fatalf("expected exactly 3 root attempts (no double wake on delegation+milestone failure), got %d", len(tlAfterDelegFail.Attempts))
+	}
+
+	// 3. Standalone explicit WakeGate (NO delegation edge, NO parent-child relationship):
+	// 3a. Pre-dispatch FailUndispatchedAttempt BEFORE gate creation (pre-gate instant-fail race).
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:           "Standalone Pre-Gate Instant Fail",
+		Goal:            "Fail before gate creation",
+		Adapter:         protocol.AdapterAgy,
+		InputDeliveryID: "dlv_missing_pre_gate_sc",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create pre-gate fail task = %d: %s", code, string(raw))
+	}
+	var preGateResp protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &preGateResp)
+	waitForCondition(t, 5*time.Second, "pre-gate task failed", func() bool {
+		tk, gErr := env.st.GetTask(ctx, preGateResp.Task.TaskID)
+		return gErr == nil && tk.State == protocol.TaskStateFailed
+	})
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/gates", map[string]any{
+		"target_mailbox": "task:" + rootID,
+		"title":          "Standalone Pre-Gate Watch",
+		"required_facts": []string{"task:" + preGateResp.Task.TaskID + "=succeeded"},
+		"wake_prompt":    "Proceed after pre-gate task succeeds",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create pre-gate wake gate = %d: %s", code, string(raw))
+	}
+	var preGateCreated store.WakeGateRecord
+	_ = json.Unmarshal(raw, &preGateCreated)
+	if preGateCreated.State != "triggered" {
+		t.Fatalf("expected pre-failed watched task to short-circuit gate at creation, got state=%q", preGateCreated.State)
+	}
+	dfRootPreGate := env.waitDispatchForTask(t, rootID, 5*time.Second)
+	if !strings.Contains(dfRootPreGate.Prompt, "[WakeGate 失败短路") || !strings.Contains(dfRootPreGate.Prompt, "ERR_INPUT_DELIVERY") || !strings.Contains(dfRootPreGate.Prompt, "dlv_missing_pre_gate_sc") {
+		t.Fatalf("expected short-circuit banner + errorCode + errorDetail in pre-gate wake prompt, got:\n%s", dfRootPreGate.Prompt)
+	}
+	env.finishAttempt(t, dfRootPreGate, protocol.AttemptSucceeded)
+	waitAttemptTerminalLocal(t, env.st, dfRootPreGate.AttemptID)
+
+	// 3b. Pre-dispatch FailUndispatchedAttempt AFTER gate is armed.
+	postGateTask, err := env.st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:     "demo-app",
+		Title:         "Standalone Post-Gate Undisp Fail",
+		Goal:          "Fail undispatched after gate is armed",
+		MachineID:     "hub-node",
+		Adapter:       protocol.AdapterAgy,
+		CreateAttempt: true,
+		LeaseTTLMs:    45000,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask postGateTask: %v", err)
+	}
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/gates", map[string]any{
+		"target_mailbox": "task:" + rootID,
+		"title":          "Standalone Post-Gate Undisp Watch",
+		"required_facts": []string{"task:" + postGateTask.Task.TaskID + "=succeeded"},
+		"wake_prompt":    "Proceed after post-gate task succeeds",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create post-gate wake gate = %d: %s", code, string(raw))
+	}
+	var postGateCreated store.WakeGateRecord
+	_ = json.Unmarshal(raw, &postGateCreated)
+	if postGateCreated.State != "armed" {
+		t.Fatalf("expected gate on active leased task to start armed, got state=%q", postGateCreated.State)
+	}
+	if _, err := env.st.FailUndispatchedAttempt(ctx, postGateTask.Attempt.AttemptID, "ERR_POST_GATE_PREP", "post-gate prepare failed"); err != nil {
+		t.Fatalf("FailUndispatchedAttempt postGateTask: %v", err)
+	}
+	env.srv.RecoverPendingOrchestration(ctx)
+	dfRootPostGate := env.waitDispatchForTask(t, rootID, 5*time.Second)
+	if !strings.Contains(dfRootPostGate.Prompt, "[WakeGate 失败短路") || !strings.Contains(dfRootPostGate.Prompt, "ERR_POST_GATE_PREP") || !strings.Contains(dfRootPostGate.Prompt, "post-gate prepare failed") {
+		t.Fatalf("expected short-circuit banner + errorCode + errorDetail in post-gate wake prompt, got:\n%s", dfRootPostGate.Prompt)
+	}
+	env.finishAttempt(t, dfRootPostGate, protocol.AttemptSucceeded)
+	waitAttemptTerminalLocal(t, env.st, dfRootPostGate.AttemptID)
+
+	// 3c. Runner AttemptFailed AFTER standalone WakeGate is armed.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:   "Standalone Runtime Watch Target",
+		Goal:    "Fail at runtime while watched by WakeGate",
+		Adapter: protocol.AdapterAgy,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create standalone runtime watch task = %d: %s", code, string(raw))
+	}
+	var runWatchResp protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &runWatchResp)
+	dfRunWatch := env.waitDispatchForTask(t, runWatchResp.Task.TaskID, 5*time.Second)
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/gates", map[string]any{
+		"target_mailbox": "task:" + rootID,
+		"title":          "Standalone Runtime Watch",
+		"required_facts": []string{"task:" + runWatchResp.Task.TaskID + "=succeeded"},
+		"wake_prompt":    "Proceed after runtime task succeeds",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create runtime watch gate = %d: %s", code, string(raw))
+	}
+	nowRW := time.Now().UnixMilli()
+	sendRunnerJSON(t, ctx, env.runnerConn, protocol.AttemptOutboxBatchFrame{
+		Type:       protocol.RunnerMsgOutboxBatch,
+		AttemptID:  dfRunWatch.AttemptID,
+		LeaseToken: dfRunWatch.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{OutboxSeq: 1, EventID: "evt_rw_run_" + dfRunWatch.AttemptID, FrameType: protocol.OutboxFrameState, Payload: map[string]any{"state": string(protocol.AttemptRunning)}, TS: nowRW},
+			{OutboxSeq: 2, EventID: "evt_rw_fail_" + dfRunWatch.AttemptID, FrameType: protocol.OutboxFrameState, Payload: map[string]any{"state": string(protocol.AttemptFailed), "errorCode": "ERR_WATCH_RUNTIME", "errorDetail": "standalone runtime failure"}, TS: nowRW + 1},
+		},
+	})
+	dfRootRunWatch := env.waitDispatchForTask(t, rootID, 5*time.Second)
+	if !strings.Contains(dfRootRunWatch.Prompt, "[WakeGate 失败短路") || !strings.Contains(dfRootRunWatch.Prompt, "ERR_WATCH_RUNTIME") || !strings.Contains(dfRootRunWatch.Prompt, "standalone runtime failure") {
+		t.Fatalf("expected short-circuit banner + errorCode + errorDetail in runtime watch wake prompt, got:\n%s", dfRootRunWatch.Prompt)
+	}
+	env.finishAttempt(t, dfRootRunWatch, protocol.AttemptSucceeded)
+	waitAttemptTerminalLocal(t, env.st, dfRootRunWatch.AttemptID)
+
+	// 4. --watch delegation task failing BEFORE gate creation (edge already fired for att #1) + late WakeGate
+	//    on the same target MUST NOT double-wake root for the same ERR_INPUT_DELIVERY!
+	tlBefore4, err := env.st.GetTaskTimeline(ctx, rootID, 0, false)
+	if err != nil {
+		t.Fatalf("GetTaskTimeline before step 4: %v", err)
+	}
+	attemptsBefore4 := len(tlBefore4.Attempts)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:             "Watched Instant Fail Before Gate",
+		Goal:              "Fail before gate armed",
+		Adapter:           protocol.AdapterAgy,
+		DelegatedByTaskID: rootID,
+		NotifyUpstream:    true,
+		InputDeliveryID:   "dlv_missing_deleg_fired_dedup",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create watched instant-fail task = %d: %s", code, string(raw))
+	}
+	var delegPreFailResp protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &delegPreFailResp)
+	// Delegation edge fires and wakes root ONCE.
+	dfRootDelegPreFail := env.waitDispatchForTask(t, rootID, 5*time.Second)
+	if !strings.Contains(dfRootDelegPreFail.Prompt, "ERR_INPUT_DELIVERY") || !strings.Contains(dfRootDelegPreFail.Prompt, "dlv_missing_deleg_fired_dedup") {
+		t.Fatalf("expected delegation wake with ERR_INPUT_DELIVERY, got:\n%s", dfRootDelegPreFail.Prompt)
+	}
+	// While root is still finishing that turn (delegation edge is already state='fired'), create a milestone gate for the same task!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/gates", map[string]any{
+		"target_mailbox": "task:" + rootID,
+		"title":          "Late Gate After Fired Delegation Fail",
+		"required_facts": []string{"task:" + delegPreFailResp.Task.TaskID + "=succeeded"},
+		"wake_prompt":    "Proceed after watched task succeeds",
+		"meta":           map[string]any{"milestone_preset": true, "suppress_single_return": true},
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create late gate after fired delegation = %d: %s", code, string(raw))
+	}
+	var lateDelegGate store.WakeGateRecord
+	_ = json.Unmarshal(raw, &lateDelegGate)
+	if lateDelegGate.State != "triggered" {
+		t.Fatalf("expected late gate after fired delegation fail to trigger immediately, got %q", lateDelegGate.State)
+	}
+	env.finishAttempt(t, dfRootDelegPreFail, protocol.AttemptSucceeded)
+	waitAttemptTerminalLocal(t, env.st, dfRootDelegPreFail.AttemptID)
+	time.Sleep(400 * time.Millisecond)
+	tlAfter4, err := env.st.GetTaskTimeline(ctx, rootID, 0, false)
+	if err != nil {
+		t.Fatalf("GetTaskTimeline after step 4: %v", err)
+	}
+	if len(tlAfter4.Attempts) != attemptsBefore4+1 {
+		t.Fatalf("expected NO second wake from late WakeGate for same failed delegation attempt (want %d attempts, got %d)", attemptsBefore4+1, len(tlAfter4.Attempts))
+	}
+
+	// 5. Unsettled Attempt #1 failure replayed by RecoverPendingOrchestration MUST NOT short-circuit a gate
+	//    armed during Attempt #2 once Attempt #2 succeeds!
+	retryTask, err := env.st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID: "demo-app", Title: "Unsettled Fail Then Retry Succeeds", Goal: "Retry recovery",
+		MachineID: "hub-node", Adapter: protocol.AdapterAgy, CreateAttempt: true, LeaseTTLMs: 45000,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask retryTask: %v", err)
+	}
+	if _, err := env.st.FailUndispatchedAttempt(ctx, retryTask.Attempt.AttemptID, "ERR_OLD_REPLAY", "stale attempt 1 failure"); err != nil {
+		t.Fatalf("FailUndispatchedAttempt retryTask #1: %v", err)
+	}
+	_, attRetry2, _, err := env.st.CreateNextAttempt(ctx, store.CreateNextAttemptParams{
+		TaskID: retryTask.Task.TaskID, MachineID: "hub-node", Adapter: protocol.AdapterAgy,
+		TriggerKind: protocol.TriggerFollowup, Prompt: "Retry attempt 2", ActorKind: protocol.ActorHuman, ActorID: "human", LeaseTTLMs: 45000,
+	})
+	if err != nil {
+		t.Fatalf("CreateNextAttempt retryTask #2: %v", err)
+	}
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/gates", map[string]any{
+		"target_mailbox": "task:" + rootID,
+		"title":          "Retry Success Gate",
+		"required_facts": []string{"task:" + retryTask.Task.TaskID + "=succeeded"},
+		"wake_prompt":    "Retry succeeded cleanly",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create retry success gate = %d: %s", code, string(raw))
+	}
+	var retryGate store.WakeGateRecord
+	_ = json.Unmarshal(raw, &retryGate)
+	nowRetry := time.Now().UnixMilli()
+	if _, err := env.st.WriteDB().ExecContext(ctx, `UPDATE attempts SET state = 'succeeded', finished_at = ?, wave2_settled = 0 WHERE attempt_id = ?`, nowRetry, attRetry2.AttemptID); err != nil {
+		t.Fatalf("mark attempt #2 succeeded unsettled: %v", err)
+	}
+	if _, err := env.st.WriteDB().ExecContext(ctx, `UPDATE tasks SET state = 'in_review', active_attempt_id = NULL WHERE task_id = ?`, retryTask.Task.TaskID); err != nil {
+		t.Fatalf("mark retryTask in_review: %v", err)
+	}
+	env.srv.RecoverPendingOrchestration(ctx)
+	dfRootRetryOK := env.waitDispatchForTask(t, rootID, 5*time.Second)
+	wakeIdx := strings.Index(dfRootRetryOK.Prompt, "[Bus Wakeup")
+	if wakeIdx < 0 {
+		t.Fatalf("expected [Bus Wakeup section in Retry Success Gate dispatch, got:\n%s", dfRootRetryOK.Prompt)
+	}
+	wakeSection := dfRootRetryOK.Prompt[wakeIdx:]
+	if !strings.Contains(wakeSection, "[WakeGate 已解锁 · Retry Success Gate]") || strings.Contains(wakeSection, "[WakeGate 失败短路") || strings.Contains(wakeSection, "ERR_OLD_REPLAY") {
+		t.Fatalf("expected Retry Success Gate to unlock normally on Attempt #2 without stale Attempt #1 short-circuit, got:\n%s", wakeSection)
+	}
+	gatesAfterRetry, err := env.st.ListWakeGates(ctx, "triggered")
+	if err != nil {
+		t.Fatalf("ListWakeGates after retry: %v", err)
+	}
+	for _, g := range gatesAfterRetry {
+		if g.GateID == retryGate.GateID && strings.Contains(string(g.Meta), `"short_circuited":true`) {
+			t.Fatalf("expected Retry Success Gate meta NOT to be short_circuited, got %s", string(g.Meta))
+		}
+	}
+	env.finishAttempt(t, dfRootRetryOK, protocol.AttemptSucceeded)
+	waitAttemptTerminalLocal(t, env.st, dfRootRetryOK.AttemptID)
 }
 
 func TestMilestoneArmedMidReviewDoesNotCaptureEarlierWork(t *testing.T) {

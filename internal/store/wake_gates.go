@@ -168,12 +168,89 @@ func (s *Store) CreateWakeGateWithEvent(ctx context.Context, p CreateWakeGatePar
 	now := time.Now().UnixMilli()
 	gateID := newID("wgt")
 	err = s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		state := "armed"
+		satFacts := map[string]string{}
+		satJSON := "{}"
+		effMetaStr := metaStr
+		var trigAtVal any
+		var trigAtPtr *int64
+
+		checkedTasks := map[string]bool{}
+		for _, rf := range reqFacts {
+			watchTaskID, ok := parseWakeGateSuccessFactTaskID(rf)
+			if !ok || checkedTasks[watchTaskID] {
+				continue
+			}
+			checkedTasks[watchTaskID] = true
+			var taskState string
+			if qErr := tx.QueryRowContext(ctx, `SELECT state FROM tasks WHERE task_id = ?`, watchTaskID).Scan(&taskState); qErr != nil {
+				if errors.Is(qErr, sql.ErrNoRows) {
+					continue
+				}
+				return qErr
+			}
+			if taskState != string(protocol.TaskStateFailed) && taskState != string(protocol.TaskStateCancelled) {
+				continue
+			}
+			continuing, cErr := taskBlocksWakeGateShortCircuitTx(ctx, tx, watchTaskID, "")
+			if cErr != nil {
+				return cErr
+			}
+			if continuing {
+				continue
+			}
+			var attID, attState, errCode, errDetail string
+			var recoverable int
+			qErr := tx.QueryRowContext(ctx, fmt.Sprintf(`
+				SELECT a.attempt_id, a.state, COALESCE(a.error_code, ''), COALESCE(a.error_detail, ''),
+				       CASE WHEN %s THEN 1 ELSE 0 END
+				FROM attempts a
+				WHERE a.task_id = ?
+				  AND a.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+				  AND COALESCE(a.cancel_reason_kind, '') != 'prewarm_release'
+				ORDER BY a.attempt_no DESC
+				LIMIT 1
+			`, recoverableExpiredAttemptSQL("a")), watchTaskID).Scan(&attID, &attState, &errCode, &errDetail, &recoverable)
+			if errors.Is(qErr, sql.ErrNoRows) {
+				continue
+			}
+			if qErr != nil {
+				return qErr
+			}
+			if recoverable != 0 || (attState != string(protocol.AttemptFailed) && attState != string(protocol.AttemptExpired) && attState != string(protocol.AttemptCancelled)) {
+				continue
+			}
+			scFact := fmt.Sprintf("task:%s=%s", watchTaskID, attState)
+			if slices.Contains(reqFacts, scFact) {
+				continue
+			}
+			var baseMeta json.RawMessage
+			if effMetaStr != "{}" {
+				baseMeta = json.RawMessage(effMetaStr)
+			}
+			var scErr error
+			satJSON, _, effMetaStr, scErr = prepareWakeGateShortCircuitTx(
+				ctx, tx, target, baseMeta, satFacts,
+				scFact, watchTaskID, attID, attState, fmt.Sprintf("attempt %s ended with %s", attID, attState), errCode, errDetail,
+			)
+			if scErr != nil {
+				return scErr
+			}
+			if !wakeGateBlockedByPresence(notDuring, currentWorkspacePresenceTx(ctx, tx)) {
+				state = "triggered"
+				trigAtVal = now
+				v := now
+				trigAtPtr = &v
+			}
+			break
+		}
+
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO wake_gates (
 				gate_id, target_mailbox, title, required_facts_json, satisfied_facts_json,
-				not_during_presence_json, wake_prompt, meta_json, state, created_at, updated_at
-			) VALUES (?, ?, ?, ?, '{}', ?, ?, ?, 'armed', ?, ?)
-		`, gateID, target, title, string(reqJSON), string(presJSON), prompt, metaStr, now, now)
+				not_during_presence_json, wake_prompt, meta_json, state, bus_delivered, created_at, updated_at, triggered_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+		`, gateID, target, title, string(reqJSON), satJSON, string(presJSON), prompt, effMetaStr, state, now, now, trigAtVal)
 		if err != nil {
 			return err
 		}
@@ -182,15 +259,16 @@ func (s *Store) CreateWakeGateWithEvent(ctx context.Context, p CreateWakeGatePar
 			TargetMailbox:     target,
 			Title:             title,
 			RequiredFacts:     reqFacts,
-			SatisfiedFacts:    map[string]string{},
+			SatisfiedFacts:    satFacts,
 			NotDuringPresence: notDuring,
 			WakePrompt:        prompt,
-			State:             "armed",
+			State:             state,
 			CreatedAt:         now,
 			UpdatedAt:         now,
+			TriggeredAt:       trigAtPtr,
 		}
-		if metaStr != "{}" {
-			out.Meta = json.RawMessage(metaStr)
+		if effMetaStr != "{}" {
+			out.Meta = json.RawMessage(effMetaStr)
 		}
 		ev, evErr := insertBusStateChangedTx(ctx, tx, "gate", "created", map[string]any{
 			"gateId": out.GateID,
@@ -373,11 +451,7 @@ func signalWakeGateFactTx(ctx context.Context, tx *sql.Tx, fact, evidence string
 		now = time.Now().UnixMilli()
 	}
 
-	currentPresence := protocol.WorkspacePresenceOnline
-	var presStr string
-	if qErr := tx.QueryRowContext(ctx, `SELECT status FROM workspace_presence WHERE id = 'default'`).Scan(&presStr); qErr == nil && presStr != "" {
-		currentPresence = protocol.WorkspacePresenceStatus(presStr)
-	}
+	currentPresence := currentWorkspacePresenceTx(ctx, tx)
 
 	rows, err := tx.QueryContext(ctx, `
 		SELECT gate_id, target_mailbox, title, required_facts_json, satisfied_facts_json,
@@ -409,11 +483,72 @@ func signalWakeGateFactTx(ctx context.Context, tx *sql.Tx, fact, evidence string
 	if strings.HasPrefix(fact, "review:") && strings.HasSuffix(fact, "=approved") {
 		reviewWorkerID = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(fact, "review:"), "=approved"))
 	}
+	failTaskID, failState, isTaskFailFact := parseTaskTerminalFailureFact(fact)
+	var (
+		failTaskChecked    bool
+		failTaskContinuing bool
+		failTaskErrLoaded  bool
+		failErrCode        string
+		failErrDetail      string
+	)
 
 	var updated int
 	var triggered []WakeGateRecord
 	for _, g := range armed {
 		if !slices.Contains(g.RequiredFacts, fact) {
+			if !isTaskFailFact || wakeGateIsShortCircuited(g.Meta) || !wakeGateHasUnsatisfiedSuccessFactForTask(g, failTaskID) {
+				continue
+			}
+			if !failTaskChecked {
+				var cErr error
+				failTaskContinuing, cErr = taskBlocksWakeGateShortCircuitTx(ctx, tx, failTaskID, factAttemptID)
+				if cErr != nil {
+					return 0, nil, cErr
+				}
+				failTaskChecked = true
+			}
+			if failTaskContinuing {
+				continue
+			}
+			if !failTaskErrLoaded {
+				failErrCode, failErrDetail = loadTerminalAttemptErrorForTaskTx(ctx, tx, failTaskID, factAttemptID)
+				failTaskErrLoaded = true
+			}
+			if g.SatisfiedFacts == nil {
+				g.SatisfiedFacts = map[string]string{}
+			}
+			satJSON, updatedMetaRaw, updatedMetaStr, scErr := prepareWakeGateShortCircuitTx(
+				ctx, tx, g.TargetMailbox, g.Meta, g.SatisfiedFacts,
+				fact, failTaskID, factAttemptID, failState, evidence, failErrCode, failErrDetail,
+			)
+			if scErr != nil {
+				return 0, nil, scErr
+			}
+			g.Meta = updatedMetaRaw
+			updated++
+			if !wakeGateBlockedByPresence(g.NotDuringPresence, currentPresence) {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE wake_gates
+					SET satisfied_facts_json = ?, meta_json = ?, state = 'triggered', bus_delivered = 0, updated_at = ?, triggered_at = ?
+					WHERE gate_id = ? AND state = 'armed'
+				`, satJSON, updatedMetaStr, now, now, g.GateID); err != nil {
+					return 0, nil, err
+				}
+				g.State = "triggered"
+				g.BusDelivered = false
+				g.UpdatedAt = now
+				v := now
+				g.TriggeredAt = &v
+				triggered = append(triggered, g)
+			} else {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE wake_gates
+					SET satisfied_facts_json = ?, meta_json = ?, updated_at = ?
+					WHERE gate_id = ? AND state = 'armed'
+				`, satJSON, updatedMetaStr, now, g.GateID); err != nil {
+					return 0, nil, err
+				}
+			}
 			continue
 		}
 		if g.SatisfiedFacts == nil {
@@ -537,7 +672,7 @@ func (s *Store) EvaluateArmedWakeGatesForPresenceWithEvent(ctx context.Context, 
 		rows.Close()
 
 		for _, g := range armed {
-			if !wakeGateFactsAllSatisfied(g.RequiredFacts, g.SatisfiedFacts) {
+			if !wakeGateFactsAllSatisfied(g.RequiredFacts, g.SatisfiedFacts) && !wakeGateIsShortCircuited(g.Meta) {
 				continue
 			}
 			if wakeGateBlockedByPresence(g.NotDuringPresence, currentStatus) {

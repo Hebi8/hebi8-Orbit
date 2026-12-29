@@ -111,21 +111,50 @@ func (s *Server) deliverTriggeredWakeGate(ctx context.Context, gate store.WakeGa
 		targetMB = rawTarget
 	}
 
+	var metaDoc map[string]any
+	if len(gate.Meta) > 0 {
+		_ = json.Unmarshal(gate.Meta, &metaDoc)
+	}
+	shortCircuited, _ := metaDoc["short_circuited"].(bool)
+	shortCircuitNoWake, _ := metaDoc["short_circuit_no_wake"].(bool)
+	scFact, _ := metaDoc["short_circuit_fact"].(string)
+	scErr, _ := metaDoc["short_circuit_error"].(string)
+	errCode, _ := metaDoc["error_code"].(string)
+	errDetail, _ := metaDoc["error_detail"].(string)
+
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "[WakeGate 已解锁 · %s]\n%s\n", gate.Title, strings.TrimSpace(gate.WakePrompt))
-	if len(gate.SatisfiedFacts) > 0 {
-		keys := make([]string, 0, len(gate.SatisfiedFacts))
-		for k := range gate.SatisfiedFacts {
-			keys = append(keys, k)
+	if shortCircuited {
+		fmt.Fprintf(&sb, "[WakeGate 失败短路 · %s]\n", gate.Title)
+		if f := strings.TrimSpace(scFact); f != "" {
+			fmt.Fprintf(&sb, "- 失败条件: %s\n", f)
 		}
-		sort.Strings(keys)
-		sb.WriteString("\n已满足条件:\n")
-		for _, k := range keys {
-			ev := strings.TrimSpace(gate.SatisfiedFacts[k])
-			if ev != "" && ev != "ok" {
-				fmt.Fprintf(&sb, "- %s: %s\n", k, ev)
-			} else {
-				fmt.Fprintf(&sb, "- %s\n", k)
+		errLine := strings.TrimSpace(scErr)
+		if errLine == "" {
+			errLine = store.FormatAttemptError(errCode, errDetail)
+		}
+		if errLine == "" && scFact != "" {
+			errLine = strings.TrimSpace(gate.SatisfiedFacts[scFact])
+		}
+		if errLine != "" {
+			fmt.Fprintf(&sb, "- 错误: %s\n", errLine)
+		}
+		fmt.Fprintf(&sb, "- 原监听提示: %s\n", strings.TrimSpace(gate.WakePrompt))
+	} else {
+		fmt.Fprintf(&sb, "[WakeGate 已解锁 · %s]\n%s\n", gate.Title, strings.TrimSpace(gate.WakePrompt))
+		if len(gate.SatisfiedFacts) > 0 {
+			keys := make([]string, 0, len(gate.SatisfiedFacts))
+			for k := range gate.SatisfiedFacts {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			sb.WriteString("\n已满足条件:\n")
+			for _, k := range keys {
+				ev := strings.TrimSpace(gate.SatisfiedFacts[k])
+				if ev != "" && ev != "ok" {
+					fmt.Fprintf(&sb, "- %s: %s\n", k, ev)
+				} else {
+					fmt.Fprintf(&sb, "- %s\n", k)
+				}
 			}
 		}
 	}
@@ -136,14 +165,23 @@ func (s *Server) deliverTriggeredWakeGate(ctx context.Context, gate store.WakeGa
 		"wake_gate_title": gate.Title,
 		"satisfied_facts": gate.SatisfiedFacts,
 	}
-	priority := "normal"
-	if len(gate.Meta) > 0 {
-		var m map[string]any
-		if json.Unmarshal(gate.Meta, &m) == nil && m != nil {
-			if p, ok := m["priority"].(string); ok && strings.EqualFold(strings.TrimSpace(p), "urgent") {
-				priority = "urgent"
-			}
+	noWake := false
+	if shortCircuited {
+		extra["short_circuited"] = true
+		if c := strings.TrimSpace(errCode); c != "" {
+			extra["error_code"] = c
 		}
+		if d := strings.TrimSpace(errDetail); d != "" {
+			extra["error_detail"] = d
+		}
+		noWake = shortCircuitNoWake
+		if noWake {
+			extra["no_wake"] = true
+		}
+	}
+	priority := "normal"
+	if p, ok := metaDoc["priority"].(string); ok && strings.EqualFold(strings.TrimSpace(p), "urgent") {
+		priority = "urgent"
 	}
 	metaRaw := mergeAuthoritativeBusMeta(gate.Meta, env, nil, extra)
 
@@ -151,6 +189,7 @@ func (s *Server) deliverTriggeredWakeGate(ctx context.Context, gate store.WakeGa
 		ToMailboxID:    targetMB,
 		FromMailboxID:  "system:wake_gate",
 		Priority:       priority,
+		NoWake:         noWake,
 		Body:           strings.TrimSpace(sb.String()),
 		Meta:           metaRaw,
 		IdempotencyKey: "wake_gate:" + gate.GateID,
@@ -233,6 +272,9 @@ func (s *Server) handleBusCreateGate(w http.ResponseWriter, r *http.Request) {
 	}
 	if ev != nil {
 		s.broker.Broadcast(*ev)
+	}
+	if gate.State == "triggered" {
+		s.deliverTriggeredWakeGate(r.Context(), gate)
 	}
 	writeJSON(w, http.StatusCreated, gate)
 }

@@ -165,6 +165,16 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 		return
 	}
 
+	if len(inspected.FeedItems) > 0 {
+		filtered := inspected.FeedItems[:0]
+		for _, item := range inspected.FeedItems {
+			if item.TopicID != busHebi8InboxTopicID {
+				filtered = append(filtered, item)
+			}
+		}
+		inspected.FeedItems = filtered
+	}
+
 	// Classify ticket messages:
 	// - terminal pending_input:* mirrors -> cleanupMsgIDs (mark read on ack)
 	// - non-terminal pending_input:* mirrors / already no_wake messages -> skip without consuming
@@ -844,99 +854,80 @@ func formatChildReceiptRefBadge(rc protocol.ChildResultMeta) string {
 	}
 }
 
+func appendChildReceiptRefParts(refParts []string, rc protocol.ChildResultMeta) []string {
+	if rc.ChildAttemptID != "" {
+		refParts = append(refParts, "child_attempt_id="+rc.ChildAttemptID)
+	}
+	if rc.DeliveryID != "" {
+		refParts = append(refParts, "delivery_id="+rc.DeliveryID)
+	}
+	if len(rc.BoundaryViolations) > 0 {
+		refParts = append(refParts, fmt.Sprintf("boundary_violations=%d", len(rc.BoundaryViolations)))
+	}
+	if rc.ChildState != protocol.AttemptSucceeded && strings.TrimSpace(rc.ErrorDetail) != "" {
+		refParts = append(refParts, "error="+truncateWakeSummary(rc.ErrorDetail, 160))
+	}
+	return refParts
+}
+
 func formatChildReceiptWakeEntry(m busDirectMessage) (string, []protocol.ChildResultMeta, bool) {
 	msgID := m.MsgID
 	rawMeta := m.Meta
-	if len(rawMeta) == 0 {
-		if isLegacyChildReceiptIdempKey(m.IdempotencyKey) {
-			childID, _ := parseTaskMailboxID(m.FromMailboxID)
-			if childID == "" {
-				childID = strings.TrimSpace(m.FromMailboxID)
-			}
-			rc := protocol.ChildResultMeta{
-				ChildTaskID: childID,
-				ChildTitle:  childID,
-				ChildState:  protocol.AttemptSucceeded,
-				MsgID:       msgID,
-			}
-			entry := fmt.Sprintf("- [子会话回执] %s (%s) | state=%s | msg_id=%s [正文未自动注入: 调 bus_read(msg_id=%q) 按需取回正文]\n",
-				rc.ChildTitle, rc.ChildTaskID, rc.ChildState, msgID, msgID)
-			return entry, []protocol.ChildResultMeta{rc}, true
+	if len(rawMeta) > 0 {
+		var doc struct {
+			Kind         string                    `json:"kind"`
+			ChildReceipt *protocol.ChildResultMeta `json:"child_receipt"`
+			Barrier      *struct {
+				BarrierGroup string                     `json:"barrier_group"`
+				ShortCircuit bool                       `json:"short_circuit"`
+				TotalCount   int                        `json:"total_count"`
+				InFlight     int                        `json:"in_flight_count"`
+				ChildResults []protocol.ChildResultMeta `json:"child_results"`
+			} `json:"child_barrier_receipt"`
 		}
-		return "", nil, false
-	}
-	var doc struct {
-		Kind         string                    `json:"kind"`
-		ChildReceipt *protocol.ChildResultMeta `json:"child_receipt"`
-		Barrier      *struct {
-			BarrierGroup string                     `json:"barrier_group"`
-			ShortCircuit bool                       `json:"short_circuit"`
-			TotalCount   int                        `json:"total_count"`
-			InFlight     int                        `json:"in_flight_count"`
-			ChildResults []protocol.ChildResultMeta `json:"child_results"`
-		} `json:"child_barrier_receipt"`
-	}
-	if err := json.Unmarshal(rawMeta, &doc); err != nil {
-		return "", nil, false
-	}
-	if doc.Kind == "child_receipt" && doc.ChildReceipt != nil {
-		rc := *doc.ChildReceipt
-		rc.MsgID = msgID
-		rolePart := ""
-		if strings.TrimSpace(rc.ChildRole) != "" {
-			rolePart = " | role=" + strings.TrimSpace(rc.ChildRole)
-		}
-		refParts := []string{"msg_id=" + msgID}
-		if rc.ChildAttemptID != "" {
-			refParts = append(refParts, "child_attempt_id="+rc.ChildAttemptID)
-		}
-		if rc.DeliveryID != "" {
-			refParts = append(refParts, "delivery_id="+rc.DeliveryID)
-		}
-		if len(rc.BoundaryViolations) > 0 {
-			refParts = append(refParts, fmt.Sprintf("boundary_violations=%d", len(rc.BoundaryViolations)))
-		}
-		entry := fmt.Sprintf(
-			"- [子会话回执] %s (%s%s)%s | state=%s | %s [正文未自动注入: 调 bus_read(msg_id=%q) 按需取回正文]\n",
-			rc.ChildTitle, rc.ChildTaskID, rolePart, formatChildReceiptRefBadge(rc), rc.ChildState, strings.Join(refParts, ", "), msgID,
-		)
-		return entry, []protocol.ChildResultMeta{rc}, true
-	}
-	if doc.Kind == "child_barrier_receipt" && doc.Barrier != nil && len(doc.Barrier.ChildResults) > 0 {
-		var b strings.Builder
-		modeLabel := "已收敛"
-		if doc.Barrier.ShortCircuit {
-			modeLabel = "失败/异常短路"
-		}
-		fmt.Fprintf(&b, "- [并行子会话批次回执 · %s] barrier=%s | msg_id=%s [正文未自动注入: 调 bus_read(msg_id=%q) 按需取回正文]\n",
-			modeLabel, doc.Barrier.BarrierGroup, msgID, msgID)
-		outMetas := make([]protocol.ChildResultMeta, 0, len(doc.Barrier.ChildResults))
-		for _, item := range doc.Barrier.ChildResults {
-			rc := item
-			rc.MsgID = msgID
-			outMetas = append(outMetas, rc)
-			rolePart := ""
-			if strings.TrimSpace(rc.ChildRole) != "" {
-				rolePart = " | role=" + strings.TrimSpace(rc.ChildRole)
+		if json.Unmarshal(rawMeta, &doc) == nil {
+			if doc.Kind == "child_receipt" && doc.ChildReceipt != nil {
+				rc := *doc.ChildReceipt
+				rc.MsgID = msgID
+				rolePart := ""
+				if strings.TrimSpace(rc.ChildRole) != "" {
+					rolePart = " | role=" + strings.TrimSpace(rc.ChildRole)
+				}
+				refParts := appendChildReceiptRefParts([]string{"msg_id=" + msgID}, rc)
+				entry := fmt.Sprintf(
+					"- [子会话回执] %s (%s%s)%s | state=%s | %s [正文未自动注入: 调 bus_read(msg_id=%q) 按需取回正文]\n",
+					rc.ChildTitle, rc.ChildTaskID, rolePart, formatChildReceiptRefBadge(rc), rc.ChildState, strings.Join(refParts, ", "), msgID,
+				)
+				return entry, []protocol.ChildResultMeta{rc}, true
 			}
-			refParts := []string{}
-			if rc.ChildAttemptID != "" {
-				refParts = append(refParts, "child_attempt_id="+rc.ChildAttemptID)
+			if doc.Kind == "child_barrier_receipt" && doc.Barrier != nil && len(doc.Barrier.ChildResults) > 0 {
+				var b strings.Builder
+				modeLabel := "已收敛"
+				if doc.Barrier.ShortCircuit {
+					modeLabel = "失败/异常短路"
+				}
+				fmt.Fprintf(&b, "- [并行子会话批次回执 · %s] barrier=%s | msg_id=%s [正文未自动注入: 调 bus_read(msg_id=%q) 按需取回正文]\n",
+					modeLabel, doc.Barrier.BarrierGroup, msgID, msgID)
+				outMetas := make([]protocol.ChildResultMeta, 0, len(doc.Barrier.ChildResults))
+				for _, item := range doc.Barrier.ChildResults {
+					rc := item
+					rc.MsgID = msgID
+					outMetas = append(outMetas, rc)
+					rolePart := ""
+					if strings.TrimSpace(rc.ChildRole) != "" {
+						rolePart = " | role=" + strings.TrimSpace(rc.ChildRole)
+					}
+					refParts := appendChildReceiptRefParts(nil, rc)
+					refSuffix := ""
+					if len(refParts) > 0 {
+						refSuffix = " | " + strings.Join(refParts, ", ")
+					}
+					fmt.Fprintf(&b, "  · %s (%s%s)%s | state=%s%s\n",
+						rc.ChildTitle, rc.ChildTaskID, rolePart, formatChildReceiptRefBadge(rc), rc.ChildState, refSuffix)
+				}
+				return b.String(), outMetas, true
 			}
-			if rc.DeliveryID != "" {
-				refParts = append(refParts, "delivery_id="+rc.DeliveryID)
-			}
-			if len(rc.BoundaryViolations) > 0 {
-				refParts = append(refParts, fmt.Sprintf("boundary_violations=%d", len(rc.BoundaryViolations)))
-			}
-			refSuffix := ""
-			if len(refParts) > 0 {
-				refSuffix = " | " + strings.Join(refParts, ", ")
-			}
-			fmt.Fprintf(&b, "  · %s (%s%s)%s | state=%s%s\n",
-				rc.ChildTitle, rc.ChildTaskID, rolePart, formatChildReceiptRefBadge(rc), rc.ChildState, refSuffix)
 		}
-		return b.String(), outMetas, true
 	}
 	if isLegacyChildReceiptIdempKey(m.IdempotencyKey) {
 		childID, _ := parseTaskMailboxID(m.FromMailboxID)
@@ -947,12 +938,7 @@ func formatChildReceiptWakeEntry(m busDirectMessage) (string, []protocol.ChildRe
 		if env, ok := parseBusMessageEnvelope(rawMeta); ok && strings.TrimSpace(env.SenderTitle) != "" {
 			title = strings.TrimSpace(env.SenderTitle)
 		}
-		rc := protocol.ChildResultMeta{
-			ChildTaskID: childID,
-			ChildTitle:  title,
-			ChildState:  protocol.AttemptSucceeded,
-			MsgID:       msgID,
-		}
+		rc := protocol.ChildResultMeta{ChildTaskID: childID, ChildTitle: title, ChildState: protocol.AttemptSucceeded, MsgID: msgID}
 		entry := fmt.Sprintf("- [子会话回执] %s (%s) | state=%s | msg_id=%s [正文未自动注入: 调 bus_read(msg_id=%q) 按需取回正文]\n",
 			rc.ChildTitle, rc.ChildTaskID, rc.ChildState, msgID, msgID)
 		return entry, []protocol.ChildResultMeta{rc}, true

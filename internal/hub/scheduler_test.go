@@ -15,7 +15,7 @@ func TestPerAttemptPresencePromptContract(t *testing.T) {
 	t.Parallel()
 
 	paPrompt := buildOrbitSystemPromptAppend("pa_main", protocol.PAProjectID, false, "", "", "")
-	for _, want := range []string{"bus_say", "edit_of", "orbit_spawn_child", "h8o tasks new"} {
+	for _, want := range []string{"bus_say", "edit_of", "orbit_spawn_child", "h8o tasks new", "--watch"} {
 		if !strings.Contains(paPrompt, want) {
 			t.Fatalf("expected Hebi8 prompt to expose structural identifier %q:\n%s", want, paPrompt)
 		}
@@ -355,7 +355,7 @@ func TestDispatchFrameSwitchesSystemPromptPerAttemptPresence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"edit_of", "orbit_spawn_child", "h8o tasks new"} {
+	for _, want := range []string{"edit_of", "orbit_spawn_child", "h8o tasks new", "--watch"} {
 		if !strings.Contains(dfPA.SystemPromptAppend, want) {
 			t.Fatalf("expected PA SystemPromptAppend to expose %q, got:\n%s", want, dfPA.SystemPromptAppend)
 		}

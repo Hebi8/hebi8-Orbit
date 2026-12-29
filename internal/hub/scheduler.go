@@ -576,7 +576,7 @@ func buildOrbitSystemPromptAppendForAdapter(taskID, projectID string, isPlainFol
 		base += "\n\nHebi8 Cross-Directory Routing:\n" +
 			"- Everyday chat, quick answers, and lightweight lookups: reply directly via `bus_say(to=\"user\", ...)`.\n" +
 			"- Background legwork the user does not need to personally drive (deep searches, log/status checks, cross-repo lookups): first dispatch a hidden background child via `orbit_spawn_child` (`notify_parent=true`; call `orbit_list_children(include_targets=true)` if you need available projects/machines), then send a brief `bus_say(to=\"user\", ...)` acknowledgement and end the turn immediately so chat stays free. When `child_result` wakes you, summarize findings concisely via `bus_say(to=\"user\", ...)`.\n" +
-			"- Substantial work where the user wants to personally interact, inspect diffs, or review (feature builds, multi-step code edits, long-form reports): create a visible top-level session via `h8o tasks new --project <projectId> --title \"...\" --goal \"...\"` and link it with `[Title](#/t/<taskId>)`."
+			"- Substantial work where the user wants to personally interact, inspect diffs, or review (feature builds, multi-step code edits, long-form reports): create a visible top-level session via `h8o tasks new --project <projectId> --title \"...\" --goal \"...\"` and link it with `[Title](#/t/<taskId>)`; add `--watch` when you need an automatic single wakeup back on completion or terminal failure (registers a `delegation` wakeup edge), and omit `--watch` for sessions the user will drive directly."
 	case !isTopLevel:
 		roleNote := ""
 		if r := strings.TrimSpace(delegatedRole); r != "" {
@@ -1465,48 +1465,6 @@ func (s *Server) dispatchPendingLeasedForMachine(ctx context.Context, machineID 
 	}
 }
 
-func (s *Server) recoverFinalizedExpiredAndOrchestrationAsync() {
-	s.startBG(func() {
-		if !s.enterWrite() {
-			return
-		}
-		defer s.writeGate.RUnlock()
-		ctx, cancel := context.WithTimeout(s.lifeCtx, 20*time.Second)
-		defer cancel()
-		s.mirrorUnsettledExpiredFailuresToHebi8(ctx)
-		s.RecoverPendingOrchestration(ctx)
-	})
-}
-
-func (s *Server) mirrorUnsettledExpiredFailuresToHebi8(ctx context.Context) {
-	if s.bus == nil || !s.bus.Enabled() || s.fenced.Load() {
-		return
-	}
-	unsettled, err := s.store.ListUnsettledAttempts(ctx)
-	if err != nil || len(unsettled) == 0 {
-		return
-	}
-	var evs []protocol.EventRecord
-	for _, u := range unsettled {
-		if u.State != protocol.AttemptExpired || u.ProjectID == protocol.PAProjectID {
-			continue
-		}
-		evs = append(evs, protocol.EventRecord{
-			ProjectID: u.ProjectID,
-			TaskID:    u.TaskID,
-			AttemptID: u.AttemptID,
-			Kind:      protocol.EventAttemptFinished,
-			Payload: map[string]any{
-				"state":     protocol.AttemptExpired,
-				"errorCode": "RUNNER_FINALIZED_EXPIRED",
-			},
-		})
-	}
-	if len(evs) > 0 {
-		s.mirrorHebi8ParticipatedEventsToBus(ctx, evs)
-	}
-}
-
 func (s *Server) drainPendingQueues(ctx context.Context) {
 	notices, err := s.store.ListTasksPendingQueueDrain(ctx)
 	if err != nil {
@@ -1749,7 +1707,6 @@ func (s *Server) StartMaintenance(ctx context.Context, wg *sync.WaitGroup) {
 				// B9: Recover any durable pending_queue_drain tasks across Hub restarts.
 				s.drainPendingQueues(ctx)
 				// Recover interrupted Wave 2 pipeline handoffs, review-gate steps, and undelivered busd wakeups.
-				s.mirrorUnsettledExpiredFailuresToHebi8(ctx)
 				s.RecoverPendingOrchestration(ctx)
 				// P1 #5: Recover & retry any durable pending child_parent_notifications across restarts / transient errors.
 				s.ProcessPendingChildNotifications(ctx)

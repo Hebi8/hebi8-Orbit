@@ -192,6 +192,11 @@ func (b *BusBridge) Start(parentCtx context.Context) error {
 	syncCtx, syncCancel := context.WithTimeout(loopCtx, 10*time.Second)
 	b.syncAllUnarchivedTasks(syncCtx)
 	b.FlushDirtyTaskSyncs(syncCtx)
+	if b.server != nil && b.server.store != nil {
+		if mainID, err := b.server.store.GetHebi8MainTaskID(syncCtx); err == nil && mainID != "" {
+			_, _ = b.server.ensureHebi8BusInboxSubscription(syncCtx)
+		}
+	}
 	syncCancel()
 
 	// Launch WakeClaimLoop(host_id="orbit-hub").
