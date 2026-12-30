@@ -69,7 +69,7 @@ func printBusUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage:
   h8o bus status [--hub <url>] [--json]
   h8o bus presence [online|sleeping|away|focus] [--note "..."] [--hub <url>] [--json]
-  h8o bus say [--end] [--edit-of <eventId>] --to <user|@parent|taskId|@all|@alls|@proj:<id>|@tag:<tag>> [--body "..."] [--detail "..."] [--reply-to <msgId>] [--priority normal|urgent] [--wake] [--claim-check <json-or-ref>] [--idempotency-key <k>] [--json]
+  h8o bus say [--end] [--edit-of <eventId>] --to <user|@parent|taskId|@all|@alls|@proj:<id>|@tag:<tag>> [--body "..."] [--item "..."] [--detail "..."] [--spoken "..."] [--reply-to <msgId>] [--priority normal|urgent] [--wake] [--claim-check <json-or-ref>] [--idempotency-key <k>] [--json]
   h8o bus read [--mailbox <id>] [--msg-id <msgId>] [--limit 20] [--include-read] [--json]
   h8o bus news [--mailbox <id>] [--topic <id>] [--limit 30] [--peek] [--json]
   h8o bus subscribe <list|subscribe|unsubscribe|add_rss|add_github|post_topic|cron> [flags]
@@ -159,6 +159,30 @@ func runBusPresence(ctx context.Context, args []string, stdout, stderr io.Writer
 	return writeRawJSON(stdout, raw)
 }
 
+type busSayItemsFlag []string
+
+func (f *busSayItemsFlag) String() string { return strings.Join(*f, "\n") }
+func (f *busSayItemsFlag) Set(s string) error {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var arr []string
+		if err := json.Unmarshal([]byte(trimmed), &arr); err != nil {
+			return fmt.Errorf("invalid --item JSON array: %w", err)
+		}
+		for _, item := range arr {
+			if t := strings.TrimSpace(item); t != "" {
+				*f = append(*f, t)
+			}
+		}
+		return nil
+	}
+	*f = append(*f, trimmed)
+	return nil
+}
+
 func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("bus say", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -166,7 +190,10 @@ func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	to := fs.String("to", "", "target: user, @parent, taskId, or fanout selector (@all|@alls|@proj:<id>|@tag:<tag>)")
 	from := fs.String("from", "", "optional sender mailbox (Hub REST mode only)")
 	body := fs.String("body", "", "message body (or pass as positional args)")
-	detail := fs.String("detail", "", "optional full-width Detail block (to=user in live session only)")
+	var items busSayItemsFlag
+	fs.Var(&items, "item", "repeatable or JSON-array Say bubble item (to=user in live session only, max 8 combined)")
+	detail := fs.String("detail", "", "optional full-width Detail block (to=user in live session only; pass \"\" with --edit-of to clear)")
+	spoken := fs.String("spoken", "", "optional TTS spoken script (to=user in live session only)")
 	end := fs.Bool("end", false, "optional concluding-reply hint for --to user inside a session (not required for edit-of or folding trailing output)")
 	editOf := fs.String("edit-of", "", "optional event_id (evt_...) of an earlier to=user bus_say bubble in this session to edit in place")
 	replyTo := fs.String("reply-to", "", "optional msg_id being replied to")
@@ -177,21 +204,58 @@ func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err := parseFlagsPermuted(fs, args); err != nil {
 		return err
 	}
+	hasExplicitDetail := false
+	hasExplicitItem := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "detail":
+			hasExplicitDetail = true
+		case "item":
+			hasExplicitItem = true
+		}
+	})
+
 	msgBody := strings.TrimSpace(*body)
 	if msgBody == "" && fs.NArg() > 0 {
 		msgBody = strings.TrimSpace(strings.Join(fs.Args(), " "))
 	}
 	msgDetail := strings.TrimSpace(*detail)
+	msgSpoken := strings.TrimSpace(*spoken)
+	editOfVal := strings.TrimSpace(*editOf)
 	target, _ := protocol.CanonicalBusSayReservedTarget(*to)
 	if target == "" {
 		return errors.New("--to is required")
 	}
-	if msgDetail != "" && target != "user" {
+	if (hasExplicitDetail || msgDetail != "") && target != "user" {
 		return errors.New("--detail requires --to user")
 	}
+	if msgSpoken != "" && target != "user" {
+		return errors.New("--spoken requires --to user")
+	}
+	if editOfVal != "" && target != "user" {
+		return errors.New("--edit-of requires --to user")
+	}
+	if hasExplicitItem {
+		if target != "user" {
+			return errors.New("--item requires --to user")
+		}
+		if editOfVal != "" {
+			return errors.New("--item cannot be combined with --edit-of")
+		}
+		if hasExplicitDetail || msgDetail != "" {
+			return errors.New("--item cannot be combined with --detail")
+		}
+		combinedCount := len(items)
+		if msgBody != "" {
+			combinedCount++
+		}
+		if combinedCount > mcpserver.MaxBusSayItems {
+			return fmt.Errorf("--item supports at most %d non-empty messages", mcpserver.MaxBusSayItems)
+		}
+	}
 	if target == "user" {
-		if msgBody == "" && msgDetail == "" {
-			return errors.New("--body or --detail is required for --to user")
+		if msgBody == "" && len(items) == 0 && msgDetail == "" {
+			return errors.New("--body, --item, or --detail is required for --to user")
 		}
 	} else if msgBody == "" {
 		return errors.New("--to and --body are required")
@@ -217,8 +281,16 @@ func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		if msgBody != "" {
 			payload["body"] = msgBody
 		}
+		if len(items) > 0 {
+			payload["items"] = []string(items)
+		}
 		if msgDetail != "" {
 			payload["detail"] = msgDetail
+		} else if editOfVal != "" && hasExplicitDetail {
+			payload["detail"] = ""
+		}
+		if msgSpoken != "" {
+			payload["spoken"] = msgSpoken
 		}
 		if *end {
 			if target != "user" {
@@ -226,11 +298,8 @@ func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) err
 			}
 			payload["end"] = true
 		}
-		if v := strings.TrimSpace(*editOf); v != "" {
-			if target != "user" {
-				return errors.New("--edit-of requires --to user")
-			}
-			payload["edit_of"] = v
+		if editOfVal != "" {
+			payload["edit_of"] = editOfVal
 		}
 		if v := strings.TrimSpace(*replyTo); v != "" {
 			payload["reply_to"] = v
@@ -250,10 +319,14 @@ func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "bus-say", payload)
 	} else if *end {
 		return errors.New("--end requires a live session")
-	} else if strings.TrimSpace(*editOf) != "" {
+	} else if editOfVal != "" {
 		return errors.New("--edit-of requires a live session")
-	} else if msgDetail != "" {
+	} else if hasExplicitDetail || msgDetail != "" {
 		return errors.New("--detail requires a live session")
+	} else if msgSpoken != "" {
+		return errors.New("--spoken requires a live session")
+	} else if hasExplicitItem || len(items) > 0 {
+		return errors.New("--item requires a live session")
 	} else {
 		payload := map[string]any{
 			"to":   target,

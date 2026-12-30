@@ -59,6 +59,20 @@ func (s *Server) handleBusSayToUserItemsBatch(
 	evs := make([]protocol.EventRecord, 0, len(combinedItems))
 	eventIDs := make([]string, 0, len(combinedItems))
 	var lastNotifyEv *protocol.EventRecord
+	broadcasted := false
+	broadcastCommitted := func() {
+		if broadcasted || (len(evs) == 0 && lastNotifyEv == nil) {
+			return
+		}
+		broadcasted = true
+		toBroadcast := make([]protocol.EventRecord, 0, len(evs)+1)
+		toBroadcast = append(toBroadcast, evs...)
+		if lastNotifyEv != nil {
+			toBroadcast = append(toBroadcast, *lastNotifyEv)
+		}
+		s.broker.Broadcast(toBroadcast...)
+	}
+	defer broadcastCommitted()
 
 	for idx, itemBody := range combinedItems {
 		itemIdem := ""
@@ -107,12 +121,7 @@ func (s *Server) handleBusSayToUserItemsBatch(
 		}
 	}
 
-	toBroadcast := make([]protocol.EventRecord, 0, len(evs)+1)
-	toBroadcast = append(toBroadcast, evs...)
-	if lastNotifyEv != nil {
-		toBroadcast = append(toBroadcast, *lastNotifyEv)
-	}
-	s.broker.Broadcast(toBroadcast...)
+	broadcastCommitted()
 
 	lastEv := evs[len(evs)-1]
 	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.CallerTaskID, req.CallerAttemptID, map[string]any{

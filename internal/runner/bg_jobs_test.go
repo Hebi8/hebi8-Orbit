@@ -35,6 +35,7 @@ type bgTestHubRecorder struct {
 	completeStatusCode atomic.Int32
 	ackStatusCode      atomic.Int32
 	onCompleteHook     func(r *http.Request)
+	onAckHook          func(r *http.Request)
 	down               atomic.Bool
 	srv                *httptest.Server
 }
@@ -79,6 +80,12 @@ func newBgTestHubRecorder(t *testing.T) *bgTestHubRecorder {
 				MsgID:       "msg_" + req.JobID,
 			})
 		case "/api/runner/bg/ack":
+			rec.mu.Lock()
+			ackHook := rec.onAckHook
+			rec.mu.Unlock()
+			if ackHook != nil {
+				ackHook(r)
+			}
 			if st := int(rec.ackStatusCode.Load()); st != 0 && st != http.StatusOK {
 				w.WriteHeader(st)
 				_, _ = w.Write([]byte(`{"error":"injected ack error"}`))
@@ -946,4 +953,298 @@ func TestBgJobs_IdleWorktreeModificationTriggersNextTurnAutoDelivery(t *testing.
 	if !foundDelivery {
 		t.Fatalf("expected Turn 2 end_turn to auto-package bg_artifact.txt modified while idle, got items: %+v", items)
 	}
+}
+
+func TestBgJobs_PersistRecoveryAndShortSyncAck(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("unix process group recovery test")
+	}
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	wt := filepath.Join(tmp, "wt_persist")
+	if err := os.MkdirAll(wt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	hubRec := newBgTestHubRecorder(t)
+	sock1 := newBgTestSocketPath(t)
+	r1, err := New(ctx, Config{
+		MachineID:             "hub-node",
+		HubHTTPURL:            hubRec.srv.URL,
+		BearerToken:           "runner-bg-persist",
+		DataDir:               dataDir,
+		SocketPath:            sock1,
+		DeliveryRetryInterval: 10 * time.Second,
+		Driver:                &stubAdapterDriver{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r1.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	registerActiveTestAttempt(r1, "tsk_persist", "att_persist_1", wt, "default", nil)
+	cli1 := bgUnixClient(sock1)
+
+	// 1. Run job1 (completed + acked via /bg/logs) and job2 (completed, NOT acked yet).
+	code, raw := postBgSocket(t, cli1, "run", protocol.BgRunRequest{
+		CWD: wt, Command: []string{"sh", "-c", "printf 'PERSISTED_JOB1_LINE\\n'"}, Label: "job1",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("POST /bg/run job1 = %d: %s", code, string(raw))
+	}
+	var run1 protocol.BgRunResponse
+	_ = json.Unmarshal(raw, &run1)
+
+	code, raw = postBgSocket(t, cli1, "run", protocol.BgRunRequest{
+		CWD: wt, Command: []string{"sh", "-c", "printf 'PERSISTED_JOB2_LINE\\n'"}, Label: "job2",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("POST /bg/run job2 = %d: %s", code, string(raw))
+	}
+	var run2 protocol.BgRunResponse
+	_ = json.Unmarshal(raw, &run2)
+
+	hubRec.waitCompletes(t, 2, 5*time.Second)
+	// Wait for job1 notifyDone to close before testing short sync ack on /bg/logs.
+	r1.bgMgr.mu.Lock()
+	j1 := r1.bgMgr.jobs[run1.Job.JobID]
+	r1.bgMgr.mu.Unlock()
+	select {
+	case <-j1.notifyDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for job1 notifyDone")
+	}
+
+	// Short sync ack: delay Hub /api/runner/bg/ack by 60ms -> MUST complete BEFORE /bg/logs returns HTTP 200!
+	hubRec.mu.Lock()
+	hubRec.onAckHook = func(_ *http.Request) { time.Sleep(60 * time.Millisecond) }
+	hubRec.mu.Unlock()
+	code, raw = postBgSocket(t, cli1, "logs", protocol.BgLogsRequest{CWD: wt, JobID: run1.Job.JobID})
+	if code != http.StatusOK {
+		t.Fatalf("POST /bg/logs job1 = %d: %s", code, string(raw))
+	}
+	hubRec.mu.Lock()
+	ackCountImmediately := len(hubRec.acks)
+	hubRec.onAckHook = nil
+	hubRec.mu.Unlock()
+	if ackCountImmediately != 1 {
+		t.Fatalf("expected sync bg-ack to complete before /bg/logs returned HTTP 200, got ackCount=%d", ackCountImmediately)
+	}
+
+	// Close Runner #1 cleanly.
+	if err := r1.Close(context.Background()); err != nil {
+		t.Fatalf("r1.Close: %v", err)
+	}
+
+	// 2. Table-driven orphan recovery verification: kill ONLY when PGID leader + start time + boot ID match;
+	//    never signal unrelated/reused processes on mismatch (only mark killed).
+	spawnOrphanProc := func(setPGID bool) (cmd *exec.Cmd, pid, pgid int) {
+		t.Helper()
+		cmd = exec.Command("sleep", "60")
+		if setPGID {
+			prepareManagedProcessTree(cmd)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start test proc (setPGID=%v): %v", setPGID, err)
+		}
+		pid = cmd.Process.Pid
+		if setPGID {
+			pgid = processGroupID(cmd)
+		}
+		t.Cleanup(func() {
+			if setPGID && pgid > 1 {
+				killProcessGroupByID(cmd, pgid)
+			} else if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		})
+		go func() { _ = cmd.Wait() }()
+		return cmd, pid, pgid
+	}
+
+	curBoot := currentBootID()
+	type orphanCase struct {
+		jobID        string
+		setPGID      bool
+		zeroPGID     bool
+		usePIDAsPGID bool
+		startedAt    int64
+		bootID       string
+		wantKilled   bool
+		pid          int
+	}
+	orphanCases := []orphanCase{
+		{
+			jobID:      "bg_orphan_match",
+			setPGID:    true,
+			startedAt:  time.Now().UnixMilli(),
+			bootID:     curBoot,
+			wantKilled: true,
+		},
+		{
+			jobID:      "bg_orphan_stale_start",
+			setPGID:    true,
+			startedAt:  time.Now().Add(-2 * time.Minute).UnixMilli(),
+			bootID:     curBoot,
+			wantKilled: false,
+		},
+		{
+			jobID:      "bg_orphan_wrong_boot",
+			setPGID:    true,
+			startedAt:  time.Now().UnixMilli(),
+			bootID:     "stale-prior-boot-id",
+			wantKilled: false,
+		},
+		{
+			jobID:        "bg_orphan_non_leader",
+			setPGID:      false,
+			usePIDAsPGID: true,
+			startedAt:    time.Now().UnixMilli(),
+			bootID:       curBoot,
+			wantKilled:   false,
+		},
+		{
+			jobID:      "bg_orphan_zero_pgid",
+			setPGID:    true,
+			zeroPGID:   true,
+			startedAt:  time.Now().UnixMilli(),
+			bootID:     curBoot,
+			wantKilled: false,
+		},
+	}
+
+	for i := range orphanCases {
+		tc := &orphanCases[i]
+		_, pid, pgid := spawnOrphanProc(tc.setPGID)
+		tc.pid = pid
+		recPGID := pgid
+		if tc.usePIDAsPGID {
+			recPGID = pid
+		}
+		if tc.zeroPGID {
+			recPGID = 0
+		}
+		logPath := filepath.Join(dataDir, "bg", "tsk_persist", tc.jobID+".log")
+		if err := os.WriteFile(logPath, []byte("ORPHAN_OUTPUT_"+tc.jobID+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		metaPath := filepath.Join(dataDir, "bg", "tsk_persist", tc.jobID+".json")
+		if err := writeBgJobMetaAtomic(metaPath, persistedBgJob{
+			JobID:      tc.jobID,
+			TaskID:     "tsk_persist",
+			AttemptID:  "att_persist_1",
+			Label:      tc.jobID,
+			Command:    []string{"sh", "-c", "sleep 60"},
+			CWD:        wt,
+			PID:        pid,
+			PGID:       recPGID,
+			BootID:     tc.bootID,
+			StartedAt:  tc.startedAt,
+			TimeoutSec: 60,
+			State:      protocol.BgJobRunning,
+			LogPath:    logPath,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 3. Start Runner #2 against the SAME DataDir: must reap ONLY the verified matching orphan
+	//    and leave every mismatched process untouched while marking all persisted running jobs killed.
+	sock2 := newBgTestSocketPath(t)
+	r2, err := New(ctx, Config{
+		MachineID:             "hub-node",
+		HubHTTPURL:            hubRec.srv.URL,
+		BearerToken:           "runner-bg-persist",
+		DataDir:               dataDir,
+		SocketPath:            sock2,
+		DeliveryRetryInterval: 10 * time.Second,
+		Driver:                &stubAdapterDriver{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r2.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r2.Close(context.Background()) })
+	registerActiveTestAttempt(r2, "tsk_persist", "att_persist_2", wt, "default", nil)
+	cli2 := bgUnixClient(sock2)
+
+	for _, tc := range orphanCases {
+		if tc.wantKilled {
+			waitUnixProcessDead(t, tc.pid, 3*time.Second)
+		} else if !isUnixProcessAlive(tc.pid) {
+			t.Fatalf("case %s: mismatched process pid=%d was unexpectedly killed", tc.jobID, tc.pid)
+		}
+		code, raw = postBgSocket(t, cli2, "status", protocol.BgStatusRequest{CWD: wt, JobID: tc.jobID})
+		if code != http.StatusOK {
+			t.Fatalf("Runner #2 POST /bg/status %s = %d: %s", tc.jobID, code, string(raw))
+		}
+		var view protocol.BgJobView
+		_ = json.Unmarshal(raw, &view)
+		if view.State != protocol.BgJobKilled || !strings.Contains(view.Error, "runner restart") {
+			t.Fatalf("case %s: expected killed on restart, got %+v", tc.jobID, view)
+		}
+	}
+
+	code, raw = postBgSocket(t, cli2, "list", protocol.BgListRequest{CWD: wt})
+	if code != http.StatusOK {
+		t.Fatalf("Runner #2 POST /bg/list = %d: %s", code, string(raw))
+	}
+	var listResp protocol.BgListResponse
+	_ = json.Unmarshal(raw, &listResp)
+	if len(listResp.Jobs) != 2+len(orphanCases) {
+		t.Fatalf("expected %d persisted jobs loaded across restart, got %d: %+v", 2+len(orphanCases), len(listResp.Jobs), listResp.Jobs)
+	}
+
+	// Completed job1 logs survive restart AND do not emit a duplicate bg-ack.
+	code, raw = postBgSocket(t, cli2, "logs", protocol.BgLogsRequest{CWD: wt, JobID: run1.Job.JobID})
+	if code != http.StatusOK {
+		t.Fatalf("Runner #2 POST /bg/logs job1 = %d: %s", code, string(raw))
+	}
+	var logs1 protocol.BgLogsResponse
+	_ = json.Unmarshal(raw, &logs1)
+	if !strings.Contains(logs1.Content, "PERSISTED_JOB1_LINE") || logs1.TotalBytes == 0 {
+		t.Fatalf("expected persisted job1 logs across restart, got %+v", logs1)
+	}
+	time.Sleep(80 * time.Millisecond)
+	hubRec.mu.Lock()
+	if len(hubRec.acks) != 1 {
+		t.Fatalf("expected no duplicate bg-ack for already-acked job1, got %d", len(hubRec.acks))
+	}
+	hubRec.mu.Unlock()
+
+	// Previously unacked job2: slow blocked Hub ack (>500ms) MUST time out bounded at ~500ms and fall back async!
+	ackEntered := make(chan struct{}, 1)
+	releaseAck := make(chan struct{})
+	hubRec.mu.Lock()
+	hubRec.onAckHook = func(_ *http.Request) {
+		select {
+		case ackEntered <- struct{}{}:
+		default:
+		}
+		<-releaseAck
+	}
+	hubRec.mu.Unlock()
+
+	start := time.Now()
+	code, raw = postBgSocket(t, cli2, "status", protocol.BgStatusRequest{CWD: wt, JobID: run2.Job.JobID})
+	elapsed := time.Since(start)
+	if code != http.StatusOK {
+		t.Fatalf("Runner #2 POST /bg/status job2 = %d: %s", code, string(raw))
+	}
+	if elapsed < 400*time.Millisecond || elapsed > 1500*time.Millisecond {
+		t.Fatalf("expected bounded ~500ms sync ack fallback on slow Hub, took %v", elapsed)
+	}
+	select {
+	case <-ackEntered:
+	case <-time.After(time.Second):
+		t.Fatal("expected async bg-ack request for unacked job2 to reach Hub")
+	}
+	close(releaseAck)
+	hubRec.waitAcks(t, 2, 3*time.Second)
 }

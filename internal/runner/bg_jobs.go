@@ -28,24 +28,43 @@ const (
 	bgMaxTerminalPerTask    = 64
 	bgDefaultTimeoutSec     = 30 * 60
 	bgMaxTimeoutSec         = 4 * 60 * 60
+	bgSyncAckWaitTimeout    = 500 * time.Millisecond
 )
 
 type bgJob struct {
-	jobID, taskID, attemptID, label, cwd, logPath string
-	command                                       []string
+	jobID, taskID, attemptID, label, cwd, logPath, bootID string
+	command                                               []string
 	startedAt                                     time.Time
 	timeoutSec                                    int
 	logWriter                                     *boundedBgLogWriter
+	persistMu                                     sync.Mutex
 
-	mu                                                       sync.Mutex
-	state                                                    protocol.BgJobState
-	pid                                                      int
-	exitCode                                                 *int
-	finishedAt                                               *int64
-	errMsg, spooledID                                        string
-	tree                                                     *managedProcessTree
-	timedOut, killed, wakeSuppressed, notifyStarted, ackSent bool
-	waitDone, notifyDone                                     chan struct{}
+	mu                                                              sync.Mutex
+	state                                                           protocol.BgJobState
+	pid, pgid                                                       int
+	exitCode                                                        *int
+	finishedAt                                                      *int64
+	diskTotalBytes                                                  int64
+	diskLogTruncated                                                bool
+	errMsg, spooledID                                               string
+	tree                                                            *managedProcessTree
+	timedOut, killed, wakeSuppressed, notifyStarted, ackSent, acked bool
+	waitDone, notifyDone, ackDone                                   chan struct{}
+}
+
+func (j *bgJob) logStats() (totalBytes int64, truncated bool, memTail string) {
+	if j.logWriter != nil {
+		return j.logWriter.snapshot()
+	}
+	j.mu.Lock()
+	tb, tr := j.diskTotalBytes, j.diskLogTruncated
+	j.mu.Unlock()
+	if tb == 0 && j.logPath != "" {
+		if fi, err := os.Stat(j.logPath); err == nil {
+			tb = fi.Size()
+		}
+	}
+	return tb, tr, ""
 }
 
 func (j *bgJob) isRunning() bool {
@@ -74,7 +93,7 @@ func (j *bgJob) view() protocol.BgJobView {
 	}
 	j.mu.Unlock()
 
-	totalBytes, truncated, _ := j.logWriter.snapshot()
+	totalBytes, truncated, _ := j.logStats()
 	return protocol.BgJobView{
 		JobID: j.jobID, TaskID: j.taskID, AttemptID: j.attemptID, Label: j.label,
 		Command: append([]string(nil), j.command...), CWD: j.cwd, State: state, PID: pid,
@@ -143,12 +162,14 @@ type BgJobManager struct {
 }
 
 func newBgJobManager(r *Runner) *BgJobManager {
-	return &BgJobManager{
+	m := &BgJobManager{
 		runner:               r,
 		maxJobsPerTask:       bgDefaultMaxJobsPerTask,
 		jobs:                 map[string]*bgJob{},
 		pendingWorktreeCheck: map[string]bool{},
 	}
+	m.loadPersistedJobs()
+	return m
 }
 
 // ActiveTaskIDs returns sorted, deduplicated taskIDs with >=1 running background job (nil if none).
@@ -231,6 +252,7 @@ func (m *BgJobManager) cancelMatching(taskID, reason string) int {
 		go func(j *bgJob) {
 			defer wg.Done()
 			j.suppressAndTerminate(reason, true)
+			m.persistJob(j)
 		}(job)
 	}
 	wg.Wait()
@@ -261,21 +283,29 @@ func (m *BgJobManager) hasRunningForTask(taskID string) bool {
 	return false
 }
 
-func (m *BgJobManager) pruneTerminalLocked(taskID string) {
+func (m *BgJobManager) pruneTerminalLocked(taskID string) []bgJobFileRef {
 	var termIDs []string
 	for _, id := range m.order {
 		if job := m.jobs[id]; job != nil && job.taskID == taskID && !job.isRunning() {
 			termIDs = append(termIDs, id)
 		}
 	}
+	var dropped []bgJobFileRef
 	if excess := len(termIDs) - bgMaxTerminalPerTask; excess > 0 {
 		drop := make(map[string]bool, excess)
 		for _, id := range termIDs[:excess] {
+			if job := m.jobs[id]; job != nil {
+				dropped = append(dropped, bgJobFileRef{
+					metaPath: m.jobMetaPath(job.taskID, job.jobID),
+					logPath:  job.logPath,
+				})
+			}
 			delete(m.jobs, id)
 			drop[id] = true
 		}
 		m.order = slices.DeleteFunc(m.order, func(id string) bool { return drop[id] })
 	}
+	return dropped
 }
 
 // CancelTaskBgJobs cancels all running background jobs owned by taskID on this Runner.
@@ -431,9 +461,9 @@ func (r *Runner) HandleLocalBg(ctx context.Context, action string, rawBody []byt
 	case "list":
 		return r.handleBgList(rawBody)
 	case "status":
-		return r.handleBgStatus(rawBody)
+		return r.handleBgStatus(ctx, rawBody)
 	case "logs":
-		return r.handleBgLogs(rawBody)
+		return r.handleBgLogs(ctx, rawBody)
 	case "kill":
 		return r.handleBgKill(rawBody)
 	default:
@@ -536,11 +566,12 @@ func (r *Runner) handleBgRun(_ context.Context, rawBody []byte) (int, []byte, er
 	if cmd.Process != nil {
 		pid = cmd.Process.Pid
 	}
+	pgid := processGroupID(cmd)
 	job := &bgJob{
 		jobID: jobID, taskID: caller.taskID, attemptID: caller.attemptID,
 		label: strings.TrimSpace(req.Label), command: cmdCopy, cwd: caller.execCWD,
-		startedAt: time.Now(), timeoutSec: timeoutSec, logPath: logPath, logWriter: logWriter,
-		state: protocol.BgJobRunning, pid: pid, tree: tree,
+		startedAt: time.Now(), timeoutSec: timeoutSec, logPath: logPath, bootID: currentBootID(),
+		logWriter: logWriter, state: protocol.BgJobRunning, pid: pid, pgid: pgid, tree: tree,
 		waitDone: make(chan struct{}), notifyDone: make(chan struct{}),
 	}
 
@@ -548,10 +579,12 @@ func (r *Runner) handleBgRun(_ context.Context, rawBody []byte) (int, []byte, er
 	m.jobs[jobID] = job
 	m.order = append(m.order, jobID)
 	m.pendingWorktreeCheck[caller.taskID] = true
-	m.pruneTerminalLocked(caller.taskID)
+	dropped := m.pruneTerminalLocked(caller.taskID)
 	m.wg.Add(1)
 	m.mu.Unlock()
 
+	removeBgJobFiles(dropped)
+	m.persistJob(job)
 	go r.superviseBgJob(job, cmd, tree, pr)
 	if wasIdle {
 		r.wakeHeartbeat()
@@ -606,7 +639,7 @@ func (r *Runner) resolveJobForCaller(rawCWD, rawTaskID, rawJobID string, writeAc
 	return caller, job, http.StatusOK, nil
 }
 
-func (r *Runner) handleBgStatus(rawBody []byte) (int, []byte, error) {
+func (r *Runner) handleBgStatus(ctx context.Context, rawBody []byte) (int, []byte, error) {
 	var req protocol.BgStatusRequest
 	if err := decodeStrictLocalDelegateJSON(rawBody, &req); err != nil {
 		return http.StatusBadRequest, nil, fmt.Errorf("invalid bg status JSON: %w", err)
@@ -616,11 +649,11 @@ func (r *Runner) handleBgStatus(rawBody []byte) (int, []byte, error) {
 		return status, nil, err
 	}
 	view := job.view()
-	r.maybeScheduleBgJobAck(job, view.State, caller.taskID, caller.attemptID)
+	r.maybeScheduleBgJobAck(ctx, job, view.State, caller.taskID, caller.attemptID)
 	return marshalBgOK(view)
 }
 
-func (r *Runner) handleBgLogs(rawBody []byte) (int, []byte, error) {
+func (r *Runner) handleBgLogs(ctx context.Context, rawBody []byte) (int, []byte, error) {
 	var req protocol.BgLogsRequest
 	if err := decodeStrictLocalDelegateJSON(rawBody, &req); err != nil {
 		return http.StatusBadRequest, nil, fmt.Errorf("invalid bg logs JSON: %w", err)
@@ -643,9 +676,9 @@ func (r *Runner) handleBgLogs(rawBody []byte) (int, []byte, error) {
 	state := job.state
 	job.mu.Unlock()
 
-	totalBytes, truncated, memTail := job.logWriter.snapshot()
+	totalBytes, truncated, memTail := job.logStats()
 	var content string
-	if truncated {
+	if truncated && memTail != "" {
 		content = takeLastLines(memTail, tailLines)
 	} else if diskTail, readErr := readFileTailLines(job.logPath, tailLines); readErr == nil && (diskTail != "" || memTail == "") {
 		content = diskTail
@@ -653,7 +686,7 @@ func (r *Runner) handleBgLogs(rawBody []byte) (int, []byte, error) {
 		content = takeLastLines(memTail, tailLines)
 	}
 
-	r.maybeScheduleBgJobAck(job, state, caller.taskID, caller.attemptID)
+	r.maybeScheduleBgJobAck(ctx, job, state, caller.taskID, caller.attemptID)
 
 	return marshalBgOK(protocol.BgLogsResponse{
 		JobID: job.jobID, TaskID: job.taskID, State: state,
@@ -676,6 +709,7 @@ func (r *Runner) handleBgKill(rawBody []byte) (int, []byte, error) {
 		reason = "killed by h8o bg kill"
 	}
 	alreadyStopped := job.suppressAndTerminate(reason, true)
+	r.bgMgr.persistJob(job)
 	return marshalBgOK(protocol.BgKillResponse{Job: job.view(), AlreadyStopped: alreadyStopped})
 }
 
@@ -760,6 +794,7 @@ func (r *Runner) superviseBgJob(job *bgJob, cmd *exec.Cmd, tree *managedProcessT
 	close(job.waitDone)
 	job.mu.Unlock()
 
+	r.bgMgr.persistJob(job)
 	if !r.bgMgr.hasRunningForTask(job.taskID) {
 		r.wakeHeartbeat()
 	}
@@ -826,61 +861,108 @@ func (r *Runner) deliverBgJobCompletion(job *bgJob, state protocol.BgJobState, e
 	}
 }
 
-func (r *Runner) maybeScheduleBgJobAck(job *bgJob, returnedState protocol.BgJobState, callerTaskID, callerAttemptID string) {
+func (r *Runner) maybeScheduleBgJobAck(ctx context.Context, job *bgJob, returnedState protocol.BgJobState, callerTaskID, callerAttemptID string) {
 	if !returnedState.IsTerminal() {
 		return
 	}
 	job.mu.Lock()
-	if !job.state.IsTerminal() || job.ackSent || !job.notifyStarted {
+	if !job.state.IsTerminal() || !job.notifyStarted {
 		job.mu.Unlock()
 		return
 	}
-	job.ackSent = true
 	notifyDone := job.notifyDone
+	alreadyAcked := job.acked
+	var ackDone chan struct{}
+	startGoroutine := false
+	if !job.ackSent {
+		job.ackSent = true
+		job.ackDone = make(chan struct{})
+		ackDone = job.ackDone
+		startGoroutine = true
+	} else {
+		ackDone = job.ackDone
+	}
 	job.mu.Unlock()
 
-	baseCtx := r.bgBaseCtx()
-	r.bgMgr.wg.Add(1)
-	go func() {
-		defer r.bgMgr.wg.Done()
-		select {
-		case <-notifyDone:
-		case <-baseCtx.Done():
-			return
-		}
-		job.mu.Lock()
-		spooledID := job.spooledID
-		job.mu.Unlock()
+	if startGoroutine {
+		baseCtx := r.bgBaseCtx()
+		r.bgMgr.wg.Add(1)
+		go func() {
+			defer r.bgMgr.wg.Done()
+			defer close(ackDone)
+			select {
+			case <-notifyDone:
+			case <-baseCtx.Done():
+				return
+			}
+			job.mu.Lock()
+			spooledID := job.spooledID
+			job.mu.Unlock()
 
-		payload, err := json.Marshal(protocol.RunnerBgAckRequest{
-			TaskID: callerTaskID, AttemptID: callerAttemptID, JobID: job.jobID,
-		})
-		if err != nil {
-			return
-		}
-
-		// Serialize with DrainBusSpoolOnce via busSpoolMu so an already-dequeued bg-complete
-		// replay finishes landing on Hub before bg-ack is issued, preventing ack-before-say races.
-		r.busSpoolMu.Lock()
-		defer r.busSpoolMu.Unlock()
-
-		if spooledID != "" && r.outbox != nil {
-			_ = r.outbox.DeleteBusSpool(context.Background(), spooledID)
-		}
-		if strings.TrimSpace(r.currentHubHTTPURL()) == "" {
-			return
-		}
-		callCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
-		status, _, postErr := r.postHubDelegate(callCtx, "bg-ack", payload, false, "", 0)
-		cancel()
-		if isTransientBgHubFailure(status, postErr) && r.outbox != nil {
-			_, _ = r.outbox.EnqueueBusSpool(context.Background(), BusSpoolItem{
-				SpoolID: "spl_" + ulid.Make().String(), Action: "bg-ack",
-				Target: "task:" + callerTaskID, TaskID: callerTaskID, AttemptID: callerAttemptID,
-				IdempotencyKey: buildBusSpoolDedupKey("bg-ack", "task:"+callerTaskID, callerTaskID, "bg_ack:"+job.jobID),
-				PayloadJSON:    string(payload),
+			payload, err := json.Marshal(protocol.RunnerBgAckRequest{
+				TaskID: callerTaskID, AttemptID: callerAttemptID, JobID: job.jobID,
 			})
-			r.wakeBusSpoolDrain()
-		}
-	}()
+			if err != nil {
+				return
+			}
+
+			// Serialize with DrainBusSpoolOnce via busSpoolMu so an already-dequeued bg-complete
+			// replay finishes landing on Hub before bg-ack is issued, preventing ack-before-say races.
+			r.busSpoolMu.Lock()
+			defer r.busSpoolMu.Unlock()
+
+			if spooledID != "" && r.outbox != nil {
+				_ = r.outbox.DeleteBusSpool(context.Background(), spooledID)
+			}
+			if strings.TrimSpace(r.currentHubHTTPURL()) == "" {
+				return
+			}
+			callCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+			status, _, postErr := r.postHubDelegate(callCtx, "bg-ack", payload, false, "", 0)
+			cancel()
+			if isTransientBgHubFailure(status, postErr) {
+				if r.outbox != nil {
+					_, _ = r.outbox.EnqueueBusSpool(context.Background(), BusSpoolItem{
+						SpoolID: "spl_" + ulid.Make().String(), Action: "bg-ack",
+						Target: "task:" + callerTaskID, TaskID: callerTaskID, AttemptID: callerAttemptID,
+						IdempotencyKey: buildBusSpoolDedupKey("bg-ack", "task:"+callerTaskID, callerTaskID, "bg_ack:"+job.jobID),
+						PayloadJSON:    string(payload),
+					})
+					r.wakeBusSpoolDrain()
+					job.mu.Lock()
+					job.acked = true
+					job.mu.Unlock()
+					r.bgMgr.persistJob(job)
+				}
+				return
+			}
+			if status >= 200 && status < 300 {
+				job.mu.Lock()
+				job.acked = true
+				job.mu.Unlock()
+				r.bgMgr.persistJob(job)
+			}
+		}()
+	}
+
+	if alreadyAcked || ackDone == nil {
+		return
+	}
+	// When completion notification has already finished, wait briefly for bg-ack before
+	// returning HTTP 200 so an immediate turn end doesn't race into a duplicate turn_end_unread wakeup.
+	select {
+	case <-notifyDone:
+	default:
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timer := time.NewTimer(bgSyncAckWaitTimeout)
+	defer timer.Stop()
+	select {
+	case <-ackDone:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
 }

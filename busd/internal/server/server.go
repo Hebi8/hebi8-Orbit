@@ -819,7 +819,16 @@ func (s *Server) handleWakeList(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	list, err := s.store.ListWakeTickets(r.Context(), q.Get("host_id"), q.Get("mailbox_id"), q.Get("state"), 100)
+	limit := 100
+	if strings.TrimSpace(q.Get("state")) != "" || strings.TrimSpace(q.Get("mailbox_id")) != "" {
+		l, ok := listLimit(q, 100, 200)
+		if !ok {
+			writeJSONError(w, http.StatusBadRequest, "limit must be between 1 and 200")
+			return
+		}
+		limit = l
+	}
+	list, err := s.store.ListWakeTickets(r.Context(), q.Get("host_id"), q.Get("mailbox_id"), q.Get("state"), limit)
 	if err != nil {
 		writeStoreError(w, err)
 		return

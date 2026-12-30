@@ -387,21 +387,6 @@ func (s *Server) deliverOneChildNotification(
 	return s.deliverSingleChildNotification(ctx, item, nowMs, handledAttempts)
 }
 
-// Preserve receipts for inspection when busd was unavailable during Stop.
-// A batch may wake if at least one member settled after the parent resumed.
-func (s *Server) suppressChildReceiptAfterStop(ctx context.Context, parentID string, batch ...store.PendingChildParentNotification) (bool, error) {
-	receipts, err := s.store.GetTaskMailboxState(ctx, parentID)
-	if err != nil || receipts.Stopped || receipts.ResumedAt == 0 {
-		return receipts.Stopped, err
-	}
-	for _, n := range batch {
-		if n.CreatedAt >= receipts.ResumedAt {
-			return false, nil
-		}
-	}
-	return true, nil
-}
-
 func (s *Server) deliverSingleChildNotification(
 	ctx context.Context,
 	item store.PendingChildParentNotification,
@@ -482,165 +467,169 @@ func (s *Server) deliverSingleChildNotification(
 			_ = s.store.RecordChildParentNotificationErrorAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, err.Error(), nowMs)
 			return childNotifDeferredError
 		}
-		if s.childReceiptLocks != nil {
-			unlock := s.childReceiptLocks.Lock(item.ParentTaskID)
-			defer unlock()
-		}
-		parentTask, pErr := s.store.GetTask(ctx, item.ParentTaskID)
-		if errors.Is(pErr, store.ErrNotFound) {
-			_ = s.store.MarkChildParentNotificationSkippedAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, "parent task deleted")
-			handledAttempts[item.ChildAttemptID] = true
-			return childNotifDone
-		}
-		if pErr != nil {
-			_ = s.store.RecordChildParentNotificationErrorAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, pErr.Error(), nowMs)
-			return childNotifDeferredError
-		}
-		if parentTask.ArchivedAt != nil {
-			_ = s.store.MarkChildParentNotificationSkippedAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, "parent task archived")
-			handledAttempts[item.ChildAttemptID] = true
-			return childNotifDone
-		}
-		parentStopped, stopErr := s.suppressChildReceiptAfterStop(ctx, item.ParentTaskID, item)
-		if stopErr != nil {
-			_ = s.store.RecordChildParentNotificationErrorAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, stopErr.Error(), nowMs)
-			return childNotifDeferredError
-		}
-		idempKey := lockedSingleKey
-		if idempKey != "" {
-			// Persisted receipt_batch_key is strictly authoritative across crash/retry replays!
-			if strings.HasPrefix(idempKey, "child_milestone_silent:") {
-				suppress = true
-			} else if strings.HasPrefix(idempKey, "child_receipt:") {
-				suppress = false
-				gateID = ""
-			}
-		} else {
-			idempKey = singleChildReceiptIdempotencyKey(item, suppress)
-		}
-		if !suppress && !parentStopped {
-			if needsVerify, vErr := s.store.TaskNeedsVerification(ctx, item.ParentTaskID); vErr == nil && needsVerify {
-				_ = s.store.RecordChildParentNotificationErrorAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, "parent task requires verification before wakeup", nowMs)
-				return childNotifDeferredError
-			}
-		}
-		noWake := suppress || parentStopped
-		singleSeq := map[string]int64{item.ChildAttemptID: item.NotifSeq}
-		if bErr := s.store.BindChildReceiptBatchKeyAtSeq(ctx, item.ParentTaskID, idempKey, []string{item.ChildAttemptID}, singleSeq); bErr != nil {
-			if errors.Is(bErr, store.ErrConflict) {
+		return s.withChildReceiptLock(item.ParentTaskID, func() (childNotifOutcome, string) {
+			parentTask, pErr := s.store.GetTask(ctx, item.ParentTaskID)
+			if errors.Is(pErr, store.ErrNotFound) {
+				_ = s.store.MarkChildParentNotificationSkippedAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, "parent task deleted")
 				handledAttempts[item.ChildAttemptID] = true
-				return childNotifDone
+				return childNotifDone, ""
 			}
-			_ = s.store.RecordChildParentNotificationErrorAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, bErr.Error(), nowMs)
-			return childNotifDeferredError
-		}
-		env := s.buildAuthoritativeTaskEnvelope(ctx, childTask, true)
-		extra := map[string]any{
-			"kind":          "child_receipt",
-			"child_receipt": meta,
-		}
-		if noWake {
-			extra["no_wake"] = true
-		}
-		if suppress {
-			extra["suppressed_by_wake_gate"] = gateID
-		}
-		if parentStopped {
-			extra["suppressed_reason"] = "parent_cancelled"
-		}
-		metaRaw := mergeAuthoritativeBusMeta(nil, env, nil, extra)
-		sayResp, err := s.bus.Say(ctx, busSayRequest{
-			ToMailboxID:    taskMailboxID(item.ParentTaskID),
-			FromMailboxID:  taskMailboxID(item.ChildTaskID),
-			Priority:       "normal",
-			NoWake:         noWake,
-			Body:           promptMsg,
-			Meta:           metaRaw,
-			IdempotencyKey: idempKey,
-		})
-		if err != nil {
-			_ = s.store.RecordChildParentNotificationErrorAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, err.Error(), nowMs)
-			log.Printf("hub: child mailbox receipt %s -> parent %s deferred for retry: %v", item.ChildAttemptID, item.ParentTaskID, err)
-			return childNotifDeferredError
-		}
-		if sayResp.Deduplicated {
-			if strings.TrimSpace(sayResp.Message.Body) != "" {
-				promptMsg = sayResp.Message.Body
+			if pErr != nil {
+				_ = s.store.RecordChildParentNotificationErrorAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, pErr.Error(), nowMs)
+				return childNotifDeferredError, ""
 			}
-			if isNoWakeMetaRaw(sayResp.Message.Meta) {
-				noWake = true
+			if parentTask.ArchivedAt != nil {
+				_ = s.store.MarkChildParentNotificationSkippedAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, "parent task archived")
+				handledAttempts[item.ChildAttemptID] = true
+				return childNotifDone, ""
 			}
-			var origSingle struct {
-				SuppressedGate string                    `json:"suppressed_by_wake_gate"`
-				ChildReceipt   *protocol.ChildResultMeta `json:"child_receipt"`
+			parentStopped, stopErr := s.suppressChildReceiptAfterStop(ctx, item.ParentTaskID, item)
+			if stopErr != nil {
+				_ = s.store.RecordChildParentNotificationErrorAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, stopErr.Error(), nowMs)
+				return childNotifDeferredError, ""
 			}
-			if len(sayResp.Message.Meta) > 0 && json.Unmarshal(sayResp.Message.Meta, &origSingle) == nil {
-				if origSingle.SuppressedGate != "" && gateID == "" {
-					gateID = origSingle.SuppressedGate
+			idempKey := lockedSingleKey
+			if idempKey != "" {
+				// Persisted receipt_batch_key is strictly authoritative across crash/retry replays!
+				if strings.HasPrefix(idempKey, "child_milestone_silent:") {
+					suppress = true
+				} else if strings.HasPrefix(idempKey, "child_receipt:") {
+					suppress = false
+					gateID = ""
 				}
-				if origSingle.ChildReceipt != nil {
-					meta = *origSingle.ChildReceipt
+			} else {
+				idempKey = singleChildReceiptIdempotencyKey(item, suppress)
+			}
+			if !suppress && !parentStopped {
+				if needsVerify, vErr := s.store.TaskNeedsVerification(ctx, item.ParentTaskID); vErr == nil && needsVerify {
+					_ = s.store.RecordChildParentNotificationErrorAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, "parent task requires verification before wakeup", nowMs)
+					return childNotifDeferredError, ""
 				}
 			}
-		}
-		if latestChild, lcErr := s.store.GetTask(ctx, item.ChildTaskID); errors.Is(lcErr, store.ErrNotFound) || (lcErr == nil && latestChild.ArchivedAt != nil) {
-			_, _ = s.bus.SuppressMessagesWake(ctx, taskMailboxID(item.ParentTaskID), []string{sayResp.Message.MsgID})
-			_ = s.store.MarkChildParentNotificationSkippedAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, "child task archived")
-			handledAttempts[item.ChildAttemptID] = true
-			return childNotifDone
-		}
-		if !noWake {
-			if stopped, err := s.suppressChildReceiptAfterStop(ctx, item.ParentTaskID, item); err == nil && stopped {
-				parentStopped = true
-				noWake = true
-				_, _ = s.bus.SuppressMessagesWake(ctx, taskMailboxID(item.ParentTaskID), []string{sayResp.Message.MsgID})
+			noWake := suppress || parentStopped
+			singleSeq := map[string]int64{item.ChildAttemptID: item.NotifSeq}
+			if bErr := s.store.BindChildReceiptBatchKeyAtSeq(ctx, item.ParentTaskID, idempKey, []string{item.ChildAttemptID}, singleSeq); bErr != nil {
+				if errors.Is(bErr, store.ErrConflict) {
+					handledAttempts[item.ChildAttemptID] = true
+					return childNotifDone, ""
+				}
+				_ = s.store.RecordChildParentNotificationErrorAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, bErr.Error(), nowMs)
+				return childNotifDeferredError, ""
 			}
-		}
-		meta.MsgID = sayResp.Message.MsgID
-		skipReason := ""
-		if suppress {
-			skipReason = "suppressed duplicate single return via milestone wake_gate " + gateID
-		} else if parentStopped {
-			skipReason = "parent task cancelled (retained in mailbox)"
-		}
-		ev, inserted, cErr := s.store.CommitChildMailboxReceipt(ctx, store.ChildReceiptCommitParams{
-			ReceiptKey:        idempKey,
-			ParentTaskID:      item.ParentTaskID,
-			ProjectID:         parentTask.ProjectID,
-			ActorID:           "child:" + item.ChildTaskID,
-			ChildAttemptIDs:   []string{item.ChildAttemptID},
-			NotifSeqByAttempt: singleSeq,
-			MarkSkipped:       suppress || parentStopped,
-			SkipReason:        skipReason,
-			Payload: protocol.ChildReceiptTimelinePayload{
-				ReceiptID:            idempKey,
-				MsgID:                sayResp.Message.MsgID,
-				ParentTaskID:         item.ParentTaskID,
-				ChildAttemptID:       item.ChildAttemptID,
-				ChildAttemptIDs:      []string{item.ChildAttemptID},
-				NoWake:               noWake,
-				SuppressedByWakeGate: gateID,
-				Body:                 promptMsg,
-				BodiesByChildTaskID:  map[string]string{item.ChildTaskID: promptMsg},
-				BodiesByAttemptID:    map[string]string{item.ChildAttemptID: promptMsg},
-				ChildResult:          &meta,
-			},
-			NowMs: nowMs,
-		})
-		if cErr != nil {
-			if errors.Is(cErr, store.ErrConflict) {
+			env := s.buildAuthoritativeTaskEnvelope(ctx, childTask, true)
+			extra := map[string]any{
+				"kind":          "child_receipt",
+				"child_receipt": meta,
+			}
+			if noWake {
+				extra["no_wake"] = true
+			}
+			if suppress {
+				extra["suppressed_by_wake_gate"] = gateID
+			}
+			if parentStopped {
+				extra["suppressed_reason"] = "parent_cancelled"
+			}
+			metaRaw := mergeAuthoritativeBusMeta(nil, env, nil, extra)
+			sayResp, err := s.bus.Say(ctx, busSayRequest{
+				ToMailboxID:     taskMailboxID(item.ParentTaskID),
+				FromMailboxID:   taskMailboxID(item.ChildTaskID),
+				Priority:        "normal",
+				NoWake:          noWake,
+				SkipStandbyWake: true,
+				Body:            promptMsg,
+				Meta:            metaRaw,
+				IdempotencyKey:  idempKey,
+			})
+			if err != nil {
+				_ = s.store.RecordChildParentNotificationErrorAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, err.Error(), nowMs)
+				log.Printf("hub: child mailbox receipt %s -> parent %s deferred for retry: %v", item.ChildAttemptID, item.ParentTaskID, err)
+				return childNotifDeferredError, ""
+			}
+			wakeMsgID := ""
+			if !noWake && !sayResp.Deduplicated {
+				wakeMsgID = sayResp.Message.MsgID
+			}
+			if sayResp.Deduplicated {
+				if strings.TrimSpace(sayResp.Message.Body) != "" {
+					promptMsg = sayResp.Message.Body
+				}
+				if isNoWakeMetaRaw(sayResp.Message.Meta) {
+					noWake = true
+				}
+				var origSingle struct {
+					SuppressedGate string                    `json:"suppressed_by_wake_gate"`
+					ChildReceipt   *protocol.ChildResultMeta `json:"child_receipt"`
+				}
+				if len(sayResp.Message.Meta) > 0 && json.Unmarshal(sayResp.Message.Meta, &origSingle) == nil {
+					if origSingle.SuppressedGate != "" && gateID == "" {
+						gateID = origSingle.SuppressedGate
+					}
+					if origSingle.ChildReceipt != nil {
+						meta = *origSingle.ChildReceipt
+					}
+				}
+			}
+			if latestChild, lcErr := s.store.GetTask(ctx, item.ChildTaskID); errors.Is(lcErr, store.ErrNotFound) || (lcErr == nil && latestChild.ArchivedAt != nil) {
 				_, _ = s.bus.SuppressMessagesWake(ctx, taskMailboxID(item.ParentTaskID), []string{sayResp.Message.MsgID})
+				_ = s.store.MarkChildParentNotificationSkippedAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, "child task archived")
 				handledAttempts[item.ChildAttemptID] = true
-				return childNotifDone
+				return childNotifDone, ""
 			}
-			_ = s.store.RecordChildParentNotificationErrorAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, cErr.Error(), nowMs)
-			return childNotifDeferredError
-		}
-		if inserted && ev.Seq > 0 {
-			s.broker.Broadcast(ev)
-		}
-		handledAttempts[item.ChildAttemptID] = true
-		return childNotifDone
+			if !noWake {
+				if stopped, err := s.suppressChildReceiptAfterStop(ctx, item.ParentTaskID, item); err == nil && stopped {
+					parentStopped = true
+					noWake = true
+					wakeMsgID = ""
+					_, _ = s.bus.SuppressMessagesWake(ctx, taskMailboxID(item.ParentTaskID), []string{sayResp.Message.MsgID})
+				}
+			}
+			meta.MsgID = sayResp.Message.MsgID
+			skipReason := ""
+			if suppress {
+				skipReason = "suppressed duplicate single return via milestone wake_gate " + gateID
+			} else if parentStopped {
+				skipReason = "parent task cancelled (retained in mailbox)"
+			}
+			ev, inserted, cErr := s.store.CommitChildMailboxReceipt(ctx, store.ChildReceiptCommitParams{
+				ReceiptKey:        idempKey,
+				ParentTaskID:      item.ParentTaskID,
+				ProjectID:         parentTask.ProjectID,
+				ActorID:           "child:" + item.ChildTaskID,
+				ChildAttemptIDs:   []string{item.ChildAttemptID},
+				NotifSeqByAttempt: singleSeq,
+				MarkSkipped:       suppress || parentStopped,
+				SkipReason:        skipReason,
+				Payload: protocol.ChildReceiptTimelinePayload{
+					ReceiptID:            idempKey,
+					MsgID:                sayResp.Message.MsgID,
+					ParentTaskID:         item.ParentTaskID,
+					ChildAttemptID:       item.ChildAttemptID,
+					ChildAttemptIDs:      []string{item.ChildAttemptID},
+					NoWake:               noWake,
+					SuppressedByWakeGate: gateID,
+					Body:                 promptMsg,
+					BodiesByChildTaskID:  map[string]string{item.ChildTaskID: promptMsg},
+					BodiesByAttemptID:    map[string]string{item.ChildAttemptID: promptMsg},
+					ChildResult:          &meta,
+				},
+				NowMs: nowMs,
+			})
+			if cErr != nil {
+				if errors.Is(cErr, store.ErrConflict) {
+					_, _ = s.bus.SuppressMessagesWake(ctx, taskMailboxID(item.ParentTaskID), []string{sayResp.Message.MsgID})
+					handledAttempts[item.ChildAttemptID] = true
+					return childNotifDone, ""
+				}
+				_ = s.store.RecordChildParentNotificationErrorAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, cErr.Error(), nowMs)
+				return childNotifDeferredError, wakeMsgID
+			}
+			if inserted && ev.Seq > 0 {
+				s.broker.Broadcast(ev)
+			}
+			handledAttempts[item.ChildAttemptID] = true
+			return childNotifDone, wakeMsgID
+		})
 	}
 
 	if suppress {
@@ -778,196 +767,200 @@ func (s *Server) deliverBarrierBatchNotificationWithKey(
 			_ = s.store.RecordChildParentNotificationsErrorAtSeq(ctx, attemptIDs, notifSeqByAttempt, err.Error(), nowMs)
 			return childNotifDeferredError
 		}
-		if s.childReceiptLocks != nil {
-			unlock := s.childReceiptLocks.Lock(parentTaskID)
-			defer unlock()
-		}
-		parentTask, pErr := s.store.GetTask(ctx, parentTaskID)
-		if errors.Is(pErr, store.ErrNotFound) {
-			for _, aid := range attemptIDs {
-				_ = s.store.MarkChildParentNotificationSkippedAtSeq(ctx, aid, notifSeqByAttempt[aid], "parent task deleted")
-				handledAttempts[aid] = true
-			}
-			return childNotifDone
-		}
-		if pErr != nil {
-			_ = s.store.RecordChildParentNotificationsErrorAtSeq(ctx, attemptIDs, notifSeqByAttempt, pErr.Error(), nowMs)
-			return childNotifDeferredError
-		}
-		if parentTask.ArchivedAt != nil {
-			for _, aid := range attemptIDs {
-				_ = s.store.MarkChildParentNotificationSkippedAtSeq(ctx, aid, notifSeqByAttempt[aid], "parent task archived")
-				handledAttempts[aid] = true
-			}
-			return childNotifDone
-		}
-		parentStopped, stopErr := s.suppressChildReceiptAfterStop(ctx, parentTaskID, batch...)
-		if stopErr != nil {
-			_ = s.store.RecordChildParentNotificationsErrorAtSeq(ctx, attemptIDs, notifSeqByAttempt, stopErr.Error(), nowMs)
-			return childNotifDeferredError
-		}
-		if !parentStopped {
-			if needsVerify, vErr := s.store.TaskNeedsVerification(ctx, parentTaskID); vErr == nil && needsVerify {
-				_ = s.store.RecordChildParentNotificationsErrorAtSeq(ctx, attemptIDs, notifSeqByAttempt, "parent task requires verification before wakeup", nowMs)
-				return childNotifDeferredError
-			}
-		}
-		idempKey := strings.TrimSpace(lockedKey)
-		if idempKey == "" {
-			sortedIDs := append([]string(nil), kohortTokens...)
-			sort.Strings(sortedIDs)
-			sum := sha256.Sum256([]byte(strings.Join(sortedIDs, ",")))
-			idempKey = fmt.Sprintf("child_barrier_receipt:%s:%s:%s", parentTaskID, barrierGroup, hex.EncodeToString(sum[:8]))
-		}
-		if bErr := s.store.BindChildReceiptBatchKeyAtSeq(ctx, parentTaskID, idempKey, attemptIDs, notifSeqByAttempt); bErr != nil {
-			if errors.Is(bErr, store.ErrConflict) {
-				if strings.TrimSpace(lockedKey) != "" {
-					_ = s.store.ResetPendingChildReceiptBatchKey(ctx, parentTaskID, lockedKey)
-				}
-				// Cohort member was concurrently archived/skipped; let the next evaluation recompute live unarchived members cleanly.
-				return childNotifHeld
-			}
-			_ = s.store.RecordChildParentNotificationsErrorAtSeq(ctx, attemptIDs, notifSeqByAttempt, bErr.Error(), nowMs)
-			return childNotifDeferredError
-		}
-		env := s.buildAuthoritativeTaskEnvelope(ctx, firstChildTask, false)
-		maxChildHop := 0
-		maxTraceID := ""
-		for _, rc := range contexts {
-			if bctx, bErr := s.store.GetTaskBusContext(ctx, rc.ChildTaskID); bErr == nil {
-				if bctx.AutoHopCount > maxChildHop {
-					maxChildHop = bctx.AutoHopCount
-					if strings.TrimSpace(bctx.TraceID) != "" {
-						maxTraceID = strings.TrimSpace(bctx.TraceID)
-					}
-				} else if maxTraceID == "" && strings.TrimSpace(bctx.TraceID) != "" {
-					maxTraceID = strings.TrimSpace(bctx.TraceID)
-				}
-			}
-		}
-		env.AutoHopCount = maxChildHop + 1
-		if maxTraceID != "" {
-			env.TraceID = maxTraceID
-		}
-		extra := map[string]any{
-			"kind": "child_barrier_receipt",
-			"child_barrier_receipt": map[string]any{
-				"barrier_group":           barrierGroup,
-				"short_circuit":           eval.ShortCircuit,
-				"total_count":             eval.TotalCount,
-				"in_flight_count":         eval.InFlightCount,
-				"child_results":           metas,
-				"child_attempt_ids":       attemptIDs,
-				"bodies_by_attempt_id":    bodiesByAttempt,
-				"bodies_by_child_task_id": bodiesByChildTask,
-			},
-		}
-		if parentStopped {
-			extra["no_wake"] = true
-			extra["suppressed_reason"] = "parent_cancelled"
-		}
-		metaRaw := mergeAuthoritativeBusMeta(nil, env, nil, extra)
-		sayResp, err := s.bus.Say(ctx, busSayRequest{
-			ToMailboxID:    taskMailboxID(parentTaskID),
-			FromMailboxID:  taskMailboxID(firstChildID),
-			Priority:       "normal",
-			NoWake:         parentStopped,
-			Body:           promptMsg,
-			Meta:           metaRaw,
-			IdempotencyKey: idempKey,
-		})
-		if err != nil {
-			_ = s.store.RecordChildParentNotificationsErrorAtSeq(ctx, attemptIDs, notifSeqByAttempt, err.Error(), nowMs)
-			log.Printf("hub: deliver barrier mailbox receipt (%s, %d items) -> parent %s deferred: %v", barrierGroup, len(attemptIDs), parentTaskID, err)
-			return childNotifDeferredError
-		}
-		effShortCircuit := eval.ShortCircuit
-		if sayResp.Deduplicated {
-			if strings.TrimSpace(sayResp.Message.Body) != "" {
-				promptMsg = sayResp.Message.Body
-			}
-			if isNoWakeMetaRaw(sayResp.Message.Meta) {
-				parentStopped = true
-			}
-			var origMeta struct {
-				Barrier *struct {
-					ShortCircuit        bool                       `json:"short_circuit"`
-					ChildResults        []protocol.ChildResultMeta `json:"child_results"`
-					BodiesByAttemptID   map[string]string          `json:"bodies_by_attempt_id"`
-					BodiesByChildTaskID map[string]string          `json:"bodies_by_child_task_id"`
-				} `json:"child_barrier_receipt"`
-			}
-			if len(sayResp.Message.Meta) > 0 && json.Unmarshal(sayResp.Message.Meta, &origMeta) == nil && origMeta.Barrier != nil {
-				effShortCircuit = origMeta.Barrier.ShortCircuit
-				if len(origMeta.Barrier.ChildResults) > 0 {
-					metas = origMeta.Barrier.ChildResults
-				}
-				if len(origMeta.Barrier.BodiesByAttemptID) > 0 {
-					bodiesByAttempt = origMeta.Barrier.BodiesByAttemptID
-				}
-				if len(origMeta.Barrier.BodiesByChildTaskID) > 0 {
-					bodiesByChildTask = origMeta.Barrier.BodiesByChildTaskID
-				}
-			}
-		}
-		if !parentStopped {
-			if stopped, err := s.suppressChildReceiptAfterStop(ctx, parentTaskID, batch...); err == nil && stopped {
-				parentStopped = true
-				_, _ = s.bus.SuppressMessagesWake(ctx, taskMailboxID(parentTaskID), []string{sayResp.Message.MsgID})
-			}
-		}
-		for i := range metas {
-			metas[i].MsgID = sayResp.Message.MsgID
-		}
-		lastMeta := metas[len(metas)-1]
-		skipReason := ""
-		if parentStopped {
-			skipReason = "parent task cancelled (retained in mailbox)"
-		}
-		ev, inserted, cErr := s.store.CommitChildMailboxReceipt(ctx, store.ChildReceiptCommitParams{
-			ReceiptKey:        idempKey,
-			ParentTaskID:      parentTaskID,
-			ProjectID:         parentTask.ProjectID,
-			ActorID:           "barrier:" + barrierGroup,
-			ChildAttemptIDs:   attemptIDs,
-			NotifSeqByAttempt: notifSeqByAttempt,
-			MarkSkipped:       parentStopped,
-			SkipReason:        skipReason,
-			Payload: protocol.ChildReceiptTimelinePayload{
-				ReceiptID:           idempKey,
-				MsgID:               sayResp.Message.MsgID,
-				ParentTaskID:        parentTaskID,
-				ChildAttemptIDs:     attemptIDs,
-				BarrierGroup:        barrierGroup,
-				BarrierCount:        len(metas),
-				ShortCircuit:        effShortCircuit,
-				NoWake:              parentStopped,
-				Body:                promptMsg,
-				BodiesByChildTaskID: bodiesByChildTask,
-				BodiesByAttemptID:   bodiesByAttempt,
-				ChildResult:         &lastMeta,
-				ChildResults:        metas,
-			},
-			NowMs: nowMs,
-		})
-		if cErr != nil {
-			if errors.Is(cErr, store.ErrConflict) {
-				_, _ = s.bus.SuppressMessagesWake(ctx, taskMailboxID(parentTaskID), []string{sayResp.Message.MsgID})
+		return s.withChildReceiptLock(parentTaskID, func() (childNotifOutcome, string) {
+			parentTask, pErr := s.store.GetTask(ctx, parentTaskID)
+			if errors.Is(pErr, store.ErrNotFound) {
 				for _, aid := range attemptIDs {
+					_ = s.store.MarkChildParentNotificationSkippedAtSeq(ctx, aid, notifSeqByAttempt[aid], "parent task deleted")
 					handledAttempts[aid] = true
 				}
-				return childNotifDone
+				return childNotifDone, ""
 			}
-			_ = s.store.RecordChildParentNotificationsErrorAtSeq(ctx, attemptIDs, notifSeqByAttempt, cErr.Error(), nowMs)
-			return childNotifDeferredError
-		}
-		if inserted && ev.Seq > 0 {
-			s.broker.Broadcast(ev)
-		}
-		for _, aid := range attemptIDs {
-			handledAttempts[aid] = true
-		}
-		return childNotifDone
+			if pErr != nil {
+				_ = s.store.RecordChildParentNotificationsErrorAtSeq(ctx, attemptIDs, notifSeqByAttempt, pErr.Error(), nowMs)
+				return childNotifDeferredError, ""
+			}
+			if parentTask.ArchivedAt != nil {
+				for _, aid := range attemptIDs {
+					_ = s.store.MarkChildParentNotificationSkippedAtSeq(ctx, aid, notifSeqByAttempt[aid], "parent task archived")
+					handledAttempts[aid] = true
+				}
+				return childNotifDone, ""
+			}
+			parentStopped, stopErr := s.suppressChildReceiptAfterStop(ctx, parentTaskID, batch...)
+			if stopErr != nil {
+				_ = s.store.RecordChildParentNotificationsErrorAtSeq(ctx, attemptIDs, notifSeqByAttempt, stopErr.Error(), nowMs)
+				return childNotifDeferredError, ""
+			}
+			if !parentStopped {
+				if needsVerify, vErr := s.store.TaskNeedsVerification(ctx, parentTaskID); vErr == nil && needsVerify {
+					_ = s.store.RecordChildParentNotificationsErrorAtSeq(ctx, attemptIDs, notifSeqByAttempt, "parent task requires verification before wakeup", nowMs)
+					return childNotifDeferredError, ""
+				}
+			}
+			idempKey := strings.TrimSpace(lockedKey)
+			if idempKey == "" {
+				sortedIDs := append([]string(nil), kohortTokens...)
+				sort.Strings(sortedIDs)
+				sum := sha256.Sum256([]byte(strings.Join(sortedIDs, ",")))
+				idempKey = fmt.Sprintf("child_barrier_receipt:%s:%s:%s", parentTaskID, barrierGroup, hex.EncodeToString(sum[:8]))
+			}
+			if bErr := s.store.BindChildReceiptBatchKeyAtSeq(ctx, parentTaskID, idempKey, attemptIDs, notifSeqByAttempt); bErr != nil {
+				if errors.Is(bErr, store.ErrConflict) {
+					if strings.TrimSpace(lockedKey) != "" {
+						_ = s.store.ResetPendingChildReceiptBatchKey(ctx, parentTaskID, lockedKey)
+					}
+					// Cohort member was concurrently archived/skipped; let the next evaluation recompute live unarchived members cleanly.
+					return childNotifHeld, ""
+				}
+				_ = s.store.RecordChildParentNotificationsErrorAtSeq(ctx, attemptIDs, notifSeqByAttempt, bErr.Error(), nowMs)
+				return childNotifDeferredError, ""
+			}
+			env := s.buildAuthoritativeTaskEnvelope(ctx, firstChildTask, false)
+			maxChildHop := 0
+			maxTraceID := ""
+			for _, rc := range contexts {
+				if bctx, bErr := s.store.GetTaskBusContext(ctx, rc.ChildTaskID); bErr == nil {
+					if bctx.AutoHopCount > maxChildHop {
+						maxChildHop = bctx.AutoHopCount
+						if strings.TrimSpace(bctx.TraceID) != "" {
+							maxTraceID = strings.TrimSpace(bctx.TraceID)
+						}
+					} else if maxTraceID == "" && strings.TrimSpace(bctx.TraceID) != "" {
+						maxTraceID = strings.TrimSpace(bctx.TraceID)
+					}
+				}
+			}
+			env.AutoHopCount = maxChildHop + 1
+			if maxTraceID != "" {
+				env.TraceID = maxTraceID
+			}
+			extra := map[string]any{
+				"kind": "child_barrier_receipt",
+				"child_barrier_receipt": map[string]any{
+					"barrier_group":           barrierGroup,
+					"short_circuit":           eval.ShortCircuit,
+					"total_count":             eval.TotalCount,
+					"in_flight_count":         eval.InFlightCount,
+					"child_results":           metas,
+					"child_attempt_ids":       attemptIDs,
+					"bodies_by_attempt_id":    bodiesByAttempt,
+					"bodies_by_child_task_id": bodiesByChildTask,
+				},
+			}
+			if parentStopped {
+				extra["no_wake"] = true
+				extra["suppressed_reason"] = "parent_cancelled"
+			}
+			metaRaw := mergeAuthoritativeBusMeta(nil, env, nil, extra)
+			sayResp, err := s.bus.Say(ctx, busSayRequest{
+				ToMailboxID:     taskMailboxID(parentTaskID),
+				FromMailboxID:   taskMailboxID(firstChildID),
+				Priority:        "normal",
+				NoWake:          parentStopped,
+				SkipStandbyWake: true,
+				Body:            promptMsg,
+				Meta:            metaRaw,
+				IdempotencyKey:  idempKey,
+			})
+			if err != nil {
+				_ = s.store.RecordChildParentNotificationsErrorAtSeq(ctx, attemptIDs, notifSeqByAttempt, err.Error(), nowMs)
+				log.Printf("hub: deliver barrier mailbox receipt (%s, %d items) -> parent %s deferred: %v", barrierGroup, len(attemptIDs), parentTaskID, err)
+				return childNotifDeferredError, ""
+			}
+			wakeMsgID := ""
+			if !parentStopped && !sayResp.Deduplicated {
+				wakeMsgID = sayResp.Message.MsgID
+			}
+			effShortCircuit := eval.ShortCircuit
+			if sayResp.Deduplicated {
+				if strings.TrimSpace(sayResp.Message.Body) != "" {
+					promptMsg = sayResp.Message.Body
+				}
+				if isNoWakeMetaRaw(sayResp.Message.Meta) {
+					parentStopped = true
+				}
+				var origMeta struct {
+					Barrier *struct {
+						ShortCircuit        bool                       `json:"short_circuit"`
+						ChildResults        []protocol.ChildResultMeta `json:"child_results"`
+						BodiesByAttemptID   map[string]string          `json:"bodies_by_attempt_id"`
+						BodiesByChildTaskID map[string]string          `json:"bodies_by_child_task_id"`
+					} `json:"child_barrier_receipt"`
+				}
+				if len(sayResp.Message.Meta) > 0 && json.Unmarshal(sayResp.Message.Meta, &origMeta) == nil && origMeta.Barrier != nil {
+					effShortCircuit = origMeta.Barrier.ShortCircuit
+					if len(origMeta.Barrier.ChildResults) > 0 {
+						metas = origMeta.Barrier.ChildResults
+					}
+					if len(origMeta.Barrier.BodiesByAttemptID) > 0 {
+						bodiesByAttempt = origMeta.Barrier.BodiesByAttemptID
+					}
+					if len(origMeta.Barrier.BodiesByChildTaskID) > 0 {
+						bodiesByChildTask = origMeta.Barrier.BodiesByChildTaskID
+					}
+				}
+			}
+			if !parentStopped {
+				if stopped, err := s.suppressChildReceiptAfterStop(ctx, parentTaskID, batch...); err == nil && stopped {
+					parentStopped = true
+					wakeMsgID = ""
+					_, _ = s.bus.SuppressMessagesWake(ctx, taskMailboxID(parentTaskID), []string{sayResp.Message.MsgID})
+				}
+			}
+			for i := range metas {
+				metas[i].MsgID = sayResp.Message.MsgID
+			}
+			lastMeta := metas[len(metas)-1]
+			skipReason := ""
+			if parentStopped {
+				skipReason = "parent task cancelled (retained in mailbox)"
+			}
+			ev, inserted, cErr := s.store.CommitChildMailboxReceipt(ctx, store.ChildReceiptCommitParams{
+				ReceiptKey:        idempKey,
+				ParentTaskID:      parentTaskID,
+				ProjectID:         parentTask.ProjectID,
+				ActorID:           "barrier:" + barrierGroup,
+				ChildAttemptIDs:   attemptIDs,
+				NotifSeqByAttempt: notifSeqByAttempt,
+				MarkSkipped:       parentStopped,
+				SkipReason:        skipReason,
+				Payload: protocol.ChildReceiptTimelinePayload{
+					ReceiptID:           idempKey,
+					MsgID:               sayResp.Message.MsgID,
+					ParentTaskID:        parentTaskID,
+					ChildAttemptIDs:     attemptIDs,
+					BarrierGroup:        barrierGroup,
+					BarrierCount:        len(metas),
+					ShortCircuit:        effShortCircuit,
+					NoWake:              parentStopped,
+					Body:                promptMsg,
+					BodiesByChildTaskID: bodiesByChildTask,
+					BodiesByAttemptID:   bodiesByAttempt,
+					ChildResult:         &lastMeta,
+					ChildResults:        metas,
+				},
+				NowMs: nowMs,
+			})
+			if cErr != nil {
+				if errors.Is(cErr, store.ErrConflict) {
+					_, _ = s.bus.SuppressMessagesWake(ctx, taskMailboxID(parentTaskID), []string{sayResp.Message.MsgID})
+					for _, aid := range attemptIDs {
+						handledAttempts[aid] = true
+					}
+					return childNotifDone, ""
+				}
+				_ = s.store.RecordChildParentNotificationsErrorAtSeq(ctx, attemptIDs, notifSeqByAttempt, cErr.Error(), nowMs)
+				return childNotifDeferredError, wakeMsgID
+			}
+			if inserted && ev.Seq > 0 {
+				s.broker.Broadcast(ev)
+			}
+			for _, aid := range attemptIDs {
+				handledAttempts[aid] = true
+			}
+			return childNotifDone, wakeMsgID
+		})
 	}
 
 	payloadExtra := map[string]any{

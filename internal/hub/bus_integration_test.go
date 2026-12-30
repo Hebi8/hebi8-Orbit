@@ -2,6 +2,8 @@ package hub_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -808,6 +810,78 @@ func TestBusIntegration_WakePrecision35MsgsAndEarlyReadTimer(t *testing.T) {
 	tl, _ := env.st.GetTaskTimeline(ctx, taskID, 0, false)
 	if len(tl.Attempts) != 2 {
 		t.Fatalf("expected strictly 2 attempts (no duplicate wakeup for early-read timer), got %d", len(tl.Attempts))
+	}
+
+	// Verify 8000-rune wake budget overflow does NOT strand delegation_batched receipts:
+	// fill Hebi8's mailbox with normal messages that saturate one 8000-rune wake prompt,
+	// plus a trailing delegation_batched receipt (no_wake=true) that overflows past the budget.
+	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/hebi8/main = %d: %s", code, string(raw))
+	}
+	var hebiMain struct {
+		Task protocol.TaskSummary `json:"task"`
+	}
+	_ = json.Unmarshal(raw, &hebiMain)
+	hebiID := hebiMain.Task.TaskID
+	thr := 3
+	if c, b := env.doAPI(t, http.MethodPatch, "/api/settings/companion", protocol.UpdateCompanionSettingsRequest{WakeBatchThreshold: &thr}, nil); c != http.StatusOK {
+		t.Fatalf("patch companion settings = %d: %s", c, string(b))
+	}
+	if c, b := env.doAPI(t, http.MethodPost, "/api/tasks/"+hebiID+"/followup", protocol.FollowupTaskRequest{Message: "hebi8 busy"}, nil); c != http.StatusCreated {
+		t.Fatalf("hebi8 followup = %d: %s", c, string(b))
+	}
+	dfHebi1 := env.waitDispatchForTask(t, hebiID, 5*time.Second)
+	spawnWatched := func(title string) (string, protocol.AttemptDispatchFrame) {
+		c, b := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{Title: title, Goal: title, DelegatedByTaskID: hebiID, NotifyUpstream: true}, nil)
+		if c != http.StatusCreated {
+			t.Fatalf("create watched %s = %d: %s", title, c, string(b))
+		}
+		var r protocol.CreateTaskResponse
+		_ = json.Unmarshal(b, &r)
+		return r.Task.TaskID, env.waitDispatchForTask(t, r.Task.TaskID, 5*time.Second)
+	}
+	_, dfW1 := spawnWatched("Overflow Batch W1")
+	w2ID, dfW2 := spawnWatched("Overflow Batch W2")
+	padBody := strings.Repeat("高密度摘要内容测试。", 170)
+	for i := 1; i <= 36; i++ {
+		if c, b := env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{"to": hebiID, "from": "peer", "body": fmt.Sprintf("fill-%02d %s", i, padBody)}, nil); c != http.StatusOK {
+			t.Fatalf("fill say %d = %d: %s", i, c, string(b))
+		}
+	}
+	finishChildWithSummary(t, env, dfW1, "OVERFLOW_BATCHED_SENTINEL_W1", protocol.AttemptSucceeded)
+	w1Buffered := false
+	for dl := time.Now().Add(5 * time.Second); !w1Buffered && time.Now().Before(dl); {
+		if peek, err := env.srv.BusBridge().PeekUnreadMessages(ctx, "task:"+hebiID, 100); err == nil {
+			for _, m := range peek.Messages {
+				if strings.Contains(string(m.Meta), `"delegation_batched":true`) {
+					w1Buffered = true
+					break
+				}
+			}
+		}
+		if !w1Buffered {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if !w1Buffered {
+		t.Fatal("expected W1 delegation_batched receipt in Hebi8 mailbox")
+	}
+	env.finishAttempt(t, dfW2, protocol.AttemptCancelled)
+	if c, b := env.doAPI(t, http.MethodPost, "/api/tasks/"+w2ID+"/archive", nil, nil); c != http.StatusOK {
+		t.Fatalf("archive W2 = %d: %s", c, string(b))
+	}
+	env.finishAttempt(t, dfHebi1, protocol.AttemptSucceeded)
+	sawW1 := false
+	for round := 0; round < 4 && !sawW1; round++ {
+		dfNext := env.waitDispatchForTask(t, hebiID, 8*time.Second)
+		if strings.Contains(dfNext.Prompt, "Overflow Batch W1") || strings.Contains(dfNext.Prompt, "OVERFLOW_BATCHED_SENTINEL_W1") {
+			sawW1 = true
+		}
+		env.finishAttempt(t, dfNext, protocol.AttemptSucceeded)
+	}
+	if !sawW1 {
+		t.Fatal("expected overflowed delegation_batched receipt W1 to be flushed and delivered to Hebi8")
 	}
 }
 
@@ -1704,133 +1778,55 @@ func TestBusSayEditOfInboundMessageAndHebi8HiddenChild(t *testing.T) {
 	}
 
 	// 3. Single-emoji bus_say referencing inboundID delivers a normal bus_say bubble (reactions retired).
-	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
-		"callerTaskId":    hebiID,
-		"callerAttemptId": dfPA1.AttemptID,
-		"to":              "user",
-		"reply_to":        inboundID,
-		"body":            "👀",
-		"idempotency_key": "hebi-react-1",
-	})
-	if code != http.StatusOK {
-		t.Fatalf("single-emoji bus-say on inbound_message = %d: %s", code, string(raw))
+	mustBusSay := func(label string, payload map[string]any) map[string]any {
+		t.Helper()
+		c, b := env.doRunnerDelegate(t, "bus-say", payload)
+		if c != http.StatusOK {
+			t.Fatalf("%s = %d: %s", label, c, string(b))
+		}
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		return m
 	}
-	var reactOut map[string]any
-	_ = json.Unmarshal(raw, &reactOut)
-	if reactOut["delivered"] != "user" {
+	expectBusSayStatus := func(label string, want int, contains string, payload map[string]any) {
+		t.Helper()
+		c, b := env.doRunnerDelegate(t, "bus-say", payload)
+		if c != want || (contains != "" && !strings.Contains(string(b), contains)) {
+			t.Fatalf("%s expected %d (%s), got %d: %s", label, want, contains, c, string(b))
+		}
+	}
+	if reactOut := mustBusSay("single-emoji", map[string]any{"callerTaskId": hebiID, "callerAttemptId": dfPA1.AttemptID, "to": "user", "reply_to": inboundID, "body": "👀", "idempotency_key": "hebi-react-1"}); reactOut["delivered"] != "user" {
 		t.Fatalf("expected normal bus_say delivery (delivered=user), got %+v", reactOut)
 	}
 
 	// 4. Send initial bus_say bubble, then edit in-place, then chain-edit by revision_event_id with end=true.
-	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
-		"callerTaskId":    hebiID,
-		"callerAttemptId": dfPA1.AttemptID,
-		"to":              "user",
-		"reply_to":        inboundID,
-		"body":            "Checking demo-app...",
-		"idempotency_key": "hebi-say-orig",
-	})
-	if code != http.StatusOK {
-		t.Fatalf("initial bus-say = %d: %s", code, string(raw))
-	}
-	var sayOrig map[string]any
-	_ = json.Unmarshal(raw, &sayOrig)
+	sayOrig := mustBusSay("initial bus-say", map[string]any{"callerTaskId": hebiID, "callerAttemptId": dfPA1.AttemptID, "to": "user", "reply_to": inboundID, "body": "Checking demo-app...", "idempotency_key": "hebi-say-orig"})
 	origEventID, _ := sayOrig["event_id"].(string)
 	if origEventID == "" {
 		t.Fatalf("missing orig event_id: %+v", sayOrig)
 	}
+	expectBusSayStatus("non-user edit_of", http.StatusBadRequest, "ERR_INVALID_INPUT", map[string]any{"callerTaskId": hebiID, "callerAttemptId": dfPA1.AttemptID, "to": demoTask.Task.TaskID, "edit_of": origEventID, "body": "invalid target"})
+	expectBusSayStatus("cross-task edit_of", http.StatusBadRequest, "ERR_INVALID_INPUT", map[string]any{"callerTaskId": demoTask.Task.TaskID, "callerAttemptId": dfDemo.AttemptID, "to": "user", "edit_of": origEventID, "body": "cross-task attempt"})
+	expectBusSayStatus("missing edit_of", http.StatusNotFound, "", map[string]any{"callerTaskId": hebiID, "callerAttemptId": dfPA1.AttemptID, "to": "user", "edit_of": "evt_does_not_exist", "body": "missing target"})
 
-	// Non-user target with edit_of -> 400 ERR_INVALID_INPUT.
-	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
-		"callerTaskId":    hebiID,
-		"callerAttemptId": dfPA1.AttemptID,
-		"to":              demoTask.Task.TaskID,
-		"edit_of":         origEventID,
-		"body":            "invalid target",
-	})
-	if code != http.StatusBadRequest || !strings.Contains(string(raw), "ERR_INVALID_INPUT") {
-		t.Fatalf("expected 400 ERR_INVALID_INPUT for non-user edit_of, got %d: %s", code, string(raw))
-	}
-
-	// Cross-task edit_of from demoTask -> 400 ERR_INVALID_INPUT.
-	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
-		"callerTaskId":    demoTask.Task.TaskID,
-		"callerAttemptId": dfDemo.AttemptID,
-		"to":              "user",
-		"edit_of":         origEventID,
-		"body":            "cross-task attempt",
-	})
-	if code != http.StatusBadRequest || !strings.Contains(string(raw), "ERR_INVALID_INPUT") {
-		t.Fatalf("expected 400 ERR_INVALID_INPUT for cross-task edit_of, got %d: %s", code, string(raw))
-	}
-
-	// Missing event -> 404 ERR_NOT_FOUND.
-	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
-		"callerTaskId":    hebiID,
-		"callerAttemptId": dfPA1.AttemptID,
-		"to":              "user",
-		"edit_of":         "evt_does_not_exist",
-		"body":            "missing target",
-	})
-	if code != http.StatusNotFound {
-		t.Fatalf("expected 404 for missing edit_of target, got %d: %s", code, string(raw))
-	}
-
-	// In-turn edit #1 targeting origEventID.
-	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
-		"callerTaskId":    hebiID,
-		"callerAttemptId": dfPA1.AttemptID,
-		"to":              "user",
-		"edit_of":         origEventID,
-		"body":            "Spawning background check for demo-app...",
-		"idempotency_key": "hebi-edit-1",
-	})
-	if code != http.StatusOK {
-		t.Fatalf("first edit_of = %d: %s", code, string(raw))
-	}
-	var edit1 map[string]any
-	_ = json.Unmarshal(raw, &edit1)
+	edit1 := mustBusSay("first edit_of", map[string]any{"callerTaskId": hebiID, "callerAttemptId": dfPA1.AttemptID, "to": "user", "edit_of": origEventID, "body": "Spawning background check for demo-app...", "idempotency_key": "hebi-edit-1"})
 	rev1ID, _ := edit1["revision_event_id"].(string)
 	if edit1["delivered"] != "user" || edit1["event_id"] != origEventID || edit1["edit_of"] != origEventID || rev1ID == "" || rev1ID == origEventID || edit1["attempt_id"] != dfPA1.AttemptID {
 		t.Fatalf("unexpected edit1 response: %+v", edit1)
 	}
-
-	// Chained edit #2 targeting rev1ID with end=true normalizes anchor back to origEventID.
-	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
-		"callerTaskId":    hebiID,
-		"callerAttemptId": dfPA1.AttemptID,
-		"to":              "user",
-		"edit_of":         rev1ID,
-		"end":             true,
-		"body":            "Dispatched a hidden helper on demo-app; I'll ping you once it reports back.",
-		"idempotency_key": "hebi-edit-2",
-	})
-	if code != http.StatusOK {
-		t.Fatalf("chained edit_of = %d: %s", code, string(raw))
-	}
-	var edit2 map[string]any
-	_ = json.Unmarshal(raw, &edit2)
+	edit2 := mustBusSay("chained edit_of", map[string]any{"callerTaskId": hebiID, "callerAttemptId": dfPA1.AttemptID, "to": "user", "edit_of": rev1ID, "end": true, "body": "Dispatched a hidden helper on demo-app; I'll ping you once it reports back.", "idempotency_key": "hebi-edit-2"})
 	if edit2["event_id"] != origEventID || edit2["edit_of"] != origEventID {
 		t.Fatalf("chained edit must normalize event_id/edit_of to %s, got %+v", origEventID, edit2)
 	}
 
 	// 5. Spawn hidden background child targeting demo-app, verify demo-app project active_count stays 1 (not 2!).
-	code, raw = env.doRunnerDelegate(t, "spawn", map[string]any{
-		"parentTaskId":    hebiID,
-		"parentAttemptId": dfPA1.AttemptID,
-		"projectId":       "demo-app",
-		"title":           "Check demo-app logs",
-		"role":            "researcher",
-		"goal":            "Inspect demo-app status silently",
-		"notifyParent":    true,
-	})
+	code, raw = env.doRunnerDelegate(t, "spawn", map[string]any{"parentTaskId": hebiID, "parentAttemptId": dfPA1.AttemptID, "projectId": "demo-app", "title": "Check demo-app logs", "role": "researcher", "goal": "Inspect demo-app status silently", "notifyParent": true})
 	if code != http.StatusCreated {
 		t.Fatalf("spawn hidden PA child = %d: %s", code, string(raw))
 	}
 	var paChild protocol.CreateTaskResponse
 	_ = json.Unmarshal(raw, &paChild)
 	dfChild := env.waitDispatchForTask(t, paChild.Task.TaskID, 5*time.Second)
-
 	boot, err := env.st.Bootstrap(ctx, nil)
 	if err != nil {
 		t.Fatalf("Bootstrap: %v", err)
@@ -1843,21 +1839,14 @@ func TestBusSayEditOfInboundMessageAndHebi8HiddenChild(t *testing.T) {
 
 	// Finish Hebi8 Attempt #1 with trailing Done. -> replyEventId must remain origEventID with final edited text!
 	finishChildWithSummary(t, env, dfPA1, "Done.", protocol.AttemptSucceeded)
-	tlPA1, err := env.st.GetTaskTimeline(ctx, hebiID, 0, false)
-	if err != nil {
-		t.Fatalf("GetTaskTimeline after PA1: %v", err)
+	if tlPA1, err := env.st.GetTaskTimeline(ctx, hebiID, 0, false); err != nil || tlPA1.ReplyEventIDs[dfPA1.AttemptID] != origEventID {
+		t.Fatalf("expected replyEventId=%s, got %+v err=%v", origEventID, tlPA1.ReplyEventIDs, err)
 	}
-	if tlPA1.ReplyEventIDs[dfPA1.AttemptID] != origEventID {
-		t.Fatalf("expected replyEventId=%s, got %+v", origEventID, tlPA1.ReplyEventIDs)
-	}
-	tr1, err := env.st.GetTaskTranscript(ctx, hebiID, 5)
-	if err != nil || len(tr1.Turns) == 0 || tr1.Turns[len(tr1.Turns)-1].Reply != "Dispatched a hidden helper on demo-app; I'll ping you once it reports back." {
+	if tr1, err := env.st.GetTaskTranscript(ctx, hebiID, 5); err != nil || len(tr1.Turns) == 0 || tr1.Turns[len(tr1.Turns)-1].Reply != "Dispatched a hidden helper on demo-app; I'll ping you once it reports back." {
 		t.Fatalf("unexpected PA1 transcript reply: %+v err=%v", tr1.Turns, err)
 	}
 
-	// 6. Hidden child completes -> child_result wakes Hebi8; in Attempt #2, cross-attempt edit of origEventID
-	//    persists on dfPA1.AttemptID with editedByAttemptId=dfPA2.AttemptID, wakes a client WS watching ONLY
-	//    dfPA2.AttemptID (NOT dfPA1.AttemptID!), replays cleanly for reconnecting clients, and updates Attempt #1's reply in place!
+	// 6. Hidden child completes -> child_result wakes Hebi8; cross-attempt edit updates Attempt #1 in place and wakes live + replay WS!
 	finishChildWithSummary(t, env, dfChild, "demo-app is healthy with zero errors.", protocol.AttemptSucceeded)
 	dfPA2 := env.waitDispatchForTask(t, hebiID, 8*time.Second)
 	if strings.Contains(dfPA2.Prompt, "<inbound_message") {
@@ -1869,35 +1858,16 @@ func TestBusSayEditOfInboundMessageAndHebi8HiddenChild(t *testing.T) {
 	}
 	liveWS := dialClientWSAtSeq(t, ctx, env.ts.URL, seqBeforeCrossEdit)
 	defer liveWS.CloseNow()
-	sendClientWSControl(t, ctx, liveWS, protocol.WSClientMessage{
-		Type:       protocol.WSClientWatchAttempts,
-		AttemptIDs: []string{dfPA2.AttemptID},
-	})
+	sendClientWSControl(t, ctx, liveWS, protocol.WSClientMessage{Type: protocol.WSClientWatchAttempts, AttemptIDs: []string{dfPA2.AttemptID}})
 	readUntilWatchAck(t, ctx, liveWS, []string{dfPA2.AttemptID})
 
-	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
-		"callerTaskId":    hebiID,
-		"callerAttemptId": dfPA2.AttemptID,
-		"to":              "user",
-		"edit_of":         origEventID,
-		"end":             true,
-		"body":            "Update: demo-app is healthy with zero errors.",
-		"idempotency_key": "hebi-cross-att-edit",
-	})
-	if code != http.StatusOK {
-		t.Fatalf("cross-attempt edit_of = %d: %s", code, string(raw))
-	}
-	var editCross map[string]any
-	_ = json.Unmarshal(raw, &editCross)
+	editCross := mustBusSay("cross-attempt edit_of", map[string]any{"callerTaskId": hebiID, "callerAttemptId": dfPA2.AttemptID, "to": "user", "edit_of": origEventID, "end": true, "body": "Update: demo-app is healthy with zero errors.", "idempotency_key": "hebi-cross-att-edit"})
 	crossRevID, _ := editCross["revision_event_id"].(string)
 	if editCross["event_id"] != origEventID || editCross["attempt_id"] != dfPA1.AttemptID || crossRevID == "" {
 		t.Fatalf("cross-attempt edit must stay anchored on attempt1 (%s) and origEventID (%s), got %+v", dfPA1.AttemptID, origEventID, editCross)
 	}
-
-	// Verify live WS (watching ONLY dfPA2) receives the cross-attempt editOf event for dfPA1.
 	gotLiveCrossEdit := false
-	liveDeadline := time.Now().Add(5 * time.Second)
-	for !gotLiveCrossEdit && time.Now().Before(liveDeadline) {
+	for liveDeadline := time.Now().Add(5 * time.Second); !gotLiveCrossEdit && time.Now().Before(liveDeadline); {
 		rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		_, data, rErr := liveWS.Read(rctx)
 		cancel()
@@ -1915,10 +1885,7 @@ func TestBusSayEditOfInboundMessageAndHebi8HiddenChild(t *testing.T) {
 	if !gotLiveCrossEdit {
 		t.Fatalf("live WS watching only %s did not receive cross-attempt editOf event %s", dfPA2.AttemptID, crossRevID)
 	}
-
-	// Verify WS replay (with zero watched attempts) also delivers the cross-attempt editOf event.
-	replayURL := fmt.Sprintf("ws%s/ws/client?sinceSeq=%d", strings.TrimPrefix(env.ts.URL, "http"), seqBeforeCrossEdit)
-	replayWS, _, err := websocket.Dial(ctx, replayURL, nil)
+	replayWS, _, err := websocket.Dial(ctx, fmt.Sprintf("ws%s/ws/client?sinceSeq=%d", strings.TrimPrefix(env.ts.URL, "http"), seqBeforeCrossEdit), nil)
 	if err != nil {
 		t.Fatalf("dial replay WS: %v", err)
 	}
@@ -1949,16 +1916,14 @@ func TestBusSayEditOfInboundMessageAndHebi8HiddenChild(t *testing.T) {
 	if !gotReplayCrossEdit {
 		t.Fatalf("WS replay from seq %d missed cross-attempt editOf event %s", seqBeforeCrossEdit, crossRevID)
 	}
-
-	rawAtt1 := fetchAttemptRawEvents(t, env, dfPA1.AttemptID)
 	foundCrossEdit := false
-	for _, ev := range rawAtt1 {
+	for _, ev := range fetchAttemptRawEvents(t, env, dfPA1.AttemptID) {
 		if ev.Payload["editOf"] == origEventID && ev.Payload["editedByAttemptId"] == dfPA2.AttemptID {
 			foundCrossEdit = true
 		}
 	}
 	if !foundCrossEdit {
-		t.Fatalf("expected cross-attempt edit event on attempt1 with editedByAttemptId=%s, got %+v", dfPA2.AttemptID, rawAtt1)
+		t.Fatalf("expected cross-attempt edit event on attempt1 with editedByAttemptId=%s", dfPA2.AttemptID)
 	}
 	trAfterCross, err := env.st.GetTaskTranscript(ctx, hebiID, 5)
 	if err != nil {
@@ -1975,59 +1940,16 @@ func TestBusSayEditOfInboundMessageAndHebi8HiddenChild(t *testing.T) {
 	}
 
 	// 7. bus_say.detail validation, detail-only delivery, edit_of detail update, and emoji+detail non-reaction guard.
-	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
-		"callerTaskId":    demoTask.Task.TaskID,
-		"callerAttemptId": dfDemo.AttemptID,
-		"to":              hebiID,
-		"body":            "cross-agent",
-		"detail":          "| bad | target |",
-	})
-	if code != http.StatusBadRequest || !strings.Contains(string(raw), "detail requires to=user") {
-		t.Fatalf("expected 400 detail requires to=user for non-user target, got %d: %s", code, string(raw))
-	}
-	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
-		"callerTaskId":    demoTask.Task.TaskID,
-		"callerAttemptId": dfDemo.AttemptID,
-		"to":              "user",
-		"body":            "   ",
-		"detail":          "   ",
-	})
-	if code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for empty body+detail, got %d: %s", code, string(raw))
-	}
-	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
-		"callerTaskId":    demoTask.Task.TaskID,
-		"callerAttemptId": dfDemo.AttemptID,
-		"to":              "user",
-		"detail":          "| Col |\n| --- |\n| Val |",
-		"idempotency_key": "demo-detail-only",
-	})
-	if code != http.StatusOK {
-		t.Fatalf("detail-only bus-say failed = %d: %s", code, string(raw))
-	}
-	var detOnlyResp map[string]any
-	_ = json.Unmarshal(raw, &detOnlyResp)
+	expectBusSayStatus("non-user detail", http.StatusBadRequest, "detail requires to=user", map[string]any{"callerTaskId": demoTask.Task.TaskID, "callerAttemptId": dfDemo.AttemptID, "to": hebiID, "body": "cross-agent", "detail": "| bad | target |"})
+	expectBusSayStatus("empty body+detail", http.StatusBadRequest, "", map[string]any{"callerTaskId": demoTask.Task.TaskID, "callerAttemptId": dfDemo.AttemptID, "to": "user", "body": "   ", "detail": "   "})
+	detOnlyResp := mustBusSay("detail-only", map[string]any{"callerTaskId": demoTask.Task.TaskID, "callerAttemptId": dfDemo.AttemptID, "to": "user", "detail": "| Col |\n| --- |\n| Val |", "idempotency_key": "demo-detail-only"})
 	detOnlyEventID, _ := detOnlyResp["event_id"].(string)
 	if detOnlyResp["delivered"] != "user" || detOnlyEventID == "" {
 		t.Fatalf("unexpected detail-only bus-say response: %+v", detOnlyResp)
 	}
-	// Edit the detail-only event to attach a body and revised detail with end=true.
-	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
-		"callerTaskId":    demoTask.Task.TaskID,
-		"callerAttemptId": dfDemo.AttemptID,
-		"to":              "user",
-		"edit_of":         detOnlyEventID,
-		"body":            "Updated summary",
-		"detail":          "| Col |\n| --- |\n| Updated |",
-		"end":             true,
-		"idempotency_key": "demo-detail-edit",
-	})
-	if code != http.StatusOK {
-		t.Fatalf("edit_of detail bus-say failed = %d: %s", code, string(raw))
-	}
+	mustBusSay("edit_of detail", map[string]any{"callerTaskId": demoTask.Task.TaskID, "callerAttemptId": dfDemo.AttemptID, "to": "user", "edit_of": detOnlyEventID, "body": "Updated summary", "detail": "| Col |\n| --- |\n| Updated |", "end": true, "idempotency_key": "demo-detail-edit"})
 	rawDemo := fetchAttemptRawEvents(t, env, dfDemo.AttemptID)
-	sawDetOnly := false
-	sawDetEdit := false
+	sawDetOnly, sawDetEdit := false, false
 	for _, ev := range rawDemo {
 		if ev.EventID == detOnlyEventID && ev.Payload["text"] == "" && ev.Payload["detail"] == "| Col |\n| --- |\n| Val |\n\n" {
 			sawDetOnly = true
@@ -2041,20 +1963,15 @@ func TestBusSayEditOfInboundMessageAndHebi8HiddenChild(t *testing.T) {
 	}
 	// Body-only edit omits "detail" key (preserving existing detail); explicit detail="" writes "" to clear it.
 	for _, tc := range []struct {
-		key      string
-		payload  map[string]any
-		wantKey  bool
-		wantVal  string
+		key     string
+		payload map[string]any
+		wantKey bool
+		wantVal string
 	}{
 		{"demo-det-preserve", map[string]any{"callerTaskId": demoTask.Task.TaskID, "callerAttemptId": dfDemo.AttemptID, "to": "user", "edit_of": detOnlyEventID, "body": "Body only", "idempotency_key": "demo-det-preserve"}, false, ""},
 		{"demo-det-clear", map[string]any{"callerTaskId": demoTask.Task.TaskID, "callerAttemptId": dfDemo.AttemptID, "to": "user", "edit_of": detOnlyEventID, "body": "Cleared", "detail": "", "idempotency_key": "demo-det-clear"}, true, ""},
 	} {
-		code, raw = env.doRunnerDelegate(t, "bus-say", tc.payload)
-		if code != http.StatusOK {
-			t.Fatalf("%s failed = %d: %s", tc.key, code, string(raw))
-		}
-		var resp map[string]any
-		_ = json.Unmarshal(raw, &resp)
+		resp := mustBusSay(tc.key, tc.payload)
 		revID, _ := resp["revision_event_id"].(string)
 		matched := false
 		for _, ev := range fetchAttemptRawEvents(t, env, dfDemo.AttemptID) {
@@ -2077,15 +1994,106 @@ func TestBusSayEditOfInboundMessageAndHebi8HiddenChild(t *testing.T) {
 	if drained, _, _, err := env.st.DrainInTurnHumanInputs(ctx, demoTask.Task.TaskID, dfDemo.AttemptID, "agy_hook", 0); err != nil || len(drained) != 1 {
 		t.Fatalf("drain in-turn human input: %v len=%d", err, len(drained))
 	}
-	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{"callerTaskId": demoTask.Task.TaskID, "callerAttemptId": dfDemo.AttemptID, "to": "user", "edit_of": detOnlyEventID, "body": "Unstruck overwrite", "idempotency_key": "demo-cross-bad"})
-	if code != http.StatusBadRequest || !strings.Contains(string(raw), "ERR_INVALID_INPUT") || !strings.Contains(string(raw), "~~strikethrough~~") {
-		t.Fatalf("expected 400 ERR_INVALID_INPUT with strikethrough hint, got %d: %s", code, string(raw))
-	}
-	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{"callerTaskId": demoTask.Task.TaskID, "callerAttemptId": dfDemo.AttemptID, "to": "user", "edit_of": detOnlyEventID, "body": "~~Cleared~~ → Corrected fact", "idempotency_key": "demo-cross-ok"})
-	if code != http.StatusOK {
-		t.Fatalf("expected 200 for struck cross-human-input edit, got %d: %s", code, string(raw))
-	}
+	expectBusSayStatus("unstruck overwrite", http.StatusBadRequest, "~~strikethrough~~", map[string]any{"callerTaskId": demoTask.Task.TaskID, "callerAttemptId": dfDemo.AttemptID, "to": "user", "edit_of": detOnlyEventID, "body": "Unstruck overwrite", "idempotency_key": "demo-cross-bad"})
+	mustBusSay("struck overwrite", map[string]any{"callerTaskId": demoTask.Task.TaskID, "callerAttemptId": dfDemo.AttemptID, "to": "user", "edit_of": detOnlyEventID, "body": "~~Cleared~~ → Corrected fact", "idempotency_key": "demo-cross-ok"})
 
 	env.finishAttempt(t, dfPA2, protocol.AttemptSucceeded)
 	env.finishAttempt(t, dfDemo, protocol.AttemptSucceeded)
+}
+
+func TestBusChildStandbyWakeupAndShutdownUnblock(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	fb := newFakeStandbyBusd(t)
+	tmp := shortTestDir(t, "h8osb*")
+	cfgDir, dataDir, repoDir := filepath.Join(tmp, "cfg"), filepath.Join(tmp, "d"), filepath.Join(tmp, "repo")
+	for _, d := range []string{cfgDir, dataDir, repoDir} {
+		_ = os.MkdirAll(d, 0o755)
+	}
+	const runnerToken = "runner-standby-lock-tok"
+	tokSum := sha256.Sum256([]byte(runnerToken))
+	_ = os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte("schemaVersion: 1\nmachines:\n  hub-node:\n    displayName: hub-node\n    transport: local_ws\n    tokenHash: \"sha256:"+hex.EncodeToString(tokSum[:])+"\"\n    capabilities: [primary-dev]\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(cfgDir, "projects.yaml"), []byte("schemaVersion: 1\nprojects:\n  demo-app:\n    displayName: demo-app\n    repoIdentity: folder:demo-app\n    defaultBranch: main\n    defaultCapability: primary-dev\n    defaultAdapter: agy\n    anchors:\n      primary-dev:\n        machine: hub-node\n        repoPath: \""+filepath.ToSlash(repoDir)+"\"\n"), 0o644)
+	st, err := store.Open(ctx, filepath.Join(dataDir, "orbit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	cfg := protocol.DefaultHubConfig()
+	cfg.ListenAddr, cfg.DataDir, cfg.ConfigDir, cfg.DevOpen, cfg.DisableAutoBus = "127.0.0.1:0", dataDir, cfgDir, true, true
+	srv, err := hub.NewServer(ctx, hub.ServerOptions{HubConfig: cfg, Store: st, BusHTTPURL: fb.srv.URL, DisableAutoBus: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.BusBridge().Start(ctx); err != nil {
+		srv.Shutdown()
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	shutDown := false
+	t.Cleanup(func() {
+		if !shutDown {
+			srv.Shutdown()
+		}
+		ts.Close()
+	})
+	conn, dispatches, _ := dialTestRunnerWSWithInject(t, ctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/ws/runner", "hub-node", "run_sb_1", runnerToken, protocol.AdapterAgy)
+	t.Cleanup(func() { _ = conn.Close(websocket.StatusNormalClosure, "done") })
+	env := &busHubTestEnv{srv: srv, st: st, ts: ts, runnerToken: runnerToken, runnerConn: conn, dispatches: dispatches}
+
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{Title: "Parent SB", Goal: "Wait child"}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create parent = %d: %s", code, raw)
+	}
+	var parent, child protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &parent)
+	dfParent := env.waitDispatchForTask(t, parent.Task.TaskID, 5*time.Second)
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/children", protocol.CreateChildTaskRequest{Title: "Child SB", Goal: "Return quickly", SettlePolicy: "immediate"}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create child = %d: %s", code, raw)
+	}
+	_ = json.Unmarshal(raw, &child)
+	dfChild := env.waitDispatchForTask(t, child.Task.TaskID, 5*time.Second)
+	waitReadHit := func(label string) {
+		t.Helper()
+		select {
+		case <-fb.readHit:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for %s standby bus_read", label)
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	standbyRes := make(chan []byte, 1)
+	go func() {
+		_, b := env.doRunnerDelegate(t, "bus-read", map[string]any{"callerTaskId": parent.Task.TaskID, "callerAttemptId": dfParent.AttemptID, "wait_ms": 10000})
+		standbyRes <- b
+	}()
+	waitReadHit("first")
+	finishChildWithSummary(t, env, dfChild, "CHILD_WAKE_OK", protocol.AttemptSucceeded)
+	select {
+	case b := <-standbyRes:
+		if !strings.Contains(string(b), "CHILD_WAKE_OK") {
+			t.Fatalf("expected parent standby woken with child receipt, got %s", string(b))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("parent standby bus_read did not wake on child receipt")
+	}
+	// Second standby bus_read(wait_ms=10000) MUST unblock promptly when srv.Shutdown cancels lifeCtx!
+	shutRes := make(chan time.Duration, 1)
+	go func() {
+		st0 := time.Now()
+		_, _ = env.doRunnerDelegate(t, "bus-read", map[string]any{"callerTaskId": parent.Task.TaskID, "callerAttemptId": dfParent.AttemptID, "wait_ms": 10000})
+		shutRes <- time.Since(st0)
+	}()
+	waitReadHit("second")
+	shutDown = true
+	srv.Shutdown()
+	select {
+	case dur := <-shutRes:
+		if dur > 2*time.Second {
+			t.Fatalf("expected standby bus_read to unblock promptly on Shutdown (lifeCtx), took %v", dur)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("standby bus_read blocked on Shutdown despite lifeCtx cancellation")
+	}
 }

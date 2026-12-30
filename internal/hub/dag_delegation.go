@@ -271,6 +271,8 @@ func (s *Server) hasGuaranteedHebi8Wakeup(ctx context.Context, hebi8Task protoco
 	q := url.Values{}
 	q.Set("host_id", busOrbitHostID)
 	q.Set("mailbox_id", taskMailboxID(hebi8Task.TaskID))
+	q.Set("state", "pending,leased,failed")
+	q.Set("limit", "200")
 	var out struct {
 		Tickets []busWakeTicket `json:"tickets"`
 	}
@@ -346,19 +348,26 @@ func (b *BusBridge) mergeBatchedDelegationReceiptsForWake(
 	return merged, cleanupMsgIDs, batchedSet
 }
 
-func (b *BusBridge) ackIncludedBatchedMessages(ctx context.Context, mailboxID string, includedMsgIDs []string, batchedSet map[string]bool) {
-	if len(batchedSet) == 0 || len(includedMsgIDs) == 0 {
-		return
+// ackIncludedBatchedMessages marks included delegation_batched receipts read in busd and reports
+// whether any batched receipts in batchedSet were excluded (e.g. by the 8000-rune wake budget).
+func (b *BusBridge) ackIncludedBatchedMessages(ctx context.Context, mailboxID string, includedMsgIDs []string, batchedSet map[string]bool) bool {
+	if len(batchedSet) == 0 {
+		return false
 	}
+	included := make(map[string]struct{}, len(includedMsgIDs))
 	toAck := make([]string, 0, len(batchedSet))
 	for _, id := range includedMsgIDs {
 		if batchedSet[id] {
-			toAck = append(toAck, id)
+			if _, dup := included[id]; !dup {
+				included[id] = struct{}{}
+				toAck = append(toAck, id)
+			}
 		}
 	}
 	if len(toAck) > 0 {
 		_, _ = b.AckMessages(ctx, mailboxID, toAck, nil)
 	}
+	return len(included) < len(batchedSet)
 }
 
 // maybeFlushBatchedDelegationsForHebi8 wakes Hebi8 cleanly when zero active/undelivered

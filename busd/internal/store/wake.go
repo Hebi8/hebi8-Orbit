@@ -1098,7 +1098,42 @@ func (s *Store) WakeBackplane(ctx context.Context, hostID string, limit int, inc
 	return out, err
 }
 
-// ListWakeTickets lists wake tickets filtered by optional host_id, mailbox_id, and state.
+func parseWakeStateFilter(state string) []string {
+	raw := strings.TrimSpace(state)
+	if raw == "" || strings.EqualFold(raw, "all") {
+		return nil
+	}
+	seen := make(map[string]struct{}, 4)
+	var out []string
+	add := func(s string) {
+		if s == "" {
+			return
+		}
+		if _, dup := seen[s]; dup {
+			return
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	for _, part := range strings.Split(raw, ",") {
+		tok := strings.ToLower(strings.TrimSpace(part))
+		switch tok {
+		case "":
+			continue
+		case "all":
+			return nil
+		case "active":
+			add(model.WakeStatePending)
+			add(model.WakeStateLeased)
+		default:
+			add(tok)
+		}
+	}
+	return out
+}
+
+// ListWakeTickets lists wake tickets filtered by optional host_id, mailbox_id, and state
+// (supporting comma-separated states such as "pending,leased,failed" and the "active" alias).
 func (s *Store) ListWakeTickets(ctx context.Context, hostID, mailboxID, state string, limit int) ([]model.WakeTicket, error) {
 	if limit <= 0 {
 		limit = 50
@@ -1106,6 +1141,7 @@ func (s *Store) ListWakeTickets(ctx context.Context, hostID, mailboxID, state st
 	if limit > 200 {
 		limit = 200
 	}
+	states := parseWakeStateFilter(state)
 	var out []model.WakeTicket
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
 		var conds []string
@@ -1118,15 +1154,25 @@ func (s *Store) ListWakeTickets(ctx context.Context, hostID, mailboxID, state st
 			conds = append(conds, "mailbox_id = ?")
 			args = append(args, strings.TrimSpace(mailboxID))
 		}
-		if strings.TrimSpace(state) != "" && state != "all" {
+		if len(states) == 1 {
 			conds = append(conds, "state = ?")
-			args = append(args, strings.TrimSpace(state))
+			args = append(args, states[0])
+		} else if len(states) > 1 {
+			placeholders, sArgs := inClauseArgs(states)
+			conds = append(conds, "state IN ("+placeholders+")")
+			args = append(args, sArgs...)
 		}
 		q := ""
 		if len(conds) > 0 {
 			q += " WHERE " + strings.Join(conds, " AND ")
 		}
-		q += " ORDER BY ticket_seq ASC LIMIT ?"
+		if len(states) > 0 {
+			// Prioritize active (pending/leased) tickets in FIFO order, then newest failed/settled tickets
+			// so active or recent failed tickets are never hidden behind historical rows.
+			q += " ORDER BY CASE WHEN state IN ('pending','leased') THEN 0 ELSE 1 END ASC, CASE WHEN state IN ('pending','leased') THEN ticket_seq ELSE -ticket_seq END ASC LIMIT ?"
+		} else {
+			q += " ORDER BY ticket_seq ASC LIMIT ?"
+		}
 		args = append(args, limit)
 		var err error
 		out, err = queryWakeTicketsTx(ctx, tx, q, args...)

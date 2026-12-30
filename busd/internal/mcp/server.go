@@ -113,6 +113,8 @@ func ToolDefinitions() []ToolDef {
 					"reply_to":        map[string]any{"type": "string", "description": "Optional msg_id being replied to"},
 					"priority":        map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Delivery priority (default normal)"},
 					"idempotency_key": map[string]any{"type": "string", "description": "Optional deduplication key for safe retries"},
+					"claim_check":     map[string]any{"type": "object", "description": "Optional Claim Check pointer (delivery_id, blob_sha256, artifact_path, ref, uri)"},
+					"meta":            map[string]any{"type": "object", "description": "Optional structured JSON metadata object attached to the message"},
 				},
 				"required": []string{"to", "body"},
 			},
@@ -127,6 +129,7 @@ func ToolDefinitions() []ToolDef {
 				"properties": map[string]any{
 					"limit":        map[string]any{"type": "integer", "description": "Max messages to return (default 20, max 100)"},
 					"include_read": map[string]any{"type": "boolean", "description": "Include already-read recent messages (default false)"},
+					"msg_id":       map[string]any{"type": "string", "description": "Optional exact msg_id to retrieve full message body"},
 				},
 			},
 		},
@@ -160,6 +163,8 @@ func ToolDefinitions() []ToolDef {
 					"wake_filter":       map[string]any{"type": "string", "description": "Keyword or severity:urgent|important filter when wake_mode=match"},
 					"title":             map[string]any{"type": "string", "description": "Item, source, or reminder title"},
 					"summary":           map[string]any{"type": "string", "description": "Item summary (for post_topic)"},
+					"url":               map[string]any{"type": "string", "description": "Optional item URL (for post_topic)"},
+					"severity":          map[string]any{"type": "string", "enum": []string{"info", "important", "urgent"}, "description": "Item severity (for post_topic, default info)"},
 					"dedup_key":         map[string]any{"type": "string", "description": "Optional deduplication key (for post_topic)"},
 					"schedule_id":       map[string]any{"type": "string", "description": "Schedule ID (for unsubscribe/cancel_cron)"},
 					"target_kind":       map[string]any{"type": "string", "enum": []string{"direct", "topic"}, "description": "Schedule target kind (default direct)"},
@@ -172,6 +177,8 @@ func ToolDefinitions() []ToolDef {
 					"timezone":          map[string]any{"type": "string", "description": "IANA timezone name (default UTC)"},
 					"priority":          map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Message priority (default normal)"},
 					"body":              map[string]any{"type": "string", "description": "Schedule reminder message body (for action=cron)"},
+					"meta":              map[string]any{"type": "object", "description": "Optional structured JSON metadata object (for action=cron)"},
+					"idempotency_key":   map[string]any{"type": "string", "description": "Optional deduplication key for safe schedule creation retries (for action=cron)"},
 					"max_runs":          map[string]any{"type": "integer", "description": "Max runs for recurring schedules"},
 				},
 				"required": []string{"action"},
@@ -379,24 +386,49 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		if to == "" || body == "" {
 			return "to and body are required", true
 		}
+		metaObj, mErr := objectArg(args, "meta")
+		if mErr != nil {
+			return mErr.Error(), true
+		}
+		ccObj, cErr := claimCheckArg(args, "claim_check", "claimCheck")
+		if cErr != nil {
+			return cErr.Error(), true
+		}
+		var metaRaw json.RawMessage
+		if len(metaObj) > 0 || len(ccObj) > 0 {
+			merged := make(map[string]any, len(metaObj)+1)
+			for k, v := range metaObj {
+				merged[k] = v
+			}
+			if len(ccObj) > 0 {
+				merged["claim_check"] = ccObj
+			}
+			encoded, jErr := json.Marshal(merged)
+			if jErr != nil {
+				return fmt.Sprintf("marshal meta: %v", jErr), true
+			}
+			metaRaw = encoded
+		}
 		// Caller identity is strictly bound to s.mailboxID; any spoofed from field is ignored.
 		resObj, err = s.client.Say(ctx, model.SayRequest{
 			ToMailboxID:    to,
 			FromMailboxID:  s.mailboxID,
-			ReplyToMsgID:   strArg(args, "reply_to"),
+			ReplyToMsgID:   strArg(args, "reply_to", "replyTo"),
 			Priority:       strArg(args, "priority"),
 			Body:           body,
-			IdempotencyKey: strArg(args, "idempotency_key"),
+			Meta:           metaRaw,
+			IdempotencyKey: strArg(args, "idempotency_key", "idempotencyKey"),
 		})
 
 	case "bus_read":
 		piggyback = false
 		limit, _ := intArg(args, "limit")
-		includeRead, _ := boolArg(args, "include_read")
+		includeRead, _ := boolArg(args, "include_read", "includeRead")
 		resObj, err = s.client.ReadMessages(ctx, model.ReadMessagesRequest{
 			MailboxID:   s.mailboxID,
 			Limit:       limit,
 			IncludeRead: includeRead,
+			MsgID:       strArg(args, "msg_id", "msgId"),
 		})
 
 	case "bus_news":
@@ -565,9 +597,11 @@ func (s *Server) execSubscribe(ctx context.Context, args map[string]any) (any, e
 		payload, _ := json.Marshal(map[string]any{"author_mailbox_id": s.mailboxID})
 		return s.client.IngestEvent(ctx, model.IngestEventRequest{
 			TopicID:  topicID,
-			DedupKey: strArg(args, "dedup_key"),
+			DedupKey: strArg(args, "dedup_key", "dedupKey"),
 			Title:    title,
 			Summary:  summary,
+			URL:      strArg(args, "url"),
+			Severity: strArg(args, "severity"),
 			Payload:  payload,
 		})
 
@@ -601,18 +635,31 @@ func (s *Server) execSchedule(ctx context.Context, args map[string]any) (any, er
 		if targetID == "" && targetKind == model.TargetKindDirect {
 			targetID = s.mailboxID
 		}
+		metaObj, mErr := objectArg(args, "meta")
+		if mErr != nil {
+			return nil, mErr
+		}
+		var metaRaw json.RawMessage
+		if len(metaObj) > 0 {
+			encoded, jErr := json.Marshal(metaObj)
+			if jErr != nil {
+				return nil, fmt.Errorf("marshal meta: %w", jErr)
+			}
+			metaRaw = encoded
+		}
 		req := model.CreateScheduleRequest{
-			IdempotencyKey: strArg(args, "idempotency_key"),
+			IdempotencyKey: strArg(args, "idempotency_key", "idempotencyKey"),
 			OwnerMailboxID: s.mailboxID,
 			TargetKind:     targetKind,
 			TargetID:       targetID,
-			RuleKind:       strArg(args, "rule_kind"),
-			RunAt:          strArg(args, "run_at"),
-			CronExpr:       strArg(args, "cron_expr"),
+			RuleKind:       strArg(args, "rule_kind", "ruleKind"),
+			RunAt:          strArg(args, "run_at", "runAt"),
+			CronExpr:       strArg(args, "cron_expr", "cronExpr"),
 			Timezone:       strArg(args, "timezone"),
 			Priority:       strArg(args, "priority"),
 			Title:          strArg(args, "title"),
 			Body:           strArg(args, "body"),
+			Meta:           metaRaw,
 		}
 		if v, ok := intArg(args, "delay_sec"); ok {
 			req.DelaySec = &v
@@ -658,6 +705,61 @@ func intArg(m map[string]any, keys ...string) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+func objectArg(m map[string]any, keys ...string) (map[string]any, error) {
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case map[string]any:
+			return v, nil
+		case string:
+			trimmed := strings.TrimSpace(v)
+			if trimmed == "" {
+				return nil, nil
+			}
+			var parsed map[string]any
+			if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+				return nil, fmt.Errorf("%s must be a JSON object: %w", k, err)
+			}
+			return parsed, nil
+		default:
+			return nil, fmt.Errorf("%s must be a JSON object", k)
+		}
+	}
+	return nil, nil
+}
+
+func claimCheckArg(m map[string]any, keys ...string) (map[string]any, error) {
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case map[string]any:
+			return v, nil
+		case string:
+			trimmed := strings.TrimSpace(v)
+			if trimmed == "" {
+				return nil, nil
+			}
+			if strings.HasPrefix(trimmed, "{") {
+				var parsed map[string]any
+				if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+					return nil, fmt.Errorf("%s must be a valid JSON object: %w", k, err)
+				}
+				return parsed, nil
+			}
+			return map[string]any{"ref": trimmed}, nil
+		default:
+			return nil, fmt.Errorf("%s must be a JSON object or reference string", k)
+		}
+	}
+	return nil, nil
 }
 
 func readLineBounded(br *bufio.Reader, maxBytes int) (string, bool, error) {

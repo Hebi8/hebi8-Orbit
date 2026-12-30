@@ -118,6 +118,78 @@ func TestBusCLI_SocketAndHubRouting(t *testing.T) {
 		t.Fatal("expected --detail with non-user --to to fail")
 	}
 
+	// 1d. Explicit --detail "" with --edit-of sends "detail":"" to clear detail, while omitting --detail omits key.
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"bus", "say", "--to", "user", "--edit-of", "evt_orig_1", "--body", "cleared detail", "--detail", ""}, &out, &errBuf); err != nil {
+		t.Fatalf("h8o bus say --edit-of --detail '' failed: %v stderr=%s", err, errBuf.String())
+	}
+	mu.Lock()
+	if detVal, hasDet := lastSockBody["detail"]; !hasDet || detVal != "" || lastSockBody["edit_of"] != "evt_orig_1" {
+		t.Fatalf("expected explicit empty detail='' in payload, got %+v", lastSockBody)
+	}
+	mu.Unlock()
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"bus", "say", "--to", "user", "--edit-of", "evt_orig_1", "--body", "kept detail"}, &out, &errBuf); err != nil {
+		t.Fatalf("h8o bus say --edit-of without --detail failed: %v stderr=%s", err, errBuf.String())
+	}
+	mu.Lock()
+	if _, hasDet := lastSockBody["detail"]; hasDet {
+		t.Fatalf("expected omitted detail key when --detail not passed, got %+v", lastSockBody)
+	}
+	mu.Unlock()
+
+	// 1e. --spoken and repeatable / JSON --item support (preserving commas inside natural sentences).
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"bus", "say", "--to", "user", "--body", "你好", "--spoken", "こんにちは"}, &out, &errBuf); err != nil {
+		t.Fatalf("h8o bus say --spoken failed: %v stderr=%s", err, errBuf.String())
+	}
+	mu.Lock()
+	if lastSockBody["spoken"] != "こんにちは" || lastSockBody["body"] != "你好" {
+		t.Fatalf("unexpected --spoken payload: %+v", lastSockBody)
+	}
+	mu.Unlock()
+	if err := run(context.Background(), []string{"bus", "say", "--to", "tsk_other", "--body", "hi", "--spoken", "hi"}, &out, &errBuf); err == nil {
+		t.Fatal("expected --spoken with non-user --to to fail")
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"bus", "say", "--to", "user", "--item", "First, check logs", "--item", "Second step", "--end"}, &out, &errBuf); err != nil {
+		t.Fatalf("h8o bus say repeatable --item failed: %v stderr=%s", err, errBuf.String())
+	}
+	mu.Lock()
+	gotItems, _ := lastSockBody["items"].([]any)
+	if len(gotItems) != 2 || gotItems[0] != "First, check logs" || gotItems[1] != "Second step" || lastSockBody["end"] != true {
+		t.Fatalf("unexpected repeatable --item payload: %+v", lastSockBody)
+	}
+	mu.Unlock()
+
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"bus", "say", "--to", "user", "--item", `["JSON one, ok","JSON two"]`}, &out, &errBuf); err != nil {
+		t.Fatalf("h8o bus say JSON --item failed: %v stderr=%s", err, errBuf.String())
+	}
+	mu.Lock()
+	gotItems, _ = lastSockBody["items"].([]any)
+	if len(gotItems) != 2 || gotItems[0] != "JSON one, ok" || gotItems[1] != "JSON two" {
+		t.Fatalf("unexpected JSON --item payload: %+v", lastSockBody)
+	}
+	mu.Unlock()
+
+	for _, badArgs := range [][]string{
+		{"bus", "say", "--to", "tsk_other", "--item", "bad"},
+		{"bus", "say", "--to", "user", "--edit-of", "evt_1", "--item", "bad"},
+		{"bus", "say", "--to", "user", "--detail", "tbl", "--item", "bad"},
+		{"bus", "say", "--to", "user", "--item", `["1","2","3","4","5","6","7","8","9"]`},
+	} {
+		if err := run(context.Background(), badArgs, &out, &errBuf); err == nil {
+			t.Fatalf("expected error for invalid args %v", badArgs)
+		}
+	}
+
 	// 2. Explicit --hub overrides socket mode and calls Hub REST /api/v1/bus/*.
 	out.Reset()
 	errBuf.Reset()
@@ -134,11 +206,17 @@ func TestBusCLI_SocketAndHubRouting(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 3. Outside Runner session -> routes via Hub REST, and --detail rejects outside live session.
+	// 3. Outside Runner session -> routes via Hub REST, and --detail/--spoken/--item reject outside live session.
 	t.Setenv("ORBIT_RUNNER_SOCK", "")
 	t.Setenv("ORBIT_DELEGATE_TOKEN", "")
-	if err := run(context.Background(), []string{"bus", "say", "--to", "user", "--detail", "offline detail"}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "live session") {
-		t.Fatalf("expected --detail outside live session to fail, got %v", err)
+	for _, offlineArgs := range [][]string{
+		{"bus", "say", "--to", "user", "--detail", "offline detail"},
+		{"bus", "say", "--to", "user", "--body", "hi", "--spoken", "hello"},
+		{"bus", "say", "--to", "user", "--item", "offline item"},
+	} {
+		if err := run(context.Background(), offlineArgs, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "live session") {
+			t.Fatalf("expected %v outside live session to fail with live session error, got %v", offlineArgs, err)
+		}
 	}
 	out.Reset()
 	errBuf.Reset()

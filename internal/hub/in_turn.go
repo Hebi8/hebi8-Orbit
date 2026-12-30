@@ -1117,11 +1117,14 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 	if err == nil && len(pass.resp.Messages) == 0 && effectiveWaitMs > 0 && !pass.skipStandby {
 		waiter, unregister = s.registerBusReadStandby(req.CallerTaskID, req.CallerAttemptID)
 		defer unregister()
-		// Re-check attempt state AFTER publishing waiter into standbyWaiters so a concurrent
-		// CancelTask / DeleteTask / AttemptComplete (which runs outside lockTaskMailbox and may
+		// Re-check lifecycle and attempt state AFTER publishing waiter into standbyWaiters so a concurrent
+		// Shutdown / CancelTask / DeleteTask / AttemptComplete (which runs outside lockTaskMailbox and may
 		// have called closeBusReadStandby while readBusMessagesOnce was in flight) can never leave
-		// bus_read sleeping on a cancelled or terminal attempt.
-		if att, aErr := s.store.GetAttemptRecord(r.Context(), req.CallerAttemptID); aErr != nil || !protocol.IsActiveAttemptState(att.State) || att.CancelRequested || att.SteerInputID != "" {
+		// bus_read sleeping on a cancelled, terminal, or shutting-down server.
+		if s.lifeCtx != nil && s.lifeCtx.Err() != nil {
+			unregister()
+			waiter = nil
+		} else if att, aErr := s.store.GetAttemptRecord(r.Context(), req.CallerAttemptID); aErr != nil || !protocol.IsActiveAttemptState(att.State) || att.CancelRequested || att.SteerInputID != "" {
 			unregister()
 			waiter = nil
 		}
@@ -1139,14 +1142,20 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 	if waiter != nil {
 		timer := time.NewTimer(time.Duration(effectiveWaitMs) * time.Millisecond)
 		defer timer.Stop()
+		var lifeDone <-chan struct{}
+		if s.lifeCtx != nil {
+			lifeDone = s.lifeCtx.Done()
+		}
 		select {
 		case <-waiter.closeCh:
+		case <-lifeDone:
 		case <-r.Context().Done():
 		case <-timer.C:
 		case <-waiter.wakeCh:
 		}
 		unlockPost := s.bus.lockTaskMailbox(req.CallerTaskID)
-		shouldReadAfterWake := s.finishBusReadStandbyWait(req.CallerTaskID, waiter) && r.Context().Err() == nil
+		lifeAlive := s.lifeCtx == nil || s.lifeCtx.Err() == nil
+		shouldReadAfterWake := s.finishBusReadStandbyWait(req.CallerTaskID, waiter) && r.Context().Err() == nil && lifeAlive
 		if shouldReadAfterWake {
 			if att, aErr := s.store.GetAttemptRecord(r.Context(), req.CallerAttemptID); aErr != nil || !protocol.IsActiveAttemptState(att.State) || att.CancelRequested || att.SteerInputID != "" {
 				shouldReadAfterWake = false
@@ -1155,7 +1164,7 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 		if !shouldReadAfterWake {
 			unlockPost()
 			emptyResp := busReadMessagesResponse{Messages: []busDirectMessage{}}
-			if r.Context().Err() == nil {
+			if r.Context().Err() == nil && lifeAlive {
 				if ur, uErr := s.store.GetTaskHumanReadStatus(r.Context(), req.CallerTaskID); uErr == nil && ur != "" {
 					emptyResp.UserRead = ur
 				}

@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -628,4 +630,123 @@ func TestLongPollNoSpinLeaseSeqHTTPAndLargePayload(t *testing.T) {
 	if err != nil || len(pullBig.Items) != 1 || pullBig.Items[0].Summary != bigBody {
 		t.Fatalf("expected intact 3.1 MiB '<>' feed item over HTTP, got len=%d err=%v", len(pullBig.Items), err)
 	}
+}
+
+func TestWakeListMultiStateAndActiveNotHiddenBehindAcked(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "bus.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	const token = "wake-list-token"
+	srv := New(Options{
+		Store:          st,
+		HTTPListen:     "127.0.0.1:0",
+		HTTPToken:      token,
+		DisableBgLoops: true,
+	})
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer func() {
+		shCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shCtx)
+	}()
+
+	hostID := "orbit-hub"
+	zero := int64(0)
+	mb := "task:hebi8_main"
+	if _, err := st.UpsertMailbox(ctx, model.UpsertMailboxRequest{
+		MailboxID:  mb,
+		HostID:     &hostID,
+		DebounceMs: &zero,
+	}); err != nil {
+		t.Fatalf("upsert mailbox: %v", err)
+	}
+
+	// Seed 65 historical acked tickets followed by 210 old failed tickets, then 1 leased and 1 pending ticket.
+	for i := 1; i <= 65; i++ {
+		if _, err := st.SendDirectMessage(ctx, model.SayRequest{
+			ToMailboxID: mb, FromMailboxID: "user", Body: fmt.Sprintf("acked-%d", i),
+		}); err != nil {
+			t.Fatalf("send acked %d: %v", i, err)
+		}
+		claimed, err := st.ClaimWakeTickets(ctx, model.ClaimWakeRequest{HostID: hostID, LeaseOwner: "hub", Limit: 5})
+		if err != nil || len(claimed) != 1 {
+			t.Fatalf("claim acked %d: %v len=%d", i, err, len(claimed))
+		}
+		if _, err := st.AckWakeTicket(ctx, model.AckWakeRequest{
+			TicketID: claimed[0].TicketID, LeaseOwner: "hub", LeaseSeq: claimed[0].LeaseSeq, ConsumeItems: true,
+		}); err != nil {
+			t.Fatalf("ack %d: %v", i, err)
+		}
+	}
+
+	// Create 210 failed tickets via direct store insert to simulate long-running DLQ history.
+	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		for i := 1; i <= 210; i++ {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO wake_tickets(ticket_id, host_id, mailbox_id, reason, priority, summary, msg_ids_json, feed_seqs_json, state, attempts, available_at_ms, created_at, updated_at)
+				VALUES (?, ?, ?, 'direct_message', 'normal', 'old fail', ?, '[]', 'failed', 5, 1, ?, ?)
+			`, fmt.Sprintf("wt_fail_%03d", i), hostID, mb, fmt.Sprintf(`["msg_fail_%03d"]`, i), int64(i), int64(i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed failed tickets: %v", err)
+	}
+
+	// Add 1 leased ticket + 1 pending ticket AFTER all 275 historical tickets.
+	if _, err := st.SendDirectMessage(ctx, model.SayRequest{
+		ToMailboxID: mb, FromMailboxID: "user", Body: "active-leased",
+	}); err != nil {
+		t.Fatalf("send leased: %v", err)
+	}
+	leasedClaim, err := st.ClaimWakeTickets(ctx, model.ClaimWakeRequest{HostID: hostID, LeaseOwner: "hub", Limit: 5, LeaseMs: 30000})
+	if err != nil || len(leasedClaim) != 1 {
+		t.Fatalf("claim leased: %v len=%d", err, len(leasedClaim))
+	}
+	if _, err := st.SendDirectMessage(ctx, model.SayRequest{
+		ToMailboxID: mb, FromMailboxID: "user", Body: "active-pending",
+	}); err != nil {
+		t.Fatalf("send pending: %v", err)
+	}
+
+	// 1. Multi-state query state=pending,leased,failed&limit=200 must put active tickets FIRST (never hidden
+	//    behind 65 acked OR 210 old failed tickets) and include newest failed tickets.
+	var multiResp struct {
+		Tickets []model.WakeTicket `json:"tickets"`
+	}
+	busRequest(t, srv, "/v1/wake/list?host_id=orbit-hub&mailbox_id="+mb+"&state=pending,leased,failed&limit=200", "", http.StatusOK, &multiResp)
+	if len(multiResp.Tickets) != 200 {
+		t.Fatalf("expected 200 tickets, got %d", len(multiResp.Tickets))
+	}
+	if multiResp.Tickets[0].State != model.WakeStateLeased || multiResp.Tickets[1].State != model.WakeStatePending {
+		t.Fatalf("expected leased then pending first (FIFO), got [0]=%s [1]=%s", multiResp.Tickets[0].State, multiResp.Tickets[1].State)
+	}
+	if multiResp.Tickets[2].TicketID != "wt_fail_210" {
+		t.Fatalf("expected newest failed ticket wt_fail_210 at index 2, got %s", multiResp.Tickets[2].TicketID)
+	}
+	for _, tk := range multiResp.Tickets {
+		if tk.State == model.WakeStateAcked || tk.State == model.WakeStateSkipped {
+			t.Fatalf("multi-state filter leaked settled ticket: %+v", tk)
+		}
+	}
+
+	// 2. state=active returns strictly pending + leased tickets in FIFO order.
+	var activeResp struct {
+		Tickets []model.WakeTicket `json:"tickets"`
+	}
+	busRequest(t, srv, "/v1/wake/list?host_id=orbit-hub&mailbox_id="+mb+"&state=active&limit=50", "", http.StatusOK, &activeResp)
+	if len(activeResp.Tickets) != 2 || activeResp.Tickets[0].State != model.WakeStateLeased || activeResp.Tickets[1].State != model.WakeStatePending {
+		t.Fatalf("expected strictly [leased, pending] for state=active, got %+v", activeResp.Tickets)
+	}
+
+	// 3. Invalid limit with state filter returns 400.
+	busRequest(t, srv, "/v1/wake/list?host_id=orbit-hub&mailbox_id="+mb+"&state=active&limit=201", "", http.StatusBadRequest, nil)
+	busRequest(t, srv, "/v1/wake/list?host_id=orbit-hub&mailbox_id="+mb+"&state=active&limit=0", "", http.StatusBadRequest, nil)
 }

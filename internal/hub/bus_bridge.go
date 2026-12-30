@@ -127,14 +127,15 @@ type busDirectMessage struct {
 }
 
 type busSayRequest struct {
-	ToMailboxID    string          `json:"to_mailbox_id"`
-	FromMailboxID  string          `json:"from_mailbox_id"`
-	ReplyToMsgID   string          `json:"reply_to_msg_id,omitempty"`
-	Priority       string          `json:"priority,omitempty"`
-	Body           string          `json:"body"`
-	Meta           json.RawMessage `json:"meta,omitempty"`
-	IdempotencyKey string          `json:"idempotency_key,omitempty"`
-	NoWake         bool            `json:"no_wake,omitempty"`
+	ToMailboxID     string          `json:"to_mailbox_id"`
+	FromMailboxID   string          `json:"from_mailbox_id"`
+	ReplyToMsgID    string          `json:"reply_to_msg_id,omitempty"`
+	Priority        string          `json:"priority,omitempty"`
+	Body            string          `json:"body"`
+	Meta            json.RawMessage `json:"meta,omitempty"`
+	IdempotencyKey  string          `json:"idempotency_key,omitempty"`
+	NoWake          bool            `json:"no_wake,omitempty"`
+	SkipStandbyWake bool            `json:"-"`
 }
 
 // busMessageEnvelope is the authoritative, Hub-injected sender & causal metadata stored under meta_json.envelope.
@@ -445,8 +446,9 @@ type BusBridge struct {
 
 	selfHealOnce sync.Once
 
-	// Strict lock ordering: taskMailboxLocks (outer: WakeClaimLoop delivery & bus_read)
-	// MUST always be acquired before taskSyncLocks (inner: SyncTaskFromStore & mirroring).
+	// Strict global lock hierarchy: taskMailboxLocks (1) -> taskSyncLocks (2) -> childReceiptLocks (3).
+	// Callers holding childReceiptLocks MUST pass SkipStandbyWake: true to Say and call
+	// WakeTaskStandbyAfterSay only after releasing childReceiptLocks.
 	taskMailboxMu    sync.Mutex
 	taskMailboxLocks map[string]*sync.Mutex
 
@@ -837,17 +839,27 @@ func (b *BusBridge) UpdatePresence(ctx context.Context, mailboxID, presence stri
 	}, nil)
 }
 
+// WakeTaskStandbyAfterSay wakes any registered bus_read(wait_ms>0) standby waiter for targetTaskID
+// under taskMailboxLocks (level 1). Callers holding inner locks such as childReceiptLocks MUST pass
+// SkipStandbyWake: true to Say and call this helper strictly after releasing those locks.
+func (b *BusBridge) WakeTaskStandbyAfterSay(targetTaskID, msgID string) {
+	if b == nil || b.server == nil || strings.TrimSpace(targetTaskID) == "" {
+		return
+	}
+	// Acquire lockTaskMailbox after /v1/messages/say commits so if an in-flight
+	// bus_read(wait_ms>0) just read an empty mailbox and is mid-registration, we
+	// wait for registerBusReadStandby before waking it.
+	unlock := b.lockTaskMailbox(targetTaskID)
+	b.server.wakeBusReadStandbyForMsg(targetTaskID, msgID)
+	unlock()
+}
+
 func (b *BusBridge) Say(ctx context.Context, req busSayRequest) (busSayResponse, error) {
 	var resp busSayResponse
 	err := b.doJSON(ctx, nil, http.MethodPost, "/v1/messages/say", req, &resp)
-	if err == nil && !req.NoWake && !resp.Deduplicated && b.server != nil {
+	if err == nil && !req.NoWake && !req.SkipStandbyWake && !resp.Deduplicated && b.server != nil {
 		if targetTaskID, ok := parseTaskMailboxID(req.ToMailboxID); ok {
-			// Acquire lockTaskMailbox after /v1/messages/say commits so if an in-flight
-			// bus_read(wait_ms>0) just read an empty mailbox and is mid-registration, we
-			// wait for registerBusReadStandby before waking it.
-			unlock := b.lockTaskMailbox(targetTaskID)
-			b.server.wakeBusReadStandbyForMsg(targetTaskID, resp.Message.MsgID)
-			unlock()
+			b.WakeTaskStandbyAfterSay(targetTaskID, resp.Message.MsgID)
 		}
 	}
 	return resp, err

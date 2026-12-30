@@ -119,13 +119,17 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 		return
 	}
 
-	// Serialize WakeClaimLoop delivery with bus_read on the same task mailbox so a direct
-	// message can never be both inspected/delivered by WakeClaimLoop and consumed by bus_read.
+	// Flush any overflowed delegation_batched receipts AFTER taskMailboxLocks unlocks (LIFO defer order).
+	var flushOverflowBatched bool
+	defer func() {
+		if flushOverflowBatched {
+			b.server.maybeFlushBatchedDelegationsForHebi8(ctx)
+		}
+	}()
 	unlockMailbox := b.lockTaskMailbox(taskID)
 	defer unlockMailbox()
 
-	// Crash-recovery idempotency guard: if this ticket was already durably committed to Orbit Store
-	// before a prior crash (prior to AckWake), replay the exact saved consumed subset without double delivery.
+	// Crash-recovery idempotency guard: replay saved consumed subset without double delivery.
 	if receipt, delivered, dErr := b.server.store.GetBusWakeReceipt(ctx, tk.TicketID); dErr != nil {
 		b.nackWakeWithAlert(ctx, taskID, tk, leaseOwner, dErr.Error(), 3000)
 		return
@@ -135,6 +139,7 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 			if len(receipt.ConsumedMsgIDs) > 0 {
 				_, _ = b.AckMessages(ctx, tk.MailboxID, receipt.ConsumedMsgIDs, nil)
 			}
+			flushOverflowBatched = receipt.RequeueRemaining
 		} else {
 			_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, true)
 		}
@@ -391,11 +396,10 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 		return
 	}
 
-	// Only AFTER followupTaskWithTrigger has durably committed to Orbit Store:
-	// atomically ack the ticket AND consume ONLY the exact subset included in this prompt
-	// (plus terminal pending_input cleanup IDs), requeuing any 8000-rune overflow tail cleanly.
+	// Ack ticket & consume only included subset; flush any overflowed delegation_batched tail after unlock.
 	_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, consumedMsgIDs, built.IncludedFeedSeqs, built.HasOverflow)
-	b.ackIncludedBatchedMessages(ctx, tk.MailboxID, built.IncludedMsgIDs, batchedMsgSet)
+	hasRemainingBatched := b.ackIncludedBatchedMessages(ctx, tk.MailboxID, built.IncludedMsgIDs, batchedMsgSet)
+	flushOverflowBatched = built.HasOverflow && hasRemainingBatched
 }
 
 type spawnMailboxConfig struct {
