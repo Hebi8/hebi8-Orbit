@@ -104,10 +104,70 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
       });
     }
     if (process) {
-      event('acp.thought_batch', { text: '先复现网络切换，再比对两次读取的内容摘要和预览位置。' });
-      for (const [name, title] of [
-        ['read', 'src/connection.ts'], ['read', 'src/media.ts'], ['edit', 'src/connection.ts'], ['shell', 'pnpm test'],
-      ]) event('acp.tool_call', { toolCallId: `step-${seq}`, name, title, status: 'completed' });
+      const root = attempt.worktreePath || '/home/orbit/Projects/Orbit';
+      event('acp.thought_batch', {
+        text:
+          '先复现网络切换，确认 `src/connection.ts` 与 `src/media.ts` 在重连前后不会重建对象地址。\n\n' +
+          '需要重点核对两处边界：\n' +
+          '- 重连退避定时器在离线期间不重复触发\n' +
+          '- Blob 缓存按内容摘要命中，保持当前滚动与预览位置',
+      });
+      event('acp.tool_call', {
+        toolCallId: `step-${attempt.attemptId}-r1`,
+        name: 'read_file',
+        title: 'src/connection.ts',
+        kind: 'read',
+        status: 'completed',
+        locations: [{ path: `${root}/src/connection.ts`, line: 1, endLine: 42 }],
+      });
+      event('acp.tool_call', {
+        toolCallId: `step-${attempt.attemptId}-r2`,
+        name: 'read_file',
+        title: 'src/media.ts',
+        kind: 'read',
+        status: 'completed',
+        locations: [{ path: `${root}/src/media.ts`, line: 18, endLine: 64 }],
+      });
+      event('acp.tool_call', {
+        toolCallId: `step-${attempt.attemptId}-e1`,
+        name: 'edit_file',
+        title: 'src/connection.ts',
+        kind: 'edit',
+        status: 'completed',
+        locations: [{ path: `${root}/src/connection.ts`, line: 14, endLine: 36 }],
+        diffStats: { added: 6, removed: 2 },
+        diff: [
+          '@@ -14,8 +14,12 @@',
+          '   socket.onopen = () => {',
+          '-    setStatus(\'online\');',
+          '+    delay = initialDelay;',
+          '+    setStatus(\'in-orbit\');',
+          '+    resumeFromLastEvent(socket);',
+          '   };',
+          '   socket.onclose = () => {',
+          '-    setTimeout(() => connect(url), retryMs);',
+          '+    if (stopped) return;',
+          '+    setStatus(\'coasting\');',
+          '+    timer = window.setTimeout(open, delay);',
+          '   };',
+        ].join('\n'),
+      });
+      event('acp.tool_call', {
+        toolCallId: `step-${attempt.attemptId}-c1`,
+        name: 'run_command',
+        title: 'pnpm --dir web test',
+        kind: 'execute',
+        status: 'completed',
+        command: 'pnpm --dir web test -- tests/blobCache.test.mjs tests/connection.test.mjs',
+        exitCode: 0,
+        output: [
+          ' ✓ tests/blobCache.test.mjs (6 tests) 18ms',
+          ' ✓ tests/connection.test.mjs (9 tests) 31ms',
+          '',
+          ' Test Files  2 passed (2)',
+          '      Tests  15 passed (15)',
+        ].join('\n'),
+      });
     }
     if (task.taskId === 'hebi8' && attemptNo === 1) {
       event('acp.message_batch', { text: '核对会话和交付记录。', phase: 'commentary' });
@@ -195,9 +255,28 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
         text: '先复现弱网切换并核对连接环与本地媒体缓存，马上给你整理对比表。',
         source: 'bus_say',
       });
-      event('acp.thought_batch', { text: '检查连接状态与已读图片对象地址在重连前后的稳定性。' });
-      event('acp.tool_call', { toolCallId: `step-${attempt.attemptId}-1`, name: 'read', title: 'src/connection.ts', status: 'completed' });
-      event('acp.tool_call', { toolCallId: `step-${attempt.attemptId}-2`, name: 'read', title: 'src/media.ts', status: 'completed' });
+      const root = attempt.worktreePath || '/home/orbit/Projects/Orbit';
+      event('acp.thought_batch', {
+        text:
+          '检查连接状态与已读图片对象地址在重连前后的稳定性。\n\n' +
+          '先读取 `src/connection.ts` 与 `src/media.ts`，确认重连时不会清空已缓存的 `blob:` URL。',
+      });
+      event('acp.tool_call', {
+        toolCallId: `step-${attempt.attemptId}-1`,
+        name: 'read_file',
+        title: 'src/connection.ts',
+        kind: 'read',
+        status: 'completed',
+        locations: [{ path: `${root}/src/connection.ts`, line: 1, endLine: 48 }],
+      });
+      event('acp.tool_call', {
+        toolCallId: `step-${attempt.attemptId}-2`,
+        name: 'read_file',
+        title: 'src/media.ts',
+        kind: 'read',
+        status: 'completed',
+        locations: [{ path: `${root}/src/media.ts`, line: 12, endLine: 52 }],
+      });
       parent.inTurnInputs = [
         {
           inputId: 'input-illustration',
@@ -378,7 +457,16 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
     },
     (attempt, event) => {
       event('acp.thought_batch', { text: '定时唤醒触发，运行媒体缓存与分屏对齐回归套件并汇总结果。' });
-      event('acp.tool_call', { toolCallId: `step-${attempt.attemptId}-1`, name: 'shell', title: 'pnpm --dir web test', status: 'completed' });
+      event('acp.tool_call', {
+        toolCallId: `step-${attempt.attemptId}-1`,
+        name: 'run_command',
+        title: 'pnpm --dir web test',
+        kind: 'execute',
+        status: 'completed',
+        command: 'pnpm --dir web test',
+        exitCode: 0,
+        output: ' Test Files  42 passed (42)\n      Tests  318 passed (318)\n   Duration  3.84s',
+      });
       const responseEv = event('acp.message_batch', {
         text:
           '### 媒体缓存与分屏回归结果\n\n' +

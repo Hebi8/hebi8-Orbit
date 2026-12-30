@@ -238,7 +238,7 @@ test('Turn folds routine warm token usage inside ProcessGroup and avoids duplica
     },
     makeProcessEvents('att_warm_proc'),
   );
-  expect(warm.host.querySelector('.proc-summary').textContent).toContain('过程 · 思考与 1 步调用');
+  expect(warm.host.querySelector('.proc-summary').textContent).toContain('思考 · 1 步');
   expect(warm.host.querySelector('[data-token-usage]')).toBeNull();
   await act(async () => warm.host.querySelector('.proc-summary').click());
   const warmExpanded = warm.host.querySelector('.proc-body .proc-token-meta[data-token-usage]');
@@ -267,7 +267,7 @@ test('Turn folds routine warm token usage inside ProcessGroup and avoids duplica
   expect(collapsedBadges).toHaveLength(1);
   expect(collapsedBadges[0].classList.contains('proc-reset-meta')).toBe(true);
   expect(collapsedBadges[0].textContent).toBe('冷恢复 · in 96.4k · cache write 91k · out 840');
-  expect(cold.host.querySelector('.proc-summary').textContent).toContain('过程 · 思考与 1 步调用');
+  expect(cold.host.querySelector('.proc-summary').textContent).toContain('思考 · 1 步');
   await act(async () => cold.host.querySelector('.proc-summary').click());
   expect(cold.host.querySelector('.proc-summary .proc-reset-meta')).toBeNull();
   const expandedBadges = cold.host.querySelectorAll('[data-token-usage]');

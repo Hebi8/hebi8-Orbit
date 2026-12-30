@@ -2,6 +2,19 @@ import type { AssistantPhase, EventRecord, InTurnInput } from '../generated/prot
 import { toolVerb } from './format.ts';
 import { thoughtParagraphs } from './thoughtPreview.ts';
 
+export type ToolStepKind = 'read' | 'edit' | 'execute' | 'search' | 'fetch' | 'collab' | 'other';
+
+export interface ToolLocation {
+  path: string;
+  line?: number;
+  endLine?: number;
+}
+
+export interface ToolDiffStats {
+  added: number;
+  removed: number;
+}
+
 export interface ToolStep {
   id: string;
   name: string;
@@ -9,6 +22,236 @@ export interface ToolStep {
   status: string;
   verb: string;
   seq: number;
+  kind?: ToolStepKind;
+  locations?: ToolLocation[];
+  command?: string;
+  exitCode?: number;
+  diff?: string;
+  diffStats?: ToolDiffStats;
+  output?: string;
+  args?: string;
+}
+
+const VALID_TOOL_KINDS = new Set<ToolStepKind>(['read', 'edit', 'execute', 'search', 'fetch', 'collab', 'other']);
+
+const KIND_TO_VERB: Record<ToolStepKind, string> = {
+  read: '读取',
+  edit: '编辑',
+  execute: '运行',
+  search: '搜索',
+  fetch: '获取',
+  collab: '协作',
+  other: '工具',
+};
+
+const VERB_TO_KIND: Record<string, ToolStepKind> = {
+  读取: 'read',
+  编辑: 'edit',
+  运行: 'execute',
+  搜索: 'search',
+  获取: 'fetch',
+  协作: 'collab',
+  工具: 'other',
+};
+
+function parseToolKind(raw: unknown): ToolStepKind | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const k = raw.trim().toLowerCase() as ToolStepKind;
+  return VALID_TOOL_KINDS.has(k) ? k : undefined;
+}
+
+function parsePositiveInt(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  const n = Math.trunc(raw);
+  return n > 0 ? n : undefined;
+}
+
+function parseToolLocations(raw: unknown): ToolLocation[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: ToolLocation[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const path = typeof obj.path === 'string' ? obj.path.trim() : '';
+    if (!path) continue;
+    const line = parsePositiveInt(obj.line);
+    const endLineRaw = parsePositiveInt(obj.endLine);
+    const endLine = line && endLineRaw && endLineRaw >= line ? endLineRaw : undefined;
+    out.push({
+      path,
+      ...(line !== undefined ? { line } : {}),
+      ...(endLine !== undefined ? { endLine } : {}),
+    });
+    if (out.length >= 8) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function parseToolDiffStats(raw: unknown): ToolDiffStats | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const added = typeof obj.added === 'number' && Number.isFinite(obj.added) ? Math.max(0, Math.trunc(obj.added)) : undefined;
+  const removed = typeof obj.removed === 'number' && Number.isFinite(obj.removed) ? Math.max(0, Math.trunc(obj.removed)) : undefined;
+  if (added === undefined && removed === undefined) return undefined;
+  return { added: added ?? 0, removed: removed ?? 0 };
+}
+
+function mergeToolLocations(
+  existing: readonly ToolLocation[] | undefined,
+  incoming: ToolLocation[],
+): ToolLocation[] {
+  if (!existing || existing.length === 0) return incoming;
+  const norm = (p: string) => p.trim().replace(/\/+$/, '');
+  const merged = incoming.map((loc) => {
+    const key = norm(loc.path);
+    const prev = existing.find((e) => norm(e.path) === key);
+    if (!prev) return loc;
+    if (loc.line === undefined && prev.line !== undefined) {
+      return {
+        ...loc,
+        line: prev.line,
+        ...(prev.endLine !== undefined ? { endLine: prev.endLine } : {}),
+      };
+    }
+    if (loc.line !== undefined && loc.line === prev.line && loc.endLine === undefined && prev.endLine !== undefined) {
+      return { ...loc, endLine: prev.endLine };
+    }
+    return loc;
+  });
+  return merged.slice(0, 8);
+}
+
+function classifyToolKindByName(name: string): ToolStepKind | undefined {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return undefined;
+  if (/(orbit_spawn_child|orbit_send_child|orbit_list_children|orbit_read_child|orbit_cancel_child|invoke_subagent|manage_subagents|post_message|board_post|read_board|send_message|\bswarm\b)/.test(lower)) {
+    return 'collab';
+  }
+  if (/^(?:call_mcp_tool|mcp__|mcp_|bus_|h8s_|h8c_|orbit_)/.test(lower)) {
+    return 'other';
+  }
+  if (/(edit|write|patch|replace|create_file|apply_patch|delete_file|notebook_edit)/.test(lower)) return 'edit';
+  if (/^(?:read|read_file|view_file|view_file_outline|view_code_item|open_file|cat|read_resource)$/.test(lower) || /read_file|view_file/.test(lower)) return 'read';
+  if (/(grep|search_files|find_by_name|find_files|glob|list_dir|list_directory|ripgrep|\brg\b|\bsearch\b)/.test(lower)) return 'search';
+  if (/(fetch|web_search|search_web|read_url|http|browse)/.test(lower)) return 'fetch';
+  if (/(run_command|bash|shell|exec|terminal|command)/.test(lower)) return 'execute';
+  return undefined;
+}
+
+/** Resolves the normalized kind of a ToolStep, supporting both new structured payloads and legacy events. */
+export function inferToolStepKind(
+  step: Pick<ToolStep, 'kind' | 'name' | 'title' | 'verb' | 'command' | 'diff'>,
+): ToolStepKind {
+  if (step.kind && VALID_TOOL_KINDS.has(step.kind)) return step.kind;
+  if (step.diff) return 'edit';
+  if (step.command) return 'execute';
+  // Legacy codex-acp events persisted name="exec_command" alongside semantic titles like "Read file 'src/main.ts'".
+  const titleTrim = (step.title || '').trim();
+  if (/^read\s+file\b/i.test(titleTrim)) return 'read';
+  if (/^(?:edit|write)\s+file\b/i.test(titleTrim)) return 'edit';
+  const fromName = classifyToolKindByName(step.name || '');
+  if (fromName) return fromName;
+  if (step.verb && VERB_TO_KIND[step.verb]) return VERB_TO_KIND[step.verb];
+  const fallbackVerb = toolVerb(step.name || '', step.title || '');
+  return VERB_TO_KIND[fallbackVerb] ?? 'other';
+}
+
+const KNOWN_EXTENSIONLESS_FILES = new Set([
+  'makefile', 'gnumakefile', 'dockerfile', 'justfile', 'gemfile', 'podfile', 'rakefile',
+  'cmakelists.txt', 'license', 'readme', 'changelog',
+]);
+
+const LEADING_FILE_VERB_RE = /^(?:(?:read|reading|view|viewing|open|edit|editing|write|writing|create|update|patch)(?:\s+file)?|读取|查看|编辑|修改|写入)\s+/i;
+const PAREN_LINES_RE = /\s*\((?:lines?\s*)?L?([1-9]\d*)(?:\s*[-–]\s*L?([1-9]\d*))?\)\s*$/i;
+const HASH_LINES_RE = /^(.*?)#L([1-9]\d*)(?:C[1-9]\d*)?(?:-L?([1-9]\d*)(?:C[1-9]\d*)?)?$/i;
+const COLON_LINES_RE = /^(.*?):L?([1-9]\d*)(?::([1-9]\d*)|-L?([1-9]\d*))?$/;
+const BARE_FILENAME_EXT_RE = /^\.?[^\s/:?#<>\\"`|*]+\.[A-Za-z0-9_-]{1,16}$/;
+
+function unwrapMatchedQuotes(raw: string): string {
+  const s = raw.trim();
+  if (
+    s.length >= 2 &&
+    ((s.startsWith('`') && s.endsWith('`')) ||
+      (s.startsWith('"') && s.endsWith('"')) ||
+      (s.startsWith("'") && s.endsWith("'")))
+  ) {
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function looksLikeFilePathCandidate(p: string): boolean {
+  if (!p || /[\x00-\x1f\x7f<>\\"`|*?]/u.test(p)) return false;
+  if (/^(?:https?|mailto|javascript|data|blob|file):/i.test(p)) return false;
+  if (p === '/' || p === '.' || p === '..' || p === '~' || p === '~/') return false;
+  if (p.endsWith('/')) return false;
+  if (p.startsWith('/') || p.startsWith('~/') || p.startsWith('./') || p.startsWith('../')) {
+    return p.length > 2;
+  }
+  if (p.includes('/')) {
+    if (!/\s/.test(p)) return true;
+    const base = p.slice(p.lastIndexOf('/') + 1);
+    return BARE_FILENAME_EXT_RE.test(base);
+  }
+  return BARE_FILENAME_EXT_RE.test(p) || KNOWN_EXTENSIONLESS_FILES.has(p.toLowerCase());
+}
+
+/** Parses a clean fallback file path (+ optional line/endLine) from legacy read/edit tool titles. */
+export function extractFallbackToolLocation(title: string): ToolLocation | undefined {
+  let raw = (title ?? '').trim();
+  if (!raw || raw.includes('\n')) return undefined;
+  raw = raw.replace(LEADING_FILE_VERB_RE, '').trim();
+  if (!raw) return undefined;
+
+  let line: number | undefined;
+  let endLine: number | undefined;
+
+  const parenMatch = PAREN_LINES_RE.exec(raw);
+  if (parenMatch) {
+    line = Number.parseInt(parenMatch[1], 10);
+    if (parenMatch[2]) endLine = Number.parseInt(parenMatch[2], 10);
+    raw = raw.slice(0, parenMatch.index).trim();
+  }
+  raw = unwrapMatchedQuotes(raw);
+  if (line === undefined) {
+    const hashMatch = HASH_LINES_RE.exec(raw);
+    if (hashMatch && hashMatch[1]) {
+      raw = unwrapMatchedQuotes(hashMatch[1]);
+      line = Number.parseInt(hashMatch[2], 10);
+      if (hashMatch[3]) endLine = Number.parseInt(hashMatch[3], 10);
+    }
+  }
+  if (line === undefined) {
+    const colonMatch = COLON_LINES_RE.exec(raw);
+    if (colonMatch && colonMatch[1]) {
+      raw = unwrapMatchedQuotes(colonMatch[1]);
+      line = Number.parseInt(colonMatch[2], 10);
+      if (colonMatch[4]) endLine = Number.parseInt(colonMatch[4], 10);
+    }
+  }
+  raw = unwrapMatchedQuotes(raw);
+
+  if (!looksLikeFilePathCandidate(raw)) return undefined;
+  const safeLine = line && Number.isSafeInteger(line) && line > 0 ? line : undefined;
+  const safeEnd = endLine && Number.isSafeInteger(endLine) && safeLine && endLine >= safeLine ? endLine : undefined;
+  return {
+    path: raw,
+    ...(safeLine !== undefined ? { line: safeLine } : {}),
+    ...(safeEnd !== undefined ? { endLine: safeEnd } : {}),
+  };
+}
+
+/** Returns explicit locations or a parsed fallback file location for read/edit steps. */
+export function resolveToolStepLocations(
+  step: Pick<ToolStep, 'kind' | 'name' | 'title' | 'verb' | 'locations' | 'command' | 'diff'>,
+): ToolLocation[] {
+  if (step.locations && step.locations.length > 0) return step.locations;
+  const kind = inferToolStepKind(step);
+  if (kind === 'read' || kind === 'edit') {
+    const fallback = extractFallbackToolLocation(step.title);
+    if (fallback) return [fallback];
+  }
+  return [];
 }
 
 export type WorkItem =
@@ -95,15 +338,17 @@ export function shouldForceDetailSurface(text: string): boolean {
 /** Consecutive completed reads become one directory row, retaining stable first-step identity. */
 export function groupReadSteps(items: WorkItem[]): (WorkItem | { kind: 'read_group'; key: string; steps: ToolStep[] })[] {
   const rows: (WorkItem | { kind: 'read_group'; key: string; steps: ToolStep[] })[] = [];
+  const isCompletedRead = (item: WorkItem): item is Extract<WorkItem, { kind: 'tool' }> =>
+    item.kind === 'tool' && inferToolStepKind(item.step) === 'read' && item.step.status === 'completed';
   for (let i = 0; i < items.length;) {
     const item = items[i];
-    if (item.kind !== 'tool' || item.step.verb !== '读取' || item.step.status !== 'completed') {
+    if (!isCompletedRead(item)) {
       rows.push(item); i++; continue;
     }
     const steps: ToolStep[] = [];
     while (i < items.length) {
       const next = items[i];
-      if (next.kind !== 'tool' || next.step.verb !== '读取' || next.step.status !== 'completed') break;
+      if (!isCompletedRead(next)) break;
       steps.push(next.step); i++;
     }
     if (steps.length > 1) rows.push({ kind: 'read_group', key: `reads-${steps[0].id}`, steps });
@@ -164,6 +409,7 @@ export function mergeTurnSegmentEvents(
 export function buildSegments(events: EventRecord[], inputs: readonly InTurnInput[] = []): Segment[] {
   const segs: Segment[] = [];
   const stepById = new Map<string, ToolStep>();
+  const explicitLocationsIds = new Set<string>();
   const seenBusReplyIds = new Set<string>();
   const humanInputSeqs = new Set<number>();
   const humanInputIds = new Set<string>();
@@ -325,17 +571,60 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
       case 'acp.tool_call':
       case 'acp.tool_call_update': {
         const id = str(p.toolCallId) || `anon${ev.seq}`;
+        const parsedKind = parseToolKind(p.kind);
+        const parsedLocs = parseToolLocations(p.locations);
+        const parsedCmd = str(p.command);
+        const parsedExit = num(p.exitCode);
+        const parsedDiff = str(p.diff);
+        const parsedDiffStats = parseToolDiffStats(p.diffStats);
+        const parsedOut = str(p.output);
+        const parsedArgs = str(p.args);
+
+        const applyDetails = (step: ToolStep) => {
+          if (parsedKind) step.kind = parsedKind;
+          if (parsedLocs) {
+            step.locations = mergeToolLocations(step.locations, parsedLocs);
+            explicitLocationsIds.add(id);
+          }
+          if (parsedCmd) step.command = parsedCmd;
+          if (parsedExit !== undefined) step.exitCode = Math.trunc(parsedExit);
+          if (parsedDiff) step.diff = parsedDiff;
+          if (parsedDiffStats) step.diffStats = parsedDiffStats;
+          if (parsedOut) step.output = parsedOut;
+          if (parsedArgs) step.args = parsedArgs;
+          const resolvedKind = inferToolStepKind(step);
+          step.verb = KIND_TO_VERB[resolvedKind];
+          if (!explicitLocationsIds.has(id)) {
+            if (resolvedKind === 'read' || resolvedKind === 'edit') {
+              const fb = extractFallbackToolLocation(step.title);
+              step.locations = fb ? [fb] : undefined;
+            } else {
+              step.locations = undefined;
+            }
+          }
+        };
+
         const existing = stepById.get(id);
         if (existing) {
           if (last?.kind === 'work') last.endedAt = ev.createdAt;
           if (str(p.name)) existing.name = str(p.name);
           if (str(p.title)) existing.title = str(p.title);
           if (str(p.status)) existing.status = str(p.status);
-          existing.verb = toolVerb(existing.name, existing.title);
+          applyDetails(existing);
           if (ev.kind === 'acp.tool_call' && p.late_arrival !== true) markWorkBoundary(ev.seq);
           break;
         }
-        const step: ToolStep = { id, name: str(p.name), title: str(p.title) || str(p.name) || '工具调用', status: str(p.status) || 'pending', verb: toolVerb(str(p.name), str(p.title)), seq: ev.seq };
+        const initName = str(p.name);
+        const initTitle = str(p.title) || initName || '工具调用';
+        const step: ToolStep = {
+          id,
+          name: initName,
+          title: initTitle,
+          status: str(p.status) || 'pending',
+          verb: toolVerb(initName, initTitle),
+          seq: ev.seq,
+        };
+        applyDetails(step);
         stepById.set(id, step);
         work(ev).items.push({ kind: 'tool', key: `tc${ev.seq}`, step });
         break;

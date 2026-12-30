@@ -160,7 +160,7 @@ test('one disclosure keeps intermediate updates readable and the final reply vis
   ];
   await act(async () => root.render(createElement(Segments, { segs })));
   expect(host.querySelectorAll('.proc-summary')).toHaveLength(1);
-  expect(host.querySelector('.proc-summary').textContent).toContain('过程 · 思考与 1 步调用');
+  expect(host.querySelector('.proc-summary').textContent).toContain('思考 · 1 步');
   expect(host.querySelector('.proc-details').textContent).not.toContain('paragraph');
   expect([...host.querySelectorAll('p')].map((p) => p.textContent)).toEqual(['Last paragraph']);
   await act(async () => host.querySelector('.proc-summary').click());

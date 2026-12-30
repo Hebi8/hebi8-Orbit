@@ -116,6 +116,7 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 		if wn := att.tracker.WorkerNameForToolCall(string(u.ToolCall.ToolCallId)); wn != "" {
 			evPayload["workerName"] = wn
 		}
+		enrichToolCallPayload(evPayload, u.ToolCall, att.tracker)
 		_, _ = r.enqueueOutbox(r.runCtx, attemptID, leaseToken, protocol.OutboxFrameEvents, map[string]any{
 			"kind":       string(protocol.EventACPToolCall),
 			"visibility": string(protocol.VisibilityRawACP),
@@ -159,6 +160,7 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 		if wn := att.tracker.WorkerNameForToolCall(string(u.ToolCallUpdate.ToolCallId)); wn != "" {
 			evPayload["workerName"] = wn
 		}
+		enrichToolCallUpdatePayload(evPayload, u.ToolCallUpdate, att.tracker)
 		_, _ = r.enqueueOutbox(r.runCtx, attemptID, leaseToken, protocol.OutboxFrameEvents, map[string]any{
 			"kind":       string(protocol.EventACPToolCall),
 			"visibility": string(protocol.VisibilityRawACP),

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useContext, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Activity, Square, X } from 'lucide-react';
 import type {
@@ -35,9 +35,9 @@ import {
   isNonHumanWakeupAttempt,
   resolveChildReceiptBody,
 } from '../lib/wakeup';
-import { ProcessStepsList } from '../session/Segments';
+import { formatProcessSummary, ProcessStepsList } from '../session/ProcessSteps';
 import { toast, useResting } from '../store/useWorkbenchStore';
-import { Md } from './Md';
+import { Md, MdLinkContext, MdLinkProvider } from './Md';
 import { StatusMark } from './StatusMark';
 
 function formatElapsed(ms: number): string {
@@ -71,6 +71,7 @@ export function Hebi8RunInspector({
 }: Hebi8RunInspectorProps) {
   const qc = useQueryClient();
   const resting = useResting();
+  const parentLinkCtx = useContext(MdLinkContext);
   const live = isAttemptLive(attempt.state);
   const raw = useAttemptRaw(attempt.attemptId, { enabled: true, live, immutable: !live });
   const [cancellingIds, setCancellingIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -158,16 +159,7 @@ export function Hebi8RunInspector({
     [attempt.tokenUsage, attempt.sessionResetReason],
   );
   const elapsedMs = (live ? now : attempt.finishedAt ?? attempt.startedAt) - attempt.startedAt;
-  const stepSummary =
-    thoughtCount && stepCount
-      ? `思考与 ${stepCount} 步调用`
-      : stepCount
-        ? `${stepCount} 步调用`
-        : thoughtCount
-          ? '思考'
-          : workItems.length
-            ? '进展'
-            : '';
+  const stepSummary = formatProcessSummary(thoughtCount, stepCount, workItems.length > 0);
 
   const fallbackWakeupBody =
     attemptChildResults.length === 0 && attempt.triggerKind === 'child_result' && attempt.promptText?.trim()
@@ -300,11 +292,19 @@ export function Hebi8RunInspector({
               本轮暂无内部工具或思考步骤
             </div>
           ) : (
-            <ProcessStepsList
-              items={workItems}
-              tokenMeta={turnTokenMeta}
-              resetKey={attempt.attemptId}
-            />
+            <MdLinkProvider
+              taskId={taskId}
+              attemptId={attempt.attemptId}
+              machineId={attempt.machineId || parentLinkCtx.machineId}
+              worktreePath={attempt.worktreePath || parentLinkCtx.worktreePath}
+              machines={machines ? [...machines] : parentLinkCtx.machines}
+            >
+              <ProcessStepsList
+                items={workItems}
+                tokenMeta={turnTokenMeta}
+                resetKey={attempt.attemptId}
+              />
+            </MdLinkProvider>
           )}
         </section>
       </div>

@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import type { EventRecord } from '../src/generated/protocol.ts';
-import { buildSegments, groupReadSteps, isSilentTurnCloseText, mergeTurnSegmentEvents, projectTurnMessages, selectTurnReply, shouldForceDetailSurface } from '../src/lib/segments.ts';
+import {
+  buildSegments,
+  extractFallbackToolLocation,
+  groupReadSteps,
+  inferToolStepKind,
+  isSilentTurnCloseText,
+  mergeTurnSegmentEvents,
+  projectTurnMessages,
+  resolveToolStepLocations,
+  selectTurnReply,
+  shouldForceDetailSurface,
+} from '../src/lib/segments.ts';
 import { cleanWakeupPrompt } from '../src/lib/wakeup.ts';
 import { latestThoughtParagraph, thoughtExcerpt, thoughtParagraphs, validThoughtParagraph } from '../src/lib/thoughtPreview.ts';
 
@@ -668,4 +679,140 @@ test('shouldForceDetailSurface enforces deterministic length, line, Markdown, an
   for (const [label, input, expected] of cases) {
     assert.equal(shouldForceDetailSurface(input), expected, label);
   }
+});
+
+test('buildSegments merges structured tool call detail fields in place and extracts fallback locations on legacy events', () => {
+  const segs = buildSegments([
+    ev(1, 'acp.tool_call', {
+      toolCallId: 'tc_read_1',
+      name: 'read_file',
+      title: 'src/editor_panel.ts',
+      kind: 'read',
+      status: 'completed',
+      locations: [{ path: '/repo/src/editor_panel.ts', line: 10, endLine: 45 }],
+    }),
+    ev(2, 'acp.tool_call', {
+      toolCallId: 'tc_read_legacy',
+      name: 'read',
+      title: 'Read web/src/index.css:12-30',
+      status: 'completed',
+    }),
+    ev(3, 'acp.tool_call', {
+      toolCallId: 'tc_edit_1',
+      name: 'edit_file',
+      title: 'src/app.ts',
+      kind: 'edit',
+      status: 'in_progress',
+      locations: [{ path: '/repo/src/app.ts', line: 5 }],
+    }),
+    ev(4, 'acp.tool_call_update', {
+      toolCallId: 'tc_edit_1',
+      status: 'completed',
+      diff: '@@ -5,1 +5,2 @@\n-old\n+new1\n+new2',
+      diffStats: { added: 2, removed: 1 },
+    }),
+    ev(5, 'acp.tool_call', {
+      toolCallId: 'tc_cmd_1',
+      name: 'run_command',
+      title: 'Run tests',
+      kind: 'execute',
+      status: 'in_progress',
+      command: 'go test ./internal/runner/...',
+    }),
+    ev(6, 'acp.tool_call_update', {
+      toolCallId: 'tc_cmd_1',
+      status: 'completed',
+      exitCode: 1,
+      output: 'FAIL TestFoo',
+    }),
+    ev(7, 'acp.tool_call', {
+      toolCallId: 'tc_mcp_1',
+      name: 'call_mcp_tool',
+      title: 'bus_read',
+      kind: 'other',
+      status: 'completed',
+      args: '{\n  "limit": 20\n}',
+      output: '{"messages":[]}',
+    }),
+  ]);
+
+  assert.equal(segs.length, 1);
+  if (segs[0].kind !== 'work') throw Error('expected work segment');
+  const steps = segs[0].items.map((it) => {
+    if (it.kind !== 'tool') throw Error('expected tool item');
+    return it.step;
+  });
+
+  // Adjacent completed reads (including a filename containing "editor") cluster into one read_group.
+  assert.equal(steps[0].kind, 'read');
+  assert.equal(steps[0].verb, '读取');
+  assert.deepEqual(steps[0].locations, [{ path: '/repo/src/editor_panel.ts', line: 10, endLine: 45 }]);
+  assert.deepEqual(steps[1].locations, [{ path: 'web/src/index.css', line: 12, endLine: 30 }]);
+  const grouped = groupReadSteps(segs[0].items);
+  assert.equal(grouped[0].kind, 'read_group');
+  if (grouped[0].kind === 'read_group') {
+    assert.equal(grouped[0].steps.length, 2);
+  }
+
+  // Edit step merged diff & diffStats in place while preserving locations.
+  assert.equal(steps[2].status, 'completed');
+  assert.deepEqual(steps[2].diffStats, { added: 2, removed: 1 });
+  assert.equal(steps[2].diff, '@@ -5,1 +5,2 @@\n-old\n+new1\n+new2');
+  assert.deepEqual(steps[2].locations, [{ path: '/repo/src/app.ts', line: 5 }]);
+
+  // Execute step merged exitCode & output while preserving command.
+  assert.equal(steps[3].command, 'go test ./internal/runner/...');
+  assert.equal(steps[3].exitCode, 1);
+  assert.equal(steps[3].output, 'FAIL TestFoo');
+
+  // MCP tool kept args & output with kind=other.
+  assert.equal(steps[4].kind, 'other');
+  assert.equal(steps[4].args, '{\n  "limit": 20\n}');
+  assert.equal(steps[4].output, '{"messages":[]}');
+
+  // Pure helper checks for fallback path parsing & kind inference.
+  assert.deepEqual(extractFallbackToolLocation('src/a.ts:15-40'), { path: 'src/a.ts', line: 15, endLine: 40 });
+  assert.deepEqual(extractFallbackToolLocation("Read file 'src/main.ts'"), { path: 'src/main.ts' });
+  assert.deepEqual(extractFallbackToolLocation("Read file 'src/main.ts:9-19'"), { path: 'src/main.ts', line: 9, endLine: 19 });
+  assert.deepEqual(extractFallbackToolLocation("Read file 'src/main.ts' (lines 9-19)"), { path: 'src/main.ts', line: 9, endLine: 19 });
+  assert.deepEqual(extractFallbackToolLocation('Edit README.md#L3-L9'), { path: 'README.md', line: 3, endLine: 9 });
+  assert.deepEqual(extractFallbackToolLocation('Makefile'), { path: 'Makefile' });
+  assert.equal(extractFallbackToolLocation('Run checks'), undefined);
+  assert.equal(extractFallbackToolLocation('https://example.com/doc.md'), undefined);
+  assert.equal(inferToolStepKind({ name: 'mcp__orbit__orbit_spawn_child', title: '', verb: '' }), 'collab');
+  assert.equal(inferToolStepKind({ name: 'read_file', title: 'src/editor.ts', verb: '' }), 'read');
+  assert.equal(inferToolStepKind({ name: 'exec_command', title: "Read file 'src/main.ts'", verb: '' }), 'read');
+  assert.deepEqual(
+    resolveToolStepLocations({ name: 'edit', title: 'src/legacy.go:42', verb: '编辑' }),
+    [{ path: 'src/legacy.go', line: 42 }],
+  );
+
+  // Historical Codex Read file + same-path location update without line numbers preserves prior line/endLine.
+  const codexSegs = buildSegments([
+    ev(10, 'acp.tool_call', {
+      toolCallId: 'tc_codex_hist_read',
+      name: 'exec_command',
+      title: "Read file 'src/main.ts'",
+      status: 'completed',
+    }),
+    ev(11, 'acp.tool_call', {
+      toolCallId: 'tc_range_patch',
+      name: 'read_file',
+      title: 'src/main.ts',
+      kind: 'read',
+      status: 'in_progress',
+      locations: [{ path: '/repo/src/main.ts', line: 9, endLine: 19 }],
+    }),
+    ev(12, 'acp.tool_call_update', {
+      toolCallId: 'tc_range_patch',
+      status: 'completed',
+      locations: [{ path: '/repo/src/main.ts' }],
+    }),
+  ]);
+  if (codexSegs[0].kind !== 'work') throw Error('expected work');
+  const histStep = codexSegs[0].items[0].kind === 'tool' ? codexSegs[0].items[0].step : null;
+  const patchStep = codexSegs[0].items[1].kind === 'tool' ? codexSegs[0].items[1].step : null;
+  assert.equal(histStep?.verb, '读取');
+  assert.deepEqual(histStep?.locations, [{ path: 'src/main.ts' }]);
+  assert.deepEqual(patchStep?.locations, [{ path: '/repo/src/main.ts', line: 9, endLine: 19 }]);
 });

@@ -3174,41 +3174,73 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .proc-details { border-left: 1.5px solid var(--line2); padding-left: 10px; margin: 0 0 10px; min-width: 0; }
 .proc-summary { display: inline-flex; align-items: center; gap: 6px; min-width: 0; padding: 2px 6px 2px 2px; margin-left: -2px; border: 0; border-radius: 5px; background: none; color: var(--muted); cursor: pointer; text-align: left; font-size: 12px; list-style: none; transition: color var(--motion-fast), background var(--motion-fast); }
 .proc-summary::-webkit-details-marker { display: none; }
-.proc-details > .proc-summary { display: flex; flex-direction: column; align-items: stretch; gap: 2px; min-height: 28px; justify-content: center; padding: 3px 7px 3px 6px; margin-left: -6px; width: calc(100% + 6px); border-radius: 6px; }
+.proc-details > .proc-summary { display: flex; flex-direction: column; align-items: stretch; gap: 2px; min-height: 28px; justify-content: center; padding: 3px 6px; margin-inline: -6px; width: calc(100% + 12px); border-radius: 6px; }
 .proc-summary:hover { color: var(--fg2); background: var(--hover); }
 .proc-heading { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
+.proc-live-spin { width: 10px; height: 10px; border-width: 1.35px; }
 .proc-status { flex: 0 1 auto; }
-.proc-counts { color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .proc-trail { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; flex: none; min-width: 0; }
 .proc-reset-meta { color: var(--warn); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .proc-timer { font-size: 10.5px; color: var(--faint); flex: none; }
-.proc-token-meta { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line); font-size: 10.5px; color: var(--faint); line-height: 1.45; overflow-wrap: anywhere; }
+.proc-token-meta { margin-top: 6px; padding-top: 5px; border-top: 1px solid var(--line); font-size: 10.5px; color: var(--faint); line-height: 1.45; overflow-wrap: anywhere; }
 .proc-token-meta.is-anomaly, .done-token-anomaly { color: var(--warn); }
 .turn-token-anomaly { border-left: 1.5px solid var(--warn); padding-left: 10px; margin: 0 0 10px; font-size: 11px; color: var(--warn); line-height: 1.45; overflow-wrap: anywhere; }
 .turn-token-hover { margin: -14px 0 2px; height: 12px; line-height: 12px; padding-left: 112px; min-width: 0; font-size: 10.5px; justify-content: flex-end; pointer-events: none; }
 .turn-token-hover > span { pointer-events: auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .proc-preview { font-size: 12px; line-height: 1.5; color: var(--muted); white-space: pre-line; overflow-wrap: anywhere; }
 .proc-chev { color: var(--faint); opacity: 0.45; flex: none; display: inline-grid; place-items: center; transition: opacity var(--motion-fast), transform var(--motion-fast); }
-.proc-summary:hover .proc-chev { opacity: 1; }
+.proc-summary:hover .proc-chev, .proc-step-button:hover .proc-chev { opacity: 1; }
 .proc-details.is-open > .proc-summary .proc-chev, .sub-quiet-details[open] > .proc-summary .proc-chev, .proc-row-open { transform: rotate(90deg); opacity: 0.9; }
-.proc-body { margin-top: 5px; min-width: 0; }
-.proc-directory-head { display: flex; justify-content: flex-end; }
-.proc-directory-head button { border: 0; padding: 1px 3px; background: none; color: var(--faint); font-size: 11px; cursor: pointer; }
-.proc-directory-head button:hover { color: var(--fg2); }
-.proc-steps, .proc-read-files { margin: 0; padding: 0; list-style: none; font-size: 12px; line-height: 1.5; color: var(--muted); }
-.proc-step { display: flex; align-items: center; gap: 7px; min-height: 24px; min-width: 0; width: 100%; }
-.proc-step-button { background: none; border: 0; border-radius: 4px; padding: 1px 3px; color: var(--muted); text-align: left; cursor: pointer; }
-.proc-step-button:hover { background: var(--hover); }
-.proc-step-k { color: var(--faint); font-size: 11px; flex: none; min-width: 28px; }
-.proc-step-tg { color: var(--fg2); flex: 1; min-width: 0; }
-.proc-progress {
-  display: flex;
-  gap: 4px;
-  padding: 3px 8px 5px 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  color: var(--muted);
-}
+.proc-body { margin-top: 4px; min-width: 0; }
+.proc-steps { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; font-size: 12px; line-height: 1.55; color: var(--muted); }
+.proc-step-item, .proc-read-group { min-width: 0; }
+.proc-thought, .proc-progress { margin: 0; padding: 3px 0; min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
+.proc-md { font-size: 12px; line-height: 1.55; color: var(--muted); }
+.proc-md > :first-child { margin-top: 0; }
+.proc-md > :last-child { margin-bottom: 0; }
+.proc-md p { margin: 0 0 5px; }
+.proc-md ul, .proc-md ol { margin: 2px 0 5px; padding-left: 18px; }
+.proc-md li { margin: 1px 0; }
+.proc-md strong { color: var(--fg2); font-weight: 500; }
+.proc-md code { font-size: 11px; }
+.proc-md pre { margin: 4px 0; }
+.proc-step { display: flex; align-items: center; gap: 8px; min-height: 24px; min-width: 0; width: 100%; padding: 2px 0; color: var(--muted); }
+.proc-step-button { background: none; border: 0; border-radius: 5px; margin-inline: -6px; padding: 2px 6px; width: calc(100% + 12px); color: var(--muted); text-align: left; cursor: pointer; transition: color var(--motion-fast), background var(--motion-fast); }
+.proc-step-button:hover { background: var(--hover); color: var(--fg2); }
+.proc-step-split { gap: 4px; margin-inline: -6px; padding: 0; width: calc(100% + 12px); }
+.proc-step-main-btn { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; min-height: 24px; padding: 2px 6px; border: 0; border-radius: 5px; background: none; color: var(--muted); text-align: left; cursor: pointer; transition: color var(--motion-fast), background var(--motion-fast); }
+.proc-step-main-btn:hover { background: var(--hover); color: var(--fg2); }
+.proc-step-main-btn:hover .proc-step-ico { color: var(--muted); }
+.proc-step-trail-btn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; flex: none; border: 0; border-radius: 5px; background: none; color: var(--faint); cursor: pointer; transition: color var(--motion-fast), background var(--motion-fast); }
+.proc-step-trail-btn:hover { background: var(--hover); color: var(--fg2); }
+.proc-step-trail-btn:hover .proc-chev { opacity: 1; }
+.proc-step-ico { width: 14px; height: 14px; flex: none; display: inline-flex; align-items: center; justify-content: center; color: var(--faint); transition: color var(--motion-fast); }
+.proc-step-button:hover .proc-step-ico { color: var(--muted); }
+.proc-step-tg { color: var(--fg2); flex: 1; min-width: 0; font-size: 12px; }
+.proc-step-tg.mono { font-size: 11.5px; }
+.proc-step-trail { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; flex: none; min-width: 0; }
+.proc-diff-stats { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; flex: none; }
+.proc-exit-tag { font-size: 10.5px; color: var(--muted); flex: none; }
+.proc-read-files { margin: 0; padding: 1px 0 4px 22px; list-style: none; display: flex; flex-direction: column; gap: 1px; font-size: 11.5px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
+.proc-read-file-btn { display: flex; align-items: center; min-height: 22px; min-width: 0; margin-inline: -6px; padding: 1px 6px; width: calc(100% + 12px); border: 0; border-radius: 5px; background: none; color: var(--muted); text-align: left; cursor: pointer; transition: color var(--motion-fast), background var(--motion-fast); }
+.proc-read-file-btn:hover { background: var(--hover); color: var(--fg2); }
+.proc-read-file-static { display: flex; align-items: center; min-height: 22px; padding: 1px 0; color: var(--faint); }
+.proc-detail-panel { margin: 3px 0 6px 22px; border: 1px solid var(--line); border-radius: 7px; background: color-mix(in srgb, var(--raised) 56%, transparent); overflow: hidden; min-width: 0; }
+.proc-detail-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px; border-bottom: 1px solid var(--line); font-size: 11px; color: var(--faint); }
+.proc-detail-kind { font-size: 10.5px; color: var(--faint); text-transform: lowercase; }
+.proc-detail-act { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 4px; font-size: 11px; color: var(--muted); transition: color var(--motion-fast), background var(--motion-fast); }
+.proc-detail-act:hover { color: var(--fg2); background: var(--hover); }
+.proc-detail-act.is-copied { color: var(--ok); }
+.proc-detail-cmd { margin: 0; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 11px; line-height: 1.45; color: var(--fg2); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 110px; overflow-y: auto; }
+.proc-detail-pre { margin: 0; padding: 7px 10px; font-size: 11px; line-height: 1.48; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; overscroll-behavior: contain; }
+.proc-detail-pre + .proc-detail-pre,
+.proc-diff + .proc-detail-pre { border-top: 1px solid var(--line); }
+.proc-diff { margin: 0; padding: 4px 0; font-size: 11px; line-height: 1.48; max-height: 260px; overflow: auto; overscroll-behavior: contain; }
+.proc-diff-ln { padding: 0 10px; white-space: pre; color: var(--muted); min-width: max-content; }
+.proc-diff-ln.is-add { background: var(--addbg); color: var(--add); }
+.proc-diff-ln.is-del { background: var(--delbg); color: var(--del); }
+.proc-diff-ln.is-hunk { color: var(--faint); background: color-mix(in srgb, var(--hover) 70%, transparent); padding-block: 1px; }
+.proc-diff-ln.is-meta { color: var(--faint); }
 .turn-answer { margin-block: 10px 16px; }
 .turn-answer-heading { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
 .turn-late { margin: 8px 0 14px; }
@@ -3555,10 +3587,6 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   line-height: 1.55;
   color: var(--fg2);
 }
-
-.proc-thought-full { color: var(--muted); padding: 3px 8px 8px 32px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.proc-read-files { padding: 2px 8px 6px 50px; color: var(--faint); overflow-wrap: anywhere; }
-.proc-read-files li { padding: 1px 0; }
 
 /* Unified Cross-Session Minimal Communication Rails: Outbound (↗), Inbound (↵), WakeupRail & Silent Patrol */
 .comm-track,
