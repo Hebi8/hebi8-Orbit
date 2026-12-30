@@ -396,6 +396,107 @@ func TestGetTaskTimeline_PopulatesReplyKindsAndSkipsFoldedPatrolsInInlineBudget(
 			t.Fatalf("expected %s excluded from RecentAttemptRaw", skipped)
 		}
 	}
+
+	// Verify non-PA subscribed_wakeup inline budget: ReplyKind="none" (single or chunked Done.,
+	// thoughts/commentary only) is skipped and never evicts real visible turns, while ReplyKind="prose"
+	// (substantive Markdown report, including after a prior commentary message) stays in the tail-6 inline budget.
+	seedTask(t, s, "tsk_sub_inline", "proj-a")
+	err = s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		insertSub := func(id string, no int, mode string, actor protocol.ActorKind, prompt string) error {
+			trigPayload := fmt.Sprintf(`{"prompt":%q,"initiatorActorKind":%q}`, prompt, string(actor))
+			_, e := tx.ExecContext(ctx, `
+				INSERT INTO attempts (
+					attempt_id, task_id, project_id, attempt_no, machine_id, adapter,
+					trigger_kind, trigger_payload_json, turn_presence_mode, state,
+					lease_token, lease_expires_at, started_at
+				) VALUES (?, 'tsk_sub_inline', 'proj-a', ?, 'hub-node', 'agy', 'followup', ?, ?, 'succeeded', ?, ?, ?)
+			`, id, no, trigPayload, mode, "lease_"+id, now+60_000, now+int64(no)*100)
+			return e
+		}
+		for i := 1; i <= 5; i++ {
+			if e := insertSub(fmt.Sprintf("sub_h%d", i), i, protocol.TurnPresenceHumanPresent, protocol.ActorHuman, fmt.Sprintf("q%d", i)); e != nil {
+				return e
+			}
+		}
+		if e := insertSub("sub_prose", 6, protocol.TurnPresenceSubscribedWakeup, protocol.ActorSystem, "[Bus Wakeup · child_result]\nreport"); e != nil {
+			return e
+		}
+		if e := insertSub("sub_silent_done", 7, protocol.TurnPresenceSubscribedWakeup, protocol.ActorSystem, "[Bus Wakeup · timer]\ncheck"); e != nil {
+			return e
+		}
+		if e := insertSub("sub_silent_chunked", 8, protocol.TurnPresenceSubscribedWakeup, protocol.ActorSystem, "[Bus Wakeup · timer]\nchunked check"); e != nil {
+			return e
+		}
+		if e := insertSub("sub_silent_empty", 9, protocol.TurnPresenceSubscribedWakeup, protocol.ActorSystem, "[Bus Wakeup · timer]\ncheck 2"); e != nil {
+			return e
+		}
+
+		seqNo := 0
+		insertSubEv := func(attID string, kind protocol.EventKind, payload string) error {
+			seqNo++
+			_, e := tx.ExecContext(ctx, `
+				INSERT INTO events (
+					event_id, stream_id, project_id, task_id, attempt_id,
+					actor_kind, actor_id, kind, visibility, payload_json, created_at
+				) VALUES (?, ?, 'proj-a', 'tsk_sub_inline', ?, 'agent', 'agy', ?, 'raw_acp', ?, ?)
+			`, fmt.Sprintf("ev_sub_%d", seqNo), attID, attID, string(kind), payload, now+int64(seqNo))
+			return e
+		}
+		for i := 1; i <= 5; i++ {
+			if e := insertSubEv(fmt.Sprintf("sub_h%d", i), protocol.EventACPMessageBatch, fmt.Sprintf(`{"text":"ans %d"}`, i)); e != nil {
+				return e
+			}
+		}
+		// Prior commentary messageId="a" followed by unphased substantive prose messageId="b" -> ReplyKind="prose".
+		if e := insertSubEv("sub_prose", protocol.EventACPMessageBatch, `{"messageId":"a","phase":"commentary","text":"Checking logs..."}`); e != nil {
+			return e
+		}
+		if e := insertSubEv("sub_prose", protocol.EventACPMessageBatch, `{"messageId":"b","text":"## Report\nAll findings ready."}`); e != nil {
+			return e
+		}
+		if e := insertSubEv("sub_silent_done", protocol.EventACPMessageBatch, `{"text":"Done."}`); e != nil {
+			return e
+		}
+		// Chunked silent close ("Done" + ".") must merge before silent-close classification -> ReplyKind="none".
+		if e := insertSubEv("sub_silent_chunked", protocol.EventACPMessageBatch, `{"messageId":"m_chunk","text":"Done"}`); e != nil {
+			return e
+		}
+		if e := insertSubEv("sub_silent_chunked", protocol.EventACPMessageBatch, `{"messageId":"m_chunk","text":"."}`); e != nil {
+			return e
+		}
+		if e := insertSubEv("sub_silent_empty", protocol.EventACPThoughtBatch, `{"text":"quiet"}`); e != nil {
+			return e
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed subscribed_wakeup inline data failed: %v", err)
+	}
+	subTL, err := s.GetTaskTimelineWithOptions(ctx, "tsk_sub_inline", store.TimelineOptions{InlineRecentRaw: true})
+	if err != nil {
+		t.Fatalf("GetTaskTimelineWithOptions(tsk_sub_inline) failed: %v", err)
+	}
+	gotSubKinds := make(map[string]protocol.AttemptReplyKind, len(subTL.Attempts))
+	for _, a := range subTL.Attempts {
+		gotSubKinds[a.AttemptID] = a.ReplyKind
+	}
+	if gotSubKinds["sub_prose"] != protocol.AttemptReplyProse ||
+		gotSubKinds["sub_silent_done"] != protocol.AttemptReplyNone ||
+		gotSubKinds["sub_silent_chunked"] != protocol.AttemptReplyNone ||
+		gotSubKinds["sub_silent_empty"] != protocol.AttemptReplyNone {
+		t.Fatalf("unexpected subscribed_wakeup replyKinds: %+v", gotSubKinds)
+	}
+	// All 5 visible human turns + sub_prose = exact 6 tail slots; chunked/single Done. must not evict sub_h1.
+	for _, wantID := range []string{"sub_h1", "sub_h2", "sub_h3", "sub_h4", "sub_h5", "sub_prose"} {
+		if _, ok := subTL.RecentAttemptRaw[wantID]; !ok {
+			t.Fatalf("expected visible turn %s in RecentAttemptRaw", wantID)
+		}
+	}
+	for _, skipped := range []string{"sub_silent_done", "sub_silent_chunked", "sub_silent_empty"} {
+		if _, ok := subTL.RecentAttemptRaw[skipped]; ok {
+			t.Fatalf("expected silent subscribed_wakeup %s excluded from RecentAttemptRaw", skipped)
+		}
+	}
 }
 
 func TestGetTaskTimeline_PopulatesAttemptInputIDsExcludingInTurnInputsAndSupportsHighContextInputLimit(t *testing.T) {

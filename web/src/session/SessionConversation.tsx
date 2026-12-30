@@ -320,18 +320,11 @@ export function SessionConversation({
   const resting = useResting();
   const remember = useWorkbenchStore((s) => s.rememberPrompt);
   const [editing, setEditing] = useState<PendingInput | null>(null);
-  const [liveAnimReady, setLiveAnimReady] = useState(false);
   const sessBodyRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const tlRef = useRef<HTMLDivElement | null>(null);
   const composingRef = useRef(false);
   const lastTypedAtRef = useRef(0);
-  useEffect(() => {
-    setLiveAnimReady(false);
-    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') return;
-    const id = window.requestAnimationFrame(() => setLiveAnimReady(true));
-    return () => window.cancelAnimationFrame(id);
-  }, [taskId]);
   const { onScroll, showScrollToBottom, hasNewReplies, scrollToBottom, restoreTurnId } = useSessionScrollMemory({
     taskId,
     worker,
@@ -1155,7 +1148,7 @@ export function SessionConversation({
             {hiddenVoicePrewarmProbes.map((a) => (
               <HiddenVoicePrewarmRawLoader key={`vp-raw-${a.attemptId}`} attemptId={a.attemptId} enabled={!enabledRawIds || enabledRawIds.has(a.attemptId)} live={isAttemptLive(a.state)} />
             ))}
-            <div className={`tl${liveAnimReady ? ' is-live-ready' : ''}`} ref={tlRef}>
+            <div className="tl" ref={tlRef}>
               {tl.attempts.length === 0 && (
                 emptySlot ? (
                   emptySlot

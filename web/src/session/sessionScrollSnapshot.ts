@@ -20,6 +20,63 @@ export interface VisibleReadAnchor {
 export const AT_BOTTOM_THRESHOLD_PX = 100;
 export const MAX_SCROLL_MEMORY_ENTRIES = 10;
 const STORAGE_KEY_BASE = 'orbit.sessionScrollMemory.v1';
+const SUBPIXEL_EPSILON = 0.005;
+
+/**
+ * Computes the non-negative top compensation in [0, 1) CSS px needed to lift a
+ * fractional border-box height or scroll target onto an exact integer CSS pixel boundary.
+ */
+export function computeSubpixelTopCompensation(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const frac = value - Math.floor(value);
+  if (frac < SUBPIXEL_EPSILON || frac > 1 - SUBPIXEL_EPSILON) return 0;
+  return Math.round((1 - frac) * 1e6) / 1e6;
+}
+
+function measureBorderBoxHeight(inner: HTMLElement): number {
+  const rectH = inner.getBoundingClientRect().height;
+  return Number.isFinite(rectH) && rectH > 0 ? rectH : 0;
+}
+
+function readAppliedTopCompensation(inner: HTMLElement | null | undefined): number {
+  if (!inner || !inner.style.marginTop) return 0;
+  const parsed = Number.parseFloat(inner.style.marginTop);
+  return Number.isFinite(parsed) && parsed > 0 && parsed < 1 ? parsed : 0;
+}
+
+function setTopCompensationPx(inner: HTMLElement | null | undefined, comp: number): void {
+  if (!inner) return;
+  const next = comp > 0 ? `${comp}px` : '';
+  if (inner.style.marginTop !== next) {
+    inner.style.marginTop = next;
+  }
+}
+
+/** Clears any inline subpixel top compensation applied to the timeline container. */
+export function clearSubpixelTopCompensation(inner: HTMLElement | null | undefined): void {
+  setTopCompensationPx(inner, 0);
+}
+
+/**
+ * Absorbs `.tl`'s fractional border-box height into a non-negative `margin-top` in [0, 1)px
+ * while `stage` overflows and sticks to bottom, preventing ~0.95px tail jitter when integer
+ * `scrollTop = scrollHeight` clamping meets progressive fractional-line-height hydration.
+ */
+export function applySubpixelBottomCompensation(
+  stage: HTMLElement,
+  inner: HTMLElement | null | undefined,
+): number {
+  if (!inner) return 0;
+  const height = measureBorderBoxHeight(inner);
+  const stageHeight = stage.clientHeight;
+  if (height <= 0 || stageHeight <= 0 || (height <= stageHeight && stage.scrollHeight <= stageHeight)) {
+    setTopCompensationPx(inner, 0);
+    return 0;
+  }
+  const comp = computeSubpixelTopCompensation(height);
+  setTopCompensationPx(inner, comp);
+  return comp;
+}
 
 export type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
@@ -349,10 +406,16 @@ export function captureStageScrollSnapshot(
 
 /**
  * Restores `stage.scrollTop` preferentially by matching `[data-read-anchor]` / `[data-event-id]`
- * or `[data-turn-anchor]` relative pixel offset, falling back to `saved.scrollTop`.
+ * or `[data-turn-anchor]` relative pixel offset, absorbing fractional scroll offsets into
+ * non-negative top compensation on `inner` when provided, and falling back to `saved.scrollTop`.
  */
-export function restoreStageScrollSnapshot(stage: HTMLElement, saved: SessionScrollSnapshot): boolean {
+export function restoreStageScrollSnapshot(
+  stage: HTMLElement,
+  saved: SessionScrollSnapshot,
+  inner?: HTMLElement | null,
+): boolean {
   let anchorEl: HTMLElement | null = null;
+  let savedOffset = saved.anchorOffset;
   if (saved.anchorId) {
     if (saved.anchorKind === 'read') {
       anchorEl = findReadAnchorElement(stage, saved.anchorId) ?? findTurnAnchorElement(stage, saved.anchorId);
@@ -363,9 +426,8 @@ export function restoreStageScrollSnapshot(stage: HTMLElement, saved: SessionScr
   if (!anchorEl && saved.turnAnchorId) {
     const turnEl = findTurnAnchorElement(stage, saved.turnAnchorId);
     if (turnEl && hasMeasuredRect(turnEl) && saved.turnAnchorOffset !== undefined) {
-      const curTurnOffset = turnEl.getBoundingClientRect().top - stage.getBoundingClientRect().top;
-      stage.scrollTop = Math.max(0, stage.scrollTop + (curTurnOffset - saved.turnAnchorOffset));
-      return true;
+      anchorEl = turnEl;
+      savedOffset = saved.turnAnchorOffset;
     }
   }
   if (
@@ -380,10 +442,30 @@ export function restoreStageScrollSnapshot(stage: HTMLElement, saved: SessionScr
   }
   if (anchorEl) {
     const curOffset = anchorEl.getBoundingClientRect().top - stage.getBoundingClientRect().top;
-    const targetTop = Math.max(0, stage.scrollTop + (curOffset - saved.anchorOffset));
-    stage.scrollTop = targetTop;
+    const ownInner = inner && inner.contains(anchorEl) ? inner : null;
+    const prevComp = readAppliedTopCompensation(ownInner);
+    const rawTargetTop = stage.scrollTop + (curOffset - savedOffset) - prevComp;
+    if (rawTargetTop <= 0) {
+      clearSubpixelTopCompensation(inner);
+      stage.scrollTop = 0;
+      return true;
+    }
+    if (ownInner) {
+      const innerHeight = measureBorderBoxHeight(ownInner);
+      const stageHeight = stage.clientHeight;
+      const clampedAtBottom =
+        innerHeight > 0 && stageHeight > 0 && innerHeight > stageHeight && rawTargetTop >= innerHeight - stageHeight;
+      const comp = clampedAtBottom
+        ? computeSubpixelTopCompensation(innerHeight)
+        : computeSubpixelTopCompensation(rawTargetTop);
+      setTopCompensationPx(ownInner, comp);
+      stage.scrollTop = Math.round(rawTargetTop + comp);
+    } else {
+      stage.scrollTop = Math.round(rawTargetTop);
+    }
     return true;
   }
+  clearSubpixelTopCompensation(inner);
   stage.scrollTop = Math.max(0, saved.scrollTop);
   return false;
 }

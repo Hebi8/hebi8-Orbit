@@ -814,7 +814,8 @@ test('Turn preserves streaming Detail on mid-turn input, renders multi-epoch for
   expect(host.textContent).not.toContain('Opening stage 1 logs...');
   expect(host.textContent).not.toContain('Done.');
 
-  // 3. Silent subscribed background wakeup without bus_say or human input keeps internal prose folded inside .proc-details.
+  // 3. Silent subscribed background wakeup with Done. keeps close token folded inside .proc-details,
+  //    while a subscribed wakeup with substantive Markdown prose expands into .turn-detail-card.
   const silentAttempt = {
     attemptId: 'att-silent-wake',
     taskId: 'tsk-epoch-dom',
@@ -831,7 +832,7 @@ test('Turn preserves streaming Detail on mid-turn input, renders multi-epoch for
   };
   const silentRaw = [
     mkEv('att-silent-wake', 1, 'acp.thought_batch', { text: 'Heartbeat is healthy, no alert needed.' }),
-    mkEv('att-silent-wake', 2, 'acp.message_batch', { text: 'No action needed, staying silent.' }),
+    mkEv('att-silent-wake', 2, 'acp.message_batch', { text: 'Done.' }),
   ];
   qc.setQueryData(['attempt-raw', 'att-silent-wake'], silentRaw);
   const silentTl = makeTimeline(silentAttempt, silentRaw, []);
@@ -840,5 +841,21 @@ test('Turn preserves streaming Detail on mid-turn input, renders multi-epoch for
   expect(all('.turn-detail-card[data-detail-surface="true"]')).toHaveLength(0);
   expect(all('.say-msg')).toHaveLength(0);
   expect(get('.proc-details')).not.toBeNull();
-  expect(host.textContent).not.toContain('No action needed, staying silent.');
+  expect(host.textContent).not.toContain('Done.');
+
+  const proseWakeAttempt = {
+    ...silentAttempt,
+    attemptId: 'att-prose-wake',
+    replyKind: 'prose',
+  };
+  const proseWakeRaw = [
+    mkEv('att-prose-wake', 1, 'acp.thought_batch', { text: 'Compiling full report.' }),
+    mkEv('att-prose-wake', 2, 'acp.message_batch', { text: '## Audit Report\n\nAll 4 defects isolated.' }),
+  ];
+  qc.setQueryData(['attempt-raw', 'att-prose-wake'], proseWakeRaw);
+  const proseWakeTl = makeTimeline(proseWakeAttempt, proseWakeRaw, [], { 'att-prose-wake': 'att-prose-wake-e2' });
+  await render(h(Turn, { key: proseWakeAttempt.attemptId, attempt: proseWakeAttempt, index: 0, isLast: true, tl: proseWakeTl, displayOnly: true }));
+
+  expect(all('.turn-detail-card[data-detail-surface="true"]')).toHaveLength(1);
+  expect(get('.turn-detail-card[data-detail-surface="true"]')?.textContent).toContain('All 4 defects isolated.');
 });

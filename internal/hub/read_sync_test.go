@@ -564,8 +564,8 @@ func TestReadSyncSeenEventCursorClampingHumanAckAndReadStatus(t *testing.T) {
 
 	env.finishAttempt(t, df3, protocol.AttemptSucceeded)
 
-	// 5. Silent background wakeups (subscribed_wakeup / hebi8_patrol with zero bus_say and zero human in-turn input)
-	//    fold their raw final_answer prose in both outbox.go and web/src/lib/segments.ts -> MUST NOT count as unread!
+	// 5. Silent subscribed_wakeup (Done. close token / empty, zero bus_say, zero human input) MUST NOT count as unread,
+	//    while substantive non-silent prose on subscribed_wakeup DOES count as unread; hebi8_patrol keeps folding non-bus_say prose.
 	if _, _, err := env.st.SetTaskHumanSubscription(ctx, taskID, true, "human"); err != nil {
 		t.Fatalf("SetTaskHumanSubscription: %v", err)
 	}
@@ -596,13 +596,39 @@ func TestReadSyncSeenEventCursorClampingHumanAckAndReadStatus(t *testing.T) {
 		ActorID:    "acp",
 		Kind:       protocol.EventACPMessageBatch,
 		Visibility: protocol.VisibilityRawACP,
-		Payload:    map[string]any{"phase": string(protocol.PhaseFinalAnswer), "text": "Silent check complete: nothing requires human attention."},
+		Payload:    map[string]any{"phase": string(protocol.PhaseFinalAnswer), "text": "Done."},
 	}); err != nil {
-		t.Fatalf("append silent patrol final_answer: %v", err)
+		t.Fatalf("append silent patrol Done.: %v", err)
 	}
 	if st, err := env.st.GetTaskHumanReadStatus(ctx, taskID); err != nil || st != "all" {
-		t.Fatalf("expected silent subscribed_wakeup final_answer to be excluded (user_read=all), got %q err=%v", st, err)
+		t.Fatalf("expected silent subscribed_wakeup Done. to be excluded (user_read=all), got %q err=%v", st, err)
 	}
+
+	// Substantive prose on subscribed_wakeup (zero bus_say) MUST count as unread until seen.
+	evWakeProse, err := env.st.AppendEvent(ctx, store.AppendEventParams{
+		StreamID:   "task:" + taskID,
+		ProjectID:  "demo-app",
+		TaskID:     taskID,
+		AttemptID:  silentAtt.AttemptID,
+		ActorKind:  protocol.ActorAgent,
+		ActorID:    "acp",
+		Kind:       protocol.EventACPMessageBatch,
+		Visibility: protocol.VisibilityRawACP,
+		Payload:    map[string]any{"phase": string(protocol.PhaseFinalAnswer), "text": "## Investigation Report\nRoot cause confirmed."},
+	})
+	if err != nil {
+		t.Fatalf("append substantive prose on subscribed_wakeup: %v", err)
+	}
+	if st, err := env.st.GetTaskHumanReadStatus(ctx, taskID); err != nil || st != "unread:1,last_seen:"+gotSanitized {
+		t.Fatalf("expected substantive prose on subscribed_wakeup to report unread:1,last_seen:%s, got %q err=%v", gotSanitized, st, err)
+	}
+	if _, err := env.st.MarkTasksSeen(ctx, []protocol.SeenTaskSyncEntry{{TaskID: taskID, SeenEventSeq: evWakeProse.Seq, SeenEventID: evWakeProse.EventID}}, "human"); err != nil {
+		t.Fatalf("MarkTasksSeen evWakeProse: %v", err)
+	}
+	if st, err := env.st.GetTaskHumanReadStatus(ctx, taskID); err != nil || st != "all" {
+		t.Fatalf("expected all after seeing subscribed_wakeup prose, got %q err=%v", st, err)
+	}
+	gotSanitized = evWakeProse.EventID
 
 	// If a subscribed_wakeup DOES emit bus_say(to="user"), that bus_say MUST count as unread.
 	evWakeSay, _, err := env.st.RecordBusSayToUserDetailAndNotify(ctx, taskID, silentAtt.AttemptID, "agent:hub-node", "CI failed on master", "", "", "say-wake-alert", false)
@@ -642,6 +668,46 @@ func TestReadSyncSeenEventCursorClampingHumanAckAndReadStatus(t *testing.T) {
 	}
 	if st, err := env.st.GetTaskHumanReadStatus(ctx, taskID); err != nil || st != "all" {
 		t.Fatalf("expected all after seeing concluding Detail, got %q err=%v", st, err)
+	}
+
+	// 6. Silent hebi8_patrol (zero bus_say, zero human input) preserves existing non-bus_say prose suppression.
+	paTask, _, err := env.st.EnsureHebi8MainTask(ctx, protocol.AdapterAgy)
+	if err != nil {
+		t.Fatalf("EnsureHebi8MainTask: %v", err)
+	}
+	_, paPatrolAtt, _, err := env.st.CreateNextAttempt(ctx, store.CreateNextAttemptParams{
+		TaskID:      paTask.TaskID,
+		MachineID:   "hub-node",
+		Adapter:     protocol.AdapterAgy,
+		TriggerKind: protocol.TriggerFollowup,
+		Prompt:      "[Bus Wakeup · cron]\nHebi8 patrol check",
+		TriggerPayload: map[string]any{
+			"busWakeReason": "cron",
+		},
+		ActorKind: protocol.ActorSystem,
+		ActorID:   "bus_wake",
+	})
+	if err != nil {
+		t.Fatalf("CreateNextAttempt hebi8_patrol: %v", err)
+	}
+	if paPatrolAtt.TurnPresenceMode != protocol.TurnPresenceHebi8Patrol {
+		t.Fatalf("expected turn_presence_mode=%q, got %q", protocol.TurnPresenceHebi8Patrol, paPatrolAtt.TurnPresenceMode)
+	}
+	if _, err := env.st.AppendEvent(ctx, store.AppendEventParams{
+		StreamID:   "task:" + paTask.TaskID,
+		ProjectID:  protocol.PAProjectID,
+		TaskID:     paTask.TaskID,
+		AttemptID:  paPatrolAtt.AttemptID,
+		ActorKind:  protocol.ActorAgent,
+		ActorID:    "acp",
+		Kind:       protocol.EventACPMessageBatch,
+		Visibility: protocol.VisibilityRawACP,
+		Payload:    map[string]any{"phase": string(protocol.PhaseFinalAnswer), "text": "Patrol quiet, staying silent."},
+	}); err != nil {
+		t.Fatalf("append hebi8_patrol prose: %v", err)
+	}
+	if st, err := env.st.GetTaskHumanReadStatus(ctx, paTask.TaskID); err != nil || st != "" {
+		t.Fatalf("expected silent hebi8_patrol non-bus_say prose to remain excluded, got %q err=%v", st, err)
 	}
 }
 

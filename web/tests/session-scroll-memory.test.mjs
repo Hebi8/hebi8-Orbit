@@ -9,6 +9,7 @@ import { SessionConversation } from '../src/session/SessionConversation';
 import { TaskSubscriptionBell } from '../src/session/TaskSubscriptionBell';
 import { useWorkbenchStore } from '../src/store/useWorkbenchStore';
 import {
+  computeSubpixelTopCompensation,
   MAX_SCROLL_MEMORY_ENTRIES,
   resetSessionScrollMemory,
   saveSessionScrollSnapshot,
@@ -1148,6 +1149,181 @@ test('cross-device read sync sticks to bottom when humanNotifySeq is invisible a
       root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-true-unread', tl: tlGenuineUnread })));
     });
     expect(host.querySelector('.stage-jump-pill')?.textContent).toContain('有新回复');
+  } finally {
+    globalThis.ResizeObserver = origRO;
+    await act(async () => root.unmount());
+    client.clear();
+    vi.restoreAllMocks();
+    resetSessionScrollMemory(true);
+  }
+});
+
+test('subpixel top compensation stabilizes fractional hydration in bottom-stick & anchor-restore, cleans up on exit/unmount, and omits is-live-ready bounce on running turns', async () => {
+  // 1. Pure L0 compensation invariants: always in [0, 1), zero for integer/near-integer/non-positive values.
+  for (const [val, expected] of [
+    [0, 0],
+    [-12.4, 0],
+    [Number.NaN, 0],
+    [5280, 0],
+    [5280.002, 0],
+    [5280.998, 0],
+    [5280.12, 0.88],
+    [5280.92, 0.08],
+    [5280.5, 0.5],
+    [5280 + 1 / 64, 63 / 64],
+  ]) {
+    expect(computeSubpixelTopCompensation(val)).toBeCloseTo(expected, 6);
+  }
+
+  resetSessionScrollMemory(true);
+  const { client, host, root } = streamView();
+  const activeRoCallbacks = new Set();
+  const origRO = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class {
+    constructor(cb) { this._cb = cb; }
+    observe() { activeRoCallbacks.add(this._cb); }
+    disconnect() { activeRoCallbacks.delete(this._cb); }
+  };
+  vi.spyOn(api, 'getAttemptRaw').mockResolvedValue({ attemptId: '', events: [] });
+
+  const triggerRo = async () => {
+    await act(async () => {
+      for (const cb of activeRoCallbacks) cb();
+    });
+  };
+
+  try {
+    // 2. Running session mounts .turn.is-live without adding .is-live-ready on .tl after animation frames.
+    const tlLive = makeLongTimeline('tsk-subpx', { turnCount: 4, state: 'running', humanNotifySeq: 40 });
+    tlLive.task.activeAttemptId = 'tsk-subpx-a4';
+    tlLive.attempts[3].state = 'running';
+    for (const [aid, evs] of Object.entries(tlLive.recentAttemptRaw)) {
+      client.setQueryData(['attempt-raw', aid], evs);
+    }
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-subpx', tl: tlLive })));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    const stage = host.querySelector('.stage');
+    const tlEl = host.querySelector('.tl');
+    expect(host.querySelector('#turn-tsk-subpx-a4')?.classList.contains('is-live')).toBe(true);
+    expect(tlEl?.classList.contains('is-live-ready')).toBe(false);
+
+    // Model integer-clamped WebKit/Chromium scroll container with fractional .tl border-box height.
+    const clientHeight = 500;
+    let tlHeight = 1200.12;
+    let curTop = 0;
+    const marginTopPx = () => Number.parseFloat(tlEl.style.marginTop) || 0;
+    const totalContentHeight = () => marginTopPx() + tlHeight;
+    Object.defineProperty(stage, 'clientHeight', { configurable: true, get: () => clientHeight });
+    Object.defineProperty(stage, 'scrollHeight', { configurable: true, get: () => Math.round(totalContentHeight()) });
+    Object.defineProperty(stage, 'scrollTop', {
+      configurable: true,
+      get: () => curTop,
+      set: (v) => {
+        const maxScroll = Math.max(0, Math.floor(totalContentHeight() - clientHeight));
+        curTop = Math.max(0, Math.min(Math.floor(Number(v) || 0), maxScroll));
+      },
+    });
+    stage.getBoundingClientRect = () => ({
+      top: 46, bottom: 46 + clientHeight, left: 0, right: 800, width: 800, height: clientHeight, x: 0, y: 46, toJSON() {},
+    });
+    tlEl.getBoundingClientRect = () => ({
+      top: 46 + marginTopPx() - curTop,
+      bottom: 46 + totalContentHeight() - curTop,
+      left: 0, right: 760, width: 760, height: tlHeight, x: 0, y: 46 + marginTopPx() - curTop, toJSON() {},
+    });
+
+    // Progressive fractional batches: tail bottom relative to stage stays rock-solid at exact 500.00px (0px jitter).
+    const tailBottoms = [];
+    for (const nextH of [1200.12, 1480.92, 1761.04, 2000]) {
+      tlHeight = nextH;
+      await triggerRo();
+      const expectedComp = computeSubpixelTopCompensation(nextH);
+      expect(marginTopPx()).toBeCloseTo(expectedComp, 5);
+      if (expectedComp === 0) expect(tlEl.style.marginTop).toBe('');
+      tailBottoms.push(Math.round((totalContentHeight() - curTop) * 1000) / 1000);
+    }
+    expect(tailBottoms).toEqual([500, 500, 500, 500]);
+
+    // Non-overflowing content clears inline marginTop.
+    tlHeight = 320.42;
+    await triggerRo();
+    expect(tlEl.style.marginTop).toBe('');
+
+    // Re-enter overflowing fractional state, then user scrolls up -> leaves managed state and clears inline marginTop.
+    tlHeight = 1600.25;
+    await triggerRo();
+    expect(tlEl.style.marginTop).toBe('0.75px');
+    await act(async () => {
+      stage.dispatchEvent(new Event('wheel', { bubbles: true }));
+      curTop = 200;
+      stage.dispatchEvent(new Event('scroll'));
+    });
+    expect(stage.dataset.scrollManaged).toBeUndefined();
+    expect(tlEl.style.marginTop).toBe('');
+
+    // 3. Anchor restore absorbs fractional growth above the anchor so visual offset stays exact across batches,
+    //    and unmounting cleans up inline marginTop.
+    saveSessionScrollSnapshot('tsk-subpx-anchor:', {
+      atBottom: false,
+      anchorId: 'tsk-subpx-anchor-a3',
+      anchorOffset: -24,
+      scrollTop: 500,
+      lastSeenSeq: 40,
+    });
+    const tlAnc = makeLongTimeline('tsk-subpx-anchor', { turnCount: 4, humanNotifySeq: 40 });
+    for (const [aid, evs] of Object.entries(tlAnc.recentAttemptRaw)) {
+      client.setQueryData(['attempt-raw', aid], evs);
+    }
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-subpx-anchor', tl: tlAnc })));
+    });
+    const stageAnc = host.querySelector('.stage');
+    const tlAncEl = host.querySelector('.tl');
+    const a3El = host.querySelector('[data-turn-anchor="tsk-subpx-anchor-a3"]');
+    let ancHeight = 1600.15;
+    let a3RawY = 600.12;
+    let ancScrollTop = 0;
+    const ancMarginTop = () => Number.parseFloat(tlAncEl.style.marginTop) || 0;
+    Object.defineProperty(stageAnc, 'clientHeight', { configurable: true, get: () => 500 });
+    Object.defineProperty(stageAnc, 'scrollHeight', { configurable: true, get: () => Math.round(ancMarginTop() + ancHeight) });
+    Object.defineProperty(stageAnc, 'scrollTop', {
+      configurable: true,
+      get: () => ancScrollTop,
+      set: (v) => {
+        const maxScroll = Math.max(0, Math.floor(ancMarginTop() + ancHeight - 500));
+        ancScrollTop = Math.max(0, Math.min(Math.floor(Number(v) || 0), maxScroll));
+      },
+    });
+    stageAnc.getBoundingClientRect = () => ({
+      top: 46, bottom: 546, left: 0, right: 800, width: 800, height: 500, x: 0, y: 46, toJSON() {},
+    });
+    tlAncEl.getBoundingClientRect = () => ({
+      top: 46 + ancMarginTop() - ancScrollTop, bottom: 46 + ancMarginTop() + ancHeight - ancScrollTop,
+      left: 0, right: 760, width: 760, height: ancHeight, x: 0, y: 46 + ancMarginTop() - ancScrollTop, toJSON() {},
+    });
+    a3El.getBoundingClientRect = () => ({
+      top: 46 + ancMarginTop() + a3RawY - ancScrollTop, bottom: 46 + ancMarginTop() + a3RawY + 300 - ancScrollTop,
+      left: 0, right: 760, width: 760, height: 300, x: 0, y: 46 + ancMarginTop() + a3RawY - ancScrollTop, toJSON() {},
+    });
+
+    const anchorVisualOffsets = [];
+    for (const [nextTotal, nextA3] of [[1600.15, 600.12], [1880.95, 880.92], [2020.45, 1020.42]]) {
+      ancHeight = nextTotal;
+      a3RawY = nextA3;
+      await triggerRo();
+      const visOffset = a3El.getBoundingClientRect().top - stageAnc.getBoundingClientRect().top;
+      anchorVisualOffsets.push(Math.round(visOffset * 1000) / 1000);
+    }
+    expect(anchorVisualOffsets).toEqual([-24, -24, -24]);
+    expect(tlAncEl.style.marginTop).not.toBe('');
+
+    // Unmount clears inline style without leaving dirty marginTop.
+    await act(async () => root.unmount());
+    expect(tlAncEl.style.marginTop).toBe('');
   } finally {
     globalThis.ResizeObserver = origRO;
     await act(async () => root.unmount());

@@ -1114,20 +1114,36 @@ test('multi-epoch turns retain prior-epoch formal replies while folding pre-tool
     ['work', 'busReply', 'input', 'msg'],
   );
 
-  // Silent background wakeups (isPA / isSubscribedWakeup + isNonHumanWakeup without bus_say or human input)
-  // and Done. silent closes maintain zero regression across live and terminal modes.
+  // Silent PA background patrols still fold non-bus_say prose, while subscribed_wakeup preserves
+  // substantive prose reports and only folds empty / Done. / commentary closes across live & terminal modes.
   const silentWakeSegs = buildSegments([
     ev(1, 'acp.thought_batch', { text: 'Checking feed' }),
     ev(2, 'acp.message_batch', { text: 'Everything quiet, staying silent.' }),
   ]);
-  for (const opts of [
-    { isPA: true, isNonHumanWakeup: true },
-    { isSubscribedWakeup: true, isNonHumanWakeup: true },
-  ]) {
-    for (const live of [true, false]) {
-      const projected = projectTurnMessages(silentWakeSegs, selectTurnReply(silentWakeSegs, live), live, opts);
-      assert.deepEqual(projected.map((s) => s.kind), ['work', 'work']);
-    }
+  for (const live of [true, false]) {
+    const paProjected = projectTurnMessages(silentWakeSegs, selectTurnReply(silentWakeSegs, live), live, {
+      isPA: true,
+      isNonHumanWakeup: true,
+    });
+    assert.deepEqual(paProjected.map((s) => s.kind), ['work', 'work']);
+
+    const subProseProjected = projectTurnMessages(silentWakeSegs, selectTurnReply(silentWakeSegs, live), live, {
+      isSubscribedWakeup: true,
+      isNonHumanWakeup: true,
+    });
+    assert.deepEqual(subProseProjected.map((s) => s.kind), ['work', 'msg']);
+  }
+
+  const subSilentCloseSegs = buildSegments([
+    ev(1, 'acp.thought_batch', { text: 'Checking feed' }),
+    ev(2, 'acp.message_batch', { text: 'Done.' }),
+  ]);
+  for (const live of [true, false]) {
+    const projected = projectTurnMessages(subSilentCloseSegs, selectTurnReply(subSilentCloseSegs, live), live, {
+      isSubscribedWakeup: true,
+      isNonHumanWakeup: true,
+    });
+    assert.deepEqual(projected.map((s) => s.kind), ['work', 'work']);
   }
 
   const priorDoneFold = buildSegments(

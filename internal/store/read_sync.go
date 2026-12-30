@@ -430,8 +430,7 @@ func (s *Store) GetTaskHumanReadStatus(ctx context.Context, taskID string) (stri
 		}
 		flushAttempt := func() {
 			flushEpoch()
-			isSilentWakeup := (curAttemptMode == protocol.TurnPresenceSubscribedWakeup ||
-				curAttemptMode == protocol.TurnPresenceHebi8Patrol) &&
+			isSilentWakeup := curAttemptMode == protocol.TurnPresenceHebi8Patrol &&
 				!attHasSay && !attHasHumanInput
 			if !isSilentWakeup && len(attSeqs) > 0 {
 				replySeqs = append(replySeqs, attSeqs...)

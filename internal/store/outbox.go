@@ -1271,8 +1271,6 @@ func applyStateFrameTx(
 	evPayload["state"] = newState
 	delete(evPayload, "replyEventId")
 	var replyDetail attemptReplyDetail
-	isSilentCheckMode := att.TurnPresenceMode == protocol.TurnPresenceSubscribedWakeup ||
-		att.TurnPresenceMode == protocol.TurnPresenceHebi8Patrol
 	isSilentBackgroundCheck := false
 	if newState == protocol.AttemptSucceeded {
 		detail, err := selectAttemptReplyDetailTx(ctx, tx, att.AttemptID)
@@ -1281,12 +1279,13 @@ func applyStateFrameTx(
 		}
 		replyDetail = detail
 		tReply := strings.TrimSpace(replyDetail.reply.text)
+		hasSubstantiveProse := replyDetail.reply.eventID != "" && tReply != "" && !isSilentTurnCloseToken(tReply)
+		noHumanOrSay := !replyDetail.hasBusSay && !replyDetail.hasHumanInTurnInput
 		isSilentPrewarmTimeout := att.TriggerKind == protocol.TriggerVoicePrewarm &&
-			!replyDetail.hasBusSay && !replyDetail.hasHumanInTurnInput &&
-			(tReply == "" || tReply == "Done." || tReply == "Done") &&
-			att.OutputDeliveryID == ""
-		isSilentBackgroundCheck = (isSilentCheckMode && !replyDetail.hasBusSay && !replyDetail.hasHumanInTurnInput) ||
-			isSilentPrewarmTimeout
+			noHumanOrSay && (tReply == "" || isSilentTurnCloseToken(tReply)) && att.OutputDeliveryID == ""
+		isSilentBackgroundCheck = isSilentPrewarmTimeout ||
+			(att.TurnPresenceMode == protocol.TurnPresenceHebi8Patrol && noHumanOrSay) ||
+			(att.TurnPresenceMode == protocol.TurnPresenceSubscribedWakeup && noHumanOrSay && !hasSubstantiveProse)
 		if !isSilentBackgroundCheck && replyDetail.reply.eventID != "" {
 			evPayload["replyEventId"] = replyDetail.reply.eventID
 		}

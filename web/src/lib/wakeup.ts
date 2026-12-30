@@ -1,6 +1,7 @@
 import type { AttemptView, ChildResultMeta, EventRecord, TaskTimelineResponse } from '../generated/protocol.ts';
 import { isApprovalTerminal } from './approvalCache.ts';
 import { PA_PROJECT_ID, isAttemptLive } from './format.ts';
+import { buildSegments, mergeTurnSegmentEvents, selectTurnReply } from './segments.ts';
 
 /** Parses a leading `[Bus Wakeup · <reason>]` or `[Bus Spawn · <reason>]` header if present. */
 export function parseBusWakePrompt(raw?: string): { reason: string; matched: boolean } {
@@ -100,8 +101,8 @@ export function cleanWakeupPrompt(raw?: string): { summary: string; bodyMd: stri
 }
 
 function isSilentPrewarmReplyText(text: string): boolean {
-  const t = text.trim();
-  return t === '' || t === 'Done.' || t === 'Done';
+  const t = text.trim().toLowerCase();
+  return t === '' || t === 'done' || t === 'done.';
 }
 
 function eventTextNonSilent(ev: EventRecord): boolean {
@@ -186,8 +187,9 @@ export function hasBusSayEvent(events: readonly EventRecord[] | undefined, attem
 
 /**
  * Reports whether a completed Hebi8 (_pa) or subscribed_wakeup background attempt is a silent
- * check eligible for consecutive quiet folding: non-human wakeup, confirmed zero `bus_say`,
- * no mid-turn human inputs, no delegations, and no approvals or deliveries.
+ * check eligible for consecutive quiet folding: non-human wakeup, confirmed zero `bus_say`
+ * (and, for `subscribed_wakeup`, zero substantive non-silent prose), no mid-turn human inputs,
+ * no delegations, and no approvals or deliveries.
  */
 export function isSilentBackgroundWakeupTurn(
   attempt: AttemptView,
@@ -204,6 +206,20 @@ export function isSilentBackgroundWakeupTurn(
   if (attempt.replyKind === 'bus_say') return false;
   if (hasBusSayEvent(cachedRaw, attempt.attemptId) || hasBusSayEvent(tl.events, attempt.attemptId)) {
     return false;
+  }
+  if (!isPA && isSubscribedWakeup) {
+    if (attempt.replyKind === 'prose') return false;
+    const baseRaw =
+      cachedRaw && cachedRaw.length > 0
+        ? cachedRaw.filter((e) => !e.attemptId || e.attemptId === attempt.attemptId)
+        : tl.events.filter((e) => e.attemptId === attempt.attemptId && e.kind === 'acp.message_batch');
+    if (baseRaw.length > 0) {
+      const segs = buildSegments(
+        mergeTurnSegmentEvents(baseRaw, tl.events, attempt.attemptId),
+        tl.inTurnInputs?.filter((inp) => inp.attemptId === attempt.attemptId),
+      );
+      if (selectTurnReply(segs, false)) return false;
+    }
   }
 
   const isComplete =

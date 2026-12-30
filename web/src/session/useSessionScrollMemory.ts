@@ -5,8 +5,11 @@ import { humanNotifications } from '../lib/humanNotifications';
 import { patchHumanNotifyAcrossCaches } from '../lib/realtimeInvalidations';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 import {
+  applySubpixelBottomCompensation,
   AT_BOTTOM_THRESHOLD_PX,
   captureStageScrollSnapshot,
+  clearSubpixelTopCompensation,
+  computeSubpixelTopCompensation,
   createSessionScrollStore,
   findHighestVisibleReadAnchor,
   findLatestReadAnchorInStage,
@@ -23,8 +26,11 @@ import {
 } from './sessionScrollSnapshot';
 
 export {
+  applySubpixelBottomCompensation,
   AT_BOTTOM_THRESHOLD_PX,
   captureStageScrollSnapshot,
+  clearSubpixelTopCompensation,
+  computeSubpixelTopCompensation,
   createSessionScrollStore,
   findHighestVisibleReadAnchor,
   findLatestReadAnchorInStage,
@@ -156,14 +162,18 @@ export function useSessionScrollMemory({
     return saved.turnAnchorId || saved.anchorId;
   }, [displayOnly, effectiveRemoteSeenEventId, effectiveRemoteSeenSeq, humanNotifySeq, isRestoreCleared, memoryKey]);
 
-  const syncScrollManagedAttr = useCallback((stage: HTMLElement | null) => {
-    if (!stage) return;
-    if (stickRef.current || activeRestoreTargetRef.current !== null) {
-      stage.dataset.scrollManaged = 'true';
-    } else {
-      delete stage.dataset.scrollManaged;
-    }
-  }, []);
+  const syncScrollManagedAttr = useCallback(
+    (stage: HTMLElement | null) => {
+      if (!stage) return;
+      if (stickRef.current || activeRestoreTargetRef.current !== null) {
+        stage.dataset.scrollManaged = 'true';
+      } else {
+        delete stage.dataset.scrollManaged;
+        clearSubpixelTopCompensation(tlRef.current);
+      }
+    },
+    [tlRef],
+  );
 
   const scheduleClearProgrammatic = useCallback((ms = 0) => {
     if (programmaticTimerRef.current !== undefined) {
@@ -311,6 +321,7 @@ export function useSessionScrollMemory({
           setHasNewReplies(false);
           if (stage) {
             writeProgrammaticScroll(stage, () => {
+              applySubpixelBottomCompensation(stage, tlRef.current);
               stage.scrollTop = stage.scrollHeight;
             });
             latestSnapshotRef.current = captureStageScrollSnapshot(
@@ -345,7 +356,7 @@ export function useSessionScrollMemory({
         );
         if (stage) {
           writeProgrammaticScroll(stage, () => {
-            restoreStageScrollSnapshot(stage, remoteTarget);
+            restoreStageScrollSnapshot(stage, remoteTarget, tlRef.current);
           });
           const dist = stage.scrollHeight - stage.scrollTop - stage.clientHeight;
           hideNonUnreadPill =
@@ -376,6 +387,7 @@ export function useSessionScrollMemory({
         setHasNewReplies(false);
         if (stage) {
           writeProgrammaticScroll(stage, () => {
+            applySubpixelBottomCompensation(stage, tlRef.current);
             stage.scrollTop = stage.scrollHeight;
           });
           latestSnapshotRef.current = captureStageScrollSnapshot(
@@ -408,7 +420,7 @@ export function useSessionScrollMemory({
       let hideNonUnreadPill = false;
       if (stage) {
         writeProgrammaticScroll(stage, () => {
-          restoreStageScrollSnapshot(stage, saved!);
+          restoreStageScrollSnapshot(stage, saved!, tlRef.current);
         });
         const dist = stage.scrollHeight - stage.scrollTop - stage.clientHeight;
         hideNonUnreadPill =
@@ -424,7 +436,7 @@ export function useSessionScrollMemory({
       setIsAtBottom(hideNonUnreadPill);
       setHasNewReplies(hasUnreadWhileAway || (!isPlaceholder && unreadRef.current));
     },
-    [clearRestorePriority, writeProgrammaticScroll],
+    [clearRestorePriority, tlRef, writeProgrammaticScroll],
   );
 
   const reconcileHydratedRemoteRestore = useCallback((): boolean => {
@@ -526,6 +538,7 @@ export function useSessionScrollMemory({
             }
             if (stickRef.current) {
               writeProgrammaticScroll(st, () => {
+                applySubpixelBottomCompensation(st, tlRef.current);
                 st.scrollTop = st.scrollHeight;
               });
               scheduleReadEventSyncRef.current();
@@ -533,7 +546,7 @@ export function useSessionScrollMemory({
             }
             if (!userScrolledRef.current && activeRestoreTargetRef.current) {
               writeProgrammaticScroll(st, () => {
-                restoreStageScrollSnapshot(st, activeRestoreTargetRef.current!);
+                restoreStageScrollSnapshot(st, activeRestoreTargetRef.current!, tlRef.current);
               });
             }
             const dist = st.scrollHeight - st.scrollTop - st.clientHeight;
@@ -560,7 +573,7 @@ export function useSessionScrollMemory({
               stageRef.current
             ) {
               writeProgrammaticScroll(stageRef.current, () => {
-                restoreStageScrollSnapshot(stageRef.current!, activeRestoreTargetRef.current!);
+                restoreStageScrollSnapshot(stageRef.current!, activeRestoreTargetRef.current!, tlRef.current);
               });
             }
             scheduleReadEventSyncRef.current();
@@ -593,6 +606,7 @@ export function useSessionScrollMemory({
       mo?.disconnect();
 
       if (!hydratedRealRef.current && !userScrolledRef.current) {
+        clearSubpixelTopCompensation(inner);
         return;
       }
 
@@ -650,6 +664,7 @@ export function useSessionScrollMemory({
       if (finalSnap) {
         saveSessionScrollSnapshot(memoryKey, finalSnap);
       }
+      clearSubpixelTopCompensation(inner);
     };
   }, [memoryKey, stageRef, tlRef, applyInitialPosition, clearRestorePriority, clearSmoothScroll, syncScrollManagedAttr, writeProgrammaticScroll]);
 
@@ -675,9 +690,9 @@ export function useSessionScrollMemory({
     const stage = stageRef.current;
     if (!target || !stage || userScrolledRef.current || stickRef.current) return;
     writeProgrammaticScroll(stage, () => {
-      restoreStageScrollSnapshot(stage, target);
+      restoreStageScrollSnapshot(stage, target, tlRef.current);
     });
-  }, [attemptCount, memoryKey, stageRef, writeProgrammaticScroll, reconcileHydratedRemoteRestore]);
+  }, [attemptCount, memoryKey, stageRef, tlRef, writeProgrammaticScroll, reconcileHydratedRemoteRestore]);
 
   // Track incoming high-signal replies arriving while viewing the session.
   useEffect(() => {
@@ -850,6 +865,7 @@ export function useSessionScrollMemory({
         smoothScrollTimerRef.current = undefined;
       }, 900);
 
+      applySubpixelBottomCompensation(st, tlRef.current);
       if (typeof st.scrollTo === 'function') {
         st.scrollTo({ top: st.scrollHeight, behavior: 'smooth' });
       } else {
@@ -880,7 +896,7 @@ export function useSessionScrollMemory({
 
     flushVisibleReadEventNow(true);
     sendHumanAckNow();
-  }, [clearRestorePriority, flushVisibleReadEventNow, memoryKey, sendHumanAckNow, stageRef, syncScrollManagedAttr]);
+  }, [clearRestorePriority, flushVisibleReadEventNow, memoryKey, sendHumanAckNow, stageRef, syncScrollManagedAttr, tlRef]);
 
   return {
     onScroll,

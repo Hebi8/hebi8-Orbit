@@ -854,10 +854,9 @@ export function projectTurnMessages(
 ): Segment[] {
   const isPA = typeof options === 'boolean' ? options : Boolean(options.isPA);
   const isNonHumanWakeup = typeof options === 'boolean' ? false : Boolean(options.isNonHumanWakeup);
-  const isSubscribedWakeup = typeof options === 'boolean' ? false : Boolean(options.isSubscribedWakeup);
   const hasSay = segs.some((s) => s.kind === 'busReply' && !s.late);
   const hasHumanInput = segs.some((s) => s.kind === 'input');
-  const silentBackgroundWakeup = (isPA || isSubscribedWakeup) && isNonHumanWakeup && !hasSay && !hasHumanInput;
+  const silentBackgroundWakeup = isPA && isNonHumanWakeup && !hasSay && !hasHumanInput;
 
   const foldMsg = (s: Extract<Segment, { kind: 'msg' }>): Extract<Segment, { kind: 'work' }> => {
     const time = s.createdAt ?? 0;

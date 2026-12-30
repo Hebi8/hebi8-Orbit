@@ -86,17 +86,17 @@ APP_DIR="${OUT_DIR}/hebi8-Orbit.app"
 rm -rf "$APP_DIR"
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources/bin"
 
-if [[ ! -f "web/dist/index.html" ]] || [[ ! -d "web/dist/assets" ]]; then
-  if command -v pnpm >/dev/null 2>&1; then
-    echo "==> web/dist missing; building embedded Web workbench first"
-    make build-web
-  else
-    echo "ERROR: web/dist/index.html (and assets) missing; run 'make build-web' before packaging hebi8-Orbit.app" >&2
-    exit 1
-  fi
+if [[ "${SKIP_WEB_BUILD:-0}" == "1" ]]; then
+  echo "==> SKIP_WEB_BUILD=1; reusing existing web/dist"
+elif command -v pnpm >/dev/null 2>&1; then
+  echo "==> Building embedded Web workbench"
+  make build-web
+else
+  echo "ERROR: pnpm not found; install pnpm to build web/dist or set SKIP_WEB_BUILD=1 to reuse a prebuilt web/dist" >&2
+  exit 1
 fi
-if [[ ! -f "web/dist/index.html" ]]; then
-  echo "ERROR: web/dist/index.html still missing after build-web; aborting packaging" >&2
+if [[ ! -f "web/dist/index.html" ]] || [[ ! -d "web/dist/assets" ]]; then
+  echo "ERROR: web/dist/index.html (or web/dist/assets) missing; aborting packaging" >&2
   exit 1
 fi
 if [[ ! -f "assets/icons/AppIcon.icns" ]]; then

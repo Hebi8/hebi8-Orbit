@@ -62,8 +62,8 @@ func TestSubscribedWakeupSilentSuppressionAndSelectiveNotifications(t *testing.T
 		t.Fatalf("expected clean baseline humanUnread=false, got %+v", baselineTask)
 	}
 
-	// 2. Silent subscribed_wakeup check (timer wakeup, 0 bus_say, 0 human input, stray internal epilogue).
-	// MUST lock turn_presence_mode=subscribed_wakeup, MUST NOT advance human_notify_seq / humanUnread,
+	// 2. Silent subscribed_wakeup check (timer wakeup, 0 bus_say, 0 human input, Done. silent close token).
+	// MUST lock turn_presence_mode=subscribed_wakeup, omit replyEventId, MUST NOT advance human_notify_seq / humanUnread,
 	// and MUST NOT dirty Hebi8 unread inbox.
 	_, attSilent, _, err := st.CreateNextAttempt(ctx, store.CreateNextAttemptParams{
 		TaskID:      taskID,
@@ -101,7 +101,7 @@ func TestSubscribedWakeupSilentSuppressionAndSelectiveNotifications(t *testing.T
 							"visibility": string(protocol.VisibilityRawACP),
 							"actorKind":  string(protocol.ActorAgent),
 							"actorId":    "agy",
-							"payload":    map[string]any{"text": "Still running, staying silent."},
+							"payload":    map[string]any{"text": "Done."},
 						},
 					},
 				},
@@ -130,6 +130,88 @@ func TestSubscribedWakeupSilentSuppressionAndSelectiveNotifications(t *testing.T
 	}
 	if hebi8AfterSilent.UnreadCount != 0 {
 		t.Fatalf("silent subscribed_wakeup MUST NOT dirty Hebi8 unread inbox, got unread=%d", hebi8AfterSilent.UnreadCount)
+	}
+	if readSt, err := st.GetTaskHumanReadStatus(ctx, taskID); err != nil || readSt != "" {
+		t.Fatalf("silent subscribed_wakeup with Done. must not produce unread replies, got %q err=%v", readSt, err)
+	}
+	tlAfterSilent, err := st.GetTaskTimeline(ctx, taskID, 0, false)
+	if err != nil {
+		t.Fatalf("GetTaskTimeline after silent: %v", err)
+	}
+	if rid := tlAfterSilent.ReplyEventIDs[attSilent.AttemptID]; rid != "" {
+		t.Fatalf("silent subscribed_wakeup must omit replyEventId, got %q", rid)
+	}
+
+	// 2b. subscribed_wakeup WITH substantive Markdown prose (0 bus_say, 0 human input):
+	// MUST NOT be treated as a silent check -> persists replyEventId, notifies human, and counts in GetTaskHumanReadStatus.
+	_, attProse, _, err := st.CreateNextAttempt(ctx, store.CreateNextAttemptParams{
+		TaskID:      taskID,
+		MachineID:   "hub-node",
+		Adapter:     protocol.AdapterAgy,
+		TriggerKind: protocol.TriggerFollowup,
+		Prompt:      "[Bus Wakeup · child_result]\nWorker report ready",
+		TriggerPayload: map[string]any{
+			"busWakeReason":   "child_result",
+			"busWakeTicketId": "wt_prose_1",
+		},
+		ActorKind: protocol.ActorSystem,
+		ActorID:   "bus:child",
+	})
+	if err != nil {
+		t.Fatalf("CreateNextAttempt prose: %v", err)
+	}
+	if _, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_1", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  attProse.AttemptID,
+		LeaseToken: attProse.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{
+				OutboxSeq: 1,
+				EventID:   "evt_sw_t2b_msg",
+				FrameType: protocol.OutboxFrameEvents,
+				TS:        now + 14,
+				Payload: map[string]any{
+					"events": []any{
+						map[string]any{
+							"eventId":    "evt_sw_t2b_report",
+							"kind":       string(protocol.EventACPMessageBatch),
+							"visibility": string(protocol.VisibilityRawACP),
+							"actorKind":  string(protocol.ActorAgent),
+							"actorId":    "agy",
+							"payload":    map[string]any{"text": "## Investigation Summary\nRoot cause isolated and verified."},
+						},
+					},
+				},
+			},
+			{
+				OutboxSeq: 2,
+				EventID:   "evt_sw_t2b_fin",
+				FrameType: protocol.OutboxFrameState,
+				TS:        now + 15,
+				Payload:   map[string]any{"state": string(protocol.AttemptSucceeded), "stopReason": "end_turn"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("finish Turn 2b prose: %v", err)
+	}
+	afterProse, err := st.GetTask(ctx, taskID)
+	if err != nil {
+		t.Fatalf("GetTask after prose: %v", err)
+	}
+	if !afterProse.HumanUnread || afterProse.HumanNotifyKind != "completed" {
+		t.Fatalf("substantive prose subscribed_wakeup must mark humanUnread with kind=completed, got %+v", afterProse)
+	}
+	tlAfterProse, err := st.GetTaskTimelineWithOptions(ctx, taskID, store.TimelineOptions{InlineRecentRaw: true})
+	if err != nil {
+		t.Fatalf("GetTaskTimelineWithOptions after prose: %v", err)
+	}
+	if got := tlAfterProse.ReplyEventIDs[attProse.AttemptID]; got != "evt_sw_t2b_report" {
+		t.Fatalf("expected replyEventId=evt_sw_t2b_report for prose subscribed_wakeup, got %q", got)
+	}
+	if readSt, err := st.GetTaskHumanReadStatus(ctx, taskID); err != nil || readSt != "unread:1" {
+		t.Fatalf("expected substantive prose subscribed_wakeup to report unread:1, got %q err=%v", readSt, err)
+	}
+	if _, _, err := st.AckTaskHumanNotify(ctx, taskID, 0, "human"); err != nil {
+		t.Fatalf("AckTaskHumanNotify after prose: %v", err)
 	}
 
 	// 3. subscribed_wakeup WITH bus_say(to="user", end=true): notifies kind="reply" immediately,
@@ -252,16 +334,18 @@ func TestSubscribedWakeupSilentSuppressionAndSelectiveNotifications(t *testing.T
 	if err != nil {
 		t.Fatalf("GetTaskTimeline: %v", err)
 	}
-	if len(tl.Attempts) != 4 {
-		t.Fatalf("expected 4 attempts, got %d", len(tl.Attempts))
+	if len(tl.Attempts) != 5 {
+		t.Fatalf("expected 5 attempts, got %d", len(tl.Attempts))
 	}
 	if tl.Attempts[0].TurnPresenceMode != protocol.TurnPresenceHumanPresent ||
 		tl.Attempts[1].TurnPresenceMode != protocol.TurnPresenceSubscribedWakeup ||
 		tl.Attempts[2].TurnPresenceMode != protocol.TurnPresenceSubscribedWakeup ||
-		tl.Attempts[3].TurnPresenceMode != protocol.TurnPresenceSubscribedWakeup {
+		tl.Attempts[3].TurnPresenceMode != protocol.TurnPresenceSubscribedWakeup ||
+		tl.Attempts[4].TurnPresenceMode != protocol.TurnPresenceSubscribedWakeup {
 		t.Fatalf("historical turnPresenceMode mutated after toggling subscription: %+v", []string{
 			tl.Attempts[0].TurnPresenceMode, tl.Attempts[1].TurnPresenceMode,
 			tl.Attempts[2].TurnPresenceMode, tl.Attempts[3].TurnPresenceMode,
+			tl.Attempts[4].TurnPresenceMode,
 		})
 	}
 }

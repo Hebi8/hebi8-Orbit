@@ -126,49 +126,14 @@ func listAttemptRawEventsPageTx(
 }
 
 type timelineMessageProbe struct {
-	Source      string `json:"source"`
-	Text        string `json:"text"`
-	Body        string `json:"body"`
-	Detail      string `json:"detail"`
-	Spoken      string `json:"spoken"`
-	Phase       string `json:"phase"`
-	Unsolicited bool   `json:"unsolicited"`
-	LateArrival bool   `json:"late_arrival"`
-	Messages    []struct {
+	assistantChunk
+	Body     string `json:"body"`
+	Spoken   string `json:"spoken"`
+	Messages []struct {
 		Kind string `json:"kind"`
 		Text string `json:"text"`
 		Body string `json:"body"`
 	} `json:"messages"`
-}
-
-func isTimelineMessagePayloadNonSilent(p timelineMessageProbe) (isBusSay, hasVisible bool) {
-	if p.Source == "bus_say" {
-		has := strings.TrimSpace(p.Text) != "" ||
-			strings.TrimSpace(p.Body) != "" ||
-			strings.TrimSpace(p.Detail) != "" ||
-			strings.TrimSpace(p.Spoken) != ""
-		return true, has
-	}
-	if p.Unsolicited || p.Phase == string(protocol.PhaseCommentary) {
-		return false, false
-	}
-	for _, m := range p.Messages {
-		if m.Kind == "thought" || m.Kind == "tool_call" || m.Kind == "tool_result" {
-			continue
-		}
-		txt := m.Text
-		if txt == "" {
-			txt = m.Body
-		}
-		if strings.TrimSpace(txt) != "" && !isSilentTurnCloseToken(txt) {
-			return false, true
-		}
-	}
-	direct := p.Text
-	if direct == "" {
-		direct = p.Body
-	}
-	return false, strings.TrimSpace(direct) != "" && !isSilentTurnCloseToken(direct)
 }
 
 // populateTimelineAttemptInputIDsTx attaches leading input IDs (from task_context_inputs and
@@ -333,11 +298,11 @@ func populateTimelineAttemptReplyKindsTx(ctx context.Context, tx *sql.Tx, resp *
 				att.ReplyKind = protocol.AttemptReplyBusSay
 				continue
 			}
-			if !isPA && att.TurnPresenceMode != protocol.TurnPresenceSubscribedWakeup {
+			if !isPA {
 				att.ReplyKind = protocol.AttemptReplyProse
 				continue
 			}
-			// PA / subscribed_wakeup turn settled on native Detail prose; check whether an upfront bus_say also occurred.
+			// PA turn settled on native Detail prose; check whether an upfront bus_say also occurred.
 			att.ReplyKind = protocol.AttemptReplyProse
 			needScanIDs = append(needScanIDs, att.AttemptID)
 			continue
@@ -355,49 +320,120 @@ func populateTimelineAttemptReplyKindsTx(ctx context.Context, tx *sql.Tx, resp *
 		end := min(start+sqlBatchSize, len(needScanIDs))
 		chunk := needScanIDs[start:end]
 		placeholders := strings.TrimRight(strings.Repeat("?,", len(chunk)), ",")
-		args := make([]any, 0, len(chunk)+2)
+		args := make([]any, 0, len(chunk)+5)
 		for _, id := range chunk {
 			args = append(args, id)
 		}
-		args = append(args, string(protocol.EventACPMessageBatch), string(protocol.EventAttemptInputInjected))
+		args = append(args,
+			string(protocol.EventACPMessageBatch),
+			string(protocol.EventACPThoughtBatch),
+			string(protocol.EventACPToolCall),
+			string(protocol.EventACPCompactDone),
+			string(protocol.EventAttemptInputInjected),
+		)
 		rows, err := tx.QueryContext(ctx,
-			`SELECT attempt_id, kind, payload_json FROM events WHERE attempt_id IN (`+placeholders+`) AND kind IN (?, ?)`,
+			`SELECT attempt_id, event_id, kind,
+			        CASE WHEN kind = 'acp.message_batch' THEN payload_json ELSE '' END
+			 FROM events
+			 WHERE attempt_id IN (`+placeholders+`)
+			   AND (
+			     kind IN (?, ?, ?, ?, ?)
+			     OR (kind = 'queue.updated' AND json_extract(payload_json, '$.consumedInTurn') = 1)
+			   )
+			   AND COALESCE(json_extract(payload_json, '$.late_arrival'), 0) = 0
+			 ORDER BY attempt_id ASC, seq ASC`,
 			args...,
 		)
 		if err != nil {
 			return err
 		}
+		var (
+			curAid string
+			proj   replyProjection
+		)
+		flushAttempt := func() {
+			if curAid == "" {
+				return
+			}
+			if ans := proj.answer(); ans.eventID != "" {
+				if ans.isBusSay {
+					hasBusSay[curAid] = true
+				} else {
+					hasVisibleOther[curAid] = true
+				}
+			}
+			proj = replyProjection{}
+		}
 		for rows.Next() {
-			var aid, kind, raw string
-			if scanErr := rows.Scan(&aid, &kind, &raw); scanErr != nil {
+			var aid, eventID, kind, raw string
+			if scanErr := rows.Scan(&aid, &eventID, &kind, &raw); scanErr != nil {
 				rows.Close()
 				return scanErr
 			}
-			if hasBusSay[aid] {
+			if aid != curAid {
+				flushAttempt()
+				curAid = aid
+			}
+			if kind == string(protocol.EventAttemptInputInjected) {
+				hasVisibleOther[aid] = true
+				proj.resetForHumanInput()
+				continue
+			}
+			if kind != string(protocol.EventACPMessageBatch) {
+				proj.onWorkBoundary()
 				continue
 			}
 			var probe timelineMessageProbe
 			if json.Unmarshal([]byte(raw), &probe) != nil {
 				continue
 			}
-			if kind == string(protocol.EventAttemptInputInjected) {
-				if !probe.LateArrival {
-					hasVisibleOther[aid] = true
+			if probe.Source == "bus_say" {
+				det := ""
+				if probe.Detail != nil {
+					det = *probe.Detail
+				}
+				if strings.TrimSpace(probe.Text) != "" ||
+					strings.TrimSpace(probe.Body) != "" ||
+					strings.TrimSpace(det) != "" ||
+					strings.TrimSpace(probe.Spoken) != "" {
+					hasBusSay[aid] = true
+				}
+				if probe.Text == "" && probe.Body != "" {
+					probe.Text = probe.Body
+				}
+				proj.append(eventID, probe.assistantChunk)
+				continue
+			}
+			if len(probe.Messages) > 0 {
+				proj.flush()
+				if !probe.Unsolicited && probe.Phase != protocol.PhaseCommentary {
+					for _, m := range probe.Messages {
+						if m.Kind == "thought" || m.Kind == "tool_call" || m.Kind == "tool_result" {
+							continue
+						}
+						txt := m.Text
+						if txt == "" {
+							txt = m.Body
+						}
+						if strings.TrimSpace(txt) != "" && !isSilentTurnCloseToken(txt) {
+							hasVisibleOther[aid] = true
+							break
+						}
+					}
 				}
 				continue
 			}
-			isSay, visible := isTimelineMessagePayloadNonSilent(probe)
-			if isSay && visible {
-				hasBusSay[aid] = true
-			} else if visible {
-				hasVisibleOther[aid] = true
+			if probe.Text == "" && probe.Body != "" {
+				probe.Text = probe.Body
 			}
+			proj.append(eventID, probe.assistantChunk)
 		}
 		if rowsErr := rows.Err(); rowsErr != nil {
 			rows.Close()
 			return rowsErr
 		}
 		rows.Close()
+		flushAttempt()
 	}
 
 	for _, aid := range needScanIDs {
@@ -504,10 +540,11 @@ func buildFoldedOrHiddenAttemptSet(resp *protocol.TaskTimelineResponse) map[stri
 			}
 			continue
 		}
-		if (isPA || att.TurnPresenceMode == protocol.TurnPresenceSubscribedWakeup) &&
+		isSilentFoldedReply := (isPA && att.ReplyKind != protocol.AttemptReplyBusSay) ||
+			(!isPA && att.TurnPresenceMode == protocol.TurnPresenceSubscribedWakeup && att.ReplyKind == protocol.AttemptReplyNone)
+		if isSilentFoldedReply &&
 			att.State == protocol.AttemptSucceeded &&
 			isNonHumanWakeupAttemptForInline(att) &&
-			att.ReplyKind != protocol.AttemptReplyBusSay &&
 			att.OutputDeliveryID == "" &&
 			!hasFolderFiles &&
 			!hasInTurnInput[att.AttemptID] &&

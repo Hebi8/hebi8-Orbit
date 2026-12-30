@@ -10,6 +10,7 @@ import { Sidebar } from '../src/components/Sidebar';
 import { api } from '../src/lib/api';
 import { childSessionMark, hhmm, mergeSessionMarks, sessionMark } from '../src/lib/format';
 import { buildSegments, mergeTurnSegmentEvents, projectTurnMessages, selectTurnReply } from '../src/lib/segments';
+import { isSilentBackgroundWakeupTurn } from '../src/lib/wakeup';
 import { PipelinesPage } from '../src/pages/PipelinesPage';
 import { githubPollMessage } from '../src/pages/pipelines/Sources';
 import { SettingsGeneralSection } from '../src/pages/settings/SettingsGeneralSection';
@@ -247,32 +248,150 @@ test('timeline keeps child without delegatedByAttemptId pinned on historical tur
   expect(wakeTrail.lastElementChild?.classList.contains('comm-chev')).toBe(true);
 });
 
-test('subscribed_wakeup folds stray prose, collapses consecutive silent checks as 后台检查, and preserves Say updates', async () => {
-  // Unit check for projectTurnMessages with isSubscribedWakeup.
-  const straySegs = [
-    { kind: 'msg', key: 'm1', text: 'Nothing actionable, staying silent.', phase: 'final_answer', createdAt: 1000 },
+test('subscribed_wakeup folds Done./empty silent checks as 后台检查, preserves substantive prose reports, and keeps Say updates', async () => {
+  // Unit check for projectTurnMessages with isSubscribedWakeup:
+  // Done. folds into work while substantive Markdown prose remains visible as msg.
+  const doneSegs = [
+    { kind: 'msg', key: 'm1', text: 'Done.', phase: 'final_answer', createdAt: 1000 },
   ];
-  const folded = projectTurnMessages(straySegs, straySegs[0], false, {
+  const foldedDone = projectTurnMessages(doneSegs, undefined, false, {
     isPA: false,
     isNonHumanWakeup: true,
     isSubscribedWakeup: true,
   });
-  expect(folded[0].kind).toBe('work');
+  expect(foldedDone[0].kind).toBe('work');
 
-  // Component check on preview `context` timeline (2 silent subscribed_wakeup checks + 1 Say wakeup).
-  const tl = await mock.getTaskTimeline('context', { inlineRecentRaw: true });
+  const reportSegs = [
+    { kind: 'msg', key: 'm2', text: '## Investigation Report\nRoot cause confirmed.', phase: 'final_answer', createdAt: 1000 },
+  ];
+  const keptReport = projectTurnMessages(reportSegs, reportSegs[0], false, {
+    isPA: false,
+    isNonHumanWakeup: true,
+    isSubscribedWakeup: true,
+  });
+  expect(keptReport[0].kind).toBe('msg');
+
+  // Component check on cloned preview `context` timeline:
+  // adjust cloned context-a2 to silent Done. (leaving preview fixture untouched) and add:
+  // - context-a5: substantive prose WITHOUT replyKind, preceded by commentary messageId="a" (must NOT fold!)
+  // - context-a6: chunked "Done" + "." WITHOUT replyKind (must fold as silent!)
+  const tl = structuredClone(await mock.getTaskTimeline('context', { inlineRecentRaw: true }));
+  for (const ev of tl.recentAttemptRaw?.['context-a2'] ?? []) {
+    if (ev.kind === 'acp.message_batch') {
+      ev.payload = { ...ev.payload, text: 'Done.' };
+    }
+  }
+  const proseWakeAttempt = {
+    attemptId: 'context-a5',
+    taskId: 'context',
+    projectId: 'orbit',
+    attemptNo: 5,
+    machineId: 'hub-node',
+    adapter: 'agy',
+    triggerKind: 'followup',
+    initiatorActorKind: 'system',
+    turnPresenceMode: 'subscribed_wakeup',
+    busWakeReason: 'child_result',
+    state: 'succeeded',
+    promptText: '[Bus Wakeup · child_result]\nChild finished analysis',
+    startedAt: Date.now() - 30_000,
+    finishedAt: Date.now() - 20_000,
+  };
+  const proseWakeRaw = [
+    {
+      seq: 998,
+      eventId: 'ev-context-a5-commentary',
+      streamId: 'context-a5',
+      projectId: 'orbit',
+      taskId: 'context',
+      attemptId: 'context-a5',
+      actorKind: 'agent',
+      actorId: 'agy',
+      kind: 'acp.message_batch',
+      visibility: 'raw_acp',
+      payload: { messageId: 'a', phase: 'commentary', text: '正在整理最终报告…' },
+      createdAt: Date.now() - 26_000,
+    },
+    {
+      seq: 999,
+      eventId: 'ev-context-a5-report',
+      streamId: 'context-a5',
+      projectId: 'orbit',
+      taskId: 'context',
+      attemptId: 'context-a5',
+      actorKind: 'agent',
+      actorId: 'agy',
+      kind: 'acp.message_batch',
+      visibility: 'raw_acp',
+      payload: { messageId: 'b', text: '## 根因调查报告\n已完成排查，详见正文。' },
+      createdAt: Date.now() - 25_000,
+    },
+  ];
+  const chunkedDoneAttempt = {
+    ...proseWakeAttempt,
+    attemptId: 'context-a6',
+    attemptNo: 6,
+    busWakeReason: 'timer',
+    promptText: '[Bus Wakeup · timer]\nChunked silent check',
+    startedAt: Date.now() - 15_000,
+    finishedAt: Date.now() - 10_000,
+  };
+  const chunkedDoneRaw = [
+    {
+      seq: 1001,
+      eventId: 'ev-context-a6-c1',
+      streamId: 'context-a6',
+      projectId: 'orbit',
+      taskId: 'context',
+      attemptId: 'context-a6',
+      actorKind: 'agent',
+      actorId: 'agy',
+      kind: 'acp.message_batch',
+      visibility: 'raw_acp',
+      payload: { messageId: 'm_done', text: 'Done' },
+      createdAt: Date.now() - 12_000,
+    },
+    {
+      seq: 1002,
+      eventId: 'ev-context-a6-c2',
+      streamId: 'context-a6',
+      projectId: 'orbit',
+      taskId: 'context',
+      attemptId: 'context-a6',
+      actorKind: 'agent',
+      actorId: 'agy',
+      kind: 'acp.message_batch',
+      visibility: 'raw_acp',
+      payload: { messageId: 'm_done', text: '.' },
+      createdAt: Date.now() - 11_000,
+    },
+  ];
+  tl.attempts.push(proseWakeAttempt, chunkedDoneAttempt);
+  tl.recentAttemptRaw['context-a5'] = proseWakeRaw;
+  tl.recentAttemptRaw['context-a6'] = chunkedDoneRaw;
+  tl.attemptRawComplete['context-a5'] = true;
+  tl.attemptRawComplete['context-a6'] = true;
+
+  // Direct wakeup helper regression checks without replyKind:
+  // commentary(messageId="a") -> unphased prose(messageId="b") stays visible; chunked "Done"+"." folds as silent.
+  expect(isSilentBackgroundWakeupTurn(proseWakeAttempt, tl, proseWakeRaw, true)).toBe(false);
+  expect(isSilentBackgroundWakeupTurn(chunkedDoneAttempt, tl, chunkedDoneRaw, true)).toBe(true);
+
   qc.setQueryData(['task-goals', 'context'], { goalTrail: [] });
   for (const [aid, evs] of Object.entries(tl.recentAttemptRaw ?? {})) {
     qc.setQueryData(['attempt-raw', aid], evs);
   }
   await render(h(SessionConversation, { taskId: 'context', tl, boot, displayOnly: true }));
 
-  const silentGroup = get('.silent-patrol-group');
-  expect(silentGroup).toBeTruthy();
+  const silentGroups = all('.silent-patrol-group');
+  expect(silentGroups).toHaveLength(2);
+  const silentGroup = silentGroups[0];
   expect(silentGroup.getAttribute('data-silent-patrol-count')).toBe('2');
   expect(silentGroup.textContent).toContain('后台检查 · 2 次无新动态');
   expect(get('#turn-context-a2')).toBeNull();
   expect(get('#turn-context-a3')).toBeNull();
+  expect(silentGroups[1].getAttribute('data-silent-patrol-count')).toBe('1');
+  expect(get('#turn-context-a6')).toBeNull();
 
   // Turn 4 (subscribed_wakeup with bus_say end=true) stays visible with Say and zero Response card.
   const sayTurn = get('#turn-context-a4');
@@ -280,10 +399,15 @@ test('subscribed_wakeup folds stray prose, collapses consecutive silent checks a
   expect(all('.say-msg.bus-reply-seg', sayTurn)).toHaveLength(1);
   expect(all('.turn-response-card', sayTurn)).toHaveLength(0);
 
-  // Expanding the silent group reveals internal WakeupRail & ProcessGroup with stray prose folded.
+  // Turn 5 (subscribed_wakeup with commentary -> unphased prose, zero bus_say, no replyKind) stays unfolded and renders full Detail.
+  const proseTurn = get('#turn-context-a5');
+  expect(proseTurn).toBeTruthy();
+  expect(get('.turn-detail-card[data-detail-surface="true"]', proseTurn)?.textContent).toContain('根因调查报告');
+
+  // Expanding the silent group reveals internal WakeupRail & ProcessGroup with Done. folded.
   await click(get('.silent-patrol-row', silentGroup));
   expect(get('#turn-context-a2')).toBeTruthy();
-  expect(get('#turn-context-a2').textContent).not.toContain('队列仍在运行，无新动态');
+  expect(get('#turn-context-a2').textContent).not.toContain('Done.');
 });
 
 test('Sidebar shows single-slot armed mark with strict priority, unread exclusion, and Plan A conditional bleed-through', async () => {
