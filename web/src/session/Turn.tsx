@@ -1,7 +1,7 @@
 import { memo, useContext, useMemo, useRef } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { isApprovalTerminal } from '../lib/approvalCache';
-import { isAttemptQueuedUndispatched, STAGE2_LABELS } from '../lib/commandReceipts';
+import { isAttemptQueuedUndispatched } from '../lib/commandReceipts';
 import {
   ArrowUpRight,
   ChevronRight,
@@ -25,7 +25,7 @@ import type {
   TaskTimelineResponse,
 } from '../generated/protocol';
 import { AuthedInlineImage } from '../components/AuthedInlineImage';
-import { CompanionAvatar, useCompanionIdentity, type CompanionIdentity } from '../components/CompanionIdentity';
+import { useCompanionIdentity, type CompanionIdentity } from '../components/CompanionIdentity';
 import { PromptAttachmentList } from '../components/MediaAttachments';
 import { ApprovalNotice } from '../components/ApprovalNotice';
 import { ElicitationCard } from '../components/ElicitationCard';
@@ -62,7 +62,6 @@ import {
   type TimelineQuoteIndex,
 } from '../lib/humanPromptBlocks';
 import { navigate, paths } from '../lib/router';
-import { lastLiveStep } from '../lib/segments';
 import { indexChildReceiptBodies, resolveChildReceiptBody } from '../lib/wakeup';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import {
@@ -272,6 +271,7 @@ export const Turn = memo(function Turn({
   inspectedAttemptId,
   onInspectRun,
   voiceCallActiveForTask = false,
+  hiddenSayEventIds,
 }: {
   attempt: AttemptView;
   index: number;
@@ -299,6 +299,7 @@ export const Turn = memo(function Turn({
   inspectedAttemptId?: string | null;
   onInspectRun?: (attemptId: string) => void;
   voiceCallActiveForTask?: boolean;
+  hiddenSayEventIds?: ReadonlySet<string>;
 }) {
   const defaultCompanion = useCompanionIdentity();
   const companion = companionProp ?? defaultCompanion;
@@ -337,9 +338,16 @@ export const Turn = memo(function Turn({
     isDelegatedInitial,
     hasInitialHumanBubble,
   } = promptCls;
-  const { segs, turnReply, projectedSegs } = useMemo(
+  const { segs, turnReply, projectedSegs: rawProjectedSegs } = useMemo(
     () => projectAttemptSegments(attempt, tl, raw.data ?? savedProse, promptCls),
     [attempt, tl, raw.data, savedProse, promptCls],
+  );
+  const projectedSegs = useMemo(
+    () =>
+      hiddenSayEventIds && hiddenSayEventIds.size > 0
+        ? rawProjectedSegs.filter((s) => !(s.kind === 'busReply' && hiddenSayEventIds.has(s.eventId)))
+        : rawProjectedSegs,
+    [rawProjectedSegs, hiddenSayEventIds],
   );
   const openReview = useWorkbenchStore((s) => s.openReview);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
@@ -361,8 +369,6 @@ export const Turn = memo(function Turn({
   const delivery = deliveryIdx >= 0 ? tl.deliveries[deliveryIdx] : undefined;
   const taskIdle = !tl.task.activeAttemptId;
   const turnTokenMeta = useMemo(() => formatTurnTokenMeta(attempt.tokenUsage, attempt.sessionResetReason), [attempt.tokenUsage, attempt.sessionResetReason]);
-  const step = live ? lastLiveStep(segs) : null;
-  const hasActiveToolStep = !!step && (step.status === 'in_progress' || step.status === 'pending');
 
   const inlineImages = delivery ? deliveryInlineImages(delivery) : [];
   const artifacts = delivery ? deliveryReusableArtifacts(delivery, tl.annotations) : [];
@@ -637,17 +643,10 @@ export const Turn = memo(function Turn({
       {inspectLabel}
     </button>
   ) : null;
-  const showTypingBubble =
-    hideInlineProcess && live && attempt.state !== 'waiting_approval' && attempt.state !== 'waiting_resource';
+  const activeTypingLive =
+    live && attempt.state !== 'waiting_approval' && attempt.state !== 'waiting_resource';
   const showSegmentsContent = !((!rawEnabled || raw.isLoading) && !raw.data && !savedProse.length && !raw.isError);
   const attachRunTriggerToSegments = Boolean(runInspectorTrigger && showSegmentsContent && hasVisibleBubble);
-  const hasBetweenSegmentsAndTyping =
-    approvals.length > 0 ||
-    inlineElicitations.length > 0 ||
-    (isPA && !compact && paCrossDirCards.length > 0) ||
-    (!isPA && (dispatchedChildren.length > 0 || turnNativeMembers.length > 0)) ||
-    (!isPA && sentDelegations.length > 0);
-  const typingJoinsSegments = Boolean(showTypingBubble && showSegmentsContent && !hasBetweenSegmentsAndTyping);
   const workMap = useMemo(() => buildTurnWorkMap(projectedSegs), [projectedSegs]);
   const turnLayout = useMemo(
     () =>
@@ -661,7 +660,6 @@ export const Turn = memo(function Turn({
         attemptFinishedAt: attempt.finishedAt,
         initialDayKey,
         leadingUserTimestamp: initialHasBubble ? attempt.startedAt : undefined,
-        hasTrailingTypingBubble: typingJoinsSegments,
       }),
     [
       projectedSegs,
@@ -674,11 +672,9 @@ export const Turn = memo(function Turn({
       initialDayKey,
       initialHasBubble,
       attempt.startedAt,
-      typingJoinsSegments,
     ],
   );
   const initialClusterPos = turnLayout.leadingUserPos;
-  const typingClusterPos = turnLayout.trailingTypingPos;
 
   const turnContent = (
     <div
@@ -829,13 +825,7 @@ export const Turn = memo(function Turn({
         </div>
       )}
 
-      {!showSegmentsContent ? (
-        hideInlineProcess ? null : (
-          <div className="it running">
-            <span className="spin" /> 载入过程…
-          </div>
-        )
-      ) : (
+      {showSegmentsContent && (
         <>
           <Segments
             segs={segs}
@@ -861,7 +851,6 @@ export const Turn = memo(function Turn({
             companion={companion}
             initialDayKey={initialDayKey}
             leadingUserTimestamp={initialHasBubble ? attempt.startedAt : undefined}
-            hasTrailingTypingBubble={typingJoinsSegments}
             workMap={workMap}
             turnLayout={turnLayout}
             turnTokenMeta={live || attempt.state === 'succeeded' ? turnTokenMeta : null}
@@ -959,47 +948,8 @@ export const Turn = memo(function Turn({
           </details>
         ))}
 
-      {showTypingBubble ? (
-        <div
-          className={`it say-msg is-typing has-say-avatar ${clusterPosClass(typingClusterPos)}`}
-          data-cluster-pos={typingClusterPos}
-          role="status"
-          aria-label="正在输入"
-        >
-          <div className="say-msg-row">
-            <span className="say-msg-gutter" aria-hidden="true">
-              <CompanionAvatar
-                sha256={companion.avatarSha256}
-                name={companion.displayName}
-                size={28}
-                className="say-gutter-avatar"
-              />
-            </span>
-            <div className="say-msg-body say-typing-body">
-              <span className="say-typing-dots" aria-hidden="true">
-                <span />
-                <span />
-                <span />
-              </span>
-            </div>
-          </div>
-          {runInspectorTrigger && !attachRunTriggerToSegments && (
-            <div className="say-msg-foot">{runInspectorTrigger}</div>
-          )}
-        </div>
-      ) : (
-        runInspectorTrigger && !attachRunTriggerToSegments && (
-          <div className="it pa-run-meta">{runInspectorTrigger}</div>
-        )
-      )}
-
-      {!hideInlineProcess && live && attempt.state !== 'waiting_approval' && attempt.state !== 'waiting_resource' && !hasActiveToolStep && segs.at(-1)?.kind !== 'work' && (
-        <div className="it running">
-          <span className="spin" />
-          <span className="shim ell">
-            {isAttemptQueuedUndispatched(attempt) ? STAGE2_LABELS.queuedUndispatched : attemptStateLabel(attempt.state)}
-          </span>
-        </div>
+      {!activeTypingLive && runInspectorTrigger && !attachRunTriggerToSegments && (
+        <div className="it pa-run-meta">{runInspectorTrigger}</div>
       )}
 
       {/* Conversation-inline images/diagrams render directly in flow (NOT forced into Artifacts) */}

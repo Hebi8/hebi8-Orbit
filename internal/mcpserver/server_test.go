@@ -1279,3 +1279,91 @@ func TestMCPServer_BusReadWaitMsSchemaClampingAndDeadline(t *testing.T) {
 		t.Fatalf("expected write_bus_read strictly before ack, got %v", gotEvents)
 	}
 }
+
+func TestBusSayItemsSchemaAndValidation(t *testing.T) {
+	t.Parallel()
+
+	for _, profile := range []string{ProfileTop, ProfilePA} {
+		var found *mcpToolDef
+		for _, def := range ToolDefinitionsForProfile(profile) {
+			if def.Name == "bus_say" {
+				d := def
+				found = &d
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("profile %q missing bus_say tool", profile)
+		}
+		props, _ := found.InputSchema["properties"].(map[string]any)
+		itemsSchema, ok := props["items"].(map[string]any)
+		if !ok || itemsSchema["type"] != "array" || itemsSchema["maxItems"] != MaxBusSayItems {
+			t.Fatalf("profile %q bus_say items schema mismatch: %+v", profile, props["items"])
+		}
+	}
+	for _, narrow := range []string{ProfileChild, ProfileReviewer} {
+		for _, def := range ToolDefinitionsForProfile(narrow) {
+			if def.Name == "bus_say" {
+				props, _ := def.InputSchema["properties"].(map[string]any)
+				if _, hasItems := props["items"]; hasItems {
+					t.Fatalf("narrow profile %q must not advertise user-only items property", narrow)
+				}
+			}
+		}
+	}
+
+	cb := &captureBackend{}
+	srv := New(cb, &bytes.Buffer{})
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","items":["  First beat  ","","Second beat"],"end":true}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","body":"Lead","items":["Follow 1","Follow 2"],"reply_to":"inp_9"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"@parent","items":["Invalid target"]}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","edit_of":"evt_1","items":["No edit_of"]}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","detail":"| A | B |","items":["No detail"]}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","body":"1","items":["2","3","4","5","6","7","8","9"]}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","items":["ok",123]}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","items":["   ",""]}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := srv.ServeStdio(context.Background(), strings.NewReader(reqs), &out); err != nil {
+		t.Fatalf("ServeStdio items cases: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 8 {
+		t.Fatalf("expected 8 JSON-RPC responses, got %d: %s", len(lines), out.String())
+	}
+	if len(cb.calls) != 2 {
+		t.Fatalf("expected 2 valid delegate calls, got %d: %+v", len(cb.calls), cb.calls)
+	}
+	gotItems0, _ := cb.calls[0].Payload["items"].([]string)
+	if len(gotItems0) != 2 || gotItems0[0] != "First beat" || gotItems0[1] != "Second beat" || cb.calls[0].Payload["end"] != true {
+		t.Fatalf("unexpected items-only call payload: %+v", cb.calls[0].Payload)
+	}
+	gotItems1, _ := cb.calls[1].Payload["items"].([]string)
+	if cb.calls[1].Payload["body"] != "Lead" || len(gotItems1) != 2 || cb.calls[1].Payload["reply_to"] != "inp_9" {
+		t.Fatalf("unexpected body+items call payload: %+v", cb.calls[1].Payload)
+	}
+
+	wantErrs := map[int]string{
+		2: "items requires to=user",
+		3: "items cannot be combined with edit_of",
+		4: "items cannot be combined with detail",
+		5: "at most 8",
+		6: "array of strings",
+		7: "body or detail is required",
+	}
+	for idx, wantSub := range wantErrs {
+		var resp struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(lines[idx]), &resp); err != nil || !resp.Result.IsError || len(resp.Result.Content) == 0 || !strings.Contains(resp.Result.Content[0].Text, wantSub) {
+			t.Fatalf("response[%d] expected error containing %q, got %s", idx, wantSub, lines[idx])
+		}
+	}
+}

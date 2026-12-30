@@ -96,6 +96,8 @@ export interface PageHeaderProps {
   titleTrail?: ReactNode;
   /** Optional second-line metadata rendered beneath the breadcrumb inside `.topbar-left`. */
   subtitle?: ReactNode;
+  /** Optional zero-layout-shift Telegram-style typing status rendered inline inside `.topbar-meta`. */
+  typingStatus?: string | null;
   /** Optional mobile stack-navigation back action (`< 768px`). */
   mobileBack?: { label?: string; onClick: () => void };
   /** Omit the mobile slide-over drawer trigger when a sub-view manages its own leading back control. */
@@ -112,6 +114,7 @@ export function PageHeader({
   breadcrumb,
   titleTrail,
   subtitle,
+  typingStatus,
   mobileBack,
   hideMobileNav = false,
   right,
@@ -125,11 +128,12 @@ export function PageHeader({
   const [mobileMetaOpen, setMobileMetaOpen] = useState(false);
 
   const hasBreadcrumb = !!breadcrumb && breadcrumb.length > 0;
-  const headerClass = `thead window-drag ${subtitle ? 'thead-session' : ''} ${subtitle && mobileMetaOpen ? 'is-mobile-meta-open' : ''} ${className ?? ''}`.trim();
+  const hasMetaLine = Boolean(subtitle || typingStatus);
+  const headerClass = `thead window-drag ${hasMetaLine ? 'thead-session' : ''} ${hasMetaLine && mobileMetaOpen ? 'is-mobile-meta-open' : ''} ${className ?? ''}`.trim();
   const combinedTrail = (
     <>
       {titleTrail}
-      {subtitle && (
+      {hasMetaLine && (
         <button
           type="button"
           className={`ib only-mobile topbar-meta-toggle ${mobileMetaOpen ? 'open' : ''}`}
@@ -175,12 +179,27 @@ export function PageHeader({
         </button>
       )}
       {hasBreadcrumb ? (
-        subtitle ? (
+        hasMetaLine ? (
           <div className="topbar-left">
             <div className="topbar-title-row">
               <HeaderBreadcrumb items={breadcrumb} trail={combinedTrail} />
             </div>
-            <div className="topbar-meta">{subtitle}</div>
+            <div className="topbar-meta">
+              {typingStatus && (
+                <>
+                  <span className="topbar-typing" data-topbar-typing="true" aria-hidden="true">
+                    <span className="say-typing-dots">
+                      <span />
+                      <span />
+                      <span />
+                    </span>
+                    <span className="topbar-typing-lbl">{typingStatus}</span>
+                  </span>
+                  {subtitle && <span className="topbar-meta-dot">·</span>}
+                </>
+              )}
+              {subtitle}
+            </div>
           </div>
         ) : (
           <HeaderBreadcrumb items={breadcrumb} trail={combinedTrail} />

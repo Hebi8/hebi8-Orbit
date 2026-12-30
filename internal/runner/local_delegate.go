@@ -3,8 +3,6 @@ package runner
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -103,6 +101,7 @@ type localDelegateBusSayInput struct {
 	End            bool            `json:"end,omitempty"`
 	To             string          `json:"to"`
 	Body           string          `json:"body,omitempty"`
+	Items          []string        `json:"items,omitempty"`
 	Detail         *string         `json:"detail,omitempty"`
 	EditOf         string          `json:"edit_of,omitempty"`
 	Spoken         string          `json:"spoken,omitempty"`
@@ -523,9 +522,14 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			return http.StatusBadRequest, nil, errors.New("detail requires to=user")
 		}
 		trimmedBody := strings.TrimSpace(in.Body)
-		idemKey := strings.TrimSpace(in.IdempotencyKey)
+		cleanItems, itemsErr := normalizeRunnerBusSayItems(normalizedTo, trimmedBody, trimmedDetail, trimmedEditOf, in.Items)
+		if itemsErr != nil {
+			return http.StatusBadRequest, nil, itemsErr
+		}
+		in.Items = cleanItems
+		idemKey := strings.ReplaceAll(strings.TrimSpace(in.IdempotencyKey), "\x00", "")
 		if normalizedTo == "user" {
-			hasUserContent := trimmedBody != "" || trimmedDetail != ""
+			hasUserContent := trimmedBody != "" || len(cleanItems) > 0 || trimmedDetail != ""
 			if idemKey == "" && hasUserContent {
 				idemKey = "bussay:" + ulid.Make().String()
 			}
@@ -744,38 +748,8 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		if !isTransientDelegateHubFailure(status, postErr) {
 			return status, respBytes, nil
 		}
-		if r.outbox != nil {
-			sum := sha256.Sum256([]byte(snap.TaskID + "\x00" + snap.AttemptID + "\x00" + busSayUserIdem))
-			eventID := "evt_bussay_" + hex.EncodeToString(sum[:12])
-			say := upstreamPayload.(hubDelegateBusSayPayload)
-			sayDetail := ""
-			if say.Detail != nil {
-				sayDetail = *say.Detail
-			}
-			if _, _, oErr := r.outbox.EnqueueIdempotent(
-				context.Background(),
-				snap.AttemptID,
-				attLeaseToken,
-				eventID,
-				protocol.OutboxFrameEvents,
-				map[string]any{
-					"eventId":    eventID,
-					"kind":       string(protocol.EventACPMessageBatch),
-					"visibility": string(protocol.VisibilityRawACP),
-					"actorKind":  string(protocol.ActorAgent),
-					"actorId":    "agent:" + r.cfg.MachineID,
-					"payload":    protocol.SayPayloadWithDetail(busSayUserBody, sayDetail, say.ReplyTo, say.End, say.Spoken),
-				},
-			); oErr == nil {
-				r.wakeOutboxPump()
-				body, _ := json.Marshal(map[string]any{
-					"delivered":           "user",
-					"queued_local_outbox": true,
-					"event_id":            eventID,
-					"idempotency_key":     busSayUserIdem,
-				})
-				return http.StatusOK, body, nil
-			}
+		if body, ok := r.enqueueOfflineBusSayToUser(snap.TaskID, snap.AttemptID, attLeaseToken, busSayUserIdem, busSayUserBody, upstreamPayload.(hubDelegateBusSayPayload)); ok {
+			return http.StatusOK, body, nil
 		}
 		return http.StatusServiceUnavailable, hubUnreachableJSON(), nil
 	}

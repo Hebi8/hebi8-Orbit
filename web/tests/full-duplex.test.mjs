@@ -107,10 +107,13 @@ test('QueueBubbles shows pending inject state with one-click hard interrupt', as
   const injectRow = host.querySelector('[data-pending-input-id="inp_inj"]');
   const queueRow = host.querySelector('[data-pending-input-id="inp_q"]');
   expect(injectRow.dataset.pendingMode).toBe('inject');
-  expect(injectRow.textContent).toContain('待并入…');
-  expect(injectRow.querySelector('.qa.interrupt-now')?.textContent).toContain('立即打断');
+  expect(injectRow.dataset.pendingStatus).toBe('待并入…');
+  expect(injectRow.querySelector('[data-read-receipt="sent"]')?.getAttribute('title')).toBe('待并入…');
+  expect(injectRow.querySelector('.qb-float-acts .qa.interrupt-now')?.textContent).toContain('立即打断');
   expect(queueRow.dataset.pendingMode).toBe('queue');
-  expect(queueRow.textContent).toContain('下一轮发出');
+  expect(queueRow.dataset.pendingStatus).toBe('下一轮发出');
+  expect(queueRow.querySelector('[data-read-receipt="sent"]')?.getAttribute('title')).toBe('下一轮发出');
+  expect(queueRow.querySelector('.qb-foot')).toBeNull();
 
   await act(async () => root.unmount());
   host.remove();

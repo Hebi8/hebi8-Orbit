@@ -57,6 +57,8 @@ import {
 import { ChildReceiptCommRail, HiddenVoicePrewarmRawLoader, InboundCommRail, Turn, WakeupRail, hasVoicePrewarmVisibleEvidence, isEmptyVoicePrewarmAttempt } from './Turn';
 import { WorkerStream } from './WorkerStream';
 import { ScrollToBottomPill } from './ScrollToBottomPill';
+import { useLiveSayPacer } from './liveSayPacer';
+import { SessionTypingSlot } from './SessionTypingSlot';
 import { useSessionScrollMemory } from './useSessionScrollMemory';
 import { extractBusReplyCandidates } from './VoiceCallControls';
 import { voiceCallController, type VoiceReplyCandidate } from '../lib/voiceCall';
@@ -273,6 +275,7 @@ export function SessionConversation({
   onOpenNativeMember,
   inspectedAttemptId,
   onInspectRun,
+  onTypingStatusChange,
 }: {
   taskId: string;
   tl: TaskTimelineResponse;
@@ -295,6 +298,7 @@ export function SessionConversation({
   onOpenNativeMember?: (member: BoardMemberCursor) => void;
   inspectedAttemptId?: string | null;
   onInspectRun?: (attemptId: string) => void;
+  onTypingStatusChange?: (status: string | null) => void;
 }) {
   const qc = useQueryClient();
   const companion = useCompanionIdentity(boot);
@@ -583,19 +587,44 @@ export function SessionConversation({
   const tlRefLatest = useRef(tl);
   tlRefLatest.current = tl;
 
-  const collectCurrentBusReplies = useCallback((): VoiceReplyCandidate[] => {
-    const cur = tlRefLatest.current;
-    const allEvents: EventRecord[] = [...cur.events];
-    for (const att of cur.attempts) {
-      const cached =
-        qc.getQueryData<EventRecord[]>(['attempt-raw', att.attemptId]) ??
-        cur.recentAttemptRaw?.[att.attemptId];
-      if (cached && cached.length > 0) {
-        allEvents.push(...cached);
+  const { hiddenSayEventIds, isPacingSay, tailRawRev, paceRev } = useLiveSayPacer({
+    taskId,
+    tl,
+    qc,
+  });
+  const [voiceRawRev, setVoiceRawRev] = useState(0);
+
+  const collectBusReplies = useCallback(
+    (includePacedHidden: boolean): VoiceReplyCandidate[] => {
+      const cur = tlRefLatest.current;
+      const hidden = includePacedHidden ? undefined : hiddenSayEventIds;
+      const allEvents: EventRecord[] = [...cur.events];
+      for (const att of cur.attempts) {
+        const cached =
+          qc.getQueryData<EventRecord[]>(['attempt-raw', att.attemptId]) ??
+          cur.recentAttemptRaw?.[att.attemptId];
+        if (cached && cached.length > 0) {
+          allEvents.push(...cached);
+        }
       }
-    }
-    return extractBusReplyCandidates(allEvents);
-  }, [qc]);
+      const filtered =
+        hidden && hidden.size > 0
+          ? allEvents.filter(
+              (ev) =>
+                !(
+                  ev.kind === 'acp.message_batch' &&
+                  ev.payload?.source === 'bus_say' &&
+                  ev.eventId &&
+                  hidden.has(ev.eventId)
+                ),
+            )
+          : allEvents;
+      return extractBusReplyCandidates(filtered);
+    },
+    [qc, hiddenSayEventIds],
+  );
+
+  const collectCurrentBusReplies = useCallback(() => collectBusReplies(false), [collectBusReplies]);
 
   const getCurrentVoiceBaselineSeq = useCallback((): number => {
     const cur = tlRefLatest.current;
@@ -603,29 +632,34 @@ export function SessionConversation({
     for (const ev of cur.events) {
       if (ev.seq > maxSeq) maxSeq = ev.seq;
     }
-    for (const r of collectCurrentBusReplies()) {
+    for (const r of collectBusReplies(true)) {
       if (r.seq > maxSeq) maxSeq = r.seq;
     }
     return maxSeq;
-  }, [collectCurrentBusReplies]);
+  }, [collectBusReplies]);
 
   useEffect(() => {
     if (!voiceCallActiveHere || displayOnly) return;
-    const emitNow = () => {
-      voiceCallController.observeBusReplies(taskId, collectCurrentBusReplies());
-    };
-    emitNow();
-    const unsub = qc.getQueryCache().subscribe((ev) => {
+    return qc.getQueryCache().subscribe((ev) => {
+      if (ev.type !== 'updated' && ev.type !== 'removed') return;
       const key = ev.query?.queryKey;
       if (!Array.isArray(key) || key[0] !== 'attempt-raw') return;
       const aid = typeof key[1] === 'string' ? key[1] : '';
       if (!aid) return;
-      if (tlRefLatest.current.attempts.some((a) => a.attemptId === aid)) {
-        emitNow();
+      const attempts = tlRefLatest.current.attempts;
+      const tailId = attempts[attempts.length - 1]?.attemptId;
+      // Tail attempt raw updates already bump `tailRawRev` inside `useLiveSayPacer`;
+      // bump `voiceRawRev` for non-tail attempt updates so `observeBusReplies` always runs post-render.
+      if (aid !== tailId && attempts.some((a) => a.attemptId === aid)) {
+        setVoiceRawRev((n) => n + 1);
       }
     });
-    return unsub;
-  }, [voiceCallActiveHere, displayOnly, taskId, tl.events, tl.attempts, tl.recentAttemptRaw, qc, collectCurrentBusReplies]);
+  }, [voiceCallActiveHere, displayOnly, qc]);
+
+  useEffect(() => {
+    if (!voiceCallActiveHere || displayOnly) return;
+    voiceCallController.observeBusReplies(taskId, collectCurrentBusReplies());
+  }, [voiceCallActiveHere, displayOnly, taskId, tl.events, tl.attempts, tl.recentAttemptRaw, collectCurrentBusReplies, tailRawRev, paceRev, voiceRawRev]);
 
   useEffect(() => {
     setJumpFallbacks({});
@@ -1130,6 +1164,7 @@ export function SessionConversation({
       inspectedAttemptId={inspectedAttemptId}
       onInspectRun={onInspectRun}
       voiceCallActiveForTask={voiceCallActiveHere}
+      hiddenSayEventIds={i === tl.attempts.length - 1 && hiddenSayEventIds.size > 0 ? hiddenSayEventIds : undefined}
     />
   );
 
@@ -1233,10 +1268,6 @@ export function SessionConversation({
                         </div>
                       );
                     })()}
-                    <div className="it running">
-                      <span className="spin" />
-                      <span className="shim">准备中…</span>
-                    </div>
                   </>
                 ) : null
               )}
@@ -1321,6 +1352,21 @@ export function SessionConversation({
         )}
         <ScrollToBottomPill visible={showScrollToBottom} hasNewReplies={hasNewReplies} onClick={scrollToBottom} />
       </div>
+      <SessionTypingSlot
+        tl={tl}
+        qc={qc}
+        isPacingSay={isPacingSay}
+        hiddenSayEventIds={hiddenSayEventIds}
+        voiceCallActiveHere={voiceCallActiveHere}
+        compact={compact}
+        worker={worker}
+        hasEmptySlot={Boolean(emptySlot)}
+        childrenList={childrenList}
+        inspectedAttemptId={inspectedAttemptId}
+        onInspectRun={onInspectRun}
+        onTypingStatusChange={onTypingStatusChange}
+        rawRev={tailRawRev + paceRev}
+      />
       </div>
       {!displayOnly && !task.archivedAt && !worker && activeElicitations.length > 0 && (
         <div className="elicit-dock">

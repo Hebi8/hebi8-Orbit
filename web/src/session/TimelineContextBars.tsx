@@ -47,15 +47,16 @@ import { classifyTurnPrompt, isNativeVoiceTurn, projectAttemptSegments } from '.
 // ============================================================================
 
 /** Telegram-style single/double check receipt indicator for all human bubbles and UI rails. */
-export function MessageReadTick({ state }: { state: 'sent' | 'read' }) {
+export function MessageReadTick({ state, label }: { state: 'sent' | 'read'; label?: string }) {
   if (state === 'sent') {
+    const effectiveLabel = label || '已发送，等待模型读取';
     return (
       <span
         className="voice-read-tick is-sent"
         data-read-receipt="sent"
         role="img"
-        aria-label="已发送，等待模型读取"
-        title="已发送，等待模型读取"
+        aria-label={effectiveLabel}
+        title={effectiveLabel}
       >
         <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="M20 6 9 17l-5-5" />
@@ -63,13 +64,14 @@ export function MessageReadTick({ state }: { state: 'sent' | 'read' }) {
       </span>
     );
   }
+  const effectiveLabel = label || '模型已读';
   return (
     <span
       className="voice-read-tick is-read"
       data-read-receipt="read"
       role="img"
-      aria-label="模型已读"
-      title="模型已读"
+      aria-label={effectiveLabel}
+      title={effectiveLabel}
     >
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <path d="M18 6 7 17l-5-5" />
@@ -668,19 +670,23 @@ export function PureUiSubmissionRail({
   ui,
   timestamp,
   receiptState,
+  receiptLabel,
   inputId,
   inputIds,
   pendingInputId,
   pendingMode,
+  pendingStatus,
   footer,
 }: {
   ui: ParsedUiSubmission;
   timestamp?: number | null;
   receiptState: 'sent' | 'read';
+  receiptLabel?: string;
   inputId?: string;
   inputIds?: string;
   pendingInputId?: string;
   pendingMode?: 'inject' | 'queue';
+  pendingStatus?: string;
   footer?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
@@ -694,6 +700,7 @@ export function PureUiSubmissionRail({
       data-input-ids={inputIds || undefined}
       data-pending-input-id={pendingInputId || undefined}
       data-pending-mode={pendingMode || undefined}
+      data-pending-status={pendingStatus || undefined}
     >
       <div className="ui-rail-card">
         <button
@@ -706,7 +713,7 @@ export function PureUiSubmissionRail({
           <span className="ui-rail-text ell">界面选择 · {summary}</span>
           <span className="ui-rail-meta">
             {timeStr && <span className="umeta-time mono">{timeStr}</span>}
-            <MessageReadTick state={receiptState} />
+            <MessageReadTick state={receiptState} label={receiptLabel} />
             <ChevronRight size={11.5} strokeWidth={1.75} className="ui-rail-chev" aria-hidden="true" />
           </span>
         </button>
@@ -728,6 +735,7 @@ export function HumanBubbleInner({
   voiceOrigin = false,
   timestamp,
   receiptState,
+  receiptLabel,
   sourceId,
   onJumpToAnchor,
 }: {
@@ -736,6 +744,7 @@ export function HumanBubbleInner({
   voiceOrigin?: boolean;
   timestamp?: number | null;
   receiptState: 'sent' | 'read';
+  receiptLabel?: string;
   sourceId?: string;
   onJumpToAnchor?: (targetRef: string, fromEventId: string) => void;
 }) {
@@ -771,7 +780,7 @@ export function HumanBubbleInner({
         data-inline-meta="true"
       >
         {timeStr && <span className="umeta-time mono">{timeStr}</span>}
-        <MessageReadTick state={receiptState} />
+        <MessageReadTick state={receiptState} label={receiptLabel} />
       </span>
     </>
   );
