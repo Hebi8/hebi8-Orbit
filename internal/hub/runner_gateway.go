@@ -428,6 +428,18 @@ func (g *RunnerGateway) DisconnectMachine(machineID, reason string) {
 	}
 }
 
+// ConnectedMachineIDs returns the sorted list of machine IDs with an active Runner WebSocket.
+func (g *RunnerGateway) ConnectedMachineIDs() []string {
+	g.mu.RLock()
+	out := make([]string, 0, len(g.conns))
+	for id := range g.conns {
+		out = append(out, id)
+	}
+	g.mu.RUnlock()
+	slices.Sort(out)
+	return out
+}
+
 // SendConfig pushes a runner.config hot-update frame to machineID.
 func (g *RunnerGateway) SendConfig(machineID string, frame protocol.RunnerConfigFrame) error {
 	rc := g.get(machineID)
@@ -816,7 +828,7 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var cfgPayload *protocol.RunnerConfigPayload
-	if agentCfg, rev, err := s.store.GetMachineAgentSettings(r.Context(), hello.MachineID); err == nil && len(agentCfg) > 0 {
+	if agentCfg, rev, err := s.effectiveMachineAgentSettings(r.Context(), hello.MachineID); err == nil && (len(agentCfg) > 0 || rev > 0) {
 		cfgPayload = &protocol.RunnerConfigPayload{
 			ConfigRev: rev,
 			Agents:    agentCfg,
@@ -1258,8 +1270,9 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 		if err := json.Unmarshal(data, &rep); err != nil {
 			return
 		}
-		// Reject stale agent reports produced against an older Hub config revision (#3)
-		if _, curRev, revErr := s.store.GetMachineAgentSettings(ctx, rc.machineID); revErr == nil && curRev > 0 && rep.ConfigRev < curRev {
+		// Reject stale agent reports produced against an older effective Hub config revision
+		// (covering _global defaults, machine-local overrides, and role-change rev bumps).
+		if curRev, revErr := s.store.GetEffectiveAgentConfigRev(ctx, rc.machineID); revErr == nil && curRev > 0 && rep.ConfigRev < curRev {
 			return
 		}
 		ready := make([]protocol.Adapter, 0, len(rep.Agents))

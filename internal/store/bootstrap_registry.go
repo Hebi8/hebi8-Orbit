@@ -28,6 +28,9 @@ func (s *Store) SyncRegistry(ctx context.Context, dataDir string, projects proto
 			return err
 		}
 		for machineID, m := range machines.Machines {
+			if protocol.IsReservedMachineID(machineID) {
+				return fmt.Errorf("%w: machine_id %q uses reserved '_' prefix", ErrInvalidInput, machineID)
+			}
 			if removedSet[machineID] || activePairedSet[machineID] {
 				continue
 			}

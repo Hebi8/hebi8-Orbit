@@ -1,4 +1,11 @@
-import { SessionAdapterValues, type AgentModeOption, type AgentProbe, type MachineView, type SessionAdapter } from '../generated/protocol.ts';
+import {
+  SessionAdapterValues,
+  type AgentModeOption,
+  type AgentProbe,
+  type GlobalAgentDefaultView,
+  type MachineView,
+  type SessionAdapter,
+} from '../generated/protocol.ts';
 
 export const ADAPTER_LABELS: Record<string, string> = {
   claude: 'Claude Code',
@@ -20,6 +27,18 @@ const RESERVED_AGENT_ENV_KEYS = new Set([
   'ENV',
   'ZDOTDIR',
 ]);
+const READABLE_AGENT_ENV_SUFFIXES = ['_BASE_URL', '_URL', '_HOST', '_ENDPOINT'] as const;
+const SENSITIVE_AGENT_ENV_SUBSTRINGS = [
+  'KEY',
+  'TOKEN',
+  'SECRET',
+  'PASSWORD',
+  'PASSWD',
+  'AUTH',
+  'CREDENTIAL',
+  'HEADER',
+  'COOKIE',
+] as const;
 
 /** Reports whether an ACP adapter uses a single executable (no separate bridge binary). */
 export function isSingleTrackAdapter(adapter: string): boolean {
@@ -38,6 +57,50 @@ export function validateAgentEnvKey(rawKey: string): string | null {
     return `变量 ${key} 为系统保留键，禁止覆盖`;
   }
   return null;
+}
+
+/** Reports whether an env key names a non-sensitive endpoint/URL field eligible for readable display. */
+export function isReadableAgentEnvKey(rawKey: string): boolean {
+  const key = rawKey.trim();
+  if (!key || validateAgentEnvKey(key) !== null) return false;
+  const upper = key.toUpperCase();
+  if (!READABLE_AGENT_ENV_SUFFIXES.some((s) => upper.endsWith(s))) return false;
+  return !SENSITIVE_AGENT_ENV_SUBSTRINGS.some((s) => upper.includes(s));
+}
+
+function isValidPortStr(port: string): boolean {
+  if (!/^\d{1,5}$/.test(port)) return false;
+  const n = Number(port);
+  return Number.isInteger(n) && n >= 1 && n <= 65535;
+}
+
+/** Mirrors internal/protocol/agent_env.go:IsReadableAgentEnvValue for offline preview & UI hints. */
+export function isReadableAgentEnvValue(rawKey: string, rawVal: string): boolean {
+  if (!isReadableAgentEnvKey(rawKey)) return false;
+  const val = rawVal.trim();
+  if (!val || val.length > 512) return false;
+  if (/[\x00-\x20\x7f\s]/.test(val)) return false;
+  if (val.includes('://')) {
+    if (/[?#]/.test(val)) return false;
+    try {
+      const u = new URL(val);
+      if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) return false;
+      if (u.username || u.password || u.search || u.hash) return false;
+      if (u.port && !isValidPortStr(u.port)) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (/[/?#@]/.test(val)) return false;
+  const bracketed = val.match(/^\[([0-9A-Fa-f:.]+)\]:(\d{1,5})$/);
+  if (bracketed) return isValidPortStr(bracketed[2]);
+  const idx = val.lastIndexOf(':');
+  if (idx <= 0 || idx !== val.indexOf(':')) return false;
+  const host = val.slice(0, idx);
+  const port = val.slice(idx + 1);
+  if (!isValidPortStr(port)) return false;
+  return /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(host) && !host.includes('..');
 }
 
 export type PermissionIconKind = 'auto' | 'ask' | 'plan' | 'yolo';
@@ -207,4 +270,102 @@ export function effortLabel(v: string): string {
 
 export function modeLabel(opt: AgentModeOption): string {
   return opt.name?.trim() || opt.id;
+}
+
+export const FALLBACK_EFFORT_OPTIONS = ['low', 'medium', 'high', 'xhigh'] as const;
+
+export function formatAgentVersionLine(probe: Pick<AgentProbe, 'adapter' | 'mainCliVersion' | 'bridgeVersion'>): string {
+  const clean = (v?: string) => (v ?? '').trim().replace(/^v/i, '');
+  const singleTrack = isSingleTrackAdapter(probe.adapter);
+  const mainVer = clean(probe.mainCliVersion);
+  const bridgeVer = clean(probe.bridgeVersion);
+  if (!singleTrack && mainVer && bridgeVer && mainVer !== bridgeVer) {
+    return `CLI v${mainVer} · Bridge v${bridgeVer}`;
+  }
+  const ver = bridgeVer || mainVer;
+  return ver ? `v${ver}` : '';
+}
+
+export function collectDiscoveredModels(
+  machines: readonly MachineView[],
+  adapter: SessionAdapter,
+  current?: string,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (m?: string) => {
+    const trimmed = (m ?? '').trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+  add(current);
+  for (const mach of machines) {
+    const probe = mach.agents?.find((a) => a.adapter === adapter);
+    for (const model of probe?.models ?? []) add(model);
+    add(probe?.defaultModel);
+  }
+  return out;
+}
+
+export function collectDiscoveredEfforts(
+  machines: readonly MachineView[],
+  adapter: SessionAdapter,
+  machine?: MachineView,
+  current?: string,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (eff?: string) => {
+    const trimmed = (eff ?? '').trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+  if (machine) {
+    for (const eff of machine.agents?.find((a) => a.adapter === adapter)?.efforts ?? []) add(eff);
+  }
+  if (out.length === 0) {
+    for (const mach of machines) {
+      for (const eff of mach.agents?.find((a) => a.adapter === adapter)?.efforts ?? []) add(eff);
+    }
+  }
+  if (out.length === 0) {
+    for (const eff of FALLBACK_EFFORT_OPTIONS) add(eff);
+  }
+  add(current);
+  return out;
+}
+
+export function synthesizeFallbackProbe(
+  adapter: SessionAdapter,
+  globalDefault?: GlobalAgentDefaultView,
+  isWorker?: boolean,
+): AgentProbe {
+  const inheritedFields: string[] = [];
+  if (globalDefault?.defaultEffort) inheritedFields.push('defaultEffort');
+  if (globalDefault?.defaultModel) inheritedFields.push('defaultModel');
+  if (globalDefault?.maxLiveWorkers && globalDefault.maxLiveWorkers > 0) inheritedFields.push('maxLiveWorkers');
+  if (globalDefault?.systemPrompt) inheritedFields.push('systemPrompt');
+
+  const readableEnv = globalDefault?.readableEnv ? { ...globalDefault.readableEnv } : undefined;
+  const inheritedEnvKeys = isWorker
+    ? Object.keys(readableEnv ?? {}).sort()
+    : [...(globalDefault?.envKeys ?? [])].sort();
+
+  return {
+    adapter,
+    state: 'not_installed',
+    enabled: true,
+    canInstall: adapter !== 'agy',
+    managedInstalled: false,
+    defaultModel: globalDefault?.defaultModel,
+    defaultEffort: globalDefault?.defaultEffort,
+    systemPrompt: globalDefault?.systemPrompt,
+    maxLiveWorkers: globalDefault?.maxLiveWorkers,
+    envKeys: inheritedEnvKeys.length > 0 ? inheritedEnvKeys : undefined,
+    readableEnv: readableEnv && Object.keys(readableEnv).length > 0 ? readableEnv : undefined,
+    inheritedFields: inheritedFields.length > 0 ? inheritedFields : undefined,
+    inheritedEnvKeys: inheritedEnvKeys.length > 0 ? inheritedEnvKeys : undefined,
+  };
 }

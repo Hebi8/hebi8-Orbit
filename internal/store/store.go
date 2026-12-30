@@ -712,6 +712,12 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if err := ensureColumnTx(ctx, tx, "task_review_gates", "arbiter_verdict_summary", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	if err := ensureColumnTx(ctx, tx, "machine_agent_settings", "default_effort", "TEXT"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "machine_agent_settings", "system_prompt", "TEXT"); err != nil {
+		return err
+	}
 	// SQLite cannot widen a CHECK in place. Keep the copy, swap and index in this transaction.
 	var sourcesDDL string
 	if err := tx.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'task_sources'`).Scan(&sourcesDDL); err != nil {

@@ -8,7 +8,7 @@ import { saveBlob } from '../lib/blobCache';
 import { diffFile, diffText } from './diff';
 import { media } from './media';
 import { mainId, previewTimelines } from './timelines';
-import { applyPreviewAgentInstall, applyPreviewAgentUpdate, listDirs, previewWorkspace } from './workspace';
+import { applyPreviewAgentInstall, createPreviewAgentState, listDirs, previewWorkspace } from './workspace';
 import { previewParticipation } from './participation';
 
 type Hub = typeof api;
@@ -17,6 +17,7 @@ type TaskFilters = Parameters<Hub['listTasksWithMeta']>[0];
 /** One workspace per page load. Return snapshots so React Query never observes mutations in place. */
 export function createPreviewApi(now = Date.now(), pureHub = false) {
   const { boot, network, fleet, part, location, project, bus } = previewWorkspace(now, pureHub);
+  const previewAgents = createPreviewAgentState(boot, now);
   const { timelines, raw, children, tokenUsage, delivery, pa, line, segment, addTask, turn } = previewTimelines(boot, now);
   const deliveries = new Map(Array.from(timelines.values()).flatMap((tl) => tl.deliveries.map((d) => [d.deliveryId, d] as const)));
   const getProject = (id: string) => boot.projects.find((p) => p.projectId === id)!;
@@ -1070,10 +1071,13 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       assertWorkWrite();
       return applyPreviewAgentInstall(getMachine(machineId), adapter, req);
     },
-    async updateMachineAgent(machineId, adapter, input) {
-      assertWorkWrite();
-      return applyPreviewAgentUpdate(getMachine(machineId), adapter, input);
-    },
+    getGlobalAgentDefaults: previewAgents.getGlobalAgentDefaults,
+    updateGlobalAgentDefault: previewAgents.updateGlobalAgentDefault,
+    updateMachineAgent: previewAgents.updateMachineAgent,
+    startAgentAuth: previewAgents.startAgentAuth,
+    getAgentAuthStatus: previewAgents.getAgentAuthStatus,
+    submitAgentAuthInput: previewAgents.submitAgentAuthInput,
+    cancelAgentAuth: previewAgents.cancelAgentAuth,
     async handoverHub({ targetMachineId }) {
       const blockers = allTasks().filter((t) => t.activeAttemptId).map(({ taskId, title, state }) => ({ taskId, title, state }));
       return { ok: false, status: 409, blocked: true, response: { ready: false, targetMachineId, blockers } };

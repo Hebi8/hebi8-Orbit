@@ -387,9 +387,19 @@ func (s *Server) createTaskInternal(
 		)
 	}
 
-	// Merge project defaults -> machine agent defaultModel -> explicit request overrides.
-	// Never apply a project's DefaultModelConfig.Model across a different adapter (e.g. agy model on claude/codex).
+	// Merge global agent defaults -> project defaults -> machine-local agent overrides -> explicit request overrides.
+	// Never apply a project's DefaultModelConfig.Model/ThoughtLevel across a different adapter.
 	desiredCfg := map[string]string{}
+	if globalSettings, _, err := s.store.GetMachineAgentSettings(ctx, protocol.GlobalAgentSettingsScope); err == nil {
+		if gc, ok := globalSettings[string(route.Adapter)]; ok {
+			if m := strings.TrimSpace(gc.DefaultModel); m != "" {
+				desiredCfg["model"] = m
+			}
+			if e := strings.TrimSpace(gc.DefaultEffort); e != "" {
+				desiredCfg["thought_level"] = e
+			}
+		}
+	}
 	s.mu.RLock()
 	if pCfg, ok := s.projects.Projects[projectID]; ok {
 		sameAdapter := pCfg.DefaultAdapter == "" || pCfg.DefaultAdapter == route.Adapter
@@ -408,8 +418,13 @@ func (s *Server) createTaskInternal(
 		desiredCfg["mode"] = "auto"
 	}
 	if agentSettings, _, err := s.store.GetMachineAgentSettings(ctx, route.MachineID); err == nil {
-		if ac, ok := agentSettings[string(route.Adapter)]; ok && strings.TrimSpace(ac.DefaultModel) != "" {
-			desiredCfg["model"] = strings.TrimSpace(ac.DefaultModel)
+		if ac, ok := agentSettings[string(route.Adapter)]; ok {
+			if m := strings.TrimSpace(ac.DefaultModel); m != "" {
+				desiredCfg["model"] = m
+			}
+			if e := strings.TrimSpace(ac.DefaultEffort); e != "" {
+				desiredCfg["thought_level"] = e
+			}
 		}
 	}
 	for k, v := range req.Config {

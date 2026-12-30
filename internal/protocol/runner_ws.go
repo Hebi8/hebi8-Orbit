@@ -54,6 +54,11 @@ type AgentProbe struct {
 	MainCLI          string              `json:"mainCli,omitempty"`
 	MainCLIVersion   string              `json:"mainCliVersion,omitempty"`
 	EnvKeys          []string            `json:"envKeys,omitempty"`
+	ReadableEnv      map[string]string   `json:"readableEnv,omitempty"`
+	SystemPrompt     string              `json:"systemPrompt,omitempty"`
+	InheritedFields  []string            `json:"inheritedFields,omitempty"`
+	OverriddenFields []string            `json:"overriddenFields,omitempty"`
+	InheritedEnvKeys []string            `json:"inheritedEnvKeys,omitempty"`
 	CanInstall       bool                `json:"canInstall,omitempty"`
 	ManagedInstalled bool                `json:"managedInstalled,omitempty"`
 	Source           string              `json:"source,omitempty"` // flag | file | settings | managed | path | none
@@ -82,6 +87,8 @@ type RunnerAgentConfig struct {
 	MainCLIBin     string            `json:"mainCliBin,omitempty"`
 	Args           []string          `json:"args,omitempty"`
 	DefaultModel   string            `json:"defaultModel,omitempty"`
+	DefaultEffort  string            `json:"defaultEffort,omitempty"`
+	SystemPrompt   string            `json:"systemPrompt,omitempty"`
 	MaxLiveWorkers int               `json:"maxLiveWorkers,omitempty"`
 	Env            map[string]string `json:"env,omitempty"`
 }

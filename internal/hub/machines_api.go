@@ -144,6 +144,7 @@ func (s *Server) effectiveYAMLMachines() map[string]protocol.MachineConfig {
 
 func (s *Server) enrichMachineViews(ctx context.Context, machines []protocol.MachineView) []protocol.MachineView {
 	yamlMachines := s.effectiveYAMLMachines()
+	globalSettings, _, _ := s.store.GetMachineAgentSettings(ctx, protocol.GlobalAgentSettingsScope)
 
 	out := make([]protocol.MachineView, len(machines))
 	for i, mv := range machines {
@@ -178,7 +179,7 @@ func (s *Server) enrichMachineViews(ctx context.Context, machines []protocol.Mac
 		}
 
 		settings, _, _ := s.store.GetMachineAgentSettings(ctx, mv.MachineID)
-		mv.Agents = mergeMachineAgents(mv, ym, inYAML, settings)
+		mv.Agents = mergeMachineAgents(mv, ym, inYAML, globalSettings, settings)
 		if len(mv.AgentQuotas) > 0 {
 			qByAdp := make(map[protocol.Adapter]protocol.AgentQuotaSnapshot, len(mv.AgentQuotas))
 			for _, q := range mv.AgentQuotas {
@@ -349,9 +350,20 @@ func (s *Server) handleUpdateMachine(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusInternalServerError, "ERR_UPDATE_MACHINE", err.Error())
 			return
 		}
-		_ = s.refreshEffectiveRegistry(context.WithoutCancel(r.Context()))
-		if req.Role != nil && *req.Role == protocol.MachineRoleWorker && s.meshGate != nil {
-			s.meshGate.DisarmMachine(machineID)
+		postCtx := context.WithoutCancel(r.Context())
+		_ = s.refreshEffectiveRegistry(postCtx)
+		if req.Role != nil {
+			if *req.Role == protocol.MachineRoleWorker && s.meshGate != nil {
+				s.meshGate.DisarmMachine(machineID)
+			}
+			_, bErr := s.store.BumpMachineAgentRoleRev(postCtx, machineID)
+			pErr := error(nil)
+			if bErr == nil {
+				pErr = s.pushEffectiveConfigToMachine(postCtx, machineID)
+			}
+			if (bErr != nil || pErr != nil) && s.runners != nil {
+				s.runners.DisconnectMachine(machineID, "role_config_revocation_failed")
+			}
 		}
 		s.broker.Broadcast(ev)
 	}

@@ -96,11 +96,12 @@ For Codex auto-discovery without an explicit `mainCliBin` or `CODEX_PATH`, the R
   - `runner.hello` 与 `runner.agents_report` 上报完整 `[]AgentProbe`（后台巡检按主 CLI、桥接二进制 `stat` 指纹、绑定包目录与单 Agent `Env` 哈希懒复用 `ready`/`needs_login` 缓存、零额外子进程，仅在指纹或配置变更、显式 `probe`/`test_agent`/`install_bridge` 或登录完成后触发实机子进程探测；Agent 额度同样不在 Runner 后台周期轮询，仅在进程首启基线、对应 Adapter 回合结束及用户打开额度详情浮层/手动刷新 `POST /api/machines/{id}/quotas/refresh` 时按 Adapter 懒采集并按 `FetchedAt` 单调合并）；Hub 下发 `runner.config` 热更新驱动配置，下发 `runner.rpc`（`probe | probe_quotas | test_agent | install_bridge | list_dirs | check_repo`）接收 `runner.rpc_result`。
 - **管理 REST API**：
   - `GET /api/machines`、`PATCH /api/machines/{id}`、`DELETE /api/machines/{id}`
-  - `POST /api/machines/{id}/agents/probe`、`POST /api/machines/{id}/agents/{adapter}/test`、`POST /api/machines/{id}/agents/{adapter}/install`（支持 `{ "upgrade": true }` 按需更新）、`PATCH /api/machines/{id}/agents/{adapter}`（支持 `enabled`、`bin`、`mainCliBin`、`defaultModel`、`maxLiveWorkers` 及单向掩码增量 `setEnv` / `unsetEnv`；校验键名匹配 `^[A-Za-z_][A-Za-z0-9_]{0,127}$` 并拦截 `PATH`、`ORBIT_*`、`LD_PRELOAD`、`LD_LIBRARY_PATH`、`DYLD_*`、`NODE_OPTIONS`、`BASH_ENV`、`ENV`、`ZDOTDIR`，零明文回显、前端仅在内存中暂存新增/修改值并随保存或卸载立即清空）
+  - 全局通用默认：`GET /api/agents/defaults`（`BootstrapResponse.agentDefaults` 亦下发初始视图）、`PATCH /api/agents/defaults/{adapter}`（管理 `_global` 作用域的 `defaultModel`、`defaultEffort`、`systemPrompt`、`maxLiveWorkers`、`setEnv`/`unsetEnv` 与 `copyEnvFrom`/`copyEnvKeys`，禁止写入 `enabled`/`bin`/`mainCliBin`/`args`）。完整设备（`role=full`）按稀疏覆盖规则自动继承 `_global`（`AgentProbe` 返回 `inheritedFields`、`overriddenFields`、`inheritedEnvKeys`）；受限节点（`role=worker` 或 `ssh_outbound`）仅继承非密钥字段与通过严格校验的公开端点地址（`readableEnv`），**绝不自动继承 `_global` 密钥环境变量**。
+  - `POST /api/machines/{id}/agents/probe`、`POST /api/machines/{id}/agents/{adapter}/test`、`POST /api/machines/{id}/agents/{adapter}/install`（支持 `{ "upgrade": true }` 按需更新）、`PATCH /api/machines/{id}/agents/{adapter}`（支持 `enabled`、`bin`、`mainCliBin`、`defaultModel`、`defaultEffort`、`systemPrompt`、`maxLiveWorkers`、单向掩码增量 `setEnv` / `unsetEnv` 及跨配置服务端同值复制 `copyEnvFrom` / `copyEnvKeys`；传空串或 `0` 清除本机覆盖恢复继承 `_global`；键名须匹配 `^[A-Za-z_][A-Za-z0-9_]{0,127}$` 并拦截 `PATH`、`ORBIT_*`、`LD_PRELOAD`、`LD_LIBRARY_PATH`、`DYLD_*`、`NODE_OPTIONS`、`BASH_ENV`、`ENV`、`ZDOTDIR`；`readableEnv` 仅透出后缀为 `_BASE_URL`/`_URL`/`_HOST`/`_ENDPOINT` 且不含敏感子串的纯 HTTP(S) URL 或 `host:port`，密钥零明文回显，前端仅在内存中暂存并随保存/切换作用域/卸载立即清空）
   - 内置 Agent 登录认证流（能力位 `agent_auth.v1`）：
-    - `POST /api/machines/{machineId}/agents/{adapter}/auth/start`（可选 `methodId`）
+    - `POST /api/machines/{machineId}/agents/{adapter}/auth/start`（可选 `methodId`，支持在 `needs_login` 与 `ready` 态重新登录 / 切换凭据）
     - `GET /api/machines/{machineId}/agents/{adapter}/auth/{sessionId}`
-    - `POST /api/machines/{machineId}/agents/{adapter}/auth/{sessionId}/input`（提交 `methodId` / `code` / `apiKey`）
+    - `POST /api/machines/{machineId}/agents/{adapter}/auth/{sessionId}/input`（提交 `methodId` / `code` / `apiKey` 或结构化多字段 `content: Record<string, string>`）
     - `POST /api/machines/{machineId}/agents/{adapter}/auth/{sessionId}/cancel`
   - `GET /api/machines/{id}/dirs?path=...`（限定 `$HOME` 子树、防 symlink 越界、最多 500 目录项，标出 `isGitRepo`）
   - `GET/PATCH /api/network/settings`、`POST /api/network/tailscale-enable`
@@ -113,7 +114,7 @@ For Codex auto-discovery without an explicit `mainCliBin` or `CODEX_PATH`, the R
 为了免去切换远端终端手工敲登录命令的摩擦，Orbit 在 Hub ↔ Runner 控制面上提供纯 Go（`CGO_ENABLED=0`）内置交互登录流，覆盖 `agy`、`claude`、`codex`、`opencode`、`pi` 五个受管会话适配器（终端兜底命令分别为 `agy login`、`claude`、`codex login`、`opencode auth login`、`pi-acp --terminal-login`）：
 
 1. **状态机、单调版本与协议契约（单真源 `internal/protocol/agent_auth.go`）**：
-   - 会话状态 `AgentAuthStatus`：`starting` → `auth_methods`（可选） → `authorization` / `input_required` → `authenticated` | `cancelled` | `error`；每次状态推进携带严格单调递增的 `version` 与当前 `selectedMethodId`。Hub 按 `(machineId, adapter, sessionId)` 复合键隔离缓存并在同一串行发布入口内完成版本比较、缓存更新、非持久化 WS 入队与 SQLite 落盘，防止晚到响应覆盖较新状态或并发乱序；`GET .../auth/{sessionId}` 严格只读，绝不静默推进缓存吞掉后续 Runner 推送。
+   - 会话状态 `AgentAuthStatus`：`starting` → `auth_methods`（可选） → `authorization` / `input_required` → `authenticated` | `cancelled` | `error`；每次状态推进携带严格单调递增的 `version` 与当前 `selectedMethodId`。`AgentAuthSessionView` 支持同时携带 `authorizationUrl`、`userCode` 与结构化多字段 `form`（`AgentAuthForm`，字段类型 `text | secret | select`），前端通过 `SubmitAgentAuthInputRequest.content` 回传表单键值；OAuth 浏览器链接与设备码在任何非终态下（包括 `input_required` 且附带 `form` 时）均与表单同屏共存，且在 `ready` 态发起重新登录/切换凭据时不会误触发自动关闭。Hub 按 `(machineId, adapter, sessionId)` 复合键隔离缓存并在同一串行发布入口内完成版本比较、缓存更新、非持久化 WS 入队与 SQLite 落盘，防止晚到响应覆盖较新状态或并发乱序；`GET .../auth/{sessionId}` 严格只读，绝不静默推进缓存吞掉后续 Runner 推送。
    - 控制面 RPC（`runner.rpc`）：`agent_auth_start`、`agent_auth_status`、`agent_auth_input`、`agent_auth_cancel`，所有响应均强制核对返回的 `machineId`、`adapter`、`sessionId` 与请求一致；异步进度推送帧：`runner.agent_auth_update`。
    - **实时与持久化分离**：活跃会话的完整 UI 视图（含 `authorizationUrl`、`userCode`、`authMethods`）仅保存在内存态，并通过非持久化的 `/ws/client` 实时帧（`type="agent_auth"`）与 `GET .../auth/{sessionId}` 返回；SQLite 历史 `events` 表中的 `agent.auth_updated` 仅持久化最小非敏感元数据（`sessionId`、`machineId`、`adapter`、`status`、`version`、`updatedAt`），绝不落盘授权链接、设备码或诊断原文。
 2. **Runner 双路径执行引擎（`internal/runner/agent_auth.go`）**：
@@ -136,7 +137,9 @@ For Codex auto-discovery without an explicit `mainCliBin` or `CODEX_PATH`, the R
   - 支持直观选择目标机器（仅在多机或自由对话/项目多锚点时显出）与该机就绪的 Agent（未就绪项置灰并在 `title` 提示原因）；
   - 智能预选顺序：项目锚定机器 → 本项目上次选择 → 当前客户端所属机器 → 第一台有就绪 Agent 的在线机器；
   - 若全网无就绪 Agent，顶部给出一行低刺激提示「还没有可用的 Agent · 去设置」。
-- 工作台设置页（`#/settings`）：由左下角 `MachinesPopover` 底部「网络与节点设置」直达，统一管理空间名称、多机共享状态、机器列表、「+ 添加机器」配对弹窗、已声明但未配对机器的「连接这台机器」预绑定入口、每机 Agent 检测/安装/测试及展开高级配置（按需更新 `{ upgrade: true }`、双轨主 CLI / ACP Bridge 路径覆盖、默认模型、并发上限与单向掩码环境变量编辑器）。
+- 工作台设置页（`#/settings`）：由左侧栏底部设置入口或左下角 `MachinesPopover` 直达，采用五分区导航（`常规与外观` / `网络与主控` / `Agent` / `机器与目录` / `版本与更新`）：
+  - 独立 **`Agent`** 一级分区（`#/settings?section=agents&machine=<id|_global>`）提供零滚动双轴工作台：顶部横向作用域栏（`通用默认` `_global` + 各执行机器）切换时保持左侧固定 5 适配器导轨（`Antigravity` / `Claude Code` / `Codex` / `OpenCode` / `Pi`）选中项不变，右侧单页平铺展示默认模型、默认思考档位、Agent 附加提示词、并发上限、非敏感 URL 可读与掩码环境变量、双轨路径、跨机/全局预填（跨系统自动跳过二进制路径，支持服务端 `copyEnvFrom` 零明文复制密钥）与 5 适配器通用内置 ACP 登录卡；
+  - **`机器与目录`**（`#/settings?machine=<id>` 向后兼容直达）集中管理设备配对、别名/SSH 别名、角色（`full`/`worker`）、Passkey 提权、`MachineMcpBlock` 与目录白名单，展开卡内提供紧凑 Agent 摘要与 `管理 Agent →` 快捷跳转（`#/onboarding` 与配对弹窗继续复用轻量 `<AgentList />`）。
 
 ---
 

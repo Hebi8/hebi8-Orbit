@@ -581,6 +581,8 @@ CREATE TABLE IF NOT EXISTS machine_agent_settings (
   main_cli_bin     TEXT,
   args_json        TEXT,
   default_model    TEXT,
+  default_effort   TEXT,
+  system_prompt    TEXT,
   max_live_workers INTEGER,
   env_json         TEXT,
   updated_at       INTEGER NOT NULL,

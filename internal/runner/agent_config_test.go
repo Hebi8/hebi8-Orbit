@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -603,7 +604,7 @@ func TestOpenCodeAndPiModeMappingAndCLILoginSpecs(t *testing.T) {
 		}
 	}
 
-	// Verify defaultResolveCLILogin for OpenCode and Pi.
+	// Verify defaultResolveCLILogin refuses headless non-PTY interactive TUI login menus for OpenCode and Pi.
 	tmp := t.TempDir()
 	ocBin := filepath.Join(tmp, "opencode")
 	piBridge := filepath.Join(tmp, "pi-acp")
@@ -626,13 +627,11 @@ func TestOpenCodeAndPiModeMappingAndCLILoginSpecs(t *testing.T) {
 	authMgr := NewAgentAuthManager(AgentAuthManagerConfig{MachineID: "test-node", AgentMgr: am})
 	defer authMgr.Close()
 
-	ocSpec, err := authMgr.defaultResolveCLILogin(protocol.AdapterOpenCode, "")
-	if err != nil || ocSpec.Bin != ocBin || !slices.Equal(ocSpec.Args, []string{"auth", "login"}) {
-		t.Fatalf("unexpected opencode CLI login spec: %+v err=%v", ocSpec, err)
+	if _, err := authMgr.defaultResolveCLILogin(protocol.AdapterOpenCode, ""); !errors.Is(err, ErrAgentAuthTerminalRequired) {
+		t.Fatalf("expected ErrAgentAuthTerminalRequired for opencode CLI login fallback, got err=%v", err)
 	}
-	piSpec, err := authMgr.defaultResolveCLILogin(protocol.AdapterPi, "")
-	if err != nil || piSpec.Bin != piBridge || !slices.Equal(piSpec.Args, []string{"--terminal-login"}) {
-		t.Fatalf("unexpected pi CLI login spec: %+v err=%v", piSpec, err)
+	if _, err := authMgr.defaultResolveCLILogin(protocol.AdapterPi, ""); !errors.Is(err, ErrAgentAuthTerminalRequired) {
+		t.Fatalf("expected ErrAgentAuthTerminalRequired for pi CLI login fallback, got err=%v", err)
 	}
 }
 
@@ -757,5 +756,37 @@ func TestMainCLIVersionConcurrentSingleFlight(t *testing.T) {
 	}
 	if hits := strings.Count(string(raw), "hit"); hits != 1 {
 		t.Fatalf("expected exactly 1 concurrent --version spawn, got %d", hits)
+	}
+}
+
+func TestApplyCachedCapsAndHubDefaultEffortPropagation(t *testing.T) {
+	t.Parallel()
+
+	// 1. Hub-configured DefaultEffort takes precedence over probed caps.defaultEffort.
+	probeWithOverride := protocol.AgentProbe{
+		Adapter:       protocol.AdapterCodex,
+		DefaultModel:  "gpt-5.4",
+		DefaultEffort: "xhigh",
+	}
+	applyCachedCapsToProbe(protocol.AdapterCodex, &probeWithOverride, cachedAgentCaps{
+		defaultModel:  "gpt-5.3",
+		defaultEffort: "medium",
+		efforts:       []string{"low", "medium", "high", "xhigh"},
+	})
+	if probeWithOverride.DefaultEffort != "xhigh" || probeWithOverride.DefaultModel != "gpt-5.4" {
+		t.Fatalf("expected hub DefaultEffort/DefaultModel to override caps, got %+v", probeWithOverride)
+	}
+
+	// 2. When Hub DefaultEffort is empty, fall back to caps.defaultEffort.
+	probeFallback := protocol.AgentProbe{
+		Adapter: protocol.AdapterCodex,
+	}
+	applyCachedCapsToProbe(protocol.AdapterCodex, &probeFallback, cachedAgentCaps{
+		defaultModel:  "gpt-5.3",
+		defaultEffort: "medium",
+		efforts:       []string{"low", "medium", "high"},
+	})
+	if probeFallback.DefaultEffort != "medium" || probeFallback.DefaultModel != "gpt-5.3" {
+		t.Fatalf("expected fallback to caps.defaultEffort/defaultModel, got %+v", probeFallback)
 	}
 }

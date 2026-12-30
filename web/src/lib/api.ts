@@ -71,6 +71,7 @@ import type {
   DispatchAnnotationsResponse,
   FollowupTaskRequest,
   FollowupTaskResponse,
+  GlobalAgentDefaultsResponse,
   GlobalArtifactView,
   GoalTrailView,
   MarkTasksSeenRequest,
@@ -1196,6 +1197,20 @@ export const api = {
       `/api/machines/${enc(machineId)}/agents/${enc(adapter)}/auth/${enc(sessionId)}/cancel`,
       { method: 'POST', json: {} },
     );
+  },
+
+  getGlobalAgentDefaults(): Promise<GlobalAgentDefaultsResponse> {
+    return apiFetch<GlobalAgentDefaultsResponse>('/api/agents/defaults');
+  },
+
+  updateGlobalAgentDefault(
+    adapter: string,
+    req: UpdateMachineAgentRequest,
+  ): Promise<GlobalAgentDefaultsResponse> {
+    return apiFetch<GlobalAgentDefaultsResponse>(`/api/agents/defaults/${enc(adapter)}`, {
+      method: 'PATCH',
+      json: req,
+    });
   },
 
   updateMachineAgent(

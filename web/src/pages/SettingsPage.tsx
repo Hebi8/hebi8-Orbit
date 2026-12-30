@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
+  Bot,
   Cpu,
   Download,
   Network,
@@ -26,12 +27,15 @@ import {
   type HandoverUIState,
 } from '../lib/v41';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { SettingsAgentsSection } from './settings/SettingsAgentsSection';
 import { SettingsGeneralSection } from './settings/SettingsGeneralSection';
 import { SettingsMachinesSection } from './settings/SettingsMachinesSection';
 import { SettingsNetworkSection } from './settings/SettingsNetworkSection';
 import { SettingsUpdatesSection } from './settings/SettingsUpdatesSection';
 import {
+  GLOBAL_AGENT_SCOPE,
   SETTINGS_SECTIONS,
+  resolveAgentScopeOnInit,
   resolveExpandedMachineOnInit,
   resolveInitialSettingsSection,
   resolveMachineDeepLinkTransition,
@@ -46,6 +50,8 @@ function sectionIcon(id: SettingsSectionId) {
       return <SlidersHorizontal size={13.5} strokeWidth={1.7} />;
     case 'network':
       return <Network size={13.5} strokeWidth={1.7} />;
+    case 'agents':
+      return <Bot size={13.5} strokeWidth={1.7} />;
     case 'machines':
       return <Cpu size={13.5} strokeWidth={1.7} />;
     case 'updates':
@@ -101,25 +107,41 @@ export function SettingsPage({
   );
 
   const [activeSection, setActiveSection] = useState<SettingsSectionId>(() =>
-    section ?? resolveInitialSettingsSection(initialMachineId, boot.machines),
+    resolveInitialSettingsSection(initialMachineId, boot.machines, section),
+  );
+
+  const [agentScope, setAgentScope] = useState<string>(() =>
+    resolveAgentScopeOnInit(boot.machines, section === 'agents' ? initialMachineId : undefined),
   );
 
   const consumedInitialRef = useRef<string | null>(
-    initialMachineId && boot.machines.some((m) => m.machineId === initialMachineId) ? initialMachineId : null,
+    section !== 'agents' && initialMachineId && boot.machines.some((m) => m.machineId === initialMachineId)
+      ? initialMachineId
+      : null,
   );
 
   const [expandedMachine, setExpandedMachine] = useState<string>(() =>
-    resolveExpandedMachineOnInit(boot.machines, initialMachineId),
+    resolveExpandedMachineOnInit(boot.machines, section === 'agents' ? undefined : initialMachineId),
   );
 
-  // Preserve deep-link behavior: navigating to `#/settings?machine=<id>` switches to `machines`
-  // and expands the target machine card only when the target exists; clears invalid deep-links
-  // so subsequent machine list updates never bounce the user back to `machines`.
+  // Sync Agent Workbench scope when navigating to `#/settings?section=agents&machine=<id|_global>`.
+  useEffect(() => {
+    if (section !== 'agents') return;
+    setActiveSection('agents');
+    if (initialMachineId) {
+      setAgentScope(resolveAgentScopeOnInit(boot.machines, initialMachineId));
+    }
+  }, [section, initialMachineId, boot.machines]);
+
+  // Preserve deep-link behavior: navigating to `#/settings?machine=<id>` (without `section=agents`)
+  // switches to `machines` and expands the target machine card only when the target exists; clears
+  // invalid deep-links so subsequent machine list updates never bounce the user back to `machines`.
   useEffect(() => {
     const tr = resolveMachineDeepLinkTransition({
       initialMachineId,
       consumedInitialId: consumedInitialRef.current,
       machines: boot.machines,
+      section,
     });
     consumedInitialRef.current = tr.nextConsumedId;
     if (tr.shouldActivateMachinesSection) {
@@ -131,7 +153,7 @@ export function SettingsPage({
     if (tr.shouldClearUrlParam) {
       replaceHash(paths.settings());
     }
-  }, [initialMachineId, boot.machines]);
+  }, [initialMachineId, boot.machines, section]);
 
   // Lift handover state to shell so switching sections mid-handover keeps live state intact.
   const [handover, setHandover] = useState<HandoverUIState | null>(null);
@@ -183,9 +205,14 @@ export function SettingsPage({
     }
   }, [section, check, checkUpdates]);
 
-  const refreshAll = () => {
+  const refreshAgents = () => {
     void qc.invalidateQueries({ queryKey: ['bootstrap'] });
     void qc.invalidateQueries({ queryKey: ['machines'] });
+    void qc.invalidateQueries({ queryKey: ['agent-defaults'] });
+  };
+
+  const refreshAll = () => {
+    refreshAgents();
     void qc.invalidateQueries({ queryKey: ['network-settings'] });
     void qc.invalidateQueries({ queryKey: ['voice-settings'] });
     void qc.invalidateQueries({ queryKey: ['client-devices'] });
@@ -204,8 +231,24 @@ export function SettingsPage({
   };
 
   const handleSelectSection = (nextSection: SettingsSectionId) => {
+    if (nextSection !== 'machines') {
+      consumedInitialRef.current = null;
+    }
     setActiveSection(nextSection);
+    if (nextSection === 'agents') {
+      replaceHash(
+        agentScope && agentScope !== GLOBAL_AGENT_SCOPE
+          ? paths.settingsAgents(agentScope)
+          : paths.settingsAgents(),
+      );
+      return;
+    }
     replaceHash(paths.settingsSection(nextSection));
+  };
+
+  const handleAgentScopeChange = (nextScope: string) => {
+    setAgentScope(nextScope);
+    replaceHash(paths.settingsAgents(nextScope));
   };
 
   const handleToggleMachine = (machineId: string) => {
@@ -261,8 +304,8 @@ export function SettingsPage({
           </div>
         </nav>
 
-        <div className="set-pane">
-          <div className="set-wrap">
+        <div className={`set-pane ${activeSection === 'agents' ? 'is-agents' : ''}`}>
+          <div className={`set-wrap ${activeSection === 'agents' ? 'is-agents' : ''}`}>
             {activeSection === 'general' && (
               <SettingsGeneralSection
                 workspaceName={workspaceName}
@@ -290,6 +333,20 @@ export function SettingsPage({
                 setHandoverBusy={setHandoverBusy}
                 onRefreshAll={refreshAll}
                 onCopyValue={(val, label) => void copyValue(val, label)}
+              />
+            )}
+
+            {activeSection === 'agents' && (
+              <SettingsAgentsSection
+                machines={boot.machines}
+                initialAgentDefaults={boot.agentDefaults}
+                scope={agentScope}
+                onScopeChange={handleAgentScopeChange}
+                onOpenPair={() => {
+                  setPairBindMachine(undefined);
+                  setPairOpen(true);
+                }}
+                onRefreshAgents={refreshAgents}
               />
             )}
 

@@ -12,7 +12,7 @@ import { RunnerSpool } from '../../components/RunnerSpool';
 import { useVisibleMachines } from '../../hooks/queries';
 import { WorkbenchIcon } from '../../components/WorkbenchIcon';
 import type { ArmStatusResponse, HubHostView, MachineRole, MachineView } from '../../generated/protocol';
-import { AgentList, agentDisplayName } from '../../components/AgentList';
+import { agentDisplayName } from '../../components/AgentAuthCard';
 import { DeviceRoleIcon } from '../../components/DeviceRoleIcon';
 import { api, errMsg, getHubOrigin, isDesktopShell } from '../../lib/api';
 import { cleanMachineName } from '../../lib/format';
@@ -390,7 +390,7 @@ export function SettingsMachinesSection({
     <div className="set-stack">
       <section className="set-sec">
         <div className="set-hd">
-          <h2>机器与 Agent</h2>
+          <h2>机器与目录</h2>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
             {armStatus?.passkeyEnrolled ? (
               <span className="muted" style={{ fontSize: 11.5, display: 'inline-flex', alignItems: 'center', gap: 4, padding: '0 6px' }}>
@@ -662,7 +662,44 @@ export function SettingsMachinesSection({
                       </div>
                     )}
 
-                    {isExec && <AgentList machine={m} showAdvanced />}
+                    {isExec && (() => {
+                      const allProbes = m.agents ?? [];
+                      const needsLoginCount = allProbes.filter((a) => a.state === 'needs_login' && a.enabled).length;
+                      const configuredCount = allProbes.filter((a) => a.enabled && a.state !== 'not_installed').length;
+                      return (
+                        <div className="set-mach-agent-row">
+                          <span className="ag-block-lbl">Agent</span>
+                          <div className="set-mach-agent-meta">
+                            {readyAgents.length > 0 ? (
+                              <span className="set-ag-chips">
+                                {readyAgents.map((a) => (
+                                  <span key={a.adapter} className="set-ag-chip">
+                                    {agentDisplayName(a.adapter)}
+                                    <Check size={11} strokeWidth={2.2} className="ok-t" />
+                                  </span>
+                                ))}
+                              </span>
+                            ) : (
+                              <span className="faint" style={{ fontSize: 12 }}>
+                                {configuredCount > 0 ? `已检测到 ${configuredCount} 项，尚未就绪` : '暂未配置可用 Agent'}
+                              </span>
+                            )}
+                            {needsLoginCount > 0 && (
+                              <span className="muted" style={{ fontSize: 11.5 }}>
+                                · {needsLoginCount} 项待登录
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            className="btn ghost sm"
+                            onClick={() => navigate(paths.settingsAgents(m.machineId))}
+                          >
+                            管理 Agent →
+                          </button>
+                        </div>
+                      );
+                    })()}
                     {isExec && <MachineMcpBlock machine={m} isWorker={isWorker} />}
 
                     <div className="roots-block">

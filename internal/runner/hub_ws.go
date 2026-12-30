@@ -1020,10 +1020,20 @@ func (r *Runner) handleRunnerRPC(ctx context.Context, req protocol.RunnerRPCFram
 			methodID, _ := req.Args["methodId"].(string)
 			code, _ := req.Args["code"].(string)
 			apiKey, _ := req.Args["apiKey"].(string)
+			var content map[string]string
+			if rawContent, ok := req.Args["content"].(map[string]any); ok && len(rawContent) > 0 {
+				content = make(map[string]string, len(rawContent))
+				for k, v := range rawContent {
+					if sv, ok := v.(string); ok {
+						content[k] = sv
+					}
+				}
+			}
 			view, err := r.agentAuth.SubmitInput(sessionID, protocol.Adapter(adpStr), protocol.SubmitAgentAuthInputRequest{
 				MethodID: methodID,
 				Code:     code,
 				APIKey:   apiKey,
+				Content:  content,
 			})
 			if err != nil {
 				res.Error = agentAuthRPCErrorMessage(err)

@@ -6,9 +6,16 @@ import {
   RefreshCw,
   Terminal,
 } from 'lucide-react';
-import type { AgentAuthMethod, AgentAuthSessionView, AgentProbe, MachineView } from '../generated/protocol';
+import type {
+  AgentAuthMethod,
+  AgentAuthSessionView,
+  AgentProbe,
+  MachineView,
+  SessionAdapter,
+} from '../generated/protocol';
 import { ApiError, api, errMsg } from '../lib/api';
 import {
+  agentAuthSessionKey,
   isAgentAuthTerminal,
   isSafeAuthAuthorizationUrl,
 } from '../lib/v41';
@@ -72,11 +79,11 @@ async function copyText(text: string, label: string) {
   }
 }
 
-/** Copies sensitive one-time device codes without ever leaking raw codes into global toasts on failure. */
-async function copySensitiveCode(code: string) {
+/** Copies sensitive one-time device codes or OAuth links without ever leaking raw values into global toasts on failure. */
+async function copySensitiveValue(val: string, label: string) {
   try {
-    await navigator.clipboard.writeText(code);
-    toast('已复制设备码');
+    await navigator.clipboard.writeText(val);
+    toast(`已复制${label}`);
   } catch {
     toast('复制失败，请在卡片内手动复制', 'err');
   }
@@ -139,9 +146,10 @@ export function AgentAuthCard({
   const wsStatus = useWorkbenchStore((s) => s.wsStatus);
   const wsReconnectSeq = useWorkbenchStore((s) => s.wsReconnectSeq);
 
-  // Local ephemeral secret/code input states — NEVER persisted to localStorage or drafts.
+  // Local ephemeral secret/code/form input states — NEVER persisted to localStorage or drafts.
   const [codeInput, setCodeInput] = useState('');
   const [apiKeyInput, setApiKeyInput] = useState('');
+  const [formValues, setFormValues] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
   const [testingFallback, setTestingFallback] = useState(false);
   const [syncingStatus, setSyncingStatus] = useState(false);
@@ -155,6 +163,12 @@ export function AgentAuthCard({
   const sessionExpiresSec = session?.expiresInSeconds ?? 0;
   const sessionUpdatedAt = session?.updatedAt ?? 0;
   const isTerminal = sessionStatus ? isAgentAuthTerminal(sessionStatus) : false;
+  const formFields = session?.form?.fields ?? [];
+  const formStructKey = formFields.length > 0
+    ? `${sessionId}::${session?.form?.title ?? ''}::${formFields
+        .map((f) => `${f.id}:${f.type}:${f.defaultValue ?? ''}:${(f.options ?? []).map((o) => o.value).join(',')}`)
+        .join('|')}`
+    : '';
 
   const activeSessionIdRef = useRef(sessionId);
   activeSessionIdRef.current = sessionId;
@@ -166,6 +180,7 @@ export function AgentAuthCard({
       mountedRef.current = false;
       setCodeInput('');
       setApiKeyInput('');
+      setFormValues({});
     };
   }, []);
 
@@ -174,6 +189,24 @@ export function AgentAuthCard({
     setSessionExpiredError('');
     setSyncWarning('');
   }, [sessionId]);
+
+  useEffect(() => {
+    if (!formStructKey) {
+      setFormValues({});
+      return;
+    }
+    const next: Record<string, string> = {};
+    for (const field of formFields) {
+      if (field.type === 'select') {
+        next[field.id] = field.defaultValue || field.options?.[0]?.value || '';
+      } else {
+        next[field.id] = field.defaultValue || '';
+      }
+    }
+    setFormValues(next);
+    // formFields structure is fully encoded in formStructKey.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [formStructKey]);
 
   const refreshSessionStatus = useCallback(
     async (targetSessionId: string) => {
@@ -315,6 +348,48 @@ export function AgentAuthCard({
     }
   };
 
+  const submitForm = async () => {
+    if (!session || formFields.length === 0 || submitting) return;
+    const content: Record<string, string> = {};
+    for (const field of formFields) {
+      const raw = formValues[field.id] ?? '';
+      const val = field.type === 'select' ? raw : raw.trim();
+      if (field.required && !val) return;
+      content[field.id] = val;
+    }
+    const targetId = session.sessionId;
+    setSubmitting(true);
+    setLocalError('');
+    setFormValues((prev) => {
+      const cleaned: Record<string, string> = {};
+      for (const field of formFields) {
+        cleaned[field.id] = field.type === 'select' ? (prev[field.id] ?? '') : '';
+      }
+      return cleaned;
+    });
+    try {
+      const res = await api.submitAgentAuthInput(machine.machineId, probe.adapter, targetId, {
+        content,
+      });
+      if (!mountedRef.current || activeSessionIdRef.current !== targetId) return;
+      applyAgentAuthSession(res.session);
+      if (res.session.status === 'authenticated') {
+        onRefreshDone();
+      }
+    } catch (e) {
+      if (!mountedRef.current || activeSessionIdRef.current !== targetId) return;
+      if (isAuthSessionNotFoundError(e)) {
+        setSessionExpiredError('登录会话已失效，请重新发起');
+      } else {
+        setLocalError(errMsg(e));
+      }
+    } finally {
+      if (mountedRef.current && activeSessionIdRef.current === targetId) {
+        setSubmitting(false);
+      }
+    }
+  };
+
   const recheckFallback = async () => {
     setTestingFallback(true);
     try {
@@ -339,6 +414,144 @@ export function AgentAuthCard({
 
   const safeAuthUrl =
     session && isSafeAuthAuthorizationUrl(session.authorizationUrl) ? session.authorizationUrl!.trim() : '';
+  const hasOAuthBlock = Boolean(session && !isTerminal && (safeAuthUrl || session.userCode));
+  const hasForm = Boolean(session && !isTerminal && formFields.length > 0);
+  const isFormValid = formFields.every((field) => {
+    if (!field.required) return true;
+    const raw = formValues[field.id] ?? '';
+    return field.type === 'select' ? raw.length > 0 : raw.trim().length > 0;
+  });
+
+  const renderOAuthBlock = () => {
+    if (!hasOAuthBlock || !session) return null;
+    return (
+      <div className="ag-auth-oauth-row">
+        {safeAuthUrl && (
+          <>
+            <a
+              className="btn pri sm"
+              href={safeAuthUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <span>在浏览器打开授权</span>
+              <ArrowUpRight size={12} strokeWidth={1.8} />
+            </a>
+            <button
+              type="button"
+              className="btn ghost sm"
+              title="复制授权链接"
+              aria-label="复制授权链接"
+              onClick={() => void copySensitiveValue(safeAuthUrl, '授权链接')}
+            >
+              <Copy size={11.5} strokeWidth={1.7} /> 复制链接
+            </button>
+          </>
+        )}
+        {session.userCode && (
+          <span className="ag-auth-code-box">
+            <span>设备码</span>
+            <span className="ag-auth-code-val mono">{session.userCode}</span>
+            <button
+              type="button"
+              className="ib"
+              style={{ width: 20, height: 20 }}
+              title="复制设备码"
+              aria-label="复制设备码"
+              onClick={() => void copySensitiveValue(session.userCode!, '设备码')}
+            >
+              <Copy size={11} strokeWidth={1.7} />
+            </button>
+          </span>
+        )}
+      </div>
+    );
+  };
+
+  const renderStructuredForm = () => {
+    if (!hasForm || !session?.form) return null;
+    return (
+      <form
+        className="ag-auth-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submitForm();
+        }}
+      >
+        {session.form.title && session.form.title !== (session.message || '') && (
+          <div className="ag-auth-form-title">{session.form.title}</div>
+        )}
+        {session.form.description && (
+          <div className="ag-auth-desc">{session.form.description}</div>
+        )}
+        <div className="ag-auth-form-fields">
+          {formFields.map((field) => {
+            const fieldDomId = `ag-auth-f-${sessionId}-${field.id}`;
+            const val = formValues[field.id] ?? '';
+            return (
+              <div className="ag-auth-field" key={field.id}>
+                <label className="ag-auth-field-lbl" htmlFor={fieldDomId}>
+                  <span>{field.label}</span>
+                  {field.required && <span className="ag-auth-req" aria-hidden="true">*</span>}
+                </label>
+                {field.description && (
+                  <div className="ag-auth-field-desc">{field.description}</div>
+                )}
+                {field.type === 'select' ? (
+                  <select
+                    id={fieldDomId}
+                    className="ag-auth-select"
+                    aria-label={field.label}
+                    required={field.required}
+                    disabled={submitting}
+                    value={val}
+                    onChange={(e) =>
+                      setFormValues((prev) => ({ ...prev, [field.id]: e.target.value }))
+                    }
+                  >
+                    {(field.options ?? []).map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    id={fieldDomId}
+                    type={field.type === 'secret' ? 'password' : 'text'}
+                    className="ag-auth-input mono"
+                    aria-label={field.label}
+                    required={field.required}
+                    disabled={submitting}
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={val}
+                    placeholder={
+                      field.type === 'secret'
+                        ? '输入凭据（不回显）'
+                        : field.description || `输入 ${field.label}`
+                    }
+                    onChange={(e) =>
+                      setFormValues((prev) => ({ ...prev, [field.id]: e.target.value }))
+                    }
+                  />
+                )}
+              </div>
+            );
+          })}
+        </div>
+        <div className="ag-auth-form-foot">
+          <button
+            type="submit"
+            className="btn pri sm"
+            disabled={submitting || !isFormValid}
+          >
+            {submitting ? '提交中…' : '提交'}
+          </button>
+        </div>
+      </form>
+    );
+  };
 
   const toneClass = sessionExpiredError
     ? 'is-bad'
@@ -411,175 +624,45 @@ export function AgentAuthCard({
           </button>
         </div>
       ) : session.status === 'auth_methods' ? (
-        <>
-          <div className="ag-auth-top">
-            <span className="ag-auth-title">{session.message || '选择登录方式'}</span>
-            <button type="button" className="btn ghost sm" disabled={submitting} onClick={() => void onCancel()}>
-              取消
-            </button>
-          </div>
-          <div className="ag-auth-methods">
-            {(session.authMethods ?? []).map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                className="ag-auth-method-btn"
-                disabled={submitting}
-                onClick={() => void submitMethod(m)}
-              >
-                <span className="ag-auth-method-name">{m.name}</span>
-                {m.description && <span className="ag-auth-method-desc">{m.description}</span>}
-              </button>
-            ))}
-          </div>
-          {localError && <div className="bad-t" style={{ fontSize: 11.5 }}>{localError}</div>}
-        </>
+        <div className="ag-auth-top">
+          <span className="ag-auth-title">{session.message || '选择登录方式'}</span>
+          <button type="button" className="btn ghost sm" disabled={submitting} onClick={() => void onCancel()}>
+            取消
+          </button>
+        </div>
       ) : session.status === 'authorization' ? (
-        <>
-          <div className="ag-auth-top">
-            <span className="ag-auth-wait">
-              <StatusMark mark="running" />
-              <span>{session.message || '等待浏览器完成授权…'}</span>
-            </span>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              {remainingSec !== null && (
-                <span className="mono faint" style={{ fontSize: 11 }}>
-                  剩余 {formatSecondsLeft(remainingSec)}
-                </span>
-              )}
-              <button type="button" className="btn ghost sm" disabled={submitting} onClick={() => void onCancel()}>
-                取消
-              </button>
-            </div>
-          </div>
-
-          <div className="ag-auth-oauth-row">
-            {safeAuthUrl && (
-              <a
-                className="btn pri sm"
-                href={safeAuthUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                <span>在浏览器打开授权</span>
-                <ArrowUpRight size={12} strokeWidth={1.8} />
-              </a>
-            )}
-            {session.userCode && (
-              <span className="ag-auth-code-box">
-                <span>设备码</span>
-                <span className="ag-auth-code-val mono">{session.userCode}</span>
-                <button
-                  type="button"
-                  className="ib"
-                  style={{ width: 20, height: 20 }}
-                  title="复制设备码"
-                  aria-label="复制设备码"
-                  onClick={() => void copySensitiveCode(session.userCode!)}
-                >
-                  <Copy size={11} strokeWidth={1.7} />
-                </button>
+        <div className="ag-auth-top">
+          <span className="ag-auth-wait">
+            <StatusMark mark="running" />
+            <span>{session.message || '等待浏览器完成授权…'}</span>
+          </span>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            {remainingSec !== null && (
+              <span className="mono faint" style={{ fontSize: 11 }}>
+                剩余 {formatSecondsLeft(remainingSec)}
               </span>
             )}
-          </div>
-
-          {session.acceptsCode && (
-            <div className="ag-auth-input-row">
-              <input
-                type="text"
-                className="ag-auth-input mono"
-                value={codeInput}
-                disabled={submitting}
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="粘贴授权码或回调 URL（如未自动完成）"
-                onChange={(e) => setCodeInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && codeInput.trim()) {
-                    e.preventDefault();
-                    void submitCode();
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="btn ghost sm"
-                disabled={submitting || !codeInput.trim()}
-                onClick={() => void submitCode()}
-              >
-                {submitting ? '提交中…' : '提交授权码'}
-              </button>
-            </div>
-          )}
-          {localError && <div className="bad-t" style={{ fontSize: 11.5 }}>{localError}</div>}
-        </>
-      ) : session.status === 'input_required' ? (
-        <>
-          <div className="ag-auth-top">
-            <span className="ag-auth-title">
-              {session.message || (isApiKeyMethod(session) ? '输入 API Key' : '输入授权码')}
-            </span>
             <button type="button" className="btn ghost sm" disabled={submitting} onClick={() => void onCancel()}>
               取消
             </button>
           </div>
-          {isApiKeyMethod(session) ? (
-            <div className="ag-auth-input-row">
-              <input
-                type="password"
-                className="ag-auth-input mono"
-                value={apiKeyInput}
-                disabled={submitting}
-                autoComplete="off"
-                spellCheck={false}
-                placeholder={apiKeyPlaceholderFor(probe.adapter)}
-                onChange={(e) => setApiKeyInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && apiKeyInput.trim()) {
-                    e.preventDefault();
-                    void submitApiKey();
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="btn pri sm"
-                disabled={submitting || !apiKeyInput.trim()}
-                onClick={() => void submitApiKey()}
-              >
-                {submitting ? '验证中…' : '验证并登录'}
-              </button>
-            </div>
-          ) : (
-            <div className="ag-auth-input-row">
-              <input
-                type="text"
-                className="ag-auth-input mono"
-                value={codeInput}
-                disabled={submitting}
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="粘贴授权码或回调 URL"
-                onChange={(e) => setCodeInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && codeInput.trim()) {
-                    e.preventDefault();
-                    void submitCode();
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="btn pri sm"
-                disabled={submitting || !codeInput.trim()}
-                onClick={() => void submitCode()}
-              >
-                {submitting ? '提交中…' : '提交'}
-              </button>
-            </div>
-          )}
-          {localError && <div className="bad-t" style={{ fontSize: 11.5 }}>{localError}</div>}
-        </>
+        </div>
+      ) : session.status === 'input_required' ? (
+        <div className="ag-auth-top">
+          <span className="ag-auth-title">
+            {session.message || session.form?.title || (isApiKeyMethod(session) ? '输入 API Key' : '输入授权码')}
+          </span>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            {remainingSec !== null && (
+              <span className="mono faint" style={{ fontSize: 11 }}>
+                剩余 {formatSecondsLeft(remainingSec)}
+              </span>
+            )}
+            <button type="button" className="btn ghost sm" disabled={submitting} onClick={() => void onCancel()}>
+              取消
+            </button>
+          </div>
+        </div>
       ) : session.status === 'authenticated' ? (
         <div className="ag-auth-top">
           <span className="ag-auth-wait ok-t">
@@ -609,6 +692,120 @@ export function AgentAuthCard({
             </button>
           </div>
         </div>
+      )}
+
+      {!legacyFallback && !sessionExpiredError && renderOAuthBlock()}
+
+      {!legacyFallback && !sessionExpiredError && !starting && session && !isTerminal && (
+        <>
+          {session.status === 'auth_methods' && (
+            <div className="ag-auth-methods">
+              {(session.authMethods ?? []).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  className="ag-auth-method-btn"
+                  disabled={submitting}
+                  onClick={() => void submitMethod(m)}
+                >
+                  <span className="ag-auth-method-name">{m.name}</span>
+                  {m.description && <span className="ag-auth-method-desc">{m.description}</span>}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {renderStructuredForm()}
+
+          {!hasForm && session.status === 'authorization' && session.acceptsCode && (
+            <div className="ag-auth-input-row">
+              <input
+                type="text"
+                className="ag-auth-input mono"
+                value={codeInput}
+                disabled={submitting}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="粘贴授权码或回调 URL（如未自动完成）"
+                onChange={(e) => setCodeInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && codeInput.trim()) {
+                    e.preventDefault();
+                    void submitCode();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="btn ghost sm"
+                disabled={submitting || !codeInput.trim()}
+                onClick={() => void submitCode()}
+              >
+                {submitting ? '提交中…' : '提交授权码'}
+              </button>
+            </div>
+          )}
+
+          {!hasForm && session.status === 'input_required' && (
+            isApiKeyMethod(session) ? (
+              <div className="ag-auth-input-row">
+                <input
+                  type="password"
+                  className="ag-auth-input mono"
+                  value={apiKeyInput}
+                  disabled={submitting}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={apiKeyPlaceholderFor(probe.adapter)}
+                  onChange={(e) => setApiKeyInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && apiKeyInput.trim()) {
+                      e.preventDefault();
+                      void submitApiKey();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn pri sm"
+                  disabled={submitting || !apiKeyInput.trim()}
+                  onClick={() => void submitApiKey()}
+                >
+                  {submitting ? '验证中…' : '验证并登录'}
+                </button>
+              </div>
+            ) : (
+              <div className="ag-auth-input-row">
+                <input
+                  type="text"
+                  className="ag-auth-input mono"
+                  value={codeInput}
+                  disabled={submitting}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="粘贴授权码或回调 URL"
+                  onChange={(e) => setCodeInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && codeInput.trim()) {
+                      e.preventDefault();
+                      void submitCode();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn pri sm"
+                  disabled={submitting || !codeInput.trim()}
+                  onClick={() => void submitCode()}
+                >
+                  {submitting ? '提交中…' : '提交'}
+                </button>
+              </div>
+            )
+          )}
+
+          {localError && <div className="bad-t" style={{ fontSize: 11.5 }}>{localError}</div>}
+        </>
       )}
 
       {syncWarning && !sessionExpiredError && !isTerminal && sessionId && (
@@ -652,4 +849,171 @@ export function AgentAuthCard({
       )}
     </div>
   );
+}
+
+/** Shared inline ACP auth lifecycle hook with `ready`-state re-login preservation and unmount cancellation. */
+export function useAgentAuthFlow(params: {
+  isGlobal: boolean;
+  machine?: MachineView;
+  adapter: SessionAdapter;
+  probe?: AgentProbe;
+  supportsInAppAuth: boolean;
+  onRefreshDone: () => void;
+}) {
+  const { isGlobal, machine, adapter, probe, supportsInAppAuth, onRefreshDone } = params;
+  const [authOpen, setAuthOpen] = useState(false);
+  const [authStarting, setAuthStarting] = useState(false);
+  const [authLegacyFallback, setAuthLegacyFallback] = useState(false);
+  const [ownedSessionId, setOwnedSessionId] = useState<string | null>(null);
+
+  const authStoreKey =
+    !isGlobal && machine && ownedSessionId
+      ? agentAuthSessionKey(machine.machineId, adapter, ownedSessionId)
+      : '';
+  const authSession = useWorkbenchStore((s) =>
+    authStoreKey ? (s.agentAuthSessionsById[authStoreKey] ?? null) : null,
+  );
+  const applyAgentAuthSession = useWorkbenchStore((s) => s.applyAgentAuthSession);
+  const clearAgentAuthSession = useWorkbenchStore((s) => s.clearAgentAuthSession);
+
+  const mountedRef = useRef(true);
+  const opSeqRef = useRef(0);
+  const ownedSessionIdRef = useRef<string | null>(null);
+  ownedSessionIdRef.current = ownedSessionId;
+  const authSessionRef = useRef<AgentAuthSessionView | null>(null);
+  authSessionRef.current = authSession;
+  const prevProbeStateRef = useRef(probe?.state);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const mid = machine?.machineId ?? '';
+    const adp = adapter;
+    return () => {
+      mountedRef.current = false;
+      opSeqRef.current += 1;
+      const ownedId = ownedSessionIdRef.current;
+      const ownedSess = authSessionRef.current;
+      if (mid && ownedId) {
+        if (!ownedSess || !isAgentAuthTerminal(ownedSess.status)) {
+          void api.cancelAgentAuth(mid, adp, ownedId).catch(() => {});
+        }
+        useWorkbenchStore.getState().clearAgentAuthSession(mid, adp, ownedId);
+      }
+    };
+  }, [machine?.machineId, adapter]);
+
+  useEffect(() => {
+    if (isGlobal || !machine || !authOpen || !ownedSessionId || authSession?.status !== 'authenticated') return;
+    onRefreshDone();
+    const targetId = ownedSessionId;
+    const mid = machine.machineId;
+    const timer = window.setTimeout(() => {
+      if (!mountedRef.current || ownedSessionIdRef.current !== targetId) return;
+      setAuthOpen(false);
+      setOwnedSessionId(null);
+      clearAgentAuthSession(mid, adapter, targetId);
+    }, 1400);
+    return () => window.clearTimeout(timer);
+  }, [isGlobal, machine, authOpen, ownedSessionId, authSession?.status, adapter, clearAgentAuthSession, onRefreshDone]);
+
+  useEffect(() => {
+    const prevState = prevProbeStateRef.current;
+    prevProbeStateRef.current = probe?.state;
+    if (
+      !isGlobal &&
+      machine &&
+      prevState === 'needs_login' &&
+      probe?.state === 'ready' &&
+      authOpen &&
+      authSession?.status !== 'authenticated'
+    ) {
+      const targetId = ownedSessionIdRef.current;
+      opSeqRef.current += 1;
+      setAuthOpen(false);
+      setAuthStarting(false);
+      setOwnedSessionId(null);
+      if (targetId) clearAgentAuthSession(machine.machineId, adapter, targetId);
+    }
+  }, [isGlobal, machine, probe?.state, authOpen, authSession?.status, adapter, clearAgentAuthSession]);
+
+  const startAuthFlow = useCallback(
+    async (methodId?: string) => {
+      if (isGlobal || !machine || !mountedRef.current) return;
+      const myOp = ++opSeqRef.current;
+      const prevOwnedId = ownedSessionIdRef.current;
+      const prevOwnedSess = authSessionRef.current;
+      setOwnedSessionId(null);
+      ownedSessionIdRef.current = null;
+      if (prevOwnedId) {
+        if (!prevOwnedSess || !isAgentAuthTerminal(prevOwnedSess.status)) {
+          void api.cancelAgentAuth(machine.machineId, adapter, prevOwnedId).catch(() => {});
+        }
+        clearAgentAuthSession(machine.machineId, adapter, prevOwnedId);
+      }
+      setAuthOpen(true);
+      setAuthLegacyFallback(false);
+      if (!supportsInAppAuth) {
+        setAuthStarting(false);
+        setAuthLegacyFallback(true);
+        return;
+      }
+      setAuthStarting(true);
+      try {
+        const res = await api.startAgentAuth(machine.machineId, adapter, methodId ? { methodId } : {});
+        if (!mountedRef.current || opSeqRef.current !== myOp) {
+          if (res.session?.sessionId && !isAgentAuthTerminal(res.session.status)) {
+            void api.cancelAgentAuth(machine.machineId, adapter, res.session.sessionId).catch(() => {});
+          }
+          return;
+        }
+        setOwnedSessionId(res.session.sessionId);
+        ownedSessionIdRef.current = res.session.sessionId;
+        applyAgentAuthSession(res.session);
+      } catch (e) {
+        if (!mountedRef.current || opSeqRef.current !== myOp) return;
+        if (e instanceof ApiError && (e.status === 501 || e.code === 'ERR_CAPABILITY_UNSUPPORTED')) {
+          setAuthLegacyFallback(true);
+        } else {
+          toast(errMsg(e), 'err');
+          setAuthOpen(false);
+        }
+      } finally {
+        if (mountedRef.current && opSeqRef.current === myOp) setAuthStarting(false);
+      }
+    },
+    [isGlobal, machine, adapter, supportsInAppAuth, applyAgentAuthSession, clearAgentAuthSession],
+  );
+
+  const cancelAuthFlow = useCallback(async () => {
+    if (isGlobal || !machine) return;
+    opSeqRef.current += 1;
+    const ownedId = ownedSessionIdRef.current;
+    const ownedSess = authSessionRef.current;
+    setAuthOpen(false);
+    setAuthStarting(false);
+    setAuthLegacyFallback(false);
+    setOwnedSessionId(null);
+    ownedSessionIdRef.current = null;
+    if (ownedId) {
+      if (!ownedSess || !isAgentAuthTerminal(ownedSess.status)) {
+        try {
+          await api.cancelAgentAuth(machine.machineId, adapter, ownedId);
+        } catch {
+          // ignore cancel failure
+        }
+      }
+      clearAgentAuthSession(machine.machineId, adapter, ownedId);
+    }
+  }, [isGlobal, machine, adapter, clearAgentAuthSession]);
+
+  return {
+    authOpen,
+    authStarting,
+    authLegacyFallback,
+    authSession,
+    mountedRef,
+    opSeqRef,
+    startAuthFlow,
+    cancelAuthFlow,
+  };
 }

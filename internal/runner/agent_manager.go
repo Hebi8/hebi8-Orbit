@@ -289,7 +289,9 @@ func applyCachedCapsToProbe(adp protocol.Adapter, probe *protocol.AgentProbe, ca
 	probe.DefaultMode = caps.defaultMode
 	probe.ModeViaLegacy = caps.modeViaLegacy
 	probe.Efforts = append([]string(nil), caps.efforts...)
-	probe.DefaultEffort = caps.defaultEffort
+	if probe.DefaultEffort == "" && caps.defaultEffort != "" {
+		probe.DefaultEffort = caps.defaultEffort
+	}
 	probe.AuthChecked = caps.authChecked
 	if probe.DefaultModel == "" && caps.defaultModel != "" {
 		probe.DefaultModel = caps.defaultModel
@@ -348,9 +350,11 @@ func (m *AgentManager) probeOneForRevWithEpoch(ctx context.Context, adp protocol
 		Adapter:          adp,
 		Enabled:          enabled,
 		EnvKeys:          protocol.SortedValidAgentEnvKeys(hubCfg.Env),
+		ReadableEnv:      protocol.ExtractReadableAgentEnv(hubCfg.Env),
 		CanInstall:       spec.CanInstall(),
 		ManagedInstalled: m.isManagedInstalled(spec),
 		DefaultModel:     hubCfg.DefaultModel,
+		DefaultEffort:    hubCfg.DefaultEffort,
 		MaxLiveWorkers:   m.effectiveMaxWorkers(adp, hubCfg),
 		LastTest:         prev.LastTest,
 		ProbedAt:         now,
@@ -620,7 +624,11 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 	probe.DefaultMode = caps.defaultMode
 	probe.ModeViaLegacy = caps.modeViaLegacy
 	probe.Efforts = append([]string(nil), caps.efforts...)
-	probe.DefaultEffort = caps.defaultEffort
+	if hubCfg.DefaultEffort != "" {
+		probe.DefaultEffort = hubCfg.DefaultEffort
+	} else if caps.defaultEffort != "" {
+		probe.DefaultEffort = caps.defaultEffort
+	}
 	probe.AuthChecked = true
 	if hubCfg.DefaultModel != "" {
 		probe.DefaultModel = hubCfg.DefaultModel
@@ -1507,4 +1515,37 @@ func hasSlashCommand(commands []protocol.AgentSlashCommand, name string) bool {
 		}
 	}
 	return false
+}
+
+// ClearCapCache clears the cached ACP probe capabilities for adp and advances its cache epoch so any
+// earlier in-flight probe cannot repopulate stale pre-invalidation state.
+func (m *AgentManager) ClearCapCache(adp protocol.Adapter) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.clearAdapterCapCacheLocked(adp)
+	m.mu.Unlock()
+}
+
+// ClearAllCapCache clears all cached ACP probe results and advances every adapter's cache epoch so the
+// next ProbeAllWithRev runs live subprocess checks and ignores stale in-flight probes.
+func (m *AgentManager) ClearAllCapCache() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	clear(m.capCache)
+	if m.cacheEpoch == nil {
+		m.cacheEpoch = map[protocol.Adapter]uint64{}
+	}
+	for _, adp := range protocol.Phase1ImplementedSessionAdapters {
+		m.cacheEpoch[adp]++
+	}
+	for adp := range m.cacheEpoch {
+		if !slices.Contains(protocol.Phase1ImplementedSessionAdapters, adp) {
+			m.cacheEpoch[adp]++
+		}
+	}
+	m.mu.Unlock()
 }

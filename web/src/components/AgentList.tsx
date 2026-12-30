@@ -184,9 +184,14 @@ function AgentRow({
     return () => window.clearTimeout(timer);
   }, [authOpen, ownedSessionId, authSession?.status, machine.machineId, probe.adapter, clearAgentAuthSession, onRefreshDone]);
 
-  // Auto-close auth card if probe transitions directly to ready
+  const prevProbeStateRef = useRef(probe.state);
+
+  // Auto-close auth card ONLY when probe transitions from needs_login -> ready (e.g., external CLI login),
+  // never when opening re-login / credential switching while probe is already ready.
   useEffect(() => {
-    if (probe.state === 'ready' && authOpen && authSession?.status !== 'authenticated') {
+    const prevState = prevProbeStateRef.current;
+    prevProbeStateRef.current = probe.state;
+    if (prevState === 'needs_login' && probe.state === 'ready' && authOpen && authSession?.status !== 'authenticated') {
       const targetId = ownedSessionIdRef.current;
       opSeqRef.current += 1;
       setAuthOpen(false);
@@ -692,7 +697,7 @@ function AgentRow({
         </div>
       </div>
 
-      {authOpen && (probe.state === 'needs_login' || authSession?.status === 'authenticated') && (
+      {authOpen && (
         <AgentAuthCard
           machine={machine}
           probe={probe}

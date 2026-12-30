@@ -21,6 +21,8 @@ import (
 
 const (
 	maxHubAuthInputBytes       = 4096
+	maxHubAuthFormFields       = 16
+	maxHubAuthFormOptions      = 64
 	maxHubRetainedAuthSessions = 64
 )
 
@@ -74,10 +76,32 @@ func newAgentAuthHubStore() *agentAuthHubStore {
 	}
 }
 
+func copyHubAuthForm(f *protocol.AgentAuthForm) *protocol.AgentAuthForm {
+	if f == nil {
+		return nil
+	}
+	cp := &protocol.AgentAuthForm{
+		Title:       f.Title,
+		Description: f.Description,
+	}
+	if len(f.Fields) > 0 {
+		cp.Fields = make([]protocol.AgentAuthFormField, len(f.Fields))
+		for i, field := range f.Fields {
+			fc := field
+			if len(field.Options) > 0 {
+				fc.Options = append([]protocol.AgentAuthSelectOption(nil), field.Options...)
+			}
+			cp.Fields[i] = fc
+		}
+	}
+	return cp
+}
+
 func copyHubAuthView(v protocol.AgentAuthSessionView) protocol.AgentAuthSessionView {
 	if len(v.AuthMethods) > 0 {
 		v.AuthMethods = append([]protocol.AgentAuthMethod(nil), v.AuthMethods...)
 	}
+	v.Form = copyHubAuthForm(v.Form)
 	return v
 }
 
@@ -346,8 +370,30 @@ func (s *Server) handleSubmitAgentAuthInput(w http.ResponseWriter, r *http.Reque
 	code := strings.TrimSpace(req.Code)
 	apiKey := strings.TrimSpace(req.APIKey)
 
-	if methodID == "" && code == "" && apiKey == "" {
-		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "methodId, code, or apiKey is required")
+	var cleanContent map[string]string
+	if len(req.Content) > 0 {
+		if len(req.Content) > maxHubAuthFormFields {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "too many authentication form fields")
+			return
+		}
+		cleanContent = make(map[string]string, len(req.Content))
+		for rawK, rawV := range req.Content {
+			k := strings.TrimSpace(rawK)
+			v := strings.TrimSpace(rawV)
+			if k == "" || len(k) > 128 || strings.ContainsAny(k, "\r\n\x00") {
+				writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "invalid authentication form field id")
+				return
+			}
+			if len(v) > maxHubAuthInputBytes || strings.ContainsAny(v, "\r\n\x00") {
+				writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "authentication input must be a single line within maximum length")
+				return
+			}
+			cleanContent[k] = v
+		}
+	}
+
+	if methodID == "" && code == "" && apiKey == "" && len(cleanContent) == 0 {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "methodId, code, apiKey, or content is required")
 		return
 	}
 	if len(methodID) > 128 || len(code) > maxHubAuthInputBytes || len(apiKey) > maxHubAuthInputBytes {
@@ -371,6 +417,9 @@ func (s *Server) handleSubmitAgentAuthInput(w http.ResponseWriter, r *http.Reque
 	}
 	if apiKey != "" {
 		rpcArgs["apiKey"] = apiKey
+	}
+	if len(cleanContent) > 0 {
+		rpcArgs["content"] = cleanContent
 	}
 
 	res, err := s.runners.CallRPC(r.Context(), machineID, protocol.RunnerRPCAgentAuthInput, rpcArgs, 15*time.Second)
@@ -521,9 +570,16 @@ func sanitizeHubAuthSessionView(v protocol.AgentAuthSessionView) protocol.AgentA
 		v.Version = 1
 	}
 
-	// Blocker #2: Validate AuthorizationURL using the shared strict per-adapter + per-method allowlist.
+	// Validate AuthorizationURL: multi-provider ACP aggregators (pi/opencode) accept
+	// Runner-validated ACP URL elicitations; single-provider adapters enforce per-adapter/method hosts.
 	if v.AuthorizationURL != "" {
-		if safeURL, ok := protocol.ValidateAgentAuthURL(v.Adapter, v.SelectedMethodID, v.AuthorizationURL); ok {
+		if v.Adapter == protocol.AdapterPi || v.Adapter == protocol.AdapterOpenCode {
+			if safeURL, ok := protocol.ValidateACPAuthElicitationURL(v.AuthorizationURL); ok {
+				v.AuthorizationURL = safeURL
+			} else {
+				v.AuthorizationURL = ""
+			}
+		} else if safeURL, ok := protocol.ValidateAgentAuthURL(v.Adapter, v.SelectedMethodID, v.AuthorizationURL); ok {
 			v.AuthorizationURL = safeURL
 		} else {
 			v.AuthorizationURL = ""
@@ -538,11 +594,19 @@ func sanitizeHubAuthSessionView(v protocol.AgentAuthSessionView) protocol.AgentA
 		v.ExpiresInSeconds = 0
 	}
 
-	if v.Status != protocol.AgentAuthAuthorization {
+	if v.Status != protocol.AgentAuthAuthorization && v.Status != protocol.AgentAuthInputRequired {
 		v.AuthorizationURL = ""
 		v.UserCode = ""
 		v.AcceptsCode = false
 		v.ExpiresInSeconds = 0
+	} else if v.Status != protocol.AgentAuthAuthorization {
+		v.AcceptsCode = false
+	}
+
+	if v.Status == protocol.AgentAuthInputRequired && v.Form != nil {
+		v.Form = sanitizeHubAuthForm(v.Form)
+	} else {
+		v.Form = nil
 	}
 
 	if v.Status == protocol.AgentAuthMethods && len(v.AuthMethods) > 0 {
@@ -568,7 +632,7 @@ func sanitizeHubAuthSessionView(v protocol.AgentAuthSessionView) protocol.AgentA
 
 	// Never trust or echo arbitrary raw Error/Message strings from external processes.
 	if v.Status == protocol.AgentAuthError {
-		v.ErrorCode, v.Error = controlledHubAuthError(v.ErrorCode)
+		v.ErrorCode, v.Error = controlledHubAuthError(v.Adapter, v.ErrorCode)
 		v.Message = ""
 	} else {
 		v.ErrorCode = ""
@@ -582,7 +646,68 @@ func sanitizeHubAuthSessionView(v protocol.AgentAuthSessionView) protocol.AgentA
 	return v
 }
 
-func controlledHubAuthError(code string) (string, string) {
+func sanitizeHubAuthForm(raw *protocol.AgentAuthForm) *protocol.AgentAuthForm {
+	if raw == nil || len(raw.Fields) == 0 {
+		return nil
+	}
+	fields := make([]protocol.AgentAuthFormField, 0, min(len(raw.Fields), maxHubAuthFormFields))
+	seen := make(map[string]struct{}, len(raw.Fields))
+	for _, f := range raw.Fields {
+		if len(fields) >= maxHubAuthFormFields {
+			break
+		}
+		id := strings.TrimSpace(f.ID)
+		if id == "" || len(id) > 128 || strings.ContainsAny(id, "\r\n\x00") {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ft := f.Type
+		if !ft.IsValid() {
+			ft = protocol.AgentAuthFieldText
+		}
+		cleanField := protocol.AgentAuthFormField{
+			ID:          id,
+			Type:        ft,
+			Label:       sanitizeHubAuthLabel(f.Label, id, 80),
+			Description: sanitizeHubAuthLabel(f.Description, "", 200),
+			Required:    f.Required,
+		}
+		if ft != protocol.AgentAuthFieldSecret && strings.TrimSpace(f.DefaultValue) != "" {
+			cleanField.DefaultValue = sanitizeHubAuthLabel(f.DefaultValue, "", 256)
+		}
+		if ft == protocol.AgentAuthFieldSelect && len(f.Options) > 0 {
+			opts := make([]protocol.AgentAuthSelectOption, 0, min(len(f.Options), maxHubAuthFormOptions))
+			for _, o := range f.Options {
+				if len(opts) >= maxHubAuthFormOptions {
+					break
+				}
+				val := strings.TrimSpace(o.Value)
+				if val == "" || len(val) > 128 || strings.ContainsAny(val, "\r\n\x00") {
+					continue
+				}
+				opts = append(opts, protocol.AgentAuthSelectOption{
+					Value: val,
+					Label: sanitizeHubAuthLabel(o.Label, val, 80),
+				})
+			}
+			cleanField.Options = opts
+		}
+		fields = append(fields, cleanField)
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	return &protocol.AgentAuthForm{
+		Title:       sanitizeHubAuthLabel(raw.Title, "", 80),
+		Description: sanitizeHubAuthLabel(raw.Description, "", 240),
+		Fields:      fields,
+	}
+}
+
+func controlledHubAuthError(adp protocol.Adapter, code string) (string, string) {
 	switch strings.TrimSpace(code) {
 	case "auth_timeout":
 		return "auth_timeout", "登录认证超时，请重试"
@@ -606,6 +731,11 @@ func controlledHubAuthError(code string) (string, string) {
 		return "auth_adapter_disabled", "该 Agent 已被禁用，无法完成登录"
 	case "auth_unsafe_url":
 		return "auth_unsafe_url", "检测到不受信任的授权链接，已拦截"
+	case "auth_terminal_required":
+		if adp == protocol.AdapterPi {
+			return "auth_terminal_required", "Pi 交互式终端登录需在目标设备终端完成，或直接在下方环境变量中配置对应 Provider API Key"
+		}
+		return "auth_terminal_required", "OpenCode 交互式登录需在目标设备终端运行 opencode auth login，或直接在下方环境变量中配置对应 Provider API Key"
 	default:
 		return "auth_failed", "登录认证未完成，请重试"
 	}
@@ -626,6 +756,15 @@ func controlledHubAuthMessage(v protocol.AgentAuthSessionView) string {
 		}
 		return "请在浏览器打开链接完成登录"
 	case protocol.AgentAuthInputRequired:
+		if v.AuthorizationURL != "" {
+			if v.UserCode != "" {
+				return "请在浏览器打开链接输入设备码，并在下方填写认证表单"
+			}
+			return "请在浏览器完成授权，并在下方填写认证表单"
+		}
+		if v.Form != nil && v.Form.Description != "" {
+			return v.Form.Description
+		}
 		if v.Adapter == protocol.AdapterCodex {
 			return "请输入 OpenAI API Key"
 		}

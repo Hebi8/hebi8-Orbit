@@ -665,15 +665,7 @@ func (s *Server) buildRouter() http.Handler {
 		api.Get("/machines", s.handleListMachines)
 		api.Patch("/machines/{machineId}", s.handleUpdateMachine)
 		api.Delete("/machines/{machineId}", s.handleDeleteMachine)
-		api.Post("/machines/{machineId}/agents/probe", s.handleProbeMachineAgents)
-		api.Post("/machines/{machineId}/quotas/refresh", s.handleRefreshMachineQuotas)
-		api.Post("/machines/{machineId}/agents/{adapter}/test", s.handleTestMachineAgent)
-		api.Post("/machines/{machineId}/agents/{adapter}/install", s.handleInstallMachineAgent)
-		api.Post("/machines/{machineId}/agents/{adapter}/auth/start", s.handleStartAgentAuth)
-		api.Get("/machines/{machineId}/agents/{adapter}/auth/{sessionId}", s.handleGetAgentAuthStatus)
-		api.Post("/machines/{machineId}/agents/{adapter}/auth/{sessionId}/input", s.handleSubmitAgentAuthInput)
-		api.Post("/machines/{machineId}/agents/{adapter}/auth/{sessionId}/cancel", s.handleCancelAgentAuth)
-		api.Patch("/machines/{machineId}/agents/{adapter}", s.handleUpdateMachineAgent)
+		s.registerAgentRoutes(api)
 		api.Get("/machines/{machineId}/dirs", s.handleListMachineDirs)
 		api.Get("/machines/{machineId}/file", s.handleReadMachineFile)
 		api.Get("/machines/{machineId}/ssh-candidates", s.handleGetMachineSSHCandidates)
@@ -802,6 +794,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	resp.WorkspaceName = s.effectiveWorkspaceName()
 	resp.Machines = s.enrichMachineViews(r.Context(), resp.Machines)
+	s.attachBootstrapAgentDefaults(r.Context(), &resp)
 	// Command catalogs are fetched on demand from /api/machines.
 	for _, machine := range resp.Machines {
 		for i := range machine.Agents {

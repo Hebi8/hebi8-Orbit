@@ -177,6 +177,9 @@ export type Hebi8SummaryQuality = (typeof Hebi8SummaryQualityValues)[number];
 export const AgentAuthStatusValues = ["starting", "auth_methods", "authorization", "input_required", "authenticated", "cancelled", "error"] as const;
 export type AgentAuthStatus = (typeof AgentAuthStatusValues)[number];
 
+export const AgentAuthFormFieldTypeValues = ["text", "secret", "select"] as const;
+export type AgentAuthFormFieldType = (typeof AgentAuthFormFieldTypeValues)[number];
+
 export const WorkspacePresenceStatusValues = ["online", "sleeping", "away", "focus"] as const;
 export type WorkspacePresenceStatus = (typeof WorkspacePresenceStatusValues)[number];
 
@@ -354,6 +357,11 @@ export interface AgentProbe {
   mainCli?: string;
   mainCliVersion?: string;
   envKeys?: string[];
+  readableEnv?: Record<string, string>;
+  systemPrompt?: string;
+  inheritedFields?: string[];
+  overriddenFields?: string[];
+  inheritedEnvKeys?: string[];
   canInstall?: boolean;
   managedInstalled?: boolean;
   source?: string;
@@ -373,6 +381,21 @@ export interface AgentProbe {
   lastTest?: AgentTestResult | null;
   quota?: AgentQuotaSnapshot | null;
   probedAt?: number;
+}
+
+export interface GlobalAgentDefaultView {
+  adapter: Adapter;
+  defaultModel?: string;
+  defaultEffort?: string;
+  systemPrompt?: string;
+  maxLiveWorkers?: number;
+  envKeys?: string[];
+  readableEnv?: Record<string, string>;
+  updatedAt?: number;
+}
+
+export interface GlobalAgentDefaultsResponse {
+  agentDefaults: Record<string, GlobalAgentDefaultView>;
 }
 
 export interface RunnerSpoolView {
@@ -612,6 +635,7 @@ export interface BootstrapResponse {
   hebi8MainTaskId?: string;
   projects: ProjectView[];
   machines: MachineView[];
+  agentDefaults?: Record<string, GlobalAgentDefaultView>;
   openInboxItems: InboxItemView[];
   activeTasks: TaskSummary[];
   seenTasks?: Record<string, number>;
@@ -1740,9 +1764,13 @@ export interface UpdateMachineAgentRequest {
   mainCliBin?: string | null;
   args?: string[];
   defaultModel?: string | null;
+  defaultEffort?: string | null;
+  systemPrompt?: string | null;
   maxLiveWorkers?: number | null;
   setEnv?: Record<string, string>;
   unsetEnv?: string[];
+  copyEnvFrom?: string;
+  copyEnvKeys?: string[];
 }
 
 export interface InstallMachineAgentRequest {
@@ -1774,6 +1802,27 @@ export interface AgentAuthMethod {
   kind?: string;
 }
 
+export interface AgentAuthSelectOption {
+  value: string;
+  label: string;
+}
+
+export interface AgentAuthFormField {
+  id: string;
+  type: AgentAuthFormFieldType;
+  label: string;
+  description?: string;
+  required?: boolean;
+  defaultValue?: string;
+  options?: AgentAuthSelectOption[];
+}
+
+export interface AgentAuthForm {
+  title?: string;
+  description?: string;
+  fields: AgentAuthFormField[];
+}
+
 export interface AgentAuthSessionView {
   sessionId: string;
   machineId: string;
@@ -1785,6 +1834,7 @@ export interface AgentAuthSessionView {
   authorizationUrl?: string;
   userCode?: string;
   acceptsCode?: boolean;
+  form?: AgentAuthForm | null;
   expiresInSeconds?: number;
   message?: string;
   errorCode?: string;
@@ -1800,6 +1850,7 @@ export interface SubmitAgentAuthInputRequest {
   methodId?: string;
   code?: string;
   apiKey?: string;
+  content?: Record<string, string>;
 }
 
 export interface AgentAuthSessionResponse {
@@ -2591,6 +2642,8 @@ export interface RunnerAgentConfig {
   mainCliBin?: string;
   args?: string[];
   defaultModel?: string;
+  defaultEffort?: string;
+  systemPrompt?: string;
   maxLiveWorkers?: number;
   env?: Record<string, string>;
 }

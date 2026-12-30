@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,6 +38,47 @@ func (v AgentAuthStatus) IsTerminal() bool {
 	return v == AgentAuthAuthenticated || v == AgentAuthCancelled || v == AgentAuthError
 }
 
+// AgentAuthFormFieldType classifies an interactive ACP authentication form field.
+type AgentAuthFormFieldType string
+
+const (
+	AgentAuthFieldText   AgentAuthFormFieldType = "text"
+	AgentAuthFieldSecret AgentAuthFormFieldType = "secret"
+	AgentAuthFieldSelect AgentAuthFormFieldType = "select"
+)
+
+var AllAgentAuthFormFieldTypes = []AgentAuthFormFieldType{
+	AgentAuthFieldText,
+	AgentAuthFieldSecret,
+	AgentAuthFieldSelect,
+}
+
+func (v AgentAuthFormFieldType) IsValid() bool { return slices.Contains(AllAgentAuthFormFieldTypes, v) }
+
+// AgentAuthSelectOption represents one selectable value in a select-typed auth form field.
+type AgentAuthSelectOption struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+}
+
+// AgentAuthFormField describes one structured input requested during ACP authentication.
+type AgentAuthFormField struct {
+	ID           string                  `json:"id"`
+	Type         AgentAuthFormFieldType  `json:"type"`
+	Label        string                  `json:"label"`
+	Description  string                  `json:"description,omitempty"`
+	Required     bool                    `json:"required,omitempty"`
+	DefaultValue string                  `json:"defaultValue,omitempty"`
+	Options      []AgentAuthSelectOption `json:"options,omitempty"`
+}
+
+// AgentAuthForm describes a structured ACP elicitation form requested during Agent login.
+type AgentAuthForm struct {
+	Title       string               `json:"title,omitempty"`
+	Description string               `json:"description,omitempty"`
+	Fields      []AgentAuthFormField `json:"fields"`
+}
+
 // AgentAuthMethod describes one selectable authentication method advertised by an adapter.
 type AgentAuthMethod struct {
 	ID          string `json:"id"`
@@ -59,6 +101,7 @@ type AgentAuthSessionView struct {
 	AuthorizationURL string            `json:"authorizationUrl,omitempty"`
 	UserCode         string            `json:"userCode,omitempty"`
 	AcceptsCode      bool              `json:"acceptsCode,omitempty"`
+	Form             *AgentAuthForm    `json:"form,omitempty"`
 	ExpiresInSeconds int               `json:"expiresInSeconds,omitempty"`
 	Message          string            `json:"message,omitempty"`
 	ErrorCode        string            `json:"errorCode,omitempty"`
@@ -71,12 +114,14 @@ type StartAgentAuthRequest struct {
 	MethodID string `json:"methodId,omitempty"`
 }
 
-// SubmitAgentAuthInputRequest delivers user input (method selection, authorization code, or API key)
-// to an active Agent login session. Sensitive fields must never be logged or echoed in events.
+// SubmitAgentAuthInputRequest delivers user input (method selection, authorization code, API key,
+// or structured form fields) to an active Agent login session. Sensitive fields must never be logged
+// or echoed in events.
 type SubmitAgentAuthInputRequest struct {
-	MethodID string `json:"methodId,omitempty"`
-	Code     string `json:"code,omitempty"`
-	APIKey   string `json:"apiKey,omitempty"`
+	MethodID string            `json:"methodId,omitempty"`
+	Code     string            `json:"code,omitempty"`
+	APIKey   string            `json:"apiKey,omitempty"`
+	Content  map[string]string `json:"content,omitempty"`
 }
 
 // AgentAuthSessionResponse wraps the current UI-safe state of an Agent login session.
@@ -101,88 +146,69 @@ type RunnerAgentAuthUpdateFrame struct {
 
 const maxAgentAuthURLLength = 2048
 
-// Allowed query parameter allowlists per provider OAuth flow (strict allowlist; unknown keys rejected).
-var (
-	claudeOAuthAllowedQueryKeys = map[string]bool{
-		"code":                  true, // ONLY exact literal value "true" is permitted (validated below)
-		"client_id":             true,
-		"response_type":         true,
-		"redirect_uri":          true,
-		"scope":                 true,
-		"code_challenge":        true,
-		"code_challenge_method": true,
-		"state":                 true,
-		"user_code":             true,
-		"prompt":                true,
-		"org_uuid":              true,
-		"organization":          true,
-	}
-	codexDeviceAllowedQueryKeys = map[string]bool{
-		"user_code": true,
-	}
-	codexOAuthAllowedQueryKeys = map[string]bool{
-		"client_id":                  true,
-		"response_type":              true,
-		"redirect_uri":               true,
-		"scope":                      true,
-		"code_challenge":             true,
-		"code_challenge_method":      true,
-		"state":                      true,
-		"id_token_add_organizations": true,
-		"codex_cli_simplified_flow":  true,
-		"originator":                 true,
-		"prompt":                     true,
-		"audience":                   true,
-		"user_code":                  true,
-	}
-	agyOAuthAllowedQueryKeys = map[string]bool{
-		"client_id":              true,
-		"response_type":          true,
-		"redirect_uri":           true,
-		"scope":                  true,
-		"state":                  true,
-		"code_challenge":         true,
-		"code_challenge_method":  true,
-		"access_type":            true,
-		"prompt":                 true,
-		"include_granted_scopes": true,
-		"login_hint":             true,
-		"hd":                     true,
-		"user_code":              true,
-	}
-	loopbackOAuthAllowedQueryKeys = map[string]bool{
-		"state":         true,
-		"client_id":     true,
-		"response_type": true,
-		"scope":         true,
-		"user_code":     true,
-	}
-)
+var reLikelyAuthURL = regexp.MustCompile(`(?i)(^|[/?&=_-])(oauth|oauth2|authorize|authorization|device|signin|sign-in|login)([/?&=_-]|$)`)
 
-// ValidateAgentAuthURL strictly validates an OAuth/login initiation URL for a specific adapter
-// and authentication method. Enforces exact scheme, host, default port (for remote HTTPS),
-// exact path, query-key allowlist, and strict redirect_uri allowlist (preventing open redirects).
-func ValidateAgentAuthURL(adp Adapter, methodID, raw string) (string, bool) {
+func parseSafeAuthBaseURL(raw string) (*url.URL, string, string, bool) {
 	candidate := strings.TrimSpace(raw)
 	candidate = strings.TrimRight(candidate, "),.;]\"'")
 	if candidate == "" || len(candidate) > maxAgentAuthURLLength {
-		return "", false
+		return nil, "", "", false
 	}
 	for _, r := range candidate {
 		if r <= 0x20 || r == 0x7f {
-			return "", false
+			return nil, "", "", false
 		}
 	}
-	// Reject fragments outright; OAuth initiation URLs never need fragments and implicit callbacks leak tokens there.
 	if strings.Contains(candidate, "#") {
-		return "", false
+		return nil, "", "", false
 	}
 	u, err := url.Parse(candidate)
 	if err != nil || u.Host == "" || u.User != nil || u.Opaque != "" || u.Fragment != "" {
-		return "", false
+		return nil, "", "", false
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" && scheme != "http" {
+		return nil, "", "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return nil, "", "", false
+	}
+	return u, scheme, host, true
+}
+
+func isLoopbackHost(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+// ValidateACPAuthElicitationURL validates a URL delivered via structured ACP elicitation/create (mode: "url").
+// It accepts clean remote https:// URLs on the default port ("" or "443") and loopback http:// or https://
+// URLs on any valid port 1..65535 (including random token paths like http://127.0.0.1:<port>/<hex>).
+func ValidateACPAuthElicitationURL(raw string) (string, bool) {
+	u, scheme, host, ok := parseSafeAuthBaseURL(raw)
+	if !ok {
+		return "", false
+	}
+	port := u.Port()
+	if isLoopbackHost(host) {
+		if port != "" && !isValidPort(port) {
+			return "", false
+		}
+		return u.String(), true
+	}
+	if scheme != "https" || (port != "" && port != "443") {
+		return "", false
+	}
+	return u.String(), true
+}
+
+// ValidateAgentAuthURL strictly validates an OAuth/login initiation URL for a specific adapter
+// and authentication method. Enforces safe transport, host/path matching for all 5 adapters,
+// open-redirect validation on redirect_uri, and secret-token query guards without brittle
+// query-parameter key allowlists.
+func ValidateAgentAuthURL(adp Adapter, methodID, raw string) (string, bool) {
+	u, scheme, host, ok := parseSafeAuthBaseURL(raw)
+	if !ok {
 		return "", false
 	}
 
@@ -192,6 +218,7 @@ func ValidateAgentAuthURL(adp Adapter, methodID, raw string) (string, bool) {
 		if adp == AdapterClaude && isValidClaudeOpaqueQuery(u.RawQuery) {
 			isClaudeOpaque = true
 		} else {
+			var err error
 			vals, err = url.ParseQuery(u.RawQuery)
 			if err != nil {
 				return "", false
@@ -199,15 +226,10 @@ func ValidateAgentAuthURL(adp Adapter, methodID, raw string) (string, bool) {
 		}
 	}
 
-	host := strings.ToLower(u.Hostname())
 	port := u.Port()
-	if host == "" {
-		return "", false
-	}
 	path := u.Path
-	isLoopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
+	isLoopback := isLoopbackHost(host)
 
-	// Controlled loopback OAuth endpoint (http or https on loopback with valid port & exact callback/auth path).
 	if isLoopback {
 		if isClaudeOpaque {
 			return "", false
@@ -215,10 +237,16 @@ func ValidateAgentAuthURL(adp Adapter, methodID, raw string) (string, bool) {
 		if port != "" && !isValidPort(port) {
 			return "", false
 		}
+		if adp == AdapterPi || adp == AdapterOpenCode {
+			return u.String(), true
+		}
 		if !isAllowedLoopbackAuthPath(strings.ToLower(path)) {
 			return "", false
 		}
-		if !validateAllowedQuery(adp, vals, loopbackOAuthAllowedQueryKeys, false) {
+		if u.RawQuery != "" && !hasOnlyKeyValueQuerySegments(u.RawQuery) {
+			return "", false
+		}
+		if !validateAuthQueryParams(adp, vals, false) {
 			return "", false
 		}
 		return u.String(), true
@@ -236,19 +264,15 @@ func ValidateAgentAuthURL(adp Adapter, methodID, raw string) (string, bool) {
 		allowOpaque := false
 		switch methodLower {
 		case "console-login":
-			allowed = (host == "platform.claude.com" || host == "console.anthropic.com") && path == "/oauth/authorize"
+			allowed = (host == "platform.claude.com" || host == "console.anthropic.com") && strings.HasPrefix(path, "/oauth/")
 			allowOpaque = host == "platform.claude.com" && path == "/oauth/authorize"
 		case "claude-ai-login", "claude_oauth", "claude-login":
-			allowed = (host == "claude.ai" && path == "/oauth/authorize") ||
-				(host == "claude.com" && (path == "/oauth/authorize" || path == "/cai/oauth/authorize"))
+			allowed = (host == "claude.ai" && strings.HasPrefix(path, "/oauth/")) ||
+				(host == "claude.com" && (strings.HasPrefix(path, "/oauth/") || strings.HasPrefix(path, "/cai/oauth/")))
 			allowOpaque = host == "claude.ai" && path == "/oauth/authorize"
-		case "":
-			allowed = ((host == "claude.ai" || host == "platform.claude.com" || host == "console.anthropic.com") && path == "/oauth/authorize") ||
-				(host == "claude.com" && (path == "/oauth/authorize" || path == "/cai/oauth/authorize"))
-			allowOpaque = (host == "claude.ai" || host == "platform.claude.com") && path == "/oauth/authorize"
 		default:
-			allowed = ((host == "claude.ai" || host == "platform.claude.com" || host == "console.anthropic.com") && path == "/oauth/authorize") ||
-				(host == "claude.com" && (path == "/oauth/authorize" || path == "/cai/oauth/authorize"))
+			allowed = ((host == "claude.ai" || host == "platform.claude.com" || host == "console.anthropic.com") && strings.HasPrefix(path, "/oauth/")) ||
+				(host == "claude.com" && (strings.HasPrefix(path, "/oauth/") || strings.HasPrefix(path, "/cai/oauth/")))
 			allowOpaque = (host == "claude.ai" || host == "platform.claude.com") && path == "/oauth/authorize"
 		}
 		if !allowed {
@@ -260,7 +284,10 @@ func ValidateAgentAuthURL(adp Adapter, methodID, raw string) (string, bool) {
 			}
 			return u.String(), true
 		}
-		if !validateAllowedQuery(adp, vals, claudeOAuthAllowedQueryKeys, true) {
+		if u.RawQuery != "" && !hasOnlyKeyValueQuerySegments(u.RawQuery) {
+			return "", false
+		}
+		if !validateAuthQueryParams(adp, vals, true) {
 			return "", false
 		}
 		return u.String(), true
@@ -271,48 +298,36 @@ func ValidateAgentAuthURL(adp Adapter, methodID, raw string) (string, bool) {
 		}
 		switch methodLower {
 		case "codex_device_auth", "cli_device_auth":
-			if path == "/codex/device" {
-				if !validateAllowedQuery(adp, vals, codexDeviceAllowedQueryKeys, false) {
-					return "", false
-				}
-				return u.String(), true
-			}
-			return "", false
-		case "codex_oauth", "cli_oauth", "chatgpt", "":
-			if path == "/codex/device" {
-				if !validateAllowedQuery(adp, vals, codexDeviceAllowedQueryKeys, false) {
-					return "", false
-				}
-				return u.String(), true
-			}
-			if path == "/oauth/authorize" {
-				if !validateAllowedQuery(adp, vals, codexOAuthAllowedQueryKeys, false) {
-					return "", false
-				}
-				return u.String(), true
-			}
-			return "", false
-		default:
-			if path == "/codex/device" {
-				if !validateAllowedQuery(adp, vals, codexDeviceAllowedQueryKeys, false) {
-					return "", false
-				}
-				return u.String(), true
-			}
-			if path == "/oauth/authorize" {
-				if !validateAllowedQuery(adp, vals, codexOAuthAllowedQueryKeys, false) {
-					return "", false
-				}
-				return u.String(), true
-			}
-			return "", false
-		}
-
-	case AdapterAgy:
-		if host == "accounts.google.com" && (path == "/o/oauth2/auth" || path == "/o/oauth2/v2/auth") {
-			if !validateAllowedQuery(adp, vals, agyOAuthAllowedQueryKeys, false) {
+			if !strings.HasPrefix(path, "/codex/device") {
 				return "", false
 			}
+		default:
+			if !strings.HasPrefix(path, "/codex/device") && !strings.HasPrefix(path, "/oauth/authorize") {
+				return "", false
+			}
+		}
+		if u.RawQuery != "" && !hasOnlyKeyValueQuerySegments(u.RawQuery) {
+			return "", false
+		}
+		if !validateAuthQueryParams(adp, vals, false) {
+			return "", false
+		}
+		return u.String(), true
+
+	case AdapterAgy:
+		if host != "accounts.google.com" || (path != "/o/oauth2/auth" && path != "/o/oauth2/v2/auth") {
+			return "", false
+		}
+		if u.RawQuery != "" && !hasOnlyKeyValueQuerySegments(u.RawQuery) {
+			return "", false
+		}
+		if !validateAuthQueryParams(adp, vals, false) {
+			return "", false
+		}
+		return u.String(), true
+
+	case AdapterPi, AdapterOpenCode:
+		if isKnownMultiProviderAuthURL(host, path) || isLikelyAuthorizationURL(path, u.RawQuery) {
 			return u.String(), true
 		}
 		return "", false
@@ -322,12 +337,52 @@ func ValidateAgentAuthURL(adp Adapter, methodID, raw string) (string, bool) {
 	}
 }
 
-func validateAllowedQuery(adp Adapter, vals url.Values, allowedKeys map[string]bool, allowClaudeCodeTrue bool) bool {
-	for rawKey, list := range vals {
-		key := strings.ToLower(strings.TrimSpace(rawKey))
-		if !allowedKeys[key] {
+func isKnownMultiProviderAuthURL(host, path string) bool {
+	switch host {
+	case "claude.ai", "platform.claude.com", "console.anthropic.com":
+		return strings.HasPrefix(path, "/oauth/")
+	case "claude.com":
+		return strings.HasPrefix(path, "/oauth/") || strings.HasPrefix(path, "/cai/oauth/")
+	case "auth.openai.com":
+		return strings.HasPrefix(path, "/codex/device") || strings.HasPrefix(path, "/oauth/authorize")
+	case "accounts.google.com":
+		return path == "/o/oauth2/auth" || path == "/o/oauth2/v2/auth"
+	case "github.com":
+		return strings.HasPrefix(path, "/login/device") || strings.HasPrefix(path, "/login/oauth")
+	case "openrouter.ai":
+		return strings.HasPrefix(path, "/auth")
+	case "accounts.x.ai", "kimi.com", "www.kimi.com":
+		return true
+	default:
+		return false
+	}
+}
+
+func isLikelyAuthorizationURL(path, rawQuery string) bool {
+	if path != "" && reLikelyAuthURL.MatchString(path) {
+		return true
+	}
+	if rawQuery != "" && reLikelyAuthURL.MatchString(rawQuery) {
+		return true
+	}
+	return false
+}
+
+func hasOnlyKeyValueQuerySegments(rawQuery string) bool {
+	for _, seg := range strings.Split(rawQuery, "&") {
+		if seg == "" {
+			continue
+		}
+		if !strings.Contains(seg, "=") {
 			return false
 		}
+	}
+	return true
+}
+
+func validateAuthQueryParams(adp Adapter, vals url.Values, allowClaudeCodeTrue bool) bool {
+	for rawKey, list := range vals {
+		key := strings.ToLower(strings.TrimSpace(rawKey))
 		// `code` query param is ONLY allowed on Claude OAuth URLs when exact literal value is "true".
 		if key == "code" {
 			if !allowClaudeCodeTrue || len(list) != 1 || list[0] != "true" {
@@ -335,11 +390,9 @@ func validateAllowedQuery(adp Adapter, vals url.Values, allowedKeys map[string]b
 			}
 			continue
 		}
-		if key == "response_type" {
-			if len(list) != 1 || list[0] != "code" {
-				return false
-			}
-			continue
+		// Never allow bearer/token secrets in OAuth initiation query strings.
+		if key == "access_token" || key == "id_token" || key == "refresh_token" {
+			return false
 		}
 		if key == "redirect_uri" {
 			if len(list) != 1 || !validateAuthRedirectURI(adp, list[0]) {
@@ -348,7 +401,7 @@ func validateAllowedQuery(adp Adapter, vals url.Values, allowedKeys map[string]b
 			continue
 		}
 		for _, v := range list {
-			if len(v) > 512 {
+			if len(v) > 1024 {
 				return false
 			}
 		}
@@ -369,7 +422,7 @@ func validateAuthRedirectURI(adp Adapter, raw string) bool {
 	host := strings.ToLower(u.Hostname())
 	port := u.Port()
 	path := strings.ToLower(u.Path)
-	isLoopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
+	isLoopback := isLoopbackHost(host)
 
 	if isLoopback {
 		if scheme != "http" {

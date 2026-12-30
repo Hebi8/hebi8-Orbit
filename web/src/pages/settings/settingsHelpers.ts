@@ -8,7 +8,9 @@ import type {
   ReleaseInfo,
 } from '../../generated/protocol';
 
-export type SettingsSectionId = 'general' | 'network' | 'machines' | 'updates';
+export const GLOBAL_AGENT_SCOPE = '_global';
+
+export type SettingsSectionId = 'general' | 'network' | 'agents' | 'machines' | 'updates';
 
 export interface SettingsSectionMeta {
   id: SettingsSectionId;
@@ -20,20 +22,35 @@ export interface SettingsSectionMeta {
 export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
   { id: 'general', label: '常规与外观', shortLabel: '常规', description: '工作区名称、外观主题与登录状态' },
   { id: 'network', label: '网络与主控', shortLabel: '网络', description: '主控顺位、外部接入、发现网络与客户端设备' },
-  { id: 'machines', label: '机器与 Agent', shortLabel: '机器', description: '执行主机、Agent 配置与目录白名单' },
+  { id: 'agents', label: 'Agent', shortLabel: 'Agent', description: '通用默认、跨机预填与各机 Agent 登录配置' },
+  { id: 'machines', label: '机器与目录', shortLabel: '机器', description: '执行主机、设备角色、MCP 与目录白名单' },
   { id: 'updates', label: '版本与更新', shortLabel: '更新', description: '全网设备版本、桌面端更新与本机核心' },
 ];
 
 export function resolveInitialSettingsSection(
   initialMachineId?: string,
   machines?: readonly Pick<MachineView, 'machineId'>[],
+  explicitSection?: SettingsSectionId,
 ): SettingsSectionId {
+  if (explicitSection) return explicitSection;
   const id = initialMachineId?.trim() || '';
   if (!id) return 'general';
   if (machines && !machines.some((m) => m.machineId === id)) {
     return 'general';
   }
   return 'machines';
+}
+
+export function resolveAgentScopeOnInit(
+  machines: readonly Pick<MachineView, 'machineId' | 'transportMode'>[],
+  initialMachineId?: string,
+): string {
+  const id = initialMachineId?.trim() || '';
+  if (!id || id === GLOBAL_AGENT_SCOPE) return GLOBAL_AGENT_SCOPE;
+  if (machines.some((m) => m.machineId === id && m.transportMode !== 'ssh_outbound')) {
+    return id;
+  }
+  return GLOBAL_AGENT_SCOPE;
 }
 
 export function resolveExpandedMachineOnInit(
@@ -65,7 +82,16 @@ export function resolveMachineDeepLinkTransition(params: {
   initialMachineId?: string;
   consumedInitialId: string | null;
   machines: readonly Pick<MachineView, 'machineId'>[];
+  section?: SettingsSectionId;
 }): MachineDeepLinkResult {
+  if (params.section && params.section !== 'machines') {
+    return {
+      shouldActivateMachinesSection: false,
+      nextExpandedMachine: null,
+      nextConsumedId: null,
+      shouldClearUrlParam: false,
+    };
+  }
   const id = params.initialMachineId?.trim() || '';
   if (!id) {
     return {

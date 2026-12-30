@@ -588,7 +588,6 @@ func TestHubAgentAuthEndToEndFlowAndMinimalSQLiteHistory(t *testing.T) {
 	const rawSubprocSecret = "RAW_SUBPROC_ECHO_SECRET_556677"
 	if err := os.WriteFile(scriptPath, []byte(fmt.Sprintf(`#!/bin/sh
 printf 'https://claude.ai/oauth/authorize?code=true&client_id=demo&response_type=code&state=hubtest\n'
-printf 'Device code: HUB1-2345\n'
 printf 'Paste the authorization code here:\n'
 read code
 printf '%%s' "$code" > %q
@@ -681,7 +680,7 @@ exit 0
 					msg.AgentAuth != nil &&
 					msg.AgentAuth.SessionID == sessID &&
 					msg.AgentAuth.Status == want &&
-					(want != protocol.AgentAuthAuthorization || msg.AgentAuth.UserCode != "") {
+					(want != protocol.AgentAuthAuthorization || msg.AgentAuth.AuthorizationURL != "") {
 					return *msg.AgentAuth
 				}
 			case <-timer.C:
@@ -691,7 +690,7 @@ exit 0
 	}
 
 	authView := waitEphemeralStatus(protocol.AgentAuthAuthorization)
-	if !strings.HasPrefix(authView.AuthorizationURL, "https://claude.ai/oauth/authorize?") || authView.UserCode != "HUB1-2345" {
+	if !strings.HasPrefix(authView.AuthorizationURL, "https://claude.ai/oauth/authorize?") || !authView.AcceptsCode || authView.UserCode != "" {
 		t.Fatalf("unexpected ephemeral authView: %+v", authView)
 	}
 
@@ -1176,14 +1175,17 @@ func TestMachineAgentsAPI_MaskedEnvMainCLIBinAndUpgrade(t *testing.T) {
 	if patchResp.StatusCode != http.StatusOK {
 		t.Fatalf("patch pi agent failed (%d): %s", patchResp.StatusCode, string(patchRaw))
 	}
-	if strings.Contains(string(patchRaw), secretVal) || strings.Contains(string(patchRaw), ollamaVal) {
-		t.Fatalf("PATCH response leaked plaintext env value:\n%s", string(patchRaw))
+	if strings.Contains(string(patchRaw), secretVal) {
+		t.Fatalf("PATCH response leaked secret env value:\n%s", string(patchRaw))
 	}
 	var patchBody protocol.MachineAgentActionResponse
 	if err := json.Unmarshal(patchRaw, &patchBody); err != nil {
 		t.Fatal(err)
 	}
-	if patchBody.Probe == nil || !slices.Equal(patchBody.Probe.EnvKeys, []string{"API_SECRET", "OLLAMA_HOST"}) || patchBody.Probe.MainCLI != "/opt/custom/bin/pi" {
+	if patchBody.Probe == nil || !slices.Equal(patchBody.Probe.EnvKeys, []string{"API_SECRET", "OLLAMA_HOST"}) ||
+		patchBody.Probe.MainCLI != "/opt/custom/bin/pi" ||
+		patchBody.Probe.ReadableEnv["OLLAMA_HOST"] != ollamaVal ||
+		patchBody.Probe.ReadableEnv["API_SECRET"] != "" {
 		t.Fatalf("unexpected PATCH probe projection: %+v", patchBody.Probe)
 	}
 
@@ -1198,12 +1200,12 @@ func TestMachineAgentsAPI_MaskedEnvMainCLIBinAndUpgrade(t *testing.T) {
 		t.Fatal("timed out waiting for pushed runner.config frame")
 	}
 
-	// GET /api/machines MUST NOT leak plaintext env values and MUST expose all 5 adapters with CanInstall.
+	// GET /api/machines MUST NOT leak secret env values, MUST expose readable URL env, and MUST expose all 5 adapters with CanInstall.
 	listResp := doOnbJSONReq(t, ts, http.MethodGet, "/api/machines", nil, devHdrs)
 	listRaw, _ := io.ReadAll(listResp.Body)
 	listResp.Body.Close()
-	if strings.Contains(string(listRaw), secretVal) || strings.Contains(string(listRaw), ollamaVal) {
-		t.Fatalf("GET /api/machines leaked plaintext env value:\n%s", string(listRaw))
+	if strings.Contains(string(listRaw), secretVal) {
+		t.Fatalf("GET /api/machines leaked secret env value:\n%s", string(listRaw))
 	}
 	var listBody protocol.ListMachinesResponse
 	if err := json.Unmarshal(listRaw, &listBody); err != nil {
@@ -1223,8 +1225,9 @@ func TestMachineAgentsAPI_MaskedEnvMainCLIBinAndUpgrade(t *testing.T) {
 		if ag.CanInstall != wantInstall {
 			t.Errorf("adapter %s CanInstall=%v, want %v", ag.Adapter, ag.CanInstall, wantInstall)
 		}
-		if ag.Adapter == protocol.AdapterPi && !slices.Equal(ag.EnvKeys, []string{"API_SECRET", "OLLAMA_HOST"}) {
-			t.Fatalf("expected Pi EnvKeys [API_SECRET OLLAMA_HOST], got %v", ag.EnvKeys)
+		if ag.Adapter == protocol.AdapterPi &&
+			(!slices.Equal(ag.EnvKeys, []string{"API_SECRET", "OLLAMA_HOST"}) || ag.ReadableEnv["OLLAMA_HOST"] != ollamaVal || ag.ReadableEnv["API_SECRET"] != "") {
+			t.Fatalf("expected Pi EnvKeys [API_SECRET OLLAMA_HOST] with readable OLLAMA_HOST only, got keys=%v readable=%+v", ag.EnvKeys, ag.ReadableEnv)
 		}
 	}
 
@@ -1345,5 +1348,145 @@ func TestMachineAgentsAPI_MaskedEnvMainCLIBinAndUpgrade(t *testing.T) {
 	}
 	if ocLocked == nil || !slices.Contains(ocLocked.LockedFields, "bin") || !slices.Contains(ocLocked.LockedFields, "mainCliBin") || ocLocked.MainCLI != "/opt/yaml/bin/opencode" {
 		t.Fatalf("expected single-track opencode YAML bin to lock both bin and mainCliBin, got %+v", ocLocked)
+	}
+}
+
+func TestHubAgentAuthFormPreservesURLAndForwardsContent(t *testing.T) {
+	t.Parallel()
+	_, ts, _, runnerToken := newAgentAuthTestHub(t)
+	devHdrs := map[string]string{
+		"X-Orbit-Dev-Token": "test-dev-token-secret",
+		"X-Orbit-Request":   "1",
+	}
+
+	conn, _ := connectMockRunnerWS(t, ts, "primary-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
+	wsMsgs, closeWS := openTestClientWS(t, ts, devHdrs)
+	defer closeWS()
+
+	// 1. Push Pi input_required with simultaneous loopback AuthorizationURL + structured Form.
+	pushFrame := protocol.RunnerAgentAuthUpdateFrame{
+		Type:      protocol.RunnerMsgAgentAuthUpdate,
+		MachineID: "primary-box",
+		Session: protocol.AgentAuthSessionView{
+			SessionID:        "auth_pi_form_01",
+			MachineID:        "primary-box",
+			Adapter:          protocol.AdapterPi,
+			Status:           protocol.AgentAuthInputRequired,
+			Version:          2,
+			SelectedMethodID: "oauth:anthropic",
+			AuthorizationURL: "http://127.0.0.1:43210/deadbeef9988",
+			Form: &protocol.AgentAuthForm{
+				Title:       "Anthropic OAuth",
+				Description: "Paste the code",
+				Fields: []protocol.AgentAuthFormField{
+					{ID: "provider", Type: protocol.AgentAuthFieldSelect, Label: "Provider", Required: true, Options: []protocol.AgentAuthSelectOption{{Value: "anthropic", Label: "Anthropic"}}},
+					{ID: "code", Type: protocol.AgentAuthFieldSecret, Label: "Code", Required: true},
+				},
+			},
+			UpdatedAt: time.Now().UnixMilli(),
+		},
+	}
+	rawPush, _ := json.Marshal(pushFrame)
+	if err := conn.Write(context.Background(), websocket.MessageText, rawPush); err != nil {
+		t.Fatal(err)
+	}
+
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	var gotFormView *protocol.AgentAuthSessionView
+	for gotFormView == nil {
+		select {
+		case msg := <-wsMsgs:
+			if msg.Type == protocol.WSMessageAgentAuth && msg.AgentAuth != nil && msg.AgentAuth.SessionID == "auth_pi_form_01" {
+				gotFormView = msg.AgentAuth
+			}
+		case <-timer.C:
+			t.Fatal("timed out waiting for Pi input_required form frame")
+		}
+	}
+	if gotFormView.AuthorizationURL != "http://127.0.0.1:43210/deadbeef9988" || gotFormView.Form == nil || len(gotFormView.Form.Fields) != 2 {
+		t.Fatalf("Hub stripped AuthorizationURL or Form on input_required: %+v", gotFormView)
+	}
+
+	// 2. Submit structured Content map and verify RPC forwards content cleanly without echoing secret.
+	gotRPCContent := make(chan map[string]any, 1)
+	go func() {
+		_, raw, err := conn.Read(context.Background())
+		if err != nil {
+			return
+		}
+		var rpc protocol.RunnerRPCFrame
+		if json.Unmarshal(raw, &rpc) != nil || rpc.Op != protocol.RunnerRPCAgentAuthInput {
+			return
+		}
+		if c, ok := rpc.Args["content"].(map[string]any); ok {
+			gotRPCContent <- c
+		}
+		resBytes, _ := json.Marshal(protocol.RunnerRPCResultFrame{
+			Type:      protocol.RunnerMsgRPCResult,
+			RequestID: rpc.RequestID,
+			OK:        true,
+			Data: map[string]any{
+				"session": protocol.AgentAuthSessionView{
+					SessionID: "auth_pi_form_01",
+					MachineID: "primary-box",
+					Adapter:   protocol.AdapterPi,
+					Status:    protocol.AgentAuthStarting,
+					Version:   3,
+					UpdatedAt: time.Now().UnixMilli(),
+				},
+			},
+		})
+		_ = conn.Write(context.Background(), websocket.MessageText, resBytes)
+	}()
+
+	const secretCode = "pi-secret-form-code-445566"
+	resp := doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/primary-box/agents/pi/auth/auth_pi_form_01/input", protocol.SubmitAgentAuthInputRequest{
+		Content: map[string]string{"provider": "anthropic", "code": secretCode},
+	}, devHdrs)
+	respRaw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(respRaw), secretCode) {
+		t.Fatalf("unexpected form input response (%d): %s", resp.StatusCode, string(respRaw))
+	}
+	select {
+	case content := <-gotRPCContent:
+		if content["provider"] != "anthropic" || content["code"] != secretCode {
+			t.Fatalf("unexpected forwarded RPC content: %+v", content)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for forwarded RPC content")
+	}
+
+	// 3. Push OpenCode auth_terminal_required error and verify exact controlled message.
+	ocFrame, _ := json.Marshal(protocol.RunnerAgentAuthUpdateFrame{
+		Type:      protocol.RunnerMsgAgentAuthUpdate,
+		MachineID: "primary-box",
+		Session: protocol.AgentAuthSessionView{
+			SessionID: "auth_oc_term_01",
+			MachineID: "primary-box",
+			Adapter:   protocol.AdapterOpenCode,
+			Status:    protocol.AgentAuthError,
+			Version:   2,
+			ErrorCode: "auth_terminal_required",
+			UpdatedAt: time.Now().UnixMilli(),
+		},
+	})
+	if err := conn.Write(context.Background(), websocket.MessageText, ocFrame); err != nil {
+		t.Fatal(err)
+	}
+	timer.Reset(3 * time.Second)
+	for {
+		select {
+		case msg := <-wsMsgs:
+			if msg.Type == protocol.WSMessageAgentAuth && msg.AgentAuth != nil && msg.AgentAuth.SessionID == "auth_oc_term_01" {
+				if msg.AgentAuth.ErrorCode != "auth_terminal_required" || !strings.Contains(msg.AgentAuth.Error, "opencode auth login") {
+					t.Fatalf("unexpected OpenCode auth_terminal_required view: %+v", msg.AgentAuth)
+				}
+				return
+			}
+		case <-timer.C:
+			t.Fatal("timed out waiting for OpenCode auth_terminal_required WS frame")
+		}
 	}
 }

@@ -1,17 +1,26 @@
 // @vitest-environment happy-dom
 import assert from 'node:assert/strict';
-import { beforeEach, expect, test } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { beforeEach, expect, test, vi } from 'vitest';
 import type { AgentAuthSessionView, AgentProbe, MachineView } from '../src/generated/protocol';
-import { agentDisplayName, loginCommandFor } from '../src/components/AgentAuthCard';
+import { AgentAuthCard, agentDisplayName, loginCommandFor } from '../src/components/AgentAuthCard';
+import { SettingsAgentsSection } from '../src/pages/settings/SettingsAgentsSection';
+import { api } from '../src/lib/api';
 import {
   ADAPTER_LABELS,
   classifyPermissionMode,
   defaultModeFor,
   effortLabel,
+  isReadableAgentEnvKey,
+  isReadableAgentEnvValue,
   isSingleTrackAdapter,
   probeEfforts,
   validateAgentEnvKey,
 } from '../src/lib/agentCaps';
+import { useWorkbenchStore } from '../src/store/useWorkbenchStore';
+import { clickEl, findButton, flush, forbidLiveFetch, setInputValue } from './support/machinesSection.mjs';
 import {
   loadComposerPrefs,
   pickRememberedAdapter,
@@ -308,5 +317,218 @@ test('opencode and pi labels, login commands, permission mode classification, an
     'ZDOTDIR',
   ]) {
     expect(validateAgentEnvKey(badKey)).not.toBeNull();
+  }
+
+  expect(isReadableAgentEnvKey('OLLAMA_HOST')).toBe(true);
+  expect(isReadableAgentEnvKey('ANTHROPIC_BASE_URL')).toBe(true);
+  expect(isReadableAgentEnvKey('ANTHROPIC_API_KEY')).toBe(false);
+  expect(isReadableAgentEnvKey('AUTH_ENDPOINT')).toBe(false);
+  expect(isReadableAgentEnvValue('OLLAMA_HOST', 'http://127.0.0.1:11434')).toBe(true);
+  expect(isReadableAgentEnvValue('OLLAMA_HOST', '127.0.0.1:11434')).toBe(true);
+  expect(isReadableAgentEnvValue('ANTHROPIC_BASE_URL', 'https://api.anthropic.com')).toBe(true);
+  expect(isReadableAgentEnvValue('ANTHROPIC_BASE_URL', 'https://api.example.com?token=abc')).toBe(false);
+  expect(isReadableAgentEnvValue('ANTHROPIC_BASE_URL', 'https://user:pass@example.com')).toBe(false);
+  expect(isReadableAgentEnvValue('OPENAI_API_KEY', 'https://api.example.com')).toBe(false);
+});
+
+test('AgentAuthCard renders OAuth URL + device code simultaneously with multi-field form and keeps ready-state re-login open', async () => {
+  (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const origFetch = globalThis.fetch;
+  const fetchSpy = forbidLiveFetch();
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  window.localStorage.clear();
+  useWorkbenchStore.setState({ agentAuthSessionsById: {}, wsStatus: 'live' });
+
+  try {
+    const readyProbe: AgentProbe = {
+      adapter: 'pi',
+      state: 'ready',
+      enabled: true,
+      bridgeVersion: '0.3.6',
+      mainCliVersion: '1.12.0',
+      canInstall: true,
+      managedInstalled: true,
+    };
+    const machine: MachineView = {
+      machineId: 'hub-node',
+      displayName: 'Hub Node',
+      role: 'full',
+      os: 'linux',
+      transportMode: 'local_ws',
+      status: 'online',
+      capabilities: ['code'],
+      runnerCapabilities: ['agents.v1', 'agent_auth.v1'],
+      adapters: ['pi'],
+      agents: [readyProbe],
+      resources: {},
+      updatedAt: Date.now(),
+    };
+
+    const formSession: AgentAuthSessionView = {
+      sessionId: 'auth_form_1',
+      machineId: 'hub-node',
+      adapter: 'pi',
+      status: 'input_required',
+      version: 2,
+      selectedMethodId: 'oauth',
+      authorizationUrl: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=test',
+      userCode: 'ORBIT-9021',
+      expiresInSeconds: 300,
+      message: '完成浏览器授权后填写回调与账号信息',
+      form: {
+        title: '回调确认',
+        fields: [
+          { id: 'code', type: 'text', label: '授权码', required: true },
+          { id: 'secretToken', type: 'secret', label: '附加密钥', required: true },
+          {
+            id: 'account',
+            type: 'select',
+            label: '账号槽位',
+            required: true,
+            defaultValue: 'studio',
+            options: [
+              { value: 'personal', label: '个人' },
+              { value: 'studio', label: '工作室' },
+            ],
+          },
+        ],
+      },
+      updatedAt: Date.now(),
+    };
+
+    const authedSession: AgentAuthSessionView = {
+      ...formSession,
+      status: 'authenticated',
+      version: 3,
+      authorizationUrl: undefined,
+      userCode: undefined,
+      form: null,
+      message: '已完成登录，Agent 已就绪',
+      updatedAt: Date.now(),
+    };
+
+    const submitSpy = vi.spyOn(api, 'submitAgentAuthInput').mockResolvedValue({ session: authedSession });
+    const startSpy = vi.spyOn(api, 'startAgentAuth').mockResolvedValue({ session: formSession });
+    const cancelSpy = vi.spyOn(api, 'cancelAgentAuth').mockResolvedValue({
+      ...formSession,
+      status: 'cancelled',
+      version: 4,
+    });
+    vi.spyOn(api, 'listMachines').mockResolvedValue([machine]);
+    vi.spyOn(api, 'getGlobalAgentDefaults').mockResolvedValue({ agentDefaults: {} });
+
+    // 1. Direct AgentAuthCard coexistence: authorizationUrl + copy link + userCode + form (`text`/`secret`/`select`).
+    const onRefreshDone = vi.fn();
+    await act(async () => {
+      root.render(
+        createElement(AgentAuthCard, {
+          machine,
+          probe: readyProbe,
+          session: formSession,
+          legacyFallback: false,
+          starting: false,
+          onStart: async () => {},
+          onCancel: async () => {},
+          onRefreshDone,
+        }),
+      );
+      await flush(15);
+    });
+
+    const authLink = container.querySelector<HTMLAnchorElement>('a.btn');
+    expect(authLink).not.toBeNull();
+    expect(authLink?.href).toBe('https://accounts.google.com/o/oauth2/v2/auth?client_id=test');
+    expect(authLink?.textContent).toContain('在浏览器打开授权');
+    expect(container.querySelector('button[aria-label="复制授权链接"]')).not.toBeNull();
+    expect(container.textContent).toContain('ORBIT-9021');
+
+    const codeIn = container.querySelector<HTMLInputElement>('input[aria-label="授权码"]')!;
+    const secretIn = container.querySelector<HTMLInputElement>('input[aria-label="附加密钥"]')!;
+    const selectEl = container.querySelector<HTMLSelectElement>('select[aria-label="账号槽位"]')!;
+    expect(codeIn.type).toBe('text');
+    expect(secretIn.type).toBe('password');
+    expect(selectEl.value).toBe('studio');
+
+    const submitBtn = findButton(container, '提交', true) as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+    await setInputValue(codeIn, 'cb-code-77');
+    await setInputValue(secretIn, 'ephemeral-auth-secret');
+    expect(submitBtn.disabled).toBe(false);
+
+    await clickEl(submitBtn, 15);
+    expect(submitSpy).toHaveBeenCalledWith('hub-node', 'pi', 'auth_form_1', {
+      content: {
+        code: 'cb-code-77',
+        secretToken: 'ephemeral-auth-secret',
+        account: 'studio',
+      },
+    });
+    expect(onRefreshDone).toHaveBeenCalledTimes(1);
+    expect(secretIn.value).toBe('');
+    expect(JSON.stringify(window.localStorage)).not.toContain('ephemeral-auth-secret');
+    expect(JSON.stringify(window.localStorage)).not.toContain('cb-code-77');
+
+    // 1b. Non-terminal `starting` status preserving authorizationUrl/userCode still renders OAuth block.
+    await act(async () => {
+      root.render(
+        createElement(AgentAuthCard, {
+          machine,
+          probe: readyProbe,
+          session: { ...formSession, status: 'starting', version: 4, form: null },
+          legacyFallback: false,
+          starting: false,
+          onStart: async () => {},
+          onCancel: async () => {},
+          onRefreshDone,
+        }),
+      );
+      await flush(15);
+    });
+    expect(container.querySelector('a.btn')?.textContent).toContain('在浏览器打开授权');
+    expect(container.textContent).toContain('ORBIT-9021');
+
+    // 2. Ready-state re-login inside SettingsAgentsSection stays open (never prematurely auto-closes).
+    useWorkbenchStore.setState({ agentAuthSessionsById: {} });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(SettingsAgentsSection, {
+            machines: [machine],
+            initialAgentDefaults: {},
+            scope: 'hub-node',
+            onScopeChange: () => {},
+            onOpenPair: () => {},
+            onRefreshAgents: () => {},
+          }),
+        ),
+      );
+      await flush(20);
+    });
+
+    await clickEl(container.querySelector<HTMLButtonElement>('.ag-rail-item[data-adapter="pi"]')!, 15);
+    const reloginBtn = findButton(container, '重新登录 / 切换凭据', true);
+    expect(reloginBtn).toBeDefined();
+    await clickEl(reloginBtn!, 20);
+    expect(startSpy).toHaveBeenCalledWith('hub-node', 'pi', {});
+    expect(container.querySelector('.ag-auth-card')).not.toBeNull();
+    expect(container.querySelector('a.btn')?.textContent).toContain('在浏览器打开授权');
+    expect(container.querySelector('input[aria-label="授权码"]')).not.toBeNull();
+
+    // Closing cleanly cancels the owned non-terminal session.
+    await clickEl(findButton(container, '收起登录', true)!, 15);
+    expect(cancelSpy).toHaveBeenCalledWith('hub-node', 'pi', 'auth_form_1');
+    expect(container.querySelector('.ag-auth-card')).toBeNull();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+    globalThis.fetch = origFetch;
+    window.localStorage.clear();
+    vi.restoreAllMocks();
   }
 });

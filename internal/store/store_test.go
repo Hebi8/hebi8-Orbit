@@ -1281,3 +1281,190 @@ func TestMachineAgentSettingsEnvMergeAndProbeSanitization(t *testing.T) {
 		t.Fatalf("expected sanitized sorted EnvKeys [A_KEY Z_KEY], got %+v err=%v", probes, err)
 	}
 }
+
+func TestGlobalAgentDefaultsCopyEnvAndReservedMachineIDs(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openTestStore(t)
+
+	// Add a second full machine and a restricted worker machine for copy-source testing.
+	now := time.Now().UnixMilli()
+	for _, stmt := range []string{
+		`INSERT INTO machines (machine_id, transport_mode, status, role, capabilities_json, resources_json, updated_at) VALUES ('aux-node', 'remote_ws', 'online', 'full', '["primary-dev"]', '{}', ?)`,
+		`INSERT INTO machines (machine_id, transport_mode, status, role, capabilities_json, resources_json, updated_at) VALUES ('worker-box', 'remote_ws', 'online', 'worker', '["primary-dev"]', '{}', ?)`,
+	} {
+		if _, err := s.WriteDB().ExecContext(ctx, stmt, now); err != nil {
+			t.Fatalf("seed machine: %v", err)
+		}
+	}
+
+	// 1. Save _global defaults with defaultModel, defaultEffort, systemPrompt, maxLiveWorkers, secret + readable env.
+	model := "claude-opus-4-6"
+	effort := "high"
+	prompt := "Always write English comments."
+	maxW := 4
+	if _, err := s.UpsertMachineAgentSetting(ctx, protocol.GlobalAgentSettingsScope, protocol.AdapterClaude, protocol.UpdateMachineAgentRequest{
+		DefaultModel:   &model,
+		DefaultEffort:  &effort,
+		SystemPrompt:   &prompt,
+		MaxLiveWorkers: &maxW,
+		SetEnv: map[string]string{
+			"ANTHROPIC_BASE_URL": "https://proxy.example.com/v1",
+			"ANTHROPIC_API_KEY":  "sk-ant-global-secret-111",
+		},
+	}); err != nil {
+		t.Fatalf("upsert _global defaults: %v", err)
+	}
+
+	// Reject machine-local fields on _global.
+	enabled := false
+	bin := "/usr/local/bin/claude"
+	for _, bad := range []protocol.UpdateMachineAgentRequest{
+		{Enabled: &enabled},
+		{Bin: &bin},
+		{MainCLIBin: &bin},
+		{Args: []string{"--foo"}},
+	} {
+		if _, err := s.UpsertMachineAgentSetting(ctx, protocol.GlobalAgentSettingsScope, protocol.AdapterClaude, bad); !errors.Is(err, store.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput on _global for %+v, got %v", bad, err)
+		}
+	}
+
+	// Global view exposes EnvKeys and ReadableEnv only, never plaintext secrets.
+	viewMap, _, err := s.GetGlobalAgentDefaultsView(ctx)
+	if err != nil {
+		t.Fatalf("GetGlobalAgentDefaultsView: %v", err)
+	}
+	cv := viewMap[string(protocol.AdapterClaude)]
+	if cv.DefaultModel != model || cv.DefaultEffort != effort || cv.SystemPrompt != prompt || cv.MaxLiveWorkers != 4 {
+		t.Fatalf("unexpected global default view: %+v", cv)
+	}
+	if !slices.Equal(cv.EnvKeys, []string{"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"}) ||
+		cv.ReadableEnv["ANTHROPIC_BASE_URL"] != "https://proxy.example.com/v1" ||
+		cv.ReadableEnv["ANTHROPIC_API_KEY"] != "" {
+		t.Fatalf("unexpected global env projection: %+v", cv)
+	}
+
+	// 2. Atomic server-side copyEnvFrom: copy from full machine (which inherits _global + has local key)
+	// with merge order existing -> copy -> unset -> set.
+	if _, err := s.UpsertMachineAgentSetting(ctx, "aux-node", protocol.AdapterClaude, protocol.UpdateMachineAgentRequest{
+		SetEnv: map[string]string{
+			"LOCAL_SECRET": "aux-local-secret-222",
+		},
+	}); err != nil {
+		t.Fatalf("seed aux-node env: %v", err)
+	}
+	if _, err := s.UpsertMachineAgentSetting(ctx, "hub-node", protocol.AdapterClaude, protocol.UpdateMachineAgentRequest{
+		SetEnv: map[string]string{"KEEP_ME": "1", "DROP_ME": "old"},
+	}); err != nil {
+		t.Fatalf("seed hub-node env: %v", err)
+	}
+	if _, err := s.UpsertMachineAgentSetting(ctx, "hub-node", protocol.AdapterClaude, protocol.UpdateMachineAgentRequest{
+		CopyEnvFrom: "aux-node",
+		CopyEnvKeys: []string{"ANTHROPIC_API_KEY", "LOCAL_SECRET"},
+		UnsetEnv:    []string{"DROP_ME"},
+		SetEnv:      map[string]string{"LOCAL_SECRET": "overridden-by-set"},
+	}); err != nil {
+		t.Fatalf("copyEnvFrom aux-node: %v", err)
+	}
+	hubSettings, _, err := s.GetMachineAgentSettings(ctx, "hub-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubEnv := hubSettings[string(protocol.AdapterClaude)].Env
+	if hubEnv["KEEP_ME"] != "1" || hubEnv["DROP_ME"] != "" ||
+		hubEnv["ANTHROPIC_API_KEY"] != "sk-ant-global-secret-111" ||
+		hubEnv["LOCAL_SECRET"] != "overridden-by-set" {
+		t.Fatalf("unexpected hub-node copied env: %+v", hubEnv)
+	}
+
+	// Copying from a restricted worker must NOT leak _global secrets that worker does not inherit.
+	if _, err := s.UpsertMachineAgentSetting(ctx, "aux-node", protocol.AdapterClaude, protocol.UpdateMachineAgentRequest{
+		CopyEnvFrom: "worker-box",
+		CopyEnvKeys: []string{"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"},
+	}); err != nil {
+		t.Fatalf("copyEnvFrom worker-box: %v", err)
+	}
+	auxSettings, _, _ := s.GetMachineAgentSettings(ctx, "aux-node")
+	if auxSettings[string(protocol.AdapterClaude)].Env["ANTHROPIC_API_KEY"] != "" ||
+		auxSettings[string(protocol.AdapterClaude)].Env["ANTHROPIC_BASE_URL"] != "https://proxy.example.com/v1" {
+		t.Fatalf("worker source must expose only readable inherited env, got %+v", auxSettings[string(protocol.AdapterClaude)].Env)
+	}
+
+	// 3. Clearing defaultEffort & systemPrompt with empty string resets to NULL,
+	//    and SaveMachineAgentProbes strips stale SystemPrompt so it never echoes back.
+	empty := ""
+	revLocal, err := s.UpsertMachineAgentSetting(ctx, "hub-node", protocol.AdapterClaude, protocol.UpdateMachineAgentRequest{
+		DefaultEffort: &effort,
+	})
+	if err != nil {
+		t.Fatalf("local upsert: %v", err)
+	}
+	revGlobal, err := s.UpsertMachineAgentSetting(ctx, protocol.GlobalAgentSettingsScope, protocol.AdapterClaude, protocol.UpdateMachineAgentRequest{
+		DefaultEffort: &empty,
+		SystemPrompt:  &empty,
+	})
+	if err != nil {
+		t.Fatalf("clear defaultEffort/systemPrompt: %v", err)
+	}
+	revRole, err := s.BumpMachineAgentRoleRev(ctx, "hub-node")
+	if err != nil {
+		t.Fatalf("BumpMachineAgentRoleRev: %v", err)
+	}
+	if !(revLocal < revGlobal && revGlobal < revRole) {
+		t.Fatalf("expected strictly monotonic revisions across local/global/role: local=%d global=%d role=%d", revLocal, revGlobal, revRole)
+	}
+	effRev, err := s.GetEffectiveAgentConfigRev(ctx, "hub-node")
+	if err != nil || effRev != revRole {
+		t.Fatalf("expected GetEffectiveAgentConfigRev=%d, got %d err=%v", revRole, effRev, err)
+	}
+	cleared, _, _ := s.GetMachineAgentSettings(ctx, protocol.GlobalAgentSettingsScope)
+	if cleared[string(protocol.AdapterClaude)].DefaultEffort != "" || cleared[string(protocol.AdapterClaude)].SystemPrompt != "" {
+		t.Fatalf("expected cleared defaultEffort/systemPrompt, got %+v", cleared[string(protocol.AdapterClaude)])
+	}
+	if _, err := s.SaveMachineAgentProbes(ctx, "hub-node", []protocol.AgentProbe{
+		{Adapter: protocol.AdapterClaude, State: protocol.AgentStateReady, Enabled: true, SystemPrompt: "stale-runner-prompt"},
+	}, nil); err != nil {
+		t.Fatalf("SaveMachineAgentProbes: %v", err)
+	}
+	savedProbes, _ := s.GetMachineAgentProbes(ctx, "hub-node")
+	if len(savedProbes) != 1 || savedProbes[0].SystemPrompt != "" {
+		t.Fatalf("expected SaveMachineAgentProbes to strip SystemPrompt, got %+v", savedProbes)
+	}
+
+	// 4. Reject reserved '_' machine IDs in CreatePairingCode and ClaimPairingCode.
+	if _, err := s.CreatePairingCode(ctx, store.CreatePairingCodeParams{
+		CodeHash:      store.HashSecret("ABCD1234"),
+		Scope:         protocol.PairingScopeRunner,
+		BindMachineID: "_global",
+		CreatedBy:     "human",
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected CreatePairingCode to reject _global, got %v", err)
+	}
+	codeHash := store.HashSecret("EFGH5678")
+	if _, err := s.CreatePairingCode(ctx, store.CreatePairingCodeParams{
+		CodeHash:  codeHash,
+		Scope:     protocol.PairingScopeRunner,
+		CreatedBy: "human",
+	}); err != nil {
+		t.Fatalf("CreatePairingCode: %v", err)
+	}
+	if _, err := s.ClaimPairingCode(ctx, store.ClaimPairingCodeParams{
+		CodeHash:   codeHash,
+		WantRunner: true,
+		Machine:    &protocol.ClaimMachineInfo{ProposedID: "_global"},
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ClaimPairingCode to reject _global, got %v", err)
+	}
+	if err := s.SyncRegistry(ctx, t.TempDir(), protocol.ProjectsConfig{}, protocol.MachinesConfig{
+		Machines: map[string]protocol.MachineConfig{
+			"_global": {Transport: protocol.TransportLocalWS},
+		},
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected SyncRegistry to reject _global in machines.yaml, got %v", err)
+	}
+	snap, err := s.GetMachineAgentSettingsSnapshot(ctx, "hub-node")
+	if err != nil || snap.Role != protocol.MachineRoleFull || snap.LocalRev != revRole {
+		t.Fatalf("unexpected GetMachineAgentSettingsSnapshot: %+v err=%v", snap, err)
+	}
+}

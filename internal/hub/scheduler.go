@@ -539,6 +539,10 @@ func buildOrbitSystemPromptAppend(taskID, projectID string, isPlainFolder bool, 
 }
 
 func buildOrbitSystemPromptAppendForAdapter(taskID, projectID string, isPlainFolder bool, projectSystemPrompt, parentTaskID, delegatedRole string, adapter protocol.Adapter) string {
+	return buildOrbitSystemPromptAppendWithAgent(taskID, projectID, isPlainFolder, "", projectSystemPrompt, parentTaskID, delegatedRole, adapter)
+}
+
+func buildOrbitSystemPromptAppendWithAgent(taskID, projectID string, isPlainFolder bool, agentSystemPrompt, projectSystemPrompt, parentTaskID, delegatedRole string, adapter protocol.Adapter) string {
 	isTopLevel := strings.TrimSpace(parentTaskID) == ""
 	isPA := projectID == protocol.PAProjectID && isTopLevel
 	var base string
@@ -631,6 +635,9 @@ func buildOrbitSystemPromptAppendForAdapter(taskID, projectID string, isPlainFol
 		}
 	}
 
+	if agentCustom := strings.TrimSpace(agentSystemPrompt); agentCustom != "" {
+		base += "\n\nAdditional Agent Instructions:\n" + agentCustom
+	}
 	if custom := strings.TrimSpace(projectSystemPrompt); custom != "" {
 		base += "\n\nProject Instructions:\n" + custom
 	}
@@ -1304,7 +1311,13 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 	}
 
-	sysPromptAppend := buildOrbitSystemPromptAppendForAdapter(att.TaskID, att.ProjectID, isInPlace, proj.SystemPrompt, parentTaskID, delegatedRole, att.Adapter)
+	agentSystemPrompt := ""
+	if effSettings, _, err := s.effectiveMachineAgentSettings(ctx, att.MachineID); err == nil {
+		if ac, ok := effSettings[string(att.Adapter)]; ok {
+			agentSystemPrompt = strings.TrimSpace(ac.SystemPrompt)
+		}
+	}
+	sysPromptAppend := buildOrbitSystemPromptAppendWithAgent(att.TaskID, att.ProjectID, isInPlace, agentSystemPrompt, proj.SystemPrompt, parentTaskID, delegatedRole, att.Adapter)
 	if strings.TrimSpace(parentTaskID) != "" {
 		if groupCtx := s.buildGroupSharedContext(ctx, parentTaskID, att.TaskID); groupCtx != "" {
 			sysPromptAppend += "\n\n" + groupCtx

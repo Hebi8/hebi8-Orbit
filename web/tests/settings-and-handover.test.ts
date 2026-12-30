@@ -2,14 +2,20 @@
 import assert from 'node:assert/strict';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { QueryClient } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { createElement } from 'react';
 import { expect, test, vi } from 'vitest';
-import type { AgentProbe, MachineView } from '../src/generated/protocol';
+import type { AgentProbe, BootstrapResponse, GlobalAgentDefaultView, MachineView } from '../src/generated/protocol';
+import { AgentList } from '../src/components/AgentList';
 import { api } from '../src/lib/api';
+import { parseHash, paths } from '../src/lib/router';
+import { SettingsPage } from '../src/pages/SettingsPage';
+import { SettingsAgentsSection } from '../src/pages/settings/SettingsAgentsSection';
 import { createPreviewApi } from '../src/preview/api';
 import {
   clickEl,
   findButton,
+  flush,
   forbidLiveFetch,
   renderMachinesSection,
   setInputValue,
@@ -23,7 +29,9 @@ import {
   resolveMachineLatency,
 } from '../src/lib/v41';
 import {
+  GLOBAL_AGENT_SCOPE,
   SETTINGS_SECTIONS,
+  resolveAgentScopeOnInit,
   resolveExpandedMachineOnInit,
   resolveInitialSettingsSection,
   resolveMachineDeepLinkTransition,
@@ -48,16 +56,75 @@ function makeMachine(overrides: Partial<MachineView> = {}): MachineView {
   };
 }
 
-test('settings sections, initial expansion, and machine deep-link transitions stay consistent', () => {
+test('settings sections, initial expansion, and machine/agent deep-link transitions stay consistent', () => {
   assert.deepEqual(
     SETTINGS_SECTIONS.map((s) => s.id),
-    ['general', 'network', 'machines', 'updates'],
+    ['general', 'network', 'agents', 'machines', 'updates'],
   );
 
   assert.equal(resolveInitialSettingsSection(undefined, settingsMachines), 'general');
   assert.equal(resolveInitialSettingsSection('   ', settingsMachines), 'general');
   assert.equal(resolveInitialSettingsSection('mac-node', settingsMachines), 'machines');
   assert.equal(resolveInitialSettingsSection('deleted-node', settingsMachines), 'general');
+  assert.equal(resolveInitialSettingsSection('mac-node', settingsMachines, 'agents'), 'agents');
+
+  const execList = [
+    { machineId: 'hub-node', transportMode: 'local_ws' as const },
+    { machineId: 'mac-node', transportMode: 'remote_ws' as const },
+    { machineId: 'deploy-vps', transportMode: 'ssh_outbound' as const },
+  ];
+  assert.equal(resolveAgentScopeOnInit(execList, undefined), GLOBAL_AGENT_SCOPE);
+  assert.equal(resolveAgentScopeOnInit(execList, '_global'), GLOBAL_AGENT_SCOPE);
+  assert.equal(resolveAgentScopeOnInit(execList, 'mac-node'), 'mac-node');
+  assert.equal(resolveAgentScopeOnInit(execList, 'deploy-vps'), GLOBAL_AGENT_SCOPE);
+  assert.equal(resolveAgentScopeOnInit(execList, 'missing'), GLOBAL_AGENT_SCOPE);
+
+  assert.deepEqual(parseHash(paths.settingsAgents('mac-node')), {
+    name: 'settings',
+    section: 'agents',
+    machineId: 'mac-node',
+    check: false,
+  });
+  assert.deepEqual(parseHash(paths.settingsAgents('_global')), {
+    name: 'settings',
+    section: 'agents',
+    machineId: '_global',
+    check: false,
+  });
+  assert.deepEqual(parseHash(paths.settings('mac-node')), {
+    name: 'settings',
+    section: undefined,
+    machineId: 'mac-node',
+    check: false,
+  });
+
+  // Explicit section='agents' must NEVER bounce to `machines` and clears consumed ID so
+  // Browser Back to `#/settings?machine=mac-node` re-activates `machines` and expands `mac-node`.
+  const leftForAgents = resolveMachineDeepLinkTransition({
+    initialMachineId: 'mac-node',
+    consumedInitialId: 'mac-node',
+    machines: settingsMachines,
+    section: 'agents',
+  });
+  assert.deepEqual(leftForAgents, {
+    shouldActivateMachinesSection: false,
+    nextExpandedMachine: null,
+    nextConsumedId: null,
+    shouldClearUrlParam: false,
+  });
+  assert.deepEqual(
+    resolveMachineDeepLinkTransition({
+      initialMachineId: 'mac-node',
+      consumedInitialId: leftForAgents.nextConsumedId,
+      machines: settingsMachines,
+    }),
+    {
+      shouldActivateMachinesSection: true,
+      nextExpandedMachine: 'mac-node',
+      nextConsumedId: 'mac-node',
+      shouldClearUrlParam: false,
+    },
+  );
 
   assert.equal(resolveExpandedMachineOnInit(settingsMachines, 'mac-node'), 'mac-node');
   assert.equal(resolveExpandedMachineOnInit(settingsMachines, 'missing'), 'hub-node');
@@ -327,14 +394,15 @@ test('AgentList supports single/dual-track versions & paths, managed install/upg
     });
 
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    await renderMachinesSection({
-      container,
-      root,
-      qc,
-      machines: [machine],
-      actualHubMachineId: 'hub-node',
-      expandedMachine: 'hub-node',
-      waitMs: 20,
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(AgentList, { machine, showAdvanced: true }),
+        ),
+      );
+      await flush(20);
     });
 
     const rows = [...container.querySelectorAll('.ag-row')];
@@ -501,15 +569,429 @@ test('AgentList supports single/dual-track versions & paths, managed install/upg
       setEnv: { KEEP_ME: 'explicit-override' },
     });
 
-    // Preview API also supports installMachineAgent({ upgrade: true }) and sorted masked envKeys.
+    // Preview API supports installMachineAgent({ upgrade: true }), _global inheritance, and sorted envKeys.
     const preview = createPreviewApi(Date.now(), false);
     const upgraded = await preview.installMachineAgent!('hub-node', 'pi', { upgrade: true });
     expect(upgraded.probe?.bridgeVersion).toBe('0.3.7');
     const updated = await preview.updateMachineAgent!('hub-node', 'opencode', {
       setEnv: { Z_KEY: 'v1', A_KEY: 'v2' },
-      unsetEnv: ['OLLAMA_HOST'],
     });
-    expect(updated.probe?.envKeys).toEqual(['A_KEY', 'Z_KEY']);
+    expect(updated.probe?.envKeys).toEqual(['A_KEY', 'OLLAMA_HOST', 'Z_KEY']);
+    expect(updated.probe?.inheritedEnvKeys).toEqual(['OLLAMA_HOST']);
+    expect(updated.probe?.readableEnv).toEqual({ OLLAMA_HOST: 'http://127.0.0.1:11434' });
+    await preview.updateGlobalAgentDefault!('opencode', { unsetEnv: ['OLLAMA_HOST'] });
+    const afterGlobalUnset = await preview.updateMachineAgent!('hub-node', 'opencode', { unsetEnv: ['A_KEY'] });
+    expect(afterGlobalUnset.probe?.envKeys).toEqual(['Z_KEY']);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+    globalThis.fetch = origFetch;
+    window.localStorage.clear();
+    vi.restoreAllMocks();
+  }
+});
+
+test('SettingsPage 5-section nav, SettingsMachinesSection Agent jump link, and SettingsAgentsSection dual-axis prefill work end-to-end', async () => {
+  (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const origFetch = globalThis.fetch;
+  const fetchSpy = forbidLiveFetch();
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  window.localStorage.clear();
+  window.location.hash = '#/settings?machine=mac-node';
+
+  try {
+    const globalDefaults: Record<string, GlobalAgentDefaultView> = {
+      agy: {
+        adapter: 'agy',
+        defaultModel: 'gemini-4-carbon',
+        defaultEffort: 'high',
+        systemPrompt: 'Keep concise.',
+        maxLiveWorkers: 3,
+      },
+      claude: {
+        adapter: 'claude',
+        defaultModel: 'sonnet',
+        defaultEffort: 'high',
+        envKeys: ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL'],
+        readableEnv: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' },
+      },
+      codex: { adapter: 'codex', defaultModel: 'gpt-5.5', defaultEffort: 'high' },
+      opencode: {
+        adapter: 'opencode',
+        defaultModel: 'ollama/qwen3-coder',
+        defaultEffort: 'medium',
+        systemPrompt: 'Global OpenCode prompt',
+        envKeys: ['OLLAMA_HOST'],
+        readableEnv: { OLLAMA_HOST: 'http://127.0.0.1:11434' },
+      },
+      pi: { adapter: 'pi', defaultModel: 'ollama/qwen3-coder', defaultEffort: 'high' },
+    };
+
+    const hubNode: MachineView = makeMachine({
+      machineId: 'hub-node',
+      displayName: 'Hub Node',
+      os: 'linux',
+      role: 'full',
+      transportMode: 'local_ws',
+      latencyMs: 2,
+      runnerCapabilities: ['agents.v1', 'agent_auth.v1'],
+      agents: [
+        {
+          adapter: 'agy',
+          state: 'ready',
+          enabled: true,
+          defaultModel: 'gemini-4-carbon',
+          models: ['gemini-4-carbon', 'gemini-4-neon'],
+          efforts: ['low', 'medium', 'high'],
+          inheritedFields: ['defaultModel', 'defaultEffort', 'systemPrompt', 'maxLiveWorkers'],
+        },
+        {
+          adapter: 'claude',
+          state: 'ready',
+          enabled: true,
+          defaultModel: 'sonnet',
+          envKeys: ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL'],
+          readableEnv: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' },
+          inheritedFields: ['defaultModel', 'defaultEffort'],
+          inheritedEnvKeys: ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL'],
+        },
+        {
+          adapter: 'opencode',
+          state: 'ready',
+          enabled: true,
+          mainCli: '/opt/linux/bin/opencode',
+          bridgeBin: '/opt/linux/bin/opencode',
+          bridgeVersion: '1.19.6',
+          defaultModel: 'ollama/qwen3-coder-30b',
+          defaultEffort: 'high',
+          systemPrompt: 'Hub OpenCode prompt',
+          maxLiveWorkers: 3,
+          envKeys: ['OLLAMA_HOST', 'OPENROUTER_API_KEY'],
+          readableEnv: { OLLAMA_HOST: 'http://127.0.0.1:11434' },
+          overriddenFields: ['bin', 'defaultModel', 'defaultEffort', 'systemPrompt', 'maxLiveWorkers'],
+          models: ['ollama/qwen3-coder', 'ollama/qwen3-coder-30b'],
+          efforts: ['low', 'medium', 'high'],
+        },
+        {
+          adapter: 'pi',
+          state: 'ready',
+          enabled: true,
+          bridgeVersion: '0.3.6',
+          mainCliVersion: '1.12.0',
+          defaultModel: 'ollama/qwen3-coder',
+          models: ['ollama/qwen3-coder'],
+          efforts: ['low', 'medium', 'high'],
+        },
+      ],
+    });
+
+    const macNode: MachineView = makeMachine({
+      machineId: 'mac-node',
+      displayName: 'Mac Node',
+      os: 'darwin',
+      role: 'full',
+      transportMode: 'remote_ws',
+      latencyMs: 18,
+      runnerCapabilities: ['agents.v1', 'agent_auth.v1'],
+      agents: [
+        {
+          adapter: 'agy',
+          state: 'ready',
+          enabled: true,
+          defaultModel: 'gemini-4-neon',
+          overriddenFields: ['defaultModel'],
+          inheritedFields: ['defaultEffort', 'systemPrompt', 'maxLiveWorkers'],
+          defaultEffort: 'high',
+          systemPrompt: 'Keep concise.',
+          maxLiveWorkers: 3,
+        },
+        {
+          adapter: 'claude',
+          state: 'ready',
+          enabled: true,
+          defaultModel: 'sonnet',
+          envKeys: ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL'],
+          readableEnv: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' },
+          inheritedFields: ['defaultModel', 'defaultEffort'],
+          inheritedEnvKeys: ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL'],
+        },
+        {
+          adapter: 'opencode',
+          state: 'ready',
+          enabled: true,
+          mainCli: '/opt/homebrew/bin/opencode',
+          bridgeBin: '/opt/homebrew/bin/opencode',
+          bridgeVersion: '1.19.6',
+          defaultModel: 'ollama/qwen3-coder',
+          defaultEffort: 'medium',
+          systemPrompt: 'Global OpenCode prompt',
+          envKeys: ['OLLAMA_HOST'],
+          readableEnv: { OLLAMA_HOST: 'http://127.0.0.1:11434' },
+          inheritedFields: ['defaultModel', 'defaultEffort', 'systemPrompt'],
+          inheritedEnvKeys: ['OLLAMA_HOST'],
+        },
+        {
+          adapter: 'pi',
+          state: 'needs_login',
+          enabled: true,
+          canInstall: true,
+          managedInstalled: true,
+        },
+      ],
+    });
+
+    vi.spyOn(api, 'listMachines').mockResolvedValue([hubNode, macNode]);
+    vi.spyOn(api, 'getGlobalAgentDefaults').mockResolvedValue({ agentDefaults: globalDefaults });
+    vi.spyOn(api, 'getArmStatus').mockResolvedValue({ passkeyEnrolled: false, rpId: 'localhost' });
+    vi.spyOn(api, 'getMachineMCPCatalog').mockResolvedValue({ machineId: 'mac-node', configPath: '', servers: [] });
+    vi.spyOn(api, 'getNetworkSettings').mockResolvedValue({
+      workspaceName: 'Test Workspace',
+      tailscaleAvailable: false,
+      tailscaleShared: false,
+    });
+    vi.spyOn(api, 'getVoiceSettings').mockResolvedValue({ provider: 'native', hubNativeAvailable: true, hasApiKey: false });
+    vi.spyOn(api, 'listClients').mockResolvedValue([]);
+    vi.spyOn(api, 'getFleetUpdateStatus').mockResolvedValue({
+      hubVersion: '0.3.6',
+      hubOs: 'linux',
+      hubArch: 'arm64',
+      latest: null,
+      config: { autoCheck: false, checkIntervalMinutes: 60, repo: 'Hebi8/hebi8-Orbit', channel: 'stable' },
+      nodes: [],
+      fleetJob: null,
+    });
+    const updateGlobalSpy = vi.spyOn(api, 'updateGlobalAgentDefault').mockResolvedValue({ agentDefaults: globalDefaults });
+    const updateMachineSpy = vi.spyOn(api, 'updateMachineAgent').mockResolvedValue({
+      machineId: 'mac-node',
+      adapter: 'opencode',
+      probe: macNode.agents![1],
+      agents: macNode.agents!,
+    });
+
+    const boot: BootstrapResponse = {
+      workspaceName: 'Test Workspace',
+      projects: [],
+      machines: [hubNode, macNode],
+      agentDefaults: globalDefaults,
+      openInboxItems: [],
+      activeTasks: [],
+      paThreads: [],
+      paState: { paId: 'hebi8', focusPointers: [], lastReadEventSeq: 0, updatedAt: Date.now() },
+      snapshotSeq: 1,
+    };
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    // 1. Backward-compatible `#/settings?machine=mac-node` opens `machines` (`机器与目录`) with compact Agent link.
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(SettingsPage, { boot, initialMachineId: 'mac-node' }),
+        ),
+      );
+      await flush(30);
+    });
+
+    const navLabels = [...container.querySelectorAll('.set-nav-item .set-nav-lbl')].map((el) => el.textContent?.trim());
+    expect(navLabels).toEqual(['常规与外观', '网络与主控', 'Agent', '机器与目录', '版本与更新']);
+    expect(container.querySelector('.set-hd h2')?.textContent).toBe('机器与目录');
+    expect(container.querySelector('.ag-row')).toBeNull();
+    const manageAgentsBtn = findButton(container, '管理 Agent →', true);
+    expect(manageAgentsBtn).toBeDefined();
+    await clickEl(manageAgentsBtn!, 15);
+    expect(window.location.hash).toBe('#/settings?section=agents&machine=mac-node');
+
+    // 2. Deep-link `#/settings?section=agents&machine=mac-node` opens Agent workbench directly on `mac-node`.
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(SettingsPage, { boot, section: 'agents', initialMachineId: 'mac-node' }),
+        ),
+      );
+      await flush(30);
+    });
+
+    expect(container.querySelector('.ag-scope-pill[data-scope="mac-node"]')?.getAttribute('aria-selected')).toBe('true');
+
+    // 2a. Prefill full undo (`撤销预填`): prefill mac-node agy from 通用默认 (`gemini-4-carbon`),
+    // then undo -> model MUST revert to `gemini-4-neon` and Save sends zero PATCH!
+    const agyModelIn = container.querySelector<HTMLInputElement>('input[aria-label="Antigravity 默认模型"]')!;
+    expect(agyModelIn.value).toBe('gemini-4-neon');
+    await clickEl(findButton(container, '从其他配置预填')!, 15);
+    const globalPrefillItem = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes('通用默认'),
+    )!;
+    await clickEl(globalPrefillItem, 15);
+    expect(agyModelIn.value).toBe('gemini-4-carbon');
+    await clickEl(findButton(container, '撤销预填', true)!, 15);
+    expect(agyModelIn.value).toBe('gemini-4-neon');
+    const callsAfterUndo = updateMachineSpy.mock.calls.length;
+    await clickEl(findButton(container, '保存', true)!, 15);
+    expect(updateMachineSpy.mock.calls.length).toBe(callsAfterUndo);
+
+    // 2b. Reset local override `恢复默认` on mac-node agy defaultModel sends empty string.
+    const resetModelBtn = container.querySelector<HTMLButtonElement>('button[aria-label="恢复默认模型为通用默认"]');
+    expect(resetModelBtn).not.toBeNull();
+    await clickEl(resetModelBtn!, 10);
+    await clickEl(findButton(container, '保存', true)!, 15);
+    expect(updateMachineSpy).toHaveBeenLastCalledWith('mac-node', 'agy', { defaultModel: '' });
+
+    // 2c. Existing same-name inherited secret key (`ANTHROPIC_API_KEY` on Claude Code):
+    // unchecking copySecrets MUST render an empty manual password input; re-checking MUST wipe it
+    // and submit copyEnvFrom/copyEnvKeys without leaking the typed manual value into setEnv!
+    await clickEl(container.querySelector<HTMLButtonElement>('.ag-rail-item[data-adapter="claude"]')!, 15);
+    await clickEl(findButton(container, '从其他配置预填')!, 15);
+    const hubClaudeItem = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes('Hub Node'),
+    )!;
+    await clickEl(hubClaudeItem, 15);
+    const claudeCopyChk = container.querySelector<HTMLInputElement>('.ag-prefill-chk input[type="checkbox"]')!;
+    expect(claudeCopyChk.checked).toBe(true);
+    await clickEl(claudeCopyChk, 10);
+    const existingManualIn = container.querySelector<HTMLInputElement>('input[aria-label="手动填写环境变量 ANTHROPIC_API_KEY 的值"]')!;
+    expect(existingManualIn).not.toBeNull();
+    expect(existingManualIn.type).toBe('password');
+    expect(existingManualIn.value).toBe('');
+    await setInputValue(existingManualIn, 'stale-typed-claude-secret');
+    // Re-check copySecrets -> MUST clear stale typed value and send copyEnvFrom + copyEnvKeys ONLY!
+    await clickEl(claudeCopyChk, 10);
+    expect(claudeCopyChk.checked).toBe(true);
+    await clickEl(findButton(container, '保存', true)!, 15);
+    const recheckedPayload = updateMachineSpy.mock.calls.at(-1)?.[2];
+    expect(recheckedPayload?.copyEnvFrom).toBe('hub-node');
+    expect(recheckedPayload?.copyEnvKeys).toEqual(['ANTHROPIC_API_KEY']);
+    expect(recheckedPayload?.setEnv?.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(JSON.stringify(recheckedPayload)).not.toContain('stale-typed-claude-secret');
+
+    // 2b. Prefill -> click inline "本机覆盖" on secret -> click "取消": MUST restore server-side copyEnvFrom/copyEnvKeys!
+    await clickEl(findButton(container, '从其他配置预填')!, 15);
+    const hubClaudeItemCancel = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes('Hub Node'),
+    )!;
+    await clickEl(hubClaudeItemCancel, 15);
+    const overrideBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="本机覆盖环境变量 ANTHROPIC_API_KEY"], button[aria-label="更新环境变量 ANTHROPIC_API_KEY"]',
+    )!;
+    expect(overrideBtn).not.toBeNull();
+    await clickEl(overrideBtn, 10);
+    expect(container.querySelector<HTMLInputElement>('.ag-prefill-chk input[type="checkbox"]')!.checked).toBe(false);
+    await clickEl(findButton(container, '取消', true)!, 10);
+    expect(container.querySelector<HTMLInputElement>('.ag-prefill-chk input[type="checkbox"]')!.checked).toBe(true);
+    await clickEl(findButton(container, '保存', true)!, 15);
+    const cancelledOverridePayload = updateMachineSpy.mock.calls.at(-1)?.[2];
+    expect(cancelledOverridePayload?.copyEnvFrom).toBe('hub-node');
+    expect(cancelledOverridePayload?.copyEnvKeys).toEqual(['ANTHROPIC_API_KEY']);
+    expect(cancelledOverridePayload?.setEnv?.ANTHROPIC_API_KEY).toBeUndefined();
+
+    // 3. Dual-axis invariant: select `OpenCode` on left rail, switch `mac-node` -> `_global` -> `hub-node` -> `mac-node`,
+    // selected adapter MUST stay `opencode` with zero accordion chevrons.
+    const opencodeTab = container.querySelector<HTMLButtonElement>('.ag-rail-item[data-adapter="opencode"]')!;
+    await clickEl(opencodeTab, 15);
+    expect(opencodeTab.getAttribute('aria-selected')).toBe('true');
+    expect(container.querySelector('.ag-expand')).toBeNull();
+
+    // Type an ephemeral secret before switching scope -> MUST wipe on switch and never touch localStorage.
+    const keyInputBeforeSwitch = container.querySelector<HTMLInputElement>('input[aria-label="OpenCode 新增环境变量名"]')!;
+    const valInputBeforeSwitch = container.querySelector<HTMLInputElement>('input[aria-label="OpenCode 新增环境变量值"]')!;
+    await setInputValue(keyInputBeforeSwitch, 'TEMP_SECRET_KEY');
+    await setInputValue(valInputBeforeSwitch, 'ephemeral-top-secret');
+
+    await clickEl(container.querySelector<HTMLButtonElement>('.ag-scope-pill[data-scope="_global"]')!, 15);
+    expect(container.querySelector('.ag-rail-item[data-adapter="opencode"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(container.textContent).toContain('http://127.0.0.1:11434');
+    expect(JSON.stringify(window.localStorage)).not.toContain('ephemeral-top-secret');
+
+    // Save global default prompt + effort -> calls updateGlobalAgentDefault.
+    const globalPrompt = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="OpenCode Agent 附加提示词"]')!;
+    await setInputValue(globalPrompt, 'Updated global standard prompt');
+    await clickEl(findButton(container, 'High', true)!, 10);
+    await clickEl(findButton(container, '保存', true)!, 15);
+    expect(updateGlobalSpy).toHaveBeenLastCalledWith('opencode', {
+      defaultEffort: 'high',
+      systemPrompt: 'Updated global standard prompt',
+    });
+
+    // Switch back to `mac-node` -> ephemeral secret is wiped and `opencode` stays selected.
+    await clickEl(container.querySelector<HTMLButtonElement>('.ag-scope-pill[data-scope="mac-node"]')!, 15);
+    expect(container.querySelector('.ag-rail-item[data-adapter="opencode"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(container.querySelector<HTMLInputElement>('input[aria-label="OpenCode 新增环境变量值"]')!.value).toBe('');
+
+    // 4. Cross-machine prefill (`hub-node` linux -> `mac-node` darwin):
+    // readable URL prefilled, cross-OS bin skipped, secret copied via `copyEnvFrom` + `copyEnvKeys` with zero plaintext!
+    await clickEl(findButton(container, '从其他配置预填')!, 15);
+    const hubPrefillItem = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes('Hub Node'),
+    )!;
+    expect(hubPrefillItem).toBeDefined();
+    expect(hubPrefillItem.textContent).toContain('跨系统跳过路径');
+    await clickEl(hubPrefillItem, 15);
+
+    expect(container.textContent).toContain('跨系统已跳过可执行路径');
+    expect(container.textContent).toContain('同时沿用源配置的 1 项已存密钥（服务端内部复制，零明文回显）');
+    const copyChk = container.querySelector<HTMLInputElement>('.ag-prefill-chk input[type="checkbox"]')!;
+    expect(copyChk.checked).toBe(true);
+
+    await clickEl(findButton(container, '保存', true)!, 15);
+    const prefillPayload = updateMachineSpy.mock.calls.at(-1)?.[2];
+    expect(prefillPayload).toEqual({
+      defaultModel: 'ollama/qwen3-coder-30b',
+      defaultEffort: 'high',
+      systemPrompt: 'Hub OpenCode prompt',
+      maxLiveWorkers: 3,
+      copyEnvFrom: 'hub-node',
+      copyEnvKeys: ['OPENROUTER_API_KEY'],
+      setEnv: { OLLAMA_HOST: 'http://127.0.0.1:11434' },
+    });
+    expect(prefillPayload?.bin).toBeUndefined();
+    expect(prefillPayload?.mainCliBin).toBeUndefined();
+    expect(JSON.stringify(window.localStorage)).not.toContain('OPENROUTER_API_KEY');
+
+    // 5. Prefill again and UNCHECK `copySecrets` -> switches OPENROUTER_API_KEY to empty manual password input and omits copyEnvFrom!
+    await clickEl(findButton(container, '从其他配置预填')!, 15);
+    const hubPrefillItem2 = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes('Hub Node'),
+    )!;
+    await clickEl(hubPrefillItem2, 15);
+    const copyChk2 = container.querySelector<HTMLInputElement>('.ag-prefill-chk input[type="checkbox"]')!;
+    await clickEl(copyChk2, 10);
+    expect(copyChk2.checked).toBe(false);
+    const manualSecretIn = container.querySelector<HTMLInputElement>('input[aria-label="手动填写环境变量 OPENROUTER_API_KEY 的值"]')!;
+    expect(manualSecretIn).not.toBeNull();
+    expect(manualSecretIn.type).toBe('password');
+    expect(manualSecretIn.value).toBe('');
+    await setInputValue(manualSecretIn, 'mac-local-secret');
+    await clickEl(findButton(container, '保存', true)!, 15);
+    const manualPayload = updateMachineSpy.mock.calls.at(-1)?.[2];
+    expect(manualPayload?.copyEnvFrom).toBeUndefined();
+    expect(manualPayload?.copyEnvKeys).toBeUndefined();
+    expect(manualPayload?.setEnv).toEqual({
+      OLLAMA_HOST: 'http://127.0.0.1:11434',
+      OPENROUTER_API_KEY: 'mac-local-secret',
+    });
+    expect(JSON.stringify(window.localStorage)).not.toContain('mac-local-secret');
+
+    // 6. Browser Back from Agent workbench back to `#/settings?machine=mac-node` re-activates
+    // `machines` (`机器与目录`) and expands `mac-node` without staying stuck on `Agent`.
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(SettingsPage, { boot, section: undefined, initialMachineId: 'mac-node' }),
+        ),
+      );
+      await flush(30);
+    });
+    expect(container.querySelector('.set-hd h2')?.textContent).toBe('机器与目录');
+    const macHeader = [...container.querySelectorAll('.set-mach-hd')].find((el) => el.textContent?.includes('Mac Node'));
+    expect(macHeader?.getAttribute('aria-expanded')).toBe('true');
+
     expect(fetchSpy).not.toHaveBeenCalled();
   } finally {
     act(() => root.unmount());

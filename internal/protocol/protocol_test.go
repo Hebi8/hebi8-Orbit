@@ -192,3 +192,110 @@ func TestMCPNameNormalization(t *testing.T) {
 		})
 	}
 }
+
+func TestReadableAgentEnvAndAuthURLValidation(t *testing.T) {
+	t.Parallel()
+
+	readableCases := []struct {
+		key  string
+		val  string
+		want bool
+	}{
+		{"OLLAMA_HOST", "127.0.0.1:11434", true},
+		{"OLLAMA_HOST", "localhost:11434", true},
+		{"OLLAMA_HOST", "[::1]:11434", true},
+		{"OLLAMA_HOST", "http://127.0.0.1:11434", true},
+		{"OPENAI_BASE_URL", "https://api.example.com/v1", true},
+		{"ANTHROPIC_BASE_URL", "https://proxy.example.com:8443/v1", true},
+		{"CUSTOM_ENDPOINT", "https://gateway.example.com", true},
+		{"LOCAL_URL", "http://localhost:8080/api", true},
+		// Sensitive key substrings rejected
+		{"OPENAI_API_KEY_URL", "https://api.example.com", false},
+		{"AUTH_URL", "https://api.example.com", false},
+		{"TOKEN_ENDPOINT", "https://api.example.com", false},
+		{"SECRET_HOST", "127.0.0.1:11434", false},
+		{"PASSWORD_URL", "https://api.example.com", false},
+		{"PASSWD_URL", "https://api.example.com", false},
+		{"CREDENTIAL_ENDPOINT", "https://api.example.com", false},
+		{"HEADER_URL", "https://api.example.com", false},
+		{"COOKIE_HOST", "127.0.0.1:11434", false},
+		// Non-endpoint suffix or reserved key rejected
+		{"OPENAI_MODEL", "https://api.example.com", false},
+		{"ORBIT_BASE_URL", "https://api.example.com", false},
+		// Unsafe values rejected
+		{"OPENAI_BASE_URL", "https://user:pass@example.com/v1", false},
+		{"OPENAI_BASE_URL", "https://api.example.com/v1?key=abc", false},
+		{"OPENAI_BASE_URL", "https://api.example.com/v1#frag", false},
+		{"OPENAI_BASE_URL", "ftp://api.example.com", false},
+		{"OLLAMA_HOST", "127.0.0.1:70000", false},
+		{"OLLAMA_HOST", "127.0.0.1:0", false},
+		{"OLLAMA_HOST", "127.0.0.1:11434/path", false},
+		{"OLLAMA_HOST", "127.0.0.1:11434 bad", false},
+		{"OPENAI_BASE_URL", "https://api.example.com/" + strings.Repeat("a", 512), false},
+	}
+	for _, tc := range readableCases {
+		if got := protocol.IsReadableAgentEnvValue(tc.key, tc.val); got != tc.want {
+			t.Errorf("IsReadableAgentEnvValue(%q, %q) = %v, want %v", tc.key, tc.val, got, tc.want)
+		}
+	}
+
+	extracted := protocol.ExtractReadableAgentEnv(map[string]string{
+		"OLLAMA_HOST":     " 127.0.0.1:11434 ",
+		"OPENAI_API_KEY":  "sk-secret-123",
+		"OPENAI_BASE_URL": "https://api.example.com/v1",
+		"AUTH_URL":        "https://auth.example.com",
+	})
+	if len(extracted) != 2 || extracted["OLLAMA_HOST"] != "127.0.0.1:11434" || extracted["OPENAI_BASE_URL"] != "https://api.example.com/v1" {
+		t.Fatalf("unexpected ExtractReadableAgentEnv: %+v", extracted)
+	}
+
+	// Structured ACP URL elicitation validation
+	for _, okURL := range []string{
+		"https://accounts.example.com/login",
+		"https://api.example.com:443/oauth/start?client_id=1",
+		"http://127.0.0.1:43210/deadbeef01234567",
+		"http://localhost:1455/callback",
+		"http://[::1]:9000/token",
+	} {
+		if _, ok := protocol.ValidateACPAuthElicitationURL(okURL); !ok {
+			t.Errorf("expected ValidateACPAuthElicitationURL(%q) accepted", okURL)
+		}
+	}
+	for _, badURL := range []string{
+		"http://remote.example.com/login",
+		"https://remote.example.com:8443/login",
+		"https://user:pass@example.com/login",
+		"https://example.com/login#frag",
+		"javascript:alert(1)",
+		"http://127.0.0.1:99999/cb",
+	} {
+		if _, ok := protocol.ValidateACPAuthElicitationURL(badURL); ok {
+			t.Errorf("expected ValidateACPAuthElicitationURL(%q) rejected", badURL)
+		}
+	}
+
+	// Multi-provider Pi / OpenCode URL validation
+	for _, adp := range []protocol.Adapter{protocol.AdapterPi, protocol.AdapterOpenCode} {
+		for _, okURL := range []string{
+			"http://127.0.0.1:51234/randomhex998877",
+			"https://github.com/login/device",
+			"https://openrouter.ai/auth?callback_url=http%3A%2F%2F127.0.0.1%3A3000",
+			"https://accounts.x.ai/sign-in",
+			"https://kimi.com/oauth/start",
+			"https://provider.example.com/oauth2/authorize?client_id=demo",
+		} {
+			if _, ok := protocol.ValidateAgentAuthURL(adp, "", okURL); !ok {
+				t.Errorf("ValidateAgentAuthURL(%s, %q) expected accepted", adp, okURL)
+			}
+		}
+		for _, badURL := range []string{
+			"https://provider.example.com/docs/changelog",
+			"http://provider.example.com/oauth/authorize",
+			"https://provider.example.com:8443/oauth/authorize",
+		} {
+			if _, ok := protocol.ValidateAgentAuthURL(adp, "", badURL); ok {
+				t.Errorf("ValidateAgentAuthURL(%s, %q) expected rejected", adp, badURL)
+			}
+		}
+	}
+}

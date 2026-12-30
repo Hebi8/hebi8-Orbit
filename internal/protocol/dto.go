@@ -212,9 +212,10 @@ type BootstrapResponse struct {
 	Setup           *SetupStatusView   `json:"setup,omitempty"`
 	VoiceSettings   *VoiceSettingsView `json:"voiceSettings,omitempty"`
 	Hebi8MainTaskID string             `json:"hebi8MainTaskId,omitempty"`
-	Projects        []ProjectView      `json:"projects"`
-	Machines        []MachineView      `json:"machines"`
-	OpenInboxItems  []InboxItemView    `json:"openInboxItems"`
+	Projects        []ProjectView                     `json:"projects"`
+	Machines        []MachineView                     `json:"machines"`
+	AgentDefaults   map[string]GlobalAgentDefaultView `json:"agentDefaults,omitempty"`
+	OpenInboxItems  []InboxItemView                   `json:"openInboxItems"`
 	ActiveTasks     []TaskSummary      `json:"activeTasks"`
 	SeenTasks       map[string]int64   `json:"seenTasks,omitempty"`
 	PAThreads       []PAThread         `json:"paThreads"`
@@ -1476,9 +1477,13 @@ type UpdateMachineAgentRequest struct {
 	MainCLIBin     *string           `json:"mainCliBin,omitempty"`
 	Args           []string          `json:"args,omitempty"`
 	DefaultModel   *string           `json:"defaultModel,omitempty"`
+	DefaultEffort  *string           `json:"defaultEffort,omitempty"`
+	SystemPrompt   *string           `json:"systemPrompt,omitempty"`
 	MaxLiveWorkers *int              `json:"maxLiveWorkers,omitempty"`
 	SetEnv         map[string]string `json:"setEnv,omitempty"`
 	UnsetEnv       []string          `json:"unsetEnv,omitempty"`
+	CopyEnvFrom    string            `json:"copyEnvFrom,omitempty"`
+	CopyEnvKeys    []string          `json:"copyEnvKeys,omitempty"`
 }
 
 // InstallMachineAgentRequest optionally requests upgrading managed agent packages in-place.

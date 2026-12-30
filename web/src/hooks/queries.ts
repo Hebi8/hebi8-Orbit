@@ -270,6 +270,15 @@ export function useVisibleMachines(initial: MachineView[]) {
   return useMachines(true, 15_000).data ?? initial;
 }
 
+export function useGlobalAgentDefaults(enabled = true) {
+  return useQuery({
+    queryKey: ['agent-defaults'],
+    queryFn: api.getGlobalAgentDefaults,
+    enabled,
+    staleTime: 15_000,
+  });
+}
+
 export function useMachineMCPCatalog(machineId: string | undefined, enabled = true) {
   return useQuery({
     queryKey: ['machine-mcps', machineId],

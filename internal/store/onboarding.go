@@ -546,6 +546,9 @@ func (s *Store) CreatePairingCode(ctx context.Context, p CreatePairingCodeParams
 	if !role.IsValid() {
 		return rec, fmt.Errorf("%w: invalid machine role %q", ErrInvalidInput, role)
 	}
+	if protocol.IsReservedMachineID(p.BindMachineID) {
+		return rec, fmt.Errorf("%w: machineId %q uses reserved '_' prefix", ErrInvalidInput, p.BindMachineID)
+	}
 	now := time.Now().UnixMilli()
 	exp := now + int64(ttl)*1000
 	id := newID("pair")
@@ -700,6 +703,9 @@ func (s *Store) ClaimPairingCode(ctx context.Context, p ClaimPairingCodeParams) 
 	if !p.WantRunner && !p.WantClient {
 		return out, fmt.Errorf("%w: must request runner or client credentials", ErrInvalidInput)
 	}
+	if p.WantRunner && p.Machine != nil && protocol.IsReservedMachineID(p.Machine.ProposedID) {
+		return out, fmt.Errorf("%w: machineId %q cannot start with '_'", ErrInvalidInput, p.Machine.ProposedID)
+	}
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		// 1. Read row first to validate scope before atomic consume
@@ -767,6 +773,9 @@ func (s *Store) ClaimPairingCode(ctx context.Context, p ClaimPairingCodeParams) 
 		}
 
 		if p.WantRunner {
+			if protocol.IsReservedMachineID(machineID) {
+				return fmt.Errorf("%w: machineId %q cannot start with '_'", ErrInvalidInput, machineID)
+			}
 			removedSet, err := loadRemovedMachinesSetTx(ctx, tx)
 			if err != nil {
 				return err
@@ -795,6 +804,7 @@ func (s *Store) ClaimPairingCode(ctx context.Context, p ClaimPairingCodeParams) 
 						baseID = SanitizeMachineID(strings.Split(p.Machine.Hostname, ".")[0])
 					}
 				}
+				baseID = strings.TrimLeft(baseID, "_-")
 				if baseID == "" {
 					baseID = "node"
 				}

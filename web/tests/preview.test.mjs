@@ -246,6 +246,56 @@ test('keeps goal, file preview and fold previews offline', async () => {
     expect(await previewFile.blob.text()).toContain('Preview fixture for `/home/orbit/docs/spec.md`');
     await api.foldHebi8();
     expect((await api.getTaskTimeline('hebi8')).contextUsage).toBeNull();
+
+    // Global agent defaults, copyEnvFrom, and multi-step URL+Form ACP auth stay strictly offline in preview.
+    const defs = await api.getGlobalAgentDefaults();
+    expect(defs.agentDefaults.opencode?.readableEnv?.OLLAMA_HOST).toBe('http://127.0.0.1:11434');
+    await api.updateGlobalAgentDefault('opencode', {
+      systemPrompt: 'Offline preview prompt',
+      setEnv: { SECRET_PREVIEW_KEY: 'hidden-val' },
+    });
+    const afterGlobal = await api.bootstrap();
+    expect(afterGlobal.agentDefaults?.opencode?.systemPrompt).toBe('Offline preview prompt');
+    expect(afterGlobal.agentDefaults?.opencode?.envKeys).toContain('SECRET_PREVIEW_KEY');
+    expect(afterGlobal.agentDefaults?.opencode?.readableEnv?.SECRET_PREVIEW_KEY).toBeUndefined();
+
+    const copied = await api.updateMachineAgent('mac-node', 'opencode', {
+      copyEnvFrom: '_global',
+      copyEnvKeys: ['SECRET_PREVIEW_KEY'],
+    });
+    expect(copied.probe?.envKeys).toContain('SECRET_PREVIEW_KEY');
+    expect(copied.probe?.readableEnv?.SECRET_PREVIEW_KEY).toBeUndefined();
+
+    // Restricted worker-node projects all 5 uninstalled probes, skips global secrets by default,
+    // and persists both local model overrides and explicit copyEnvFrom.
+    const workerBefore = afterGlobal.machines.find((m) => m.machineId === 'worker-node');
+    expect(workerBefore?.agents?.map((a) => a.adapter)).toEqual(['agy', 'claude', 'codex', 'opencode', 'pi']);
+    expect(workerBefore?.agents?.find((a) => a.adapter === 'claude')?.envKeys).toEqual(['ANTHROPIC_BASE_URL']);
+    const workerCodex = await api.updateMachineAgent('worker-node', 'codex', { defaultModel: 'gpt-6.3-astra' });
+    expect(workerCodex.probe?.defaultModel).toBe('gpt-6.3-astra');
+    expect(workerCodex.probe?.overriddenFields).toContain('defaultModel');
+    const workerClaude = await api.updateMachineAgent('worker-node', 'claude', {
+      copyEnvFrom: 'hub-node',
+      copyEnvKeys: ['ANTHROPIC_API_KEY'],
+    });
+    expect(workerClaude.probe?.envKeys).toContain('ANTHROPIC_API_KEY');
+    expect(workerClaude.probe?.readableEnv?.ANTHROPIC_API_KEY).toBeUndefined();
+    const afterWorkerBoot = await api.bootstrap();
+    expect(afterWorkerBoot.machines.find((m) => m.machineId === 'worker-node')?.agents?.find((a) => a.adapter === 'codex')?.defaultModel).toBe('gpt-6.3-astra');
+
+    const auth1 = await api.startAgentAuth('mac-node', 'pi', {});
+    expect(auth1.session.status).toBe('auth_methods');
+    const auth2 = await api.submitAgentAuthInput('mac-node', 'pi', auth1.session.sessionId, { methodId: 'oauth' });
+    expect(auth2.session.status).toBe('input_required');
+    expect(auth2.session.authorizationUrl).toMatch(/^https:\/\//);
+    expect(auth2.session.userCode).toBeTruthy();
+    expect(auth2.session.form?.fields.length).toBeGreaterThan(0);
+    const auth3 = await api.submitAgentAuthInput('mac-node', 'pi', auth1.session.sessionId, {
+      content: { code: 'preview-ok', account: 'personal' },
+    });
+    expect(auth3.session.status).toBe('authenticated');
+    const afterAuthBoot = await api.bootstrap();
+    expect(afterAuthBoot.machines.find((m) => m.machineId === 'mac-node')?.agents?.find((a) => a.adapter === 'pi')?.state).toBe('ready');
   } finally {
     Object.assign(api, live);
   }

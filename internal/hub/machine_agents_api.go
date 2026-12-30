@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -32,7 +33,8 @@ func mergeMachineAgents(
 	mv protocol.MachineView,
 	ym protocol.MachineConfig,
 	inYAML bool,
-	settings map[string]protocol.RunnerAgentConfig,
+	globalSettings map[string]protocol.RunnerAgentConfig,
+	localSettings map[string]protocol.RunnerAgentConfig,
 ) []protocol.AgentProbe {
 	byAdapter := map[protocol.Adapter]protocol.AgentProbe{}
 	for _, p := range mv.Agents {
@@ -42,6 +44,9 @@ func mergeMachineAgents(
 	for _, a := range mv.Adapters {
 		readySet[a] = true
 	}
+
+	restricted := isRestrictedWorkerMachine(mv.Role, mv.TransportMode)
+	effectiveSettings, _ := mergeEffectiveMachineAgentSettings(mv.Role, mv.TransportMode, globalSettings, localSettings, 0, 0)
 
 	result := make([]protocol.AgentProbe, 0, len(protocol.Phase1ImplementedSessionAdapters))
 	for _, adp := range protocol.Phase1ImplementedSessionAdapters {
@@ -101,41 +106,134 @@ func mergeMachineAgents(
 			}
 		}
 
-		if sc, ok := settings[string(adp)]; ok {
-			if sc.Enabled != nil {
-				probe.Enabled = *sc.Enabled
-				if !*sc.Enabled {
+		gc, hasGlobal := globalSettings[string(adp)]
+		lc, hasLocal := localSettings[string(adp)]
+		ec, hasEff := effectiveSettings[string(adp)]
+
+		if hasLocal {
+			if lc.Enabled != nil {
+				probe.Enabled = *lc.Enabled
+				if !*lc.Enabled {
 					probe.State = protocol.AgentStateDisabled
 				}
 			}
 			if singleTrack {
-				if effHub := effectiveSingleTrackPath(sc.MainCLIBin, sc.Bin); effHub != "" && !slices.Contains(locked, "bin") && !slices.Contains(locked, "mainCliBin") {
+				if effHub := effectiveSingleTrackPath(lc.MainCLIBin, lc.Bin); effHub != "" && !slices.Contains(locked, "bin") && !slices.Contains(locked, "mainCliBin") {
 					probe.BridgeBin = effHub
 					probe.MainCLI = effHub
 				}
 			} else {
-				if sc.Bin != "" && !slices.Contains(locked, "bin") {
-					probe.BridgeBin = sc.Bin
+				if lc.Bin != "" && !slices.Contains(locked, "bin") {
+					probe.BridgeBin = lc.Bin
 				}
-				if sc.MainCLIBin != "" && !slices.Contains(locked, "mainCliBin") {
-					probe.MainCLI = sc.MainCLIBin
+				if lc.MainCLIBin != "" && !slices.Contains(locked, "mainCliBin") {
+					probe.MainCLI = lc.MainCLIBin
 				}
 			}
-			if sc.DefaultModel != "" {
-				probe.DefaultModel = sc.DefaultModel
+		}
+
+		// SystemPrompt is strictly Hub-managed; always project the current effective value (including empty after clearing).
+		probe.SystemPrompt = ec.SystemPrompt
+		if hasEff {
+			if ec.DefaultModel != "" {
+				probe.DefaultModel = ec.DefaultModel
 			}
-			if sc.MaxLiveWorkers > 0 && !slices.Contains(locked, "maxLiveWorkers") {
-				probe.MaxLiveWorkers = sc.MaxLiveWorkers
+			if ec.DefaultEffort != "" {
+				probe.DefaultEffort = ec.DefaultEffort
 			}
-			// One-way masked projection: expose sorted valid env keys only, never values.
-			probe.EnvKeys = protocol.SortedValidAgentEnvKeys(sc.Env)
+			if ec.MaxLiveWorkers > 0 && !slices.Contains(locked, "maxLiveWorkers") {
+				probe.MaxLiveWorkers = ec.MaxLiveWorkers
+			}
+			// One-way masked projection: expose sorted valid env keys and strictly validated readable URLs only.
+			probe.EnvKeys = protocol.SortedValidAgentEnvKeys(ec.Env)
+			probe.ReadableEnv = protocol.ExtractReadableAgentEnv(ec.Env)
 		} else {
 			probe.EnvKeys = protocol.SanitizeAgentEnvKeys(probe.EnvKeys)
+			probe.ReadableEnv = protocol.ExtractReadableAgentEnv(probe.ReadableEnv)
 		}
+
+		var inheritedFields []string
+		if lc.DefaultEffort == "" && gc.DefaultEffort != "" {
+			inheritedFields = append(inheritedFields, "defaultEffort")
+		}
+		if lc.DefaultModel == "" && gc.DefaultModel != "" {
+			inheritedFields = append(inheritedFields, "defaultModel")
+		}
+		if !slices.Contains(locked, "maxLiveWorkers") && lc.MaxLiveWorkers <= 0 && gc.MaxLiveWorkers > 0 {
+			inheritedFields = append(inheritedFields, "maxLiveWorkers")
+		}
+		if lc.SystemPrompt == "" && gc.SystemPrompt != "" {
+			inheritedFields = append(inheritedFields, "systemPrompt")
+		}
+		probe.InheritedFields = inheritedFields
+
+		var overriddenFields []string
+		if hasLocal {
+			if lc.Bin != "" && !slices.Contains(locked, "bin") {
+				overriddenFields = append(overriddenFields, "bin")
+			}
+			if lc.DefaultEffort != "" {
+				overriddenFields = append(overriddenFields, "defaultEffort")
+			}
+			if lc.DefaultModel != "" {
+				overriddenFields = append(overriddenFields, "defaultModel")
+			}
+			if lc.MainCLIBin != "" && !slices.Contains(locked, "mainCliBin") {
+				overriddenFields = append(overriddenFields, "mainCliBin")
+			}
+			if lc.MaxLiveWorkers > 0 && !slices.Contains(locked, "maxLiveWorkers") {
+				overriddenFields = append(overriddenFields, "maxLiveWorkers")
+			}
+			if lc.SystemPrompt != "" {
+				overriddenFields = append(overriddenFields, "systemPrompt")
+			}
+		}
+		probe.OverriddenFields = overriddenFields
+
+		var inheritedEnvKeys []string
+		if hasGlobal && len(gc.Env) > 0 {
+			for k, v := range gc.Env {
+				if protocol.ValidateAgentEnvKey(k) != nil || protocol.ValidateAgentEnvValue(v) != nil {
+					continue
+				}
+				if restricted && !protocol.IsReadableAgentEnvValue(k, v) {
+					continue
+				}
+				if _, overridden := lc.Env[k]; !overridden {
+					inheritedEnvKeys = append(inheritedEnvKeys, k)
+				}
+			}
+			sort.Strings(inheritedEnvKeys)
+		}
+		probe.InheritedEnvKeys = inheritedEnvKeys
+
 		probe.LockedFields = locked
 		result = append(result, probe)
 	}
 	return result
+}
+
+func (s *Server) mergeMachineAgentsForMachine(ctx context.Context, machineID string, probes []protocol.AgentProbe) []protocol.AgentProbe {
+	yamlMachines := s.effectiveYAMLMachines()
+	ym, inYAML := yamlMachines[machineID]
+	role := protocol.MachineRoleWorker
+	var transport protocol.TransportMode
+	var globalSettings, localSettings map[string]protocol.RunnerAgentConfig
+	if snap, err := s.store.GetMachineAgentSettingsSnapshot(ctx, machineID); err == nil {
+		role = snap.Role
+		transport = snap.TransportMode
+		globalSettings = snap.GlobalSettings
+		localSettings = snap.LocalSettings
+	} else {
+		globalSettings, _, _ = s.store.GetMachineAgentSettings(ctx, protocol.GlobalAgentSettingsScope)
+		localSettings, _, _ = s.store.GetMachineAgentSettings(ctx, machineID)
+	}
+	return mergeMachineAgents(protocol.MachineView{
+		MachineID:     machineID,
+		Role:          role,
+		TransportMode: transport,
+		Agents:        probes,
+	}, ym, inYAML, globalSettings, localSettings)
 }
 
 func (s *Server) handleProbeMachineAgents(w http.ResponseWriter, r *http.Request) {
@@ -162,6 +260,7 @@ func (s *Server) handleProbeMachineAgents(w http.ResponseWriter, r *http.Request
 		if ev, err := s.store.SaveMachineAgentProbes(r.Context(), machineID, probes, nil); err == nil && ev != nil {
 			s.broker.Broadcast(*ev)
 		}
+		probes = s.mergeMachineAgentsForMachine(r.Context(), machineID, probes)
 	}
 	quotas := decodeRPCField[[]protocol.AgentQuotaSnapshot](res.Data, "agentQuotas")
 	if len(quotas) > 0 {
@@ -267,6 +366,14 @@ func (s *Server) handleTestMachineAgent(w http.ResponseWriter, r *http.Request) 
 		if ev, err := s.store.SaveMachineAgentProbes(r.Context(), machineID, probes, nil); err == nil && ev != nil {
 			s.broker.Broadcast(*ev)
 		}
+		probes = s.mergeMachineAgentsForMachine(r.Context(), machineID, probes)
+		for i := range probes {
+			if probes[i].Adapter == adp {
+				p := probes[i]
+				probe = &p
+				break
+			}
+		}
 	}
 	if !res.OK && probe == nil {
 		writeAPIError(w, http.StatusBadGateway, "ERR_AGENT_TEST", res.Error)
@@ -314,6 +421,14 @@ func (s *Server) handleInstallMachineAgent(w http.ResponseWriter, r *http.Reques
 		if ev, err := s.store.SaveMachineAgentProbes(r.Context(), machineID, probes, nil); err == nil && ev != nil {
 			s.broker.Broadcast(*ev)
 		}
+		probes = s.mergeMachineAgentsForMachine(r.Context(), machineID, probes)
+		for i := range probes {
+			if probes[i].Adapter == adp {
+				p := probes[i]
+				probe = &p
+				break
+			}
+		}
 	}
 	if !res.OK {
 		msg := res.Error
@@ -332,14 +447,18 @@ func (s *Server) handleInstallMachineAgent(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleUpdateMachineAgent(w http.ResponseWriter, r *http.Request) {
-	machineID := chi.URLParam(r, "machineId")
+	machineID := strings.TrimSpace(chi.URLParam(r, "machineId"))
+	if protocol.IsReservedMachineID(machineID) {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "reserved machineId must be updated via /api/agents/defaults")
+		return
+	}
 	adp := protocol.Adapter(chi.URLParam(r, "adapter"))
 	if !protocol.SessionAdapter(adp).IsValid() {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_ADAPTER", "unsupported adapter")
 		return
 	}
 	var req protocol.UpdateMachineAgentRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<17)).Decode(&req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
 		return
 	}
@@ -388,21 +507,9 @@ func (s *Server) handleUpdateMachineAgent(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_BIN", "custom mainCliBin path must be an absolute path")
 		return
 	}
-	for k, v := range req.SetEnv {
-		if err := protocol.ValidateAgentEnvKey(k); err != nil {
-			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_ENV_KEY", err.Error())
-			return
-		}
-		if err := protocol.ValidateAgentEnvValue(v); err != nil {
-			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_ENV_KEY", err.Error())
-			return
-		}
-	}
-	for _, k := range req.UnsetEnv {
-		if err := protocol.ValidateAgentEnvKey(k); err != nil {
-			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_ENV_KEY", err.Error())
-			return
-		}
+	if code, msg, ok := validateAgentOverrideFields(req); !ok {
+		writeAPIError(w, http.StatusBadRequest, code, msg)
+		return
 	}
 
 	_, err := s.store.UpsertMachineAgentSetting(r.Context(), machineID, adp, req)
@@ -411,7 +518,7 @@ func (s *Server) handleUpdateMachineAgent(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if errors.Is(err, store.ErrInvalidInput) {
-		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_ENV_KEY", err.Error())
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
 		return
 	}
 	if err != nil {
@@ -419,13 +526,12 @@ func (s *Server) handleUpdateMachineAgent(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Push live runner.config update over WS so Runner hot-applies without restart.
-	settings, rev, err := s.store.GetMachineAgentSettings(r.Context(), machineID)
-	if err == nil && s.runners.IsConnected(machineID) && s.runners.HasCapability(machineID, protocol.RunnerCapAgentsV1) {
+	// Push live effective runner.config update over WS so Runner hot-applies without restart.
+	if effSettings, rev, err := s.effectiveMachineAgentSettings(r.Context(), machineID); err == nil && s.runners.IsConnected(machineID) && s.runners.HasCapability(machineID, protocol.RunnerCapAgentsV1) {
 		_ = s.runners.SendConfig(machineID, protocol.RunnerConfigFrame{
 			Type:      protocol.RunnerMsgConfig,
 			ConfigRev: rev,
-			Agents:    settings,
+			Agents:    effSettings,
 		})
 	}
 
@@ -447,10 +553,7 @@ func (s *Server) handleUpdateMachineAgent(w http.ResponseWriter, r *http.Request
 		s.broker.Notify()
 	}
 
-	merged := mergeMachineAgents(protocol.MachineView{
-		MachineID: machineID,
-		Agents:    probes,
-	}, ym, inYAML, settings)
+	merged := s.mergeMachineAgentsForMachine(r.Context(), machineID, probes)
 	var updatedProbe *protocol.AgentProbe
 	for i := range merged {
 		if merged[i].Adapter == adp {

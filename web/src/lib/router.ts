@@ -110,6 +110,8 @@ export const paths = {
   home: () => '#/',
   onboarding: () => '#/onboarding',
   settings: (machineId?: string) => (machineId ? `#/settings?machine=${e(machineId)}` : '#/settings'),
+  settingsAgents: (machineId?: string) =>
+    machineId ? `#/settings?section=agents&machine=${e(machineId)}` : '#/settings?section=agents',
   settingsSection: (section: SettingsSectionId, opts?: { check?: boolean }) =>
     `#/settings?section=${section}${opts?.check ? '&check=1' : ''}`,
   hebi8: (childId?: string) => (childId ? `#/hebi8?child=${e(childId)}` : '#/hebi8'),

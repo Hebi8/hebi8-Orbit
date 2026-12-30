@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/acp-go-sdk"
+
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
 
@@ -107,6 +109,12 @@ func TestAgentAuthOutputParserAndStrictURLValidation(t *testing.T) {
 			raw:      "https://accounts.google.com/o/oauth2/auth?client_id=demo.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=openid+email&access_type=offline&state=agy_state_official",
 		},
 		{
+			name:     "claude_subscription_extra_upstream_query_param",
+			adp:      protocol.AdapterClaude,
+			methodID: "claude-ai-login",
+			raw:      "https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a&response_type=code&new_upstream_flag=cli_v2&state=state_demo_999",
+		},
+		{
 			name:     "loopback_oauth",
 			adp:      protocol.AdapterAgy,
 			methodID: "agy_login",
@@ -134,7 +142,6 @@ func TestAgentAuthOutputParserAndStrictURLValidation(t *testing.T) {
 		{"untrusted_host", protocol.AdapterClaude, "", "https://idp.example.com/oauth/authorize?client_id=1"},
 		{"userinfo", protocol.AdapterClaude, "", "https://user:pass@example.com/oauth/authorize"},
 		{"non_default_port", protocol.AdapterClaude, "claude-ai-login", "https://claude.ai:8443/oauth/authorize?client_id=1"},
-		{"unknown_query_param", protocol.AdapterClaude, "claude-ai-login", "https://claude.ai/oauth/authorize?client_id=1&evil_param=1"},
 		{"claude_code_not_true", protocol.AdapterClaude, "claude-ai-login", "https://claude.ai/oauth/authorize?code=leaked_secret_code&client_id=1"},
 		{"codex_code_param", protocol.AdapterCodex, "codex_oauth", "https://auth.openai.com/oauth/authorize?code=leaked&client_id=1"},
 		{"access_token_param", protocol.AdapterClaude, "claude-ai-login", "https://claude.ai/oauth/authorize?access_token=secret123"},
@@ -174,6 +181,31 @@ func TestAgentAuthOutputParserAndStrictURLValidation(t *testing.T) {
 	}
 	if op.UserCode != "" {
 		t.Fatalf("opaque URL token must not be misread as UserCode, got %q", op.UserCode)
+	}
+
+	// 5. Chunk-split long OAuth URLs on agy/claude MUST NOT emit truncated mid-URL before delimiter/EOF,
+	// and AcceptsCode flows MUST NOT scan reDeviceUserCode from non-URL prose.
+	agyParser := NewAgentAuthOutputParser(protocol.AdapterAgy, "agy_login", true)
+	if _, ok := agyParser.Push("Open: https://accounts.google.com/o/oauth2/auth?client_id=demo&response_type=code&scope=openid"); ok {
+		t.Fatalf("expected agy parser to wait for whitespace delimiter before emitting long URL")
+	}
+	agyParsed, ok := agyParser.Push("+email&state=full_tail_123\nNotice: HTTP-2026 paste code here:\n")
+	if !ok {
+		t.Fatalf("expected agy parser to emit complete URL after newline delimiter")
+	}
+	if !strings.HasSuffix(agyParsed.AuthorizationURL, "&state=full_tail_123") {
+		t.Fatalf("expected full non-truncated URL, got %q", agyParsed.AuthorizationURL)
+	}
+	if agyParsed.UserCode != "" {
+		t.Fatalf("acceptsCode flow must not scan reDeviceUserCode from prose, got %q", agyParsed.UserCode)
+	}
+	eofParser := NewAgentAuthOutputParser(protocol.AdapterClaude, "claude-ai-login", true)
+	if _, ok := eofParser.Push("https://claude.ai/oauth/authorize?code=true&client_id=demo&state=eof_only"); ok {
+		t.Fatalf("expected claude parser to hold URL until delimiter or EOF")
+	}
+	eofParsed, ok := eofParser.Flush()
+	if !ok || !strings.HasSuffix(eofParsed.AuthorizationURL, "&state=eof_only") {
+		t.Fatalf("expected Flush() to emit buffered URL at EOF, got %+v ok=%v", eofParsed, ok)
 	}
 }
 
@@ -323,7 +355,7 @@ exit 42
 		const acpSecret = "ACP_ERROR_UNPREFIXED_SECRET_554433"
 		handle := &fakeACPAuthHandle{
 			methods: []protocol.AgentAuthMethod{{ID: "oauth", Name: "OAuth", Kind: "acp"}},
-			authFn: func(context.Context, string, func(ParsedAgentAuthorization), func() (string, error)) error {
+			authFn: func(context.Context, string, func(ParsedAgentAuthorization), func(*protocol.AgentAuthForm, string) (map[string]string, error)) error {
 				return errors.New("upstream failed: " + acpSecret)
 			},
 		}
@@ -662,7 +694,7 @@ exit 1
 			{ID: "chatgpt", Name: "ChatGPT", Kind: "acp"},
 			{ID: "openai-api-key", Name: "OpenAI API Key", Kind: "acp"},
 		},
-		authFn: func(context.Context, string, func(ParsedAgentAuthorization), func() (string, error)) error {
+		authFn: func(context.Context, string, func(ParsedAgentAuthorization), func(*protocol.AgentAuthForm, string) (map[string]string, error)) error {
 			acpAuthCalled = true
 			return errors.New("CODEX_API_KEY or OPENAI_API_KEY is not set")
 		},
@@ -729,6 +761,13 @@ func TestAgentAuthAgyUsesACPLoginSubcommand(t *testing.T) {
 		DataDir:  t.TempDir(),
 		FlagBins: map[protocol.Adapter]string{protocol.AdapterAgy: fakeAgy},
 	})
+	am.ApplyHubConfig(protocol.RunnerConfigPayload{
+		ConfigRev: 1,
+		Agents: map[string]protocol.RunnerAgentConfig{
+			string(protocol.AdapterAgy):    {Env: map[string]string{"CUSTOM_PROXY_URL": "http://127.0.0.1:7890"}},
+			string(protocol.AdapterClaude): {Env: map[string]string{"CLAUDE_CONFIG_DIR": "/tmp/custom-claude"}},
+		},
+	})
 	mgr := NewAgentAuthManager(AgentAuthManagerConfig{
 		MachineID: "dev-node",
 		AgentMgr:  am,
@@ -739,8 +778,31 @@ func TestAgentAuthAgyUsesACPLoginSubcommand(t *testing.T) {
 	if err != nil {
 		t.Fatalf("defaultResolveCLILogin(agy) failed: %v", err)
 	}
-	if spec.Bin != fakeAgy || strings.Join(spec.Args, " ") != "acp --login" {
-		t.Fatalf("expected agy acp --login, got bin=%q args=%v", spec.Bin, spec.Args)
+	if spec.Bin != fakeAgy || strings.Join(spec.Args, " ") != "acp --login --disable-telemetry" {
+		t.Fatalf("expected agy acp --login --disable-telemetry, got bin=%q args=%v", spec.Bin, spec.Args)
+	}
+	if !strings.Contains(strings.Join(spec.ExtraEnv, "\n"), "AGY_CLI_DISABLE_AUTO_UPDATE=true") ||
+		!strings.Contains(strings.Join(spec.ExtraEnv, "\n"), "CUSTOM_PROXY_URL=http://127.0.0.1:7890") {
+		t.Fatalf("expected AGY_CLI_DISABLE_AUTO_UPDATE and hub env in spec.ExtraEnv, got %v", spec.ExtraEnv)
+	}
+
+	// Verify buildControlledTerminalSpec prepends "acp" and "--disable-telemetry" for single-track agy
+	// even when unconfigured baseArgs is nil, and preserves hubCfg.Env for claude.
+	agyTerm, ok := buildControlledTerminalSpec(protocol.AdapterAgy, fakeAgy, nil, nil, &acp.AuthMethodTerminalInline{
+		Id:   "terminal-login",
+		Args: []string{"--login"},
+	})
+	if !ok || strings.Join(agyTerm.Args, " ") != "acp --login --disable-telemetry" ||
+		!strings.Contains(strings.Join(agyTerm.ExtraEnv, "\n"), "AGY_CLI_DISABLE_AUTO_UPDATE=true") {
+		t.Fatalf("unexpected agy terminal spec: ok=%v spec=%+v", ok, agyTerm)
+	}
+	claudeTerm, ok := buildControlledTerminalSpec(protocol.AdapterClaude, "/usr/local/bin/claude-agent-acp", nil, []string{"CLAUDE_CONFIG_DIR=/tmp/custom-claude"}, &acp.AuthMethodTerminalInline{
+		Id:   "claude-ai-login",
+		Args: []string{"--cli"},
+	})
+	if !ok || strings.Join(claudeTerm.Args, " ") != "--cli auth login --claudeai" ||
+		!strings.Contains(strings.Join(claudeTerm.ExtraEnv, "\n"), "CLAUDE_CONFIG_DIR=/tmp/custom-claude") {
+		t.Fatalf("unexpected claude terminal spec: ok=%v spec=%+v", ok, claudeTerm)
 	}
 }
 
@@ -871,11 +933,12 @@ wait
 }
 
 type fakeACPAuthHandle struct {
-	methods  []protocol.AgentAuthMethod
-	terminal map[string]CLIAuthLaunchSpec
-	authFn   func(ctx context.Context, methodID string, onAuth func(ParsedAgentAuthorization), reqInput func() (string, error)) error
-	closed   bool
-	mu       sync.Mutex
+	methods    []protocol.AgentAuthMethod
+	terminal   map[string]CLIAuthLaunchSpec
+	apiKeyMeta map[string]bool
+	authFn     func(ctx context.Context, methodID string, onAuth func(ParsedAgentAuthorization), reqForm func(*protocol.AgentAuthForm, string) (map[string]string, error)) error
+	closed     bool
+	mu         sync.Mutex
 }
 
 func (f *fakeACPAuthHandle) Methods() []protocol.AgentAuthMethod {
@@ -888,8 +951,11 @@ func (f *fakeACPAuthHandle) TerminalLaunch(methodID string) (CLIAuthLaunchSpec, 
 	spec, ok := f.terminal[methodID]
 	return spec, ok
 }
-func (f *fakeACPAuthHandle) Authenticate(ctx context.Context, methodID string, onAuth func(ParsedAgentAuthorization), reqInput func() (string, error)) error {
-	return f.authFn(ctx, methodID, onAuth, reqInput)
+func (f *fakeACPAuthHandle) UsesAPIKeyMeta(methodID string) bool {
+	return f.apiKeyMeta != nil && f.apiKeyMeta[methodID]
+}
+func (f *fakeACPAuthHandle) Authenticate(ctx context.Context, methodID string, onAuth func(ParsedAgentAuthorization), reqForm func(*protocol.AgentAuthForm, string) (map[string]string, error)) error {
+	return f.authFn(ctx, methodID, onAuth, reqForm)
 }
 func (f *fakeACPAuthHandle) Close() error {
 	f.mu.Lock()
@@ -907,17 +973,25 @@ func TestAgentAuthACPNativeFlow(t *testing.T) {
 			{ID: "oauth", Name: "OAuth Browser", Kind: "acp"},
 			{ID: "token", Name: "Token Login", Kind: "acp"},
 		},
-		authFn: func(ctx context.Context, methodID string, onAuth func(ParsedAgentAuthorization), reqInput func() (string, error)) error {
+		authFn: func(ctx context.Context, methodID string, onAuth func(ParsedAgentAuthorization), reqForm func(*protocol.AgentAuthForm, string) (map[string]string, error)) error {
 			selectedMethod = methodID
 			onAuth(ParsedAgentAuthorization{
 				AuthorizationURL: "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo&response_type=code&state=s1",
 				UserCode:         "AGY1-2345",
 			})
-			secret, err := reqInput()
+			vals, err := reqForm(&protocol.AgentAuthForm{
+				Title: "Token Login",
+				Fields: []protocol.AgentAuthFormField{{
+					ID:       "token",
+					Type:     protocol.AgentAuthFieldSecret,
+					Label:    "Token",
+					Required: true,
+				}},
+			}, "Enter token")
 			if err != nil {
 				return err
 			}
-			submittedSecret = secret
+			submittedSecret = vals["token"]
 			return nil
 		},
 	}
@@ -943,7 +1017,10 @@ func TestAgentAuthACPNativeFlow(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SubmitInput methodId failed: %v", err)
 	}
-	waitAuthStatus(t, mgr, startView.SessionID, protocol.AdapterAgy, protocol.AgentAuthInputRequired, 5*time.Second)
+	inView := waitAuthStatus(t, mgr, startView.SessionID, protocol.AdapterAgy, protocol.AgentAuthInputRequired, 5*time.Second)
+	if inView.AuthorizationURL == "" || inView.UserCode != "AGY1-2345" || inView.Form == nil || len(inView.Form.Fields) != 1 {
+		t.Fatalf("expected AuthorizationURL + UserCode + Form preserved on input_required, got %+v", inView)
+	}
 
 	const secretVal = "sk-ant-acp-form-secret-88888"
 	if _, err := mgr.SubmitInput(startView.SessionID, protocol.AdapterAgy, protocol.SubmitAgentAuthInputRequest{
@@ -955,6 +1032,181 @@ func TestAgentAuthACPNativeFlow(t *testing.T) {
 	finalView := waitAuthStatus(t, mgr, startView.SessionID, protocol.AdapterAgy, protocol.AgentAuthAuthenticated, 5*time.Second)
 	if selectedMethod != "token" || submittedSecret != secretVal || finalView.SelectedMethodID != "token" {
 		t.Fatalf("unexpected ACP auth values: method=%q secret=%q view=%+v", selectedMethod, submittedSecret, finalView)
+	}
+}
+
+func TestAgentAuth5AdapterElicitationAndTerminalFailFast(t *testing.T) {
+	t.Parallel()
+
+	// 1. Codex URL elicitation extracts userCode from Meta and Message.
+	metaWithNestedCode, _ := acp.NewMeta(map[string]any{
+		"codex": map[string]any{"userCode": "META-9988"},
+	})
+	var gotAuth []ParsedAgentAuthorization
+	client := &acpAuthClient{adapter: protocol.AdapterCodex}
+	client.setCallbacks("chat-gpt-device-code", func(p ParsedAgentAuthorization) {
+		gotAuth = append(gotAuth, p)
+	}, nil)
+
+	resp1, err := client.CreateElicitation(context.Background(), acp.CreateElicitationRequest{
+		Url: &acp.CreateElicitationUrl{
+			Url:     "https://auth.openai.com/codex/device",
+			Message: "Sign in to ChatGPT and enter this code: DQGR-SB46E (expires in 15 minutes)",
+		},
+	})
+	if err != nil || resp1.Accept == nil || len(gotAuth) != 1 || gotAuth[0].UserCode != "DQGR-SB46E" || gotAuth[0].ExpiresInSeconds != 900 {
+		t.Fatalf("expected Codex message userCode extraction, got resp=%+v auth=%+v err=%v", resp1, gotAuth, err)
+	}
+	resp2, err := client.CreateElicitation(context.Background(), acp.CreateElicitationRequest{
+		Url: &acp.CreateElicitationUrl{
+			Url:  "https://auth.openai.com/codex/device",
+			Meta: metaWithNestedCode,
+		},
+	})
+	if err != nil || resp2.Accept == nil || len(gotAuth) != 2 || gotAuth[1].UserCode != "META-9988" {
+		t.Fatalf("expected Codex meta userCode extraction, got resp=%+v auth=%+v err=%v", resp2, gotAuth, err)
+	}
+
+	// 2. Pi simultaneous loopback URL + multi-field Form elicitation (text, secret, select via oneOf/enum).
+	piClient := &acpAuthClient{adapter: protocol.AdapterPi}
+	var gotPiURL ParsedAgentAuthorization
+	var gotPiForm *protocol.AgentAuthForm
+	piClient.setCallbacks("oauth:anthropic", func(p ParsedAgentAuthorization) {
+		gotPiURL = p
+	}, func(form *protocol.AgentAuthForm, _ string) (map[string]string, error) {
+		gotPiForm = form
+		return map[string]string{
+			"provider": "anthropic",
+			"region":   "us",
+			"code":     "pi-code-123#state",
+			"label":    "work",
+		}, nil
+	})
+	urlResp, _ := piClient.CreateElicitation(context.Background(), acp.CreateElicitationRequest{
+		Url: &acp.CreateElicitationUrl{
+			Url:     "http://127.0.0.1:43210/deadbeef0123",
+			Message: "Complete OAuth in browser",
+		},
+	})
+	if urlResp.Accept == nil || gotPiURL.AuthorizationURL != "http://127.0.0.1:43210/deadbeef0123" || !gotPiURL.FromACPElicitation {
+		t.Fatalf("expected Pi loopback URL elicitation accepted, got resp=%+v auth=%+v", urlResp, gotPiURL)
+	}
+	codeTitle := "Authorization Code"
+	secretMeta, _ := acp.NewMeta(map[string]any{"secret": true})
+	formResp, err := piClient.CreateElicitation(context.Background(), acp.CreateElicitationRequest{
+		Form: &acp.CreateElicitationForm{
+			Message: "Paste authorization code and pick workspace",
+			RequestedSchema: acp.ElicitationSchema{
+				Required: []string{"provider", "code"},
+				Properties: map[string]acp.ElicitationPropertySchema{
+					"provider": {String: &acp.ElicitationPropertySchemaString{
+						Type:  "string",
+						OneOf: []acp.EnumOption{{Const: "anthropic", Title: "Anthropic"}, {Const: "openai", Title: "OpenAI"}},
+					}},
+					"region": {String: &acp.ElicitationPropertySchemaString{
+						Type: "string",
+						Enum: []string{"us", "eu"},
+					}},
+					"code": {String: &acp.ElicitationPropertySchemaString{
+						Type:  "string",
+						Title: &codeTitle,
+						Meta:  secretMeta,
+					}},
+					"label": {String: &acp.ElicitationPropertySchemaString{
+						Type: "string",
+					}},
+				},
+			},
+		},
+	})
+	if err != nil || formResp.Accept == nil || gotPiForm == nil || len(gotPiForm.Fields) != 4 {
+		t.Fatalf("expected Pi 4-field form accepted, got resp=%+v form=%+v err=%v", formResp, gotPiForm, err)
+	}
+	fieldByID := map[string]protocol.AgentAuthFormField{}
+	for _, f := range gotPiForm.Fields {
+		fieldByID[f.ID] = f
+	}
+	if fieldByID["provider"].Type != protocol.AgentAuthFieldSelect || len(fieldByID["provider"].Options) != 2 ||
+		fieldByID["region"].Type != protocol.AgentAuthFieldSelect || len(fieldByID["region"].Options) != 2 ||
+		fieldByID["code"].Type != protocol.AgentAuthFieldSecret || !fieldByID["code"].Required ||
+		fieldByID["label"].Type != protocol.AgentAuthFieldText {
+		t.Fatalf("unexpected converted AgentAuthForm fields: %+v", fieldByID)
+	}
+	if formResp.Accept.Content["code"].String == nil || *formResp.Accept.Content["code"].String != "pi-code-123#state" ||
+		formResp.Accept.Content["provider"].String == nil || *formResp.Accept.Content["provider"].String != "anthropic" {
+		t.Fatalf("unexpected accepted elicitation content: %+v", formResp.Accept.Content)
+	}
+
+	// 2b. Pi form-level `_meta.pi.auth.secret` (field name "value", title "Enter PIN") maps to secret and suppresses default.
+	piFormMeta, _ := acp.NewMeta(map[string]any{
+		"pi": map[string]any{
+			"auth": map[string]any{"secret": true},
+		},
+	})
+	pinTitle := "Enter PIN"
+	pinDefault := "000000"
+	pinForm, ok := buildAgentAuthFormFromSchema(&acp.CreateElicitationForm{
+		Meta:    piFormMeta,
+		Message: "Enter PIN",
+		RequestedSchema: acp.ElicitationSchema{
+			Required: []string{"value"},
+			Properties: map[string]acp.ElicitationPropertySchema{
+				"value": {String: &acp.ElicitationPropertySchemaString{
+					Type:    "string",
+					Title:   &pinTitle,
+					Default: &pinDefault,
+				}},
+			},
+		},
+	})
+	if !ok || pinForm == nil || len(pinForm.Fields) != 1 ||
+		pinForm.Fields[0].Type != protocol.AgentAuthFieldSecret ||
+		pinForm.Fields[0].DefaultValue != "" {
+		t.Fatalf("expected form-level _meta.pi.auth.secret to map value field to secret with empty default, got ok=%v form=%+v", ok, pinForm)
+	}
+
+	// 3. OpenCode & Pi fail fast with auth_terminal_required when ACP returns zero usable agent methods.
+	for _, adp := range []protocol.Adapter{protocol.AdapterOpenCode, protocol.AdapterPi} {
+		if supportsControlledTerminalAuth(adp) {
+			t.Fatalf("expected TUI terminal auth disabled for %s", adp)
+		}
+		am := NewAgentManager(AgentManagerConfig{DataDir: t.TempDir()})
+		mgr := NewAgentAuthManager(AgentAuthManagerConfig{
+			MachineID:       "dev-node",
+			AgentMgr:        am,
+			Timeout:         5 * time.Second,
+			OnAuthenticated: readyReprobeFn,
+			ProbeACPFn: func(context.Context, protocol.Adapter) (ACPAuthHandle, error) {
+				return nil, errors.New("acp bridge advertised no usable auth methods")
+			},
+		})
+		startView, err := mgr.Start(context.Background(), adp, "")
+		if err != nil {
+			mgr.Close()
+			t.Fatalf("Start(%s) failed: %v", adp, err)
+		}
+		errView := waitAuthStatus(t, mgr, startView.SessionID, adp, protocol.AgentAuthError, 3*time.Second)
+		mgr.Close()
+		if errView.ErrorCode != AuthErrTerminalRequired {
+			t.Fatalf("%s: expected %s, got %+v", adp, AuthErrTerminalRequired, errView)
+		}
+	}
+
+	// 4. ACP _meta["api-key"] detection and builder for Codex api-key and Pi api-key:<provider>.
+	metaAPIKey, _ := acp.NewMeta(map[string]any{"api-key": map[string]any{}})
+	if !isACPAPIKeyMetaMethod(&acp.AuthMethodAgent{Id: "api-key"}) ||
+		!isACPAPIKeyMetaMethod(&acp.AuthMethodAgent{Id: "api-key:anthropic"}) ||
+		!isACPAPIKeyMetaMethod(&acp.AuthMethodAgent{Id: "custom-key", Meta: metaAPIKey}) ||
+		isACPAPIKeyMetaMethod(&acp.AuthMethodAgent{Id: "openai-api-key"}) {
+		t.Fatalf("unexpected isACPAPIKeyMetaMethod classification")
+	}
+	builtMeta, err := buildAPIKeyAuthMeta("sk-test-123")
+	if err != nil {
+		t.Fatalf("buildAPIKeyAuthMeta: %v", err)
+	}
+	var payload map[string]string
+	if err := builtMeta.Get("api-key", &payload); err != nil || payload["apiKey"] != "sk-test-123" {
+		t.Fatalf("unexpected _meta['api-key'] payload: %+v err=%v", payload, err)
 	}
 }
 

@@ -244,16 +244,15 @@
 - **Step 1（发起配对，默认首屏）**：打开「添加机器」弹窗后选择角色（`完整设备` / `受限节点`），首屏优先突出展示 **8 位一次性配对码**（支持一键复制）以及 **`h8o join <url> <code>`** 一键复制命令，供新设备主动连入；此阶段**不提前展示 6 位指纹**，也不放冗余二维码。
 - **Step 2（新设备握手，待核准）**：收到新设备连接握手请求后，自动切入核准阶段，展示待加入设备名称、系统与角色摘要，以及两端 **6 位安全指纹核对** 与 `[拒绝]` / `[批准加入]` 操作（支持返回配对码）。
 
-### 4. Agent 单步隔离安装与 Orbit 内置原位登录流
-- **单步隔离安装**：首次接入与设置页的统一 Agent 列表去除“先装全局主 CLI 再装适配器”的两步摩擦，未安装项提供单步「一键安装」并隔离安装至 Orbit 私有目录，不影响系统原有 CLI。
-- **Orbit 内置登录流（参考 ACP 认证事件模型）**：
-  - 将「已安装，未登录」状态从“复制终端命令去登录”升级为 **Orbit 内置「登录」入口**；
-  - 点击「登录」后在当前 Agent 行下方**原位轻量展开认证卡**（沿用 `2.5px` 扁平强调左轨，零弹窗轰炸、零阴影）：
-    - 存在多种授权方式时提供轻巧分段切换（如 `账号 OAuth` / `API Key`）；
-    - OAuth 态提供 **`在浏览器打开授权 ↗`** 主按钮、**一次性设备码**（一键复制）、可选授权码回填框（或自动轮询 `等待浏览器完成授权…`）与「取消」按钮；
-    - API Key 态提供脱敏输入框与「验证并登录」；
-    - 认证卡右下角仅保留极淡的次级「终端命令」复制兜底；
-    - 授权完成后认证卡自动收起并流转为 **`已就绪 ✓`**。
+### 4. Agent 单步隔离安装与 Orbit 内置通用 ACP 登录流
+- **单步隔离安装**：首次接入与设置页的 Agent 管理去除“先装全局主 CLI 再装适配器”的两步摩擦，未安装项提供单步「一键安装」并隔离安装至 Orbit 私有目录，不影响系统原有 CLI。
+- **Orbit 内置通用 ACP 登录流（5 适配器覆盖 + URL 与多字段表单共存）**：
+  - 支持在 `needs_login` 态点击「登录」或在 `ready` 态点击「重新登录 / 切换凭据」（用于切换账号、轮换 API Key 或为 `Pi` / `OpenCode` 添加额外 Provider 凭据）；`ready` 态开启认证卡时绝不立即自动关闭，仅在会话进入 `authenticated` 或外部登录使探针由 `needs_login → ready` 时自动收敛；
+  - 点击后在当前详情区**原位轻量展开认证卡**（沿用 `2.5px` 扁平强调左轨，零弹窗轰炸、零阴影）：
+    - 存在多种授权方式时提供轻巧分段切换（如 `OAuth` / `API Key`）；
+    - OAuth 授权块（**`在浏览器打开授权 ↗`** + **`复制链接`** + **一次性设备码**一键复制）在任意非终态下均可见，**即使进入 `input_required` 或携带结构化 `form` 也保持与表单同屏共存**；
+    - 支持结构化多字段 `form`（`text` / `secret` / `select`）并通过 `{ content }` 提交，同时兼容既有 `apiKey` / `code` / `acceptsCode` 交互；所有密钥输入仅暂存内存并在提交/切换/卸载时立即清空；
+    - 认证卡右下角保留极淡的次级「终端命令」复制兜底。
 
 ### 5. 本机核心与 `h8o` CLI 设置（去自解释副标题 · 默认已安装态）
 - 设置页底部「本机核心与 CLI」分组标题保持清爽，**不附带「桌面端 Client 与后台 Core 生命周期解耦」等自解释副标题**；行内保留后台运行态与两步原地确认的「停止本机服务」。
@@ -310,18 +309,24 @@ A1 defines current spacing, orbital phase glyphs, ghost-pill control treatments 
 - 选中 `/ref`（或输入 `/ref <关键词>` / 句首或空白后输入 `@<关键词>`）在输入框上方弹出无遮罩检索菜单，列出可检索对话用于切换 `refIds`（上限 6 个）并自动剥离触发词；浮动命令与引用菜单不改变既有 Composer 底栏与分屏等高规则。
 - 用户显式发送 `/compact` 且 ACP 正常结束时，即使没有正文，也显示一条简短完成反馈；失败则显示失败反馈。仅 `agy` 的纯 `/compact` 附加默认保留重点指令。
 
-### Settings Workbench Four-Section Layout & Fleet Updates (v4.2+)
-- Settings (`设置`) uses a desktop left rail (`>= 780px`) and mobile top sticky tabs (`< 780px`) organized into 4 sections (`general | network | machines | updates`; global linear session rollover and `SettingsSessionSection` are retired):
+### Settings Workbench Five-Section Layout, Dual-Axis Agent Workbench & Fleet Updates (v4.3+)
+- Settings (`设置`) uses a desktop left rail (`>= 780px`) and mobile top sticky tabs (`< 780px`) organized into 5 sections (`general | network | agents | machines | updates`; global linear session rollover and `SettingsSessionSection` are retired):
   1. **常规与外观** (`general`): workspace name, network ID copy, theme, default IDE, voice settings, desktop network switch & logout;
   2. **网络与主控** (`network`): duty priority drag ordering & handover panel, Tailscale external access, LAN discovery, logged-in client devices;
-  3. **机器与 Agent** (`machines`): `?machine=` deep link expand (cleared on exit without bounce), alias/role/SSH alias, `AgentList`, `MachineMcpBlock` right below `AgentList` on expanded `isExec` cards (read-only `availableMcps` with zero `/mcps` calls for `isWorker`; lazy `/api/machines/{machineId}/mcps` enable/disable switch, form + JSON snippet import without `localStorage` secret persistence, inline 2-step removal, and `?preview=1` in-memory support for full machines), Codex-style `~` directory allowlist picker with editable breadcrumb, and expandable non-local machines with two-step removal;
-  4. **版本与更新** (`updates`): GitHub Releases auto-check, release notes, unified fleet version table (local desktop `.app`/`h8o-client` + Hub + Runners), per-node & coordinated two-step fleet update, and desktop `本机核心与 CLI`.
+  3. **Agent** (`agents`, deep-link `#/settings?section=agents&machine=<id|_global>`): zero-scroll dual-axis Agent workbench following strict `Lunar Umbra` A1 discipline (zero nested bordered cards, zero status pills, open `1px` fading hairlines):
+     - **Axis 1 (top horizontal scope bar)**: `通用默认` (`_global`) followed by execution machines with live RTT/offline indicators and `+ 添加机器`. Switching between `通用默认` and machine pills strictly preserves the selected adapter;
+     - **Axis 2 (left fixed 5-row adapter rail + right flat single-page detail surface)**: desktop ~204px rail (`Antigravity`, `Claude Code`, `Codex`, `OpenCode`, `Pi`; horizontal pill strip `< 768px`) with 1-line quiet subtitle and at most one `14×14` trailing slot (`Check` ready, `XCircle` error, `<StatusMark>` live, blank when resting); right pane renders flat without secondary accordions;
+     - **Global defaults & sparse inheritance**: `_global` edits `defaultModel`, `defaultEffort`, `systemPrompt`, `maxLiveWorkers`, and `通用环境变量` (`readableEnv` endpoint URLs shown in plaintext monospace, secrets masked as `••••••••`). Machine scopes display `继承自通用默认` vs `恢复默认` per field and `本机覆盖` / `恢复默认` per env var, plus single/dual-track binary paths honoring YAML `lockedFields`; restricted `worker` nodes auto-inherit only non-secret fields and readable URLs;
+     - **Cross-machine & global prefill (`AgentPrefillMenu`)**: `从现有机器提取预填` (`_global`) and `从其他配置预填` (machine scope) prefill model, effort, prompt, concurrency, and readable URLs while skipping `bin`/`mainCliBin` across differing OSes. When the source holds masked secrets, an explicit checkbox (`同时沿用源配置的 N 项已存密钥（服务端内部复制，零明文回显）`, checked by default) stages `copyEnvFrom` + `copyEnvKeys` (or switches to manual empty inputs when unchecked);
+     - **Universal 5-adapter ACP auth**: inline `AgentAuthCard` supports `登录` and `重新登录 / 切换凭据`, simultaneous OAuth link/device code + multi-field `form` (`text`/`secret`/`select`), and zero `localStorage` persistence of secrets/codes;
+  4. **机器与目录** (`machines`, backward-compatible deep-link `#/settings?machine=<id>`): device pairing, alias/role/SSH alias, Passkey elevation, compact Agent readiness summary row with `管理 Agent →` shortcut to `#/settings?section=agents&machine=<id>` (keeping `<AgentList />` intact for `#/onboarding` and `PairDialog`), `MachineMcpBlock` (read-only `availableMcps` for `isWorker`; lazy `/api/machines/{machineId}/mcps` management for `full`), Codex-style `~` directory allowlist picker, and expandable non-local machines with two-step removal;
+  5. **版本与更新** (`updates`): GitHub Releases auto-check, release notes, unified fleet version table (local desktop `.app`/`h8o-client` + Hub + Runners), per-node & coordinated two-step fleet update, and desktop `本机核心与 CLI`.
 
 ### Serving host and update navigation
 
 The workspace menu, Network and Machines use one controller identity. A pure Hub has a separate orbital row with alias editing and a direct handover link. The network view also shows its platform, version and copyable origin. Other online full nodes remain eligible for handover even when no local Runner exists. The confirmation explains that the old pure Hub will stop writing.
 
-Settings accepts `section=general|network|machines|updates` in the hash. A native update check uses the one-shot `check=1` flag. The two-step fleet confirmation includes the local application when an eligible desktop asset exists and completes across page changes. See [fleet updates](../architecture/fleet-update.md#coordinated-desktop-updates).
+Settings accepts `section=general|network|agents|machines|updates` in the hash (`section=agents&machine=<id|_global>` targets the Agent workbench scope; `?machine=<id>` without `section=agents` retains machine-card expansion under `machines`). A native update check uses the one-shot `check=1` flag. The two-step fleet confirmation includes the local application when an eligible desktop asset exists and completes across page changes. See [fleet updates](../architecture/fleet-update.md#coordinated-desktop-updates).
 
 ### Local-first presence adaptation, OS notifications & local IDE handoff (v0.3.21–v0.3.22+)
 

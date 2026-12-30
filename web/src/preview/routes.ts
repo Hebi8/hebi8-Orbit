@@ -16,6 +16,7 @@ export const routes = [
   ['Hebi8', paths.hebi8()],
   ['新建', paths.newThread('project', 'orbit')],
   ['设置', paths.settings()],
+  ['Agent 设置', paths.settingsAgents()],
   ['项目设置', paths.project('orbit', 'settings')],
 ] as const;
 
