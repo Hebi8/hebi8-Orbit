@@ -88,8 +88,8 @@ type AgentAuthMethod struct {
 }
 
 // AgentAuthSessionView is the UI-safe, credential-free snapshot of an Agent authentication session.
-// Sensitive inputs (API keys, OAuth tokens, authorization codes, cookies) and raw subprocess output
-// are never placed in this view.
+// Sensitive inputs (API keys, OAuth tokens, authorization codes, cookies) and raw unsanitized
+// subprocess output are never placed in this view.
 type AgentAuthSessionView struct {
 	SessionID        string            `json:"sessionId"`
 	MachineID        string            `json:"machineId"`
@@ -106,6 +106,7 @@ type AgentAuthSessionView struct {
 	Message          string            `json:"message,omitempty"`
 	ErrorCode        string            `json:"errorCode,omitempty"`
 	Error            string            `json:"error,omitempty"`
+	OutputTail       string            `json:"outputTail,omitempty"`
 	UpdatedAt        int64             `json:"updatedAt"`
 }
 
@@ -129,6 +130,17 @@ type AgentAuthSessionResponse struct {
 	Session AgentAuthSessionView `json:"session"`
 }
 
+// LogoutAgentAuthRequest clears stored credentials for one provider (or all providers when ProviderID is empty).
+type LogoutAgentAuthRequest struct {
+	ProviderID string `json:"providerId,omitempty"`
+}
+
+// LogoutAgentAuthResponse reports cleared provider IDs and the refreshed adapter probe after logout.
+type LogoutAgentAuthResponse struct {
+	Cleared []string    `json:"cleared,omitempty"`
+	Probe   *AgentProbe `json:"probe,omitempty"`
+}
+
 // RunnerCapAgentAuthV2 advertises multi-provider ACP form/meta authentication
 // (including Pi domestic API-key providers and structured elicitation).
 const RunnerCapAgentAuthV2 = "agent_auth.v2"
@@ -139,6 +151,7 @@ const (
 	RunnerRPCAgentAuthInput  = "agent_auth_input"
 	RunnerRPCAgentAuthCancel = "agent_auth_cancel"
 	RunnerRPCAgentAuthStatus = "agent_auth_status"
+	RunnerRPCAgentAuthLogout = "agent_auth_logout"
 )
 
 // RunnerAgentAuthUpdateFrame pushes asynchronous, sanitized Agent auth session progress from Runner to Hub.

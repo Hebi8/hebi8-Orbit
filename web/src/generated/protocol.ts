@@ -318,6 +318,16 @@ export interface AgentTestResult {
   at: number;
   latencyMs?: number;
   error?: string;
+  live?: boolean;
+  model?: string;
+}
+
+export interface AgentAuthProviderStatus {
+  providerId: string;
+  name?: string;
+  kind?: string;
+  label?: string;
+  removable?: boolean;
 }
 
 export interface AgentModeOption {
@@ -379,6 +389,8 @@ export interface AgentProbe {
   defaultEffort?: string;
   efforts?: string[];
   authChecked?: boolean;
+  authProviders?: AgentAuthProviderStatus[];
+  unavailableModels?: Record<string, string>;
   maxLiveWorkers?: number;
   lockedFields?: string[];
   lastTest?: AgentTestResult | null;
@@ -1788,6 +1800,11 @@ export interface InstallMachineAgentRequest {
   upgrade?: boolean;
 }
 
+export interface TestMachineAgentRequest {
+  livePrompt?: boolean;
+  model?: string;
+}
+
 export interface MachineAgentActionResponse {
   machineId: string;
   adapter?: Adapter;
@@ -1850,6 +1867,7 @@ export interface AgentAuthSessionView {
   message?: string;
   errorCode?: string;
   error?: string;
+  outputTail?: string;
   updatedAt: number;
 }
 
@@ -1866,6 +1884,15 @@ export interface SubmitAgentAuthInputRequest {
 
 export interface AgentAuthSessionResponse {
   session: AgentAuthSessionView;
+}
+
+export interface LogoutAgentAuthRequest {
+  providerId?: string;
+}
+
+export interface LogoutAgentAuthResponse {
+  cleared?: string[];
+  probe?: AgentProbe | null;
 }
 
 export interface DirEntryView {

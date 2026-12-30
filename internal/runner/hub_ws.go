@@ -795,6 +795,7 @@ func (r *Runner) reprobeAdapterAfterAuth(ctx context.Context, adp protocol.Adapt
 	if r.agentMgr == nil {
 		return protocol.AgentProbe{}, false
 	}
+	r.agentMgr.ClearUnavailableModels(adp)
 	// Re-probe against an exact (ConfigRev, cacheEpoch); if Hub pushed a config change or a concurrent
 	// manual probe invalidated the epoch mid-probe, retry so auth is never decided from a stale snapshot.
 	for attempt := 0; attempt < 3; attempt++ {
@@ -960,7 +961,12 @@ func (r *Runner) handleRunnerRPC(ctx context.Context, req protocol.RunnerRPCFram
 			res.Error = "agent manager not enabled"
 		} else {
 			adpStr, _ := req.Args["adapter"].(string)
-			probe, rev, err := r.agentMgr.TestAgent(ctx, protocol.Adapter(adpStr))
+			livePrompt, _ := req.Args["livePrompt"].(bool)
+			model, _ := req.Args["model"].(string)
+			probe, rev, err := r.agentMgr.TestAgentWithOptions(ctx, protocol.Adapter(adpStr), TestAgentOptions{
+				LivePrompt: livePrompt,
+				Model:      strings.TrimSpace(model),
+			})
 			probes := r.agentMgr.SnapshotProbes()
 			if r.agentMgr.ConfigRev() == rev {
 				r.syncDriversFromAgentManager(probes)
@@ -1074,6 +1080,9 @@ func (r *Runner) handleRunnerRPC(ctx context.Context, req protocol.RunnerRPCFram
 				res.Data = map[string]any{"session": view}
 			}
 		}
+
+	case protocol.RunnerRPCAgentAuthLogout:
+		res = r.handleAgentAuthLogoutRPC(ctx, req)
 
 	case "list_dirs":
 		pathArg, _ := req.Args["path"].(string)

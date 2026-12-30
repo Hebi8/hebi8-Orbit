@@ -41,7 +41,7 @@ func (s *Server) pickLocationForAdapter(locs []protocol.ProjectLocationView, req
 	var firstMatch *protocol.ProjectLocationView
 	for j := range locs {
 		mid := locs[j].MachineID
-		if !s.runners.IsConnected(mid) || !slices.Contains(s.runners.ReportedAdapters(mid), reqAdapter) {
+		if !s.runners.IsConnected(mid) || !slices.Contains(s.effectiveReportedAdapters(context.Background(), mid), reqAdapter) {
 			continue
 		}
 		if locs[j].IsDefault {
@@ -210,9 +210,9 @@ func (s *Server) resolveExecutionRouteWithLocation(
 			}
 			adapter := reqAdapter
 			if adapter == "" {
-				if proj.DefaultAdapter != "" {
+				if proj.DefaultAdapter != "" && !s.isAdapterExplicitlyDisabled(context.Background(), matchedLoc.MachineID, proj.DefaultAdapter) {
 					adapter = proj.DefaultAdapter
-				} else if reported := s.runners.ReportedAdapters(matchedLoc.MachineID); len(reported) > 0 {
+				} else if reported := s.effectiveReportedAdapters(context.Background(), matchedLoc.MachineID); len(reported) > 0 {
 					adapter = reported[0]
 				} else {
 					adapter = protocol.AdapterAgy
@@ -318,7 +318,7 @@ func (s *Server) resolveExecutionRouteWithLocation(
 			if m.Transport == protocol.TransportSSHOutbound || !s.runners.IsConnected(id) {
 				continue
 			}
-			if slices.Contains(s.runners.ReportedAdapters(id), reqAdapter) {
+			if slices.Contains(s.effectiveReportedAdapters(context.Background(), id), reqAdapter) {
 				machineID = id
 				mCfg = m
 				break
@@ -337,7 +337,7 @@ func (s *Server) resolveExecutionRouteWithLocation(
 				if preferLocal && m.Transport != protocol.TransportLocalWS {
 					continue
 				}
-				if len(s.runners.ReportedAdapters(id)) > 0 {
+				if len(s.effectiveReportedAdapters(context.Background(), id)) > 0 {
 					machineID = id
 					mCfg = m
 					break
@@ -403,7 +403,7 @@ func (s *Server) resolveExecutionRouteWithLocation(
 		} else if mCfg.Transport == protocol.TransportSSHOutbound || capName == "deploy-node" {
 			adapter = protocol.AdapterSSHDeploy
 		} else if protocol.IsVirtualProjectID(proj.ProjectID) {
-			reported := s.runners.ReportedAdapters(machineID)
+			reported := s.effectiveReportedAdapters(context.Background(), machineID)
 			if len(reported) > 0 {
 				if proj.DefaultAdapter != "" && slices.Contains(reported, proj.DefaultAdapter) {
 					adapter = proj.DefaultAdapter
@@ -415,9 +415,9 @@ func (s *Server) resolveExecutionRouteWithLocation(
 			} else {
 				adapter = protocol.AdapterAgy
 			}
-		} else if proj.DefaultAdapter != "" {
+		} else if proj.DefaultAdapter != "" && !s.isAdapterExplicitlyDisabled(context.Background(), machineID, proj.DefaultAdapter) {
 			adapter = proj.DefaultAdapter
-		} else if reported := s.runners.ReportedAdapters(machineID); len(reported) > 0 {
+		} else if reported := s.effectiveReportedAdapters(context.Background(), machineID); len(reported) > 0 {
 			adapter = reported[0]
 		} else {
 			adapter = protocol.AdapterAgy
@@ -533,7 +533,12 @@ func (s *Server) validateAdapterSupport(route resolvedRoute) (int, string, error
 			"adapter %q is not implemented in Phase 1 (supported session adapters: agy)", route.Adapter,
 		)
 	}
-	reported := s.runners.ReportedAdapters(route.MachineID)
+	if s.isAdapterExplicitlyDisabled(context.Background(), route.MachineID, route.Adapter) {
+		return http.StatusBadRequest, "ERR_ADAPTER_UNSUPPORTED", fmt.Errorf(
+			"adapter %q is disabled on machine %s", route.Adapter, route.MachineID,
+		)
+	}
+	reported := s.effectiveReportedAdapters(context.Background(), route.MachineID)
 	if len(reported) > 0 || s.runners.HasExplicitAdapterReport(route.MachineID) {
 		if !slices.Contains(reported, route.Adapter) {
 			if len(reported) == 0 {

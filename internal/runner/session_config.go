@@ -873,7 +873,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	}
 
 	// IRON LAW: Re-apply and strictly verify every desired config option before sending prompt
-	updatedOpts, appliedMode, err := r.applyAndVerifyConfig(ctx, drv, sid, desiredForApply, sessionOpts, sessionModes)
+	updatedOpts, appliedMode, err := r.applyAndVerifyConfigForAdapter(ctx, adapter, drv, sid, desiredForApply, sessionOpts, sessionModes)
 	if err != nil {
 		// S1: Close the leaked ACP session (and any newly created project-scoped driver) on config failure,
 		// and unconditionally revoke the session delegate token.
@@ -1102,6 +1102,18 @@ func (r *Runner) applyAndVerifyConfig(
 	sessionOpts []acp.SessionConfigOption,
 	sessionModes *acp.SessionModeState,
 ) ([]acp.SessionConfigOption, string, error) {
+	return r.applyAndVerifyConfigForAdapter(ctx, "", drv, sid, desired, sessionOpts, sessionModes)
+}
+
+func (r *Runner) applyAndVerifyConfigForAdapter(
+	ctx context.Context,
+	adapter protocol.Adapter,
+	drv AcpAdapterDriver,
+	sid acp.SessionId,
+	desired map[string]string,
+	sessionOpts []acp.SessionConfigOption,
+	sessionModes *acp.SessionModeState,
+) ([]acp.SessionConfigOption, string, error) {
 	appliedMode := currentSessionMode(sessionOpts, sessionModes)
 	if len(desired) == 0 {
 		return sessionOpts, appliedMode, nil
@@ -1155,6 +1167,9 @@ func (r *Runner) applyAndVerifyConfig(
 		resp, err := drv.SetConfigOption(optCtx, sid, resolvedID, resolvedVal)
 		cancel()
 		if err != nil {
+			if k == "model" {
+				r.recordModelConfigOutcome(adapter, want, err)
+			}
 			return currentOpts, appliedMode, fmt.Errorf("configId %q (resolved %q=%q) failed: %w", k, resolvedID, resolvedVal, err)
 		}
 		if len(resp.ConfigOptions) > 0 {
@@ -1162,6 +1177,9 @@ func (r *Runner) applyAndVerifyConfig(
 		}
 		if !verifyConfigOptionApplied(resp.ConfigOptions, resolvedID, resolvedVal) {
 			return currentOpts, appliedMode, fmt.Errorf("configId %q (resolved %q) verification mismatch (expected %q)", k, resolvedID, resolvedVal)
+		}
+		if k == "model" {
+			r.recordModelConfigOutcome(adapter, want, nil)
 		}
 		isModeOpt := k == "mode" || resolvedID == "mode" || resolvedID == "approvals" || isModeConfigOption(matched)
 		if isModeOpt {

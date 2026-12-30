@@ -1,7 +1,9 @@
 package protocol_test
 
 import (
+	"encoding/json"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -301,6 +303,63 @@ func TestReadableAgentEnvAndAuthURLValidation(t *testing.T) {
 			if _, ok := protocol.ValidateAgentAuthURL(adp, "", badURL); ok {
 				t.Errorf("ValidateAgentAuthURL(%s, %q) expected rejected", adp, badURL)
 			}
+		}
+	}
+}
+
+func TestAgentAuthLogoutAndLiveTestDTOsRegisteredAndOmitEmpty(t *testing.T) {
+	t.Parallel()
+
+	exported := map[reflect.Type]bool{}
+	for _, typ := range protocol.ExportedDTOTypes() {
+		exported[typ] = true
+	}
+	for _, want := range []reflect.Type{
+		reflect.TypeOf(protocol.AgentAuthProviderStatus{}),
+		reflect.TypeOf(protocol.LogoutAgentAuthRequest{}),
+		reflect.TypeOf(protocol.LogoutAgentAuthResponse{}),
+		reflect.TypeOf(protocol.TestMachineAgentRequest{}),
+	} {
+		if !exported[want] {
+			t.Fatalf("expected %v to be registered in ExportedDTOTypes", want)
+		}
+	}
+	if protocol.RunnerRPCAgentAuthLogout != "agent_auth_logout" {
+		t.Fatalf("unexpected RunnerRPCAgentAuthLogout: %q", protocol.RunnerRPCAgentAuthLogout)
+	}
+
+	rawView, err := json.Marshal(protocol.AgentAuthSessionView{
+		SessionID: "auth_1",
+		MachineID: "hub-node",
+		Adapter:   protocol.AdapterCodex,
+		Status:    protocol.AgentAuthError,
+		Version:   2,
+		UpdatedAt: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawView), "outputTail") {
+		t.Fatalf("expected empty outputTail omitted, got %s", string(rawView))
+	}
+
+	rawProbe, err := json.Marshal(protocol.AgentProbe{
+		Adapter: protocol.AdapterPi,
+		State:   protocol.AgentStateReady,
+		Enabled: true,
+		AuthProviders: []protocol.AgentAuthProviderStatus{
+			{ProviderID: "minimax-cn", Name: "MiniMax CN", Kind: "api_key", Label: "API Key", Removable: true},
+		},
+		UnavailableModels: map[string]string{"claude-opus-5-6[1m]": "当前账号无权使用此模型"},
+		LastTest:          &protocol.AgentTestResult{OK: true, At: 10, Live: true, Model: "minimax-cn/MiniMax-M2"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(rawProbe)
+	for _, needle := range []string{`"authProviders"`, `"removable":true`, `"unavailableModels"`, `"live":true`, `"model":"minimax-cn/MiniMax-M2"`} {
+		if !strings.Contains(s, needle) {
+			t.Fatalf("expected %s in marshaled AgentProbe: %s", needle, s)
 		}
 	}
 }

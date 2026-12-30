@@ -21,12 +21,23 @@ type HandledApprovalDecision struct {
 	Outcome    ApprovalState `json:"outcome"`
 }
 
-// AgentTestResult records the outcome of an active connectivity/auth test for one adapter.
+// AgentTestResult records the outcome of an active connectivity/auth or live inference test for one adapter.
 type AgentTestResult struct {
 	OK        bool   `json:"ok"`
 	At        int64  `json:"at"`
 	LatencyMs int64  `json:"latencyMs,omitempty"`
 	Error     string `json:"error,omitempty"`
+	Live      bool   `json:"live,omitempty"`
+	Model     string `json:"model,omitempty"`
+}
+
+// AgentAuthProviderStatus describes one configured credential provider reported by a multi-provider ACP adapter.
+type AgentAuthProviderStatus struct {
+	ProviderID string `json:"providerId"`
+	Name       string `json:"name,omitempty"`
+	Kind       string `json:"kind,omitempty"` // api_key | oauth | environment | config | other
+	Label      string `json:"label,omitempty"`
+	Removable  bool   `json:"removable,omitempty"`
 }
 
 // AgentModeOption describes one real ACP permission/operating mode advertised by an adapter.
@@ -72,8 +83,10 @@ type AgentProbe struct {
 	ModeViaLegacy    bool                `json:"modeViaLegacy,omitempty"`
 	DefaultEffort    string              `json:"defaultEffort,omitempty"`
 	Efforts          []string            `json:"efforts,omitempty"`
-	AuthChecked      bool                `json:"authChecked,omitempty"`
-	MaxLiveWorkers   int                 `json:"maxLiveWorkers,omitempty"`
+	AuthChecked       bool                      `json:"authChecked,omitempty"`
+	AuthProviders     []AgentAuthProviderStatus `json:"authProviders,omitempty"`
+	UnavailableModels map[string]string         `json:"unavailableModels,omitempty"`
+	MaxLiveWorkers    int                       `json:"maxLiveWorkers,omitempty"`
 	LockedFields     []string            `json:"lockedFields,omitempty"`
 	LastTest         *AgentTestResult    `json:"lastTest,omitempty"`
 	Quota            *AgentQuotaSnapshot `json:"quota,omitempty"`

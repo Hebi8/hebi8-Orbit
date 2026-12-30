@@ -1,0 +1,625 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	acp "github.com/coder/acp-go-sdk"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/testutil"
+)
+
+func TestSanitizeAuthOutputTailAndDeviceCodeFlow(t *testing.T) {
+	t.Parallel()
+
+	raw := strings.Join([]string{
+		"\x1b[32mline 1 ignored because over 6 lines\x1b[0m",
+		"line 2 also dropped",
+		"\x1b[31mCookie: sid=COOKIE_SECRET_999; raw=ABC\x1b[0m",
+		"Authorization: Bearer super_secret_bearer_token_12345",
+		"Open https://user:pass@example.com/oauth/authorize?code=SECRET_OAUTH_CODE_98765&state=xyz#frag",
+		"Device code: ABC-12345 (also api_key=sk-ant-secret1234567890)",
+		"callback code=super_long_callback_code_value_999",
+		"Error: failed to exchange token=secret_token_9999",
+	}, "\n")
+
+	tail := SanitizeAuthOutputTail(raw)
+	lines := strings.Split(tail, "\n")
+	if len(lines) > maxAuthOutputTailLines {
+		t.Fatalf("expected <= %d lines, got %d: %q", maxAuthOutputTailLines, len(lines), tail)
+	}
+	if utf8.RuneCountInString(tail) > maxAuthOutputTailRunes {
+		t.Fatalf("expected <= %d runes, got %d", maxAuthOutputTailRunes, utf8.RuneCountInString(tail))
+	}
+	for _, secret := range []string{
+		"COOKIE_SECRET_999",
+		"super_secret_bearer_token_12345",
+		"user:pass",
+		"SECRET_OAUTH_CODE_98765",
+		"state=xyz",
+		"#frag",
+		"sk-ant-secret1234567890",
+		"super_long_callback_code_value_999",
+		"secret_token_9999",
+		"\x1b[",
+	} {
+		if strings.Contains(tail, secret) {
+			t.Fatalf("expected %q redacted from outputTail, got:\n%s", secret, tail)
+		}
+	}
+	for _, keep := range []string{
+		"https://example.com/oauth/authorize",
+		"ABC-12345",
+	} {
+		if !strings.Contains(tail, keep) {
+			t.Fatalf("expected %q preserved in outputTail, got:\n%s", keep, tail)
+		}
+	}
+
+	// Verify 3-char segment device code parsing matches Hub's {3,8} rule.
+	parser := NewAgentAuthOutputParser(protocol.AdapterCodex, "codex_device_auth", false)
+	parsed, ok := parser.Push("Visit https://auth.openai.com/codex/device\nEnter code: ABC-1234\nExpires in 15 minutes\n")
+	if !ok || parsed == nil || parsed.UserCode != "ABC-1234" || parsed.ExpiresInSeconds != 900 {
+		t.Fatalf("expected 3-char segment device code parsed, got ok=%v parsed=%+v", ok, parsed)
+	}
+
+	// Verify CLI auth flow preserves UserCode across later code-less output chunks and exposes sanitized OutputTail on exit 1.
+	if runtime.GOOS == "windows" {
+		return
+	}
+	scriptPath := filepath.Join(t.TempDir(), "codex-device-fail.sh")
+	script := `#!/bin/sh
+printf 'Visit https://auth.openai.com/codex/device\n'
+printf 'Enter one-time code: XYZ-9876\n'
+sleep 0.1
+printf 'Authorization: Bearer leaked_bearer_token_11111\n' >&2
+printf 'Still waiting... remote error 403 at https://auth.openai.com/codex/device?token=secret999\n' >&2
+exit 1
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var authViews []protocol.AgentAuthSessionView
+	mgr := NewAgentAuthManager(AgentAuthManagerConfig{
+		MachineID: "dev-node",
+		Timeout:   10 * time.Second,
+		OnUpdate: func(v protocol.AgentAuthSessionView) {
+			mu.Lock()
+			authViews = append(authViews, v)
+			mu.Unlock()
+		},
+		ProbeACPFn: func(context.Context, protocol.Adapter) (ACPAuthHandle, error) {
+			return nil, errors.New("skip acp")
+		},
+		ResolveCLILoginFn: func(protocol.Adapter, string) (CLIAuthLaunchSpec, error) {
+			return CLIAuthLaunchSpec{Bin: scriptPath, MethodID: "codex_device_auth"}, nil
+		},
+	})
+	defer mgr.Close()
+
+	startView, err := mgr.Start(context.Background(), protocol.AdapterCodex, "codex_device_auth")
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	errView := waitAuthStatus(t, mgr, startView.SessionID, protocol.AdapterCodex, protocol.AgentAuthError, 5*time.Second)
+	if errView.ErrorCode != AuthErrProcessFailed {
+		t.Fatalf("expected process failed error, got %+v", errView)
+	}
+	if !strings.Contains(errView.OutputTail, "XYZ-9876") || !strings.Contains(errView.OutputTail, "https://auth.openai.com/codex/device") {
+		t.Fatalf("expected sanitized OutputTail on failure, got %q", errView.OutputTail)
+	}
+	if strings.Contains(errView.OutputTail, "leaked_bearer_token_11111") || strings.Contains(errView.OutputTail, "secret999") {
+		t.Fatalf("secret leaked into OutputTail: %q", errView.OutputTail)
+	}
+	mu.Lock()
+	sawCode := false
+	for _, v := range authViews {
+		if v.Status == protocol.AgentAuthAuthorization && v.UserCode == "XYZ-9876" {
+			sawCode = true
+		}
+		if v.Status == protocol.AgentAuthAuthorization && sawCode && v.UserCode == "" {
+			mu.Unlock()
+			t.Fatalf("UserCode was clobbered by a later chunk: %+v", v)
+		}
+	}
+	mu.Unlock()
+	if !sawCode {
+		t.Fatalf("expected Authorization view with UserCode=XYZ-9876")
+	}
+}
+
+func TestAuthSessionTimeoutRelaxationAndCodexCLIBinPriority(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		base     time.Duration
+		methodID string
+		parsed   *ParsedAgentAuthorization
+		want     time.Duration
+	}{
+		{"plain_short_test_timeout", 200 * time.Millisecond, "", nil, 200 * time.Millisecond},
+		{"expires_120s_clamped_to_5m", 5 * time.Minute, "claude-ai-login", &ParsedAgentAuthorization{ExpiresInSeconds: 120}, 5 * time.Minute},
+		{"expires_900s_relaxed_to_15m", 5 * time.Minute, "codex_device_auth", &ParsedAgentAuthorization{ExpiresInSeconds: 900}, 15 * time.Minute},
+		{"expires_3600s_capped_at_15m", 5 * time.Minute, "codex_device_auth", &ParsedAgentAuthorization{ExpiresInSeconds: 3600}, 15 * time.Minute},
+		{"device_method_without_expires_15m", 5 * time.Minute, "chat-gpt-device-code", nil, 15 * time.Minute},
+		{"parsed_user_code_without_expires_15m", 5 * time.Minute, "oauth", &ParsedAgentAuthorization{UserCode: "ABCD-1234"}, 15 * time.Minute},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := effectiveAuthSessionTimeout(tc.base, tc.methodID, tc.parsed); got != tc.want {
+				t.Fatalf("effectiveAuthSessionTimeout(%v, %q, %+v) = %v, want %v", tc.base, tc.methodID, tc.parsed, got, tc.want)
+			}
+		})
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	dir := testutil.TempDir(t)
+	sysBinDir := filepath.Join(dir, "sysbin")
+	managedBinDir := filepath.Join(dir, "data", "acp-adapters", "node_modules", ".bin")
+	customBinDir := filepath.Join(dir, "custom")
+	for _, d := range []string{sysBinDir, managedBinDir, customBinDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeExec := func(p string) string {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	managedCodex := writeExec(filepath.Join(managedBinDir, "codex"))
+	sysCodex := writeExec(filepath.Join(sysBinDir, "codex"))
+	customCodex := writeExec(filepath.Join(customBinDir, "codex-custom"))
+
+	am := &AgentManager{
+		cfg:        AgentManagerConfig{DataDir: filepath.Join(dir, "data")},
+		mergedPATH: sysBinDir + string(os.PathListSeparator) + managedBinDir,
+		hubConfigs: map[string]protocol.RunnerAgentConfig{},
+		probes:     map[protocol.Adapter]protocol.AgentProbe{},
+		capCache:   map[string]cachedAgentCaps{},
+	}
+	authMgr := NewAgentAuthManager(AgentAuthManagerConfig{MachineID: "dev-node", AgentMgr: am})
+	defer authMgr.Close()
+
+	// 1. Explicit hub MainCLIBin wins over system PATH and managed bin.
+	am.hubConfigs[string(protocol.AdapterCodex)] = protocol.RunnerAgentConfig{MainCLIBin: customCodex}
+	if got := authMgr.resolveCodexCLIBin(); got != customCodex {
+		t.Fatalf("expected explicit mainCliBin %q, got %q", customCodex, got)
+	}
+	// 2. Without explicit MainCLIBin, system PATH wins over managed bin.
+	am.hubConfigs[string(protocol.AdapterCodex)] = protocol.RunnerAgentConfig{}
+	if got := authMgr.resolveCodexCLIBin(); got != sysCodex {
+		t.Fatalf("expected system PATH codex %q before managed %q, got %q", sysCodex, managedCodex, got)
+	}
+	// 3. When system PATH lacks codex, falls back to managed adapter bin.
+	am.mergedPATH = managedBinDir
+	if got := authMgr.resolveCodexCLIBin(); got != managedCodex {
+		t.Fatalf("expected managed fallback codex %q, got %q", managedCodex, got)
+	}
+}
+
+func TestPiDomesticMethodOrderAuthProvidersAndNativeLogout(t *testing.T) {
+	t.Parallel()
+
+	// 1. Domestic MiniMax CN strictly precedes overseas MiniMax, and both Qwen Coding Plan variants are synthesized.
+	base := []protocol.AgentAuthMethod{
+		{ID: "oauth:anthropic", Name: "Anthropic 账号登录", Kind: "acp"},
+		localizePiAuthMethod(protocol.AgentAuthMethod{ID: "api-key:minimax", Name: "MiniMax API key", Kind: "api_key"}),
+		{ID: "api-key:openai", Name: "OpenAI API Key", Kind: "api_key"},
+	}
+	meta := map[string]acpAPIKeyMethodInfo{}
+	aug := augmentPiDomesticAPIKeyMethods(base, meta)
+	idxOf := func(list []protocol.AgentAuthMethod, id string) int {
+		for i, m := range list {
+			if m.ID == id {
+				return i
+			}
+		}
+		return -1
+	}
+	cnIdx := idxOf(aug, "api-key:minimax-cn")
+	intlIdx := idxOf(aug, "api-key:minimax")
+	if cnIdx < 0 || intlIdx < 0 || cnIdx >= intlIdx {
+		t.Fatalf("expected api-key:minimax-cn before api-key:minimax, got cn=%d intl=%d (%+v)", cnIdx, intlIdx, aug)
+	}
+	qTeamIdx := idxOf(aug, "api-key:qwen-token-plan-cn")
+	qIndIdx := idxOf(aug, "api-key:qwen-token-plan-individual-cn")
+	if qTeamIdx < 0 || aug[qTeamIdx].Name != "通义千问 Coding Plan 团队版 API Key" {
+		t.Fatalf("unexpected qwen team entry: %+v", aug)
+	}
+	if qIndIdx < 0 || aug[qIndIdx].Name != "通义千问 Coding Plan 个人版 API Key" {
+		t.Fatalf("unexpected qwen individual entry: %+v", aug)
+	}
+	if _, ok := meta["api-key:qwen-token-plan-individual-cn"]; !ok {
+		t.Fatalf("expected synthesized qwen individual in apiKeyMethods")
+	}
+	// Reordering also applies when pi-acp already advertised both in overseas-first order.
+	prePresent := []protocol.AgentAuthMethod{
+		{ID: "api-key:minimax", Name: "MiniMax 海外站 API Key (minimax.io)", Kind: "api_key"},
+		{ID: "api-key:minimax-cn", Name: "MiniMax 国内站 API Key (minimaxi.com)", Kind: "api_key"},
+	}
+	reordered := augmentPiDomesticAPIKeyMethods(prePresent, map[string]acpAPIKeyMethodInfo{})
+	if idxOf(reordered, "api-key:minimax-cn") >= idxOf(reordered, "api-key:minimax") {
+		t.Fatalf("expected minimax-cn reordered before minimax: %+v", reordered)
+	}
+	// Idempotency.
+	if again := augmentPiDomesticAPIKeyMethods(aug, meta); !slices.Equal(again, aug) {
+		t.Fatalf("augmentPiDomesticAPIKeyMethods not idempotent:\nfirst=%+v\nagain=%+v", aug, again)
+	}
+
+	// 2. Real fake pi-acp bridge emitting _auth/status_update and supporting native ACP "logout".
+	if runtime.GOOS == "windows" {
+		return
+	}
+	dir := testutil.TempDir(t)
+	logoutLog := filepath.Join(dir, "logout-reqs.jsonl")
+	fakePiACP := filepath.Join(dir, "pi-acp")
+	bridgeScript := fmt.Sprintf(`#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{"auth":{"logout":{}},"_meta":{"authStatus":{}}},"agentInfo":{"name":"pi-acp","version":"0.3.6"}}}\n' "$id"
+      printf '{"jsonrpc":"2.0","method":"_auth/status_update","params":{"authStatus":{"kind":"authenticated","label":"2 providers","providers":[{"providerId":"minimax","name":"MiniMax","kind":"api_key","label":"API Key"},{"providerId":"openai","name":"OpenAI","kind":"environment","label":"OPENAI_API_KEY"}]}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"pi-sess-1","configOptions":[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"minimax/MiniMax-M2","options":[{"value":"minimax/MiniMax-M2","name":"MiniMax M2"}]}]}}\n' "$id"
+      ;;
+    *'"method":"logout"'*)
+      printf '%%s\n' "$line" >> %q
+      case "$line" in
+        *'"provider":"minimax"'*)
+          printf '{"jsonrpc":"2.0","id":%%s,"result":{"_meta":{"pi":{"logout":{"cleared":["minimax"]},"authStatus":{"kind":"authenticated","label":"1 provider","providers":[{"providerId":"openai","name":"OpenAI","kind":"environment","label":"OPENAI_API_KEY"}]}}}}}\n' "$id"
+          ;;
+        *'"all":true'*)
+          printf '{"jsonrpc":"2.0","id":%%s,"result":{"_meta":{"pi":{"logout":{"cleared":["minimax","anthropic"]},"authStatus":{"kind":"none","label":"Not logged in","providers":[]}}}}}\n' "$id"
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%%s,"error":{"code":-32602,"message":"missing logout scope"}}\n' "$id"
+          ;;
+      esac
+      ;;
+  esac
+done
+`, logoutLog)
+	if err := os.WriteFile(fakePiACP, []byte(bridgeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	am := &AgentManager{
+		cfg:               AgentManagerConfig{DataDir: dir, RunnerVersion: "0.3.30"},
+		mergedPATH:        dir,
+		hubConfigs:        map[string]protocol.RunnerAgentConfig{},
+		probes:            map[protocol.Adapter]protocol.AgentProbe{},
+		capCache:          map[string]cachedAgentCaps{},
+		unavailableModels: map[protocol.Adapter]map[string]string{},
+	}
+
+	probe := am.ProbeOne(context.Background(), protocol.AdapterPi)
+	if probe.State != protocol.AgentStateReady || len(probe.AuthProviders) != 2 {
+		t.Fatalf("expected pi probe ready with 2 authProviders, got %+v", probe)
+	}
+	if probe.AuthProviders[0].ProviderID != "minimax" || !probe.AuthProviders[0].Removable || probe.AuthProviders[0].Kind != "api_key" {
+		t.Fatalf("expected removable api_key provider minimax, got %+v", probe.AuthProviders[0])
+	}
+	if probe.AuthProviders[1].ProviderID != "openai" || probe.AuthProviders[1].Removable || probe.AuthProviders[1].Kind != "environment" {
+		t.Fatalf("expected non-removable env provider openai, got %+v", probe.AuthProviders[1])
+	}
+
+	cleared, remaining, err := am.LogoutPiACP(context.Background(), "minimax")
+	if err != nil {
+		t.Fatalf("LogoutPiACP(minimax): %v", err)
+	}
+	if !slices.Equal(cleared, []string{"minimax"}) || len(remaining) != 1 || remaining[0].ProviderID != "openai" {
+		t.Fatalf("unexpected single logout result: cleared=%v remaining=%+v", cleared, remaining)
+	}
+
+	clearedAll, remainingAll, err := am.LogoutPiACP(context.Background(), "")
+	if err != nil {
+		t.Fatalf("LogoutPiACP(all): %v", err)
+	}
+	if !slices.Equal(clearedAll, []string{"minimax", "anthropic"}) || len(remainingAll) != 0 {
+		t.Fatalf("unexpected all logout result: cleared=%v remaining=%+v", clearedAll, remainingAll)
+	}
+
+	rawReqs, err := os.ReadFile(logoutLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawReqs), `"provider":"minimax"`) || !strings.Contains(string(rawReqs), `"all":true`) {
+		t.Fatalf("expected native ACP logout _meta payloads, got:\n%s", string(rawReqs))
+	}
+
+	// Verify parsePiAuthStatusFromMeta directly.
+	metaObj, err := acp.NewMeta(map[string]any{
+		"pi": map[string]any{
+			"authStatus": map[string]any{
+				"kind": "authenticated",
+				"providers": []map[string]any{
+					{"providerId": "minimax-cn", "name": "MiniMax CN", "kind": "api_key", "label": "API Key"},
+					{"providerId": "anthropic", "name": "Anthropic", "kind": "oauth", "label": "OAuth"},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedProviders, ok := parsePiAuthStatusFromMeta(metaObj)
+	if !ok || len(parsedProviders) != 2 || !parsedProviders[0].Removable || !parsedProviders[1].Removable {
+		t.Fatalf("unexpected parsePiAuthStatusFromMeta: ok=%v providers=%+v", ok, parsedProviders)
+	}
+}
+
+func TestLiveInferenceProbeAndUnavailableModelWriteback(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	makeFakeBridge := func(t *testing.T, mode string) *AgentManager {
+		t.Helper()
+		dir := testutil.TempDir(t)
+		bridgePath := filepath.Join(dir, "pi-acp")
+		script := fmt.Sprintf(`#!/bin/sh
+MODE=%q
+while IFS= read -r line; do
+  id=$(printf '%%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}},"agentInfo":{"name":"pi-acp","version":"0.3.6"}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"live-s1","configOptions":[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"minimax/MiniMax-M2","options":[{"value":"minimax/MiniMax-M2","name":"MiniMax M2"},{"value":"claude-opus-5-6[1m]","name":"Opus 1M"}]}]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      if [ "$MODE" = "unusable_model" ]; then
+        printf '{"jsonrpc":"2.0","id":%%s,"error":{"code":-32000,"message":"UNUSABLE_MODEL: model is not available for your account"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%%s,"result":{"configOptions":[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"minimax/MiniMax-M2","options":[{"value":"minimax/MiniMax-M2","name":"MiniMax M2"}]}]}}\n' "$id"
+      fi
+      ;;
+    *'"method":"session/prompt"'*)
+      if [ "$MODE" = "ok" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"live-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OK"}}}}\n'
+        printf '{"jsonrpc":"2.0","id":%%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      elif [ "$MODE" = "retry_then_401" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"live-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"_Retrying (attempt 1/3, waiting 1s): 401 invalid api key_"},"_meta":{"pi":{"notice":"auto_retry"}}}}}\n'
+        printf '{"jsonrpc":"2.0","id":%%s,"error":{"code":-32000,"message":"401 unauthorized: invalid api key sk-secret-should-redact-12345 for api.minimax.io"}}\n' "$id"
+      fi
+      ;;
+    *'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+`, mode)
+		if err := os.WriteFile(bridgePath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return &AgentManager{
+			cfg:               AgentManagerConfig{DataDir: dir, RunnerVersion: "0.3.30"},
+			mergedPATH:        dir,
+			hubConfigs:        map[string]protocol.RunnerAgentConfig{},
+			probes:            map[protocol.Adapter]protocol.AgentProbe{},
+			capCache:          map[string]cachedAgentCaps{},
+			unavailableModels: map[protocol.Adapter]map[string]string{},
+		}
+	}
+
+	// 1. Live prompt succeeds on first valid chunk.
+	amOK := makeFakeBridge(t, "ok")
+	probeOK, _, err := amOK.TestAgentWithOptions(context.Background(), protocol.AdapterPi, TestAgentOptions{
+		LivePrompt: true,
+		Model:      "minimax/MiniMax-M2",
+	})
+	if err != nil {
+		t.Fatalf("expected live prompt ok, got err=%v probe=%+v", err, probeOK)
+	}
+	if probeOK.LastTest == nil || !probeOK.LastTest.OK || !probeOK.LastTest.Live || probeOK.LastTest.Model != "minimax/MiniMax-M2" {
+		t.Fatalf("unexpected live LastTest: %+v", probeOK.LastTest)
+	}
+
+	// 2. Auto-retry notice chunk MUST NOT be mistaken for success; 401 error is sanitized and persisted on LastTest.
+	am401 := makeFakeBridge(t, "retry_then_401")
+	probe401, _, err := am401.TestAgentWithOptions(context.Background(), protocol.AdapterPi, TestAgentOptions{
+		LivePrompt: true,
+	})
+	if err == nil {
+		t.Fatalf("expected live prompt 401 failure, got ok probe=%+v", probe401)
+	}
+	if probe401.LastTest == nil || probe401.LastTest.OK || !probe401.LastTest.Live {
+		t.Fatalf("expected failed live LastTest, got %+v", probe401.LastTest)
+	}
+	if !strings.Contains(probe401.LastTest.Error, "401") || strings.Contains(probe401.LastTest.Error, "sk-secret-should-redact-12345") {
+		t.Fatalf("expected sanitized 401 reason without secret, got %q", probe401.LastTest.Error)
+	}
+	if probe401.State != protocol.AgentStateNeedsLogin {
+		t.Fatalf("expected default-model 401 live test to mark needs_login, got %s", probe401.State)
+	}
+
+	// 3. Unusable model marks probe.UnavailableModels, survives probe snapshots, and clears on env change or re-login.
+	amModel := makeFakeBridge(t, "unusable_model")
+	probeUnavail, _, err := amModel.TestAgentWithOptions(context.Background(), protocol.AdapterPi, TestAgentOptions{
+		LivePrompt: true,
+		Model:      "claude-opus-5-6[1m]",
+	})
+	if err == nil {
+		t.Fatalf("expected unusable model error")
+	}
+	if probeUnavail.State != protocol.AgentStateReady {
+		t.Fatalf("expected adapter to remain ready when only one model is unusable, got %s", probeUnavail.State)
+	}
+	if probeUnavail.UnavailableModels["claude-opus-5-6[1m]"] == "" {
+		t.Fatalf("expected unavailableModels entry for claude-opus-5-6[1m], got %+v", probeUnavail.UnavailableModels)
+	}
+	// Transient timeout errors must NOT mark models unavailable.
+	if reason := classifyUnavailableModelReason(context.DeadlineExceeded); reason != "" {
+		t.Fatalf("expected empty reason for DeadlineExceeded, got %q", reason)
+	}
+	// Switching env clears unavailableModels.
+	amModel.ApplyHubConfig(protocol.RunnerConfigPayload{
+		ConfigRev: 2,
+		Agents: map[string]protocol.RunnerAgentConfig{
+			string(protocol.AdapterPi): {Env: map[string]string{"MINIMAX_API_KEY": "new-key"}},
+		},
+	})
+	amModel.mu.RLock()
+	remainingUnavail := amModel.snapshotUnavailableModelsLocked(protocol.AdapterPi)
+	amModel.mu.RUnlock()
+	if len(remainingUnavail) != 0 {
+		t.Fatalf("expected env change to clear unavailableModels, got %+v", remainingUnavail)
+	}
+
+	// Session config failure write-back via Runner.applyAndVerifyConfigForAdapter.
+	amModel.RecordUnavailableModel(protocol.AdapterPi, "x", "old")
+	amModel.ClearUnavailableModels(protocol.AdapterPi)
+	r := &Runner{agentMgr: amModel, cfg: Config{ConfigApplyTimeout: 5 * time.Second}}
+	fakeDrv := &errSetConfigDriver{err: errors.New("not available for your account")}
+	_, _, cfgErr := r.applyAndVerifyConfigForAdapter(
+		context.Background(),
+		protocol.AdapterPi,
+		fakeDrv,
+		"sid-1",
+		map[string]string{"model": "claude-opus-5-6[1m]"},
+		nil,
+		nil,
+	)
+	if cfgErr == nil {
+		t.Fatalf("expected SetConfigOption error")
+	}
+	amModel.mu.RLock()
+	gotUnavail := amModel.snapshotUnavailableModelsLocked(protocol.AdapterPi)
+	amModel.mu.RUnlock()
+	if gotUnavail["claude-opus-5-6[1m]"] == "" {
+		t.Fatalf("expected applyAndVerifyConfigForAdapter to record unavailable model, got %+v", gotUnavail)
+	}
+	// Verify JSON marshaling of AgentProbe includes unavailableModels.
+	raw, _ := json.Marshal(protocol.AgentProbe{Adapter: protocol.AdapterPi, UnavailableModels: gotUnavail})
+	if !strings.Contains(string(raw), "claude-opus-5-6[1m]") {
+		t.Fatalf("expected marshaled probe to contain unavailable model: %s", string(raw))
+	}
+}
+
+func TestDualTrackMissingMainCLIAndNPMErrorExtraction(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	dir := testutil.TempDir(t)
+	if err := os.WriteFile(filepath.Join(dir, "npm"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	am := &AgentManager{
+		cfg:        AgentManagerConfig{DataDir: dir},
+		mergedPATH: dir,
+		hubConfigs: map[string]protocol.RunnerAgentConfig{},
+		probes:     map[protocol.Adapter]protocol.AgentProbe{},
+		capCache:   map[string]cachedAgentCaps{},
+	}
+
+	// Claude lacks main CLI and InstallPackages does not include claude -> AgentStateNotInstalled + missing_main_cli.
+	claudeNoMain := am.ProbeOne(context.Background(), protocol.AdapterClaude)
+	if claudeNoMain.State != protocol.AgentStateNotInstalled || claudeNoMain.HintCode != "missing_main_cli" {
+		t.Fatalf("expected claude without main CLI to report not_installed/missing_main_cli, got %+v", claudeNoMain)
+	}
+	// Codex bundles @openai/codex and Pi installs @earendil-works/pi-coding-agent -> missing_bridge.
+	for _, adp := range []protocol.Adapter{protocol.AdapterCodex, protocol.AdapterPi} {
+		p := am.ProbeOne(context.Background(), adp)
+		if p.State != protocol.AgentStateMissingBridge || p.HintCode != "missing_bridge" {
+			t.Fatalf("expected %s to report missing_bridge, got %+v", adp, p)
+		}
+	}
+	// Once claude main CLI exists in PATH, Claude reports missing_bridge.
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte("#!/bin/sh\necho 1.0.0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claudeWithMain := am.ProbeOne(context.Background(), protocol.AdapterClaude)
+	if claudeWithMain.State != protocol.AgentStateMissingBridge || claudeWithMain.HintCode != "missing_bridge" {
+		t.Fatalf("expected claude with main CLI to report missing_bridge, got %+v", claudeWithMain)
+	}
+
+	// npm error extraction skips log-path boilerplate and surfaces real reason lines.
+	npm404 := `npm error code E404
+npm error 404 Not Found - GET https://registry.npmjs.org/@scope/missing - Not found
+npm error 404
+npm error 404  '@scope/missing@9.9.9' is not in this registry.
+npm error 404
+npm error 404 Note that you can also install from a
+npm error 404 tarball, folder, http url, or git url.
+npm error A complete log of this run can be found in: /home/orbit/.npm/_logs/2026-12-30-debug-0.log`
+	got404 := extractNPMInstallError(npm404)
+	if strings.Contains(got404, "complete log") || !strings.Contains(got404, "is not in this registry") {
+		t.Fatalf("expected real 404 cause, got %q", got404)
+	}
+
+	npmNet := `npm ERR! code ENOTFOUND
+npm ERR! syscall getaddrinfo
+npm ERR! errno ENOTFOUND
+npm ERR! network request to https://registry.npmjs.org/foo failed, reason: getaddrinfo ENOTFOUND registry.npmjs.org
+npm ERR! network This is a problem related to network connectivity.
+npm ERR! A complete log of this run can be found in:
+npm ERR!     /home/orbit/.npm/_logs/2026-12-30-debug.log`
+	gotNet := extractNPMInstallError(npmNet)
+	if strings.Contains(gotNet, "complete log") || strings.Contains(gotNet, "_logs") || !strings.Contains(gotNet, "getaddrinfo ENOTFOUND") {
+		t.Fatalf("expected real network cause, got %q", gotNet)
+	}
+}
+
+type errSetConfigDriver struct {
+	err error
+}
+
+func (*errSetConfigDriver) Start(context.Context, SessionUpdateHandler, PermissionHandler) error {
+	return nil
+}
+func (*errSetConfigDriver) Close(context.Context) error          { return nil }
+func (*errSetConfigDriver) SupportsResume() bool                 { return false }
+func (*errSetConfigDriver) SupportsLoad() bool                   { return false }
+func (*errSetConfigDriver) SupportsMetaSystemPrompt() bool       { return false }
+func (*errSetConfigDriver) SupportsImagePrompt() bool            { return false }
+func (*errSetConfigDriver) SupportsAudioPrompt() bool            { return false }
+func (*errSetConfigDriver) IsSessionLiveInMemory(acp.SessionId) bool { return false }
+func (*errSetConfigDriver) NewSession(context.Context, string, string) (acp.NewSessionResponse, error) {
+	return acp.NewSessionResponse{}, nil
+}
+func (*errSetConfigDriver) ResumeSession(context.Context, acp.SessionId, string) (acp.ResumeSessionResponse, error) {
+	return acp.ResumeSessionResponse{}, nil
+}
+func (*errSetConfigDriver) LoadSession(context.Context, acp.SessionId, string) (acp.LoadSessionResponse, error) {
+	return acp.LoadSessionResponse{}, nil
+}
+func (*errSetConfigDriver) CloseSession(context.Context, acp.SessionId) error { return nil }
+func (d *errSetConfigDriver) SetConfigOption(context.Context, acp.SessionId, string, string) (acp.SetSessionConfigOptionResponse, error) {
+	return acp.SetSessionConfigOptionResponse{}, d.err
+}
+func (*errSetConfigDriver) SetSessionMode(context.Context, acp.SessionId, string) (acp.SetSessionModeResponse, error) {
+	return acp.SetSessionModeResponse{}, nil
+}
+func (*errSetConfigDriver) Prompt(context.Context, acp.SessionId, string) (acp.PromptResponse, error) {
+	return acp.PromptResponse{}, nil
+}
+func (*errSetConfigDriver) PromptBlocks(context.Context, acp.SessionId, []acp.ContentBlock) (acp.PromptResponse, error) {
+	return acp.PromptResponse{}, nil
+}
+func (*errSetConfigDriver) Cancel(context.Context, acp.SessionId) error { return nil }

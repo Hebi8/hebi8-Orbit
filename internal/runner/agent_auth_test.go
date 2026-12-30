@@ -634,18 +634,18 @@ func TestAgentAuthCodexAPIKeyUsesManagedBinAndInputRequired(t *testing.T) {
 
 	managedCodex := filepath.Join(managedBinDir, "codex")
 	if err := os.WriteFile(managedCodex, []byte(fmt.Sprintf(`#!/bin/sh
+echo "decoy" > %q
+exit 1
+`, decoyMarker)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pathCodex := filepath.Join(pathBinDir, "codex")
+	if err := os.WriteFile(pathCodex, []byte(fmt.Sprintf(`#!/bin/sh
 printf '%%s' "$*" > %q
 read key
 printf '%%s' "$key" > %q
 exit 0
 `, managedArgsOut, managedKeyOut)), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	decoyCodex := filepath.Join(pathBinDir, "codex")
-	if err := os.WriteFile(decoyCodex, []byte(fmt.Sprintf(`#!/bin/sh
-echo "decoy" > %q
-exit 1
-`, decoyMarker)), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -700,7 +700,7 @@ exit 1
 		t.Fatalf("ACP authenticate must NOT be called for codex api-key option")
 	}
 	if _, err := os.Stat(decoyMarker); err == nil {
-		t.Fatalf("expected managed .bin/codex to be preferred over PATH codex")
+		t.Fatalf("expected PATH codex to be preferred over managed .bin/codex")
 	}
 	gotArgs, _ := os.ReadFile(managedArgsOut)
 	if strings.TrimSpace(string(gotArgs)) != "login --with-api-key" {
@@ -1234,10 +1234,10 @@ func TestAgentAuthWebClosureNormalizationAndRouting(t *testing.T) {
 	}
 	apiKeyMeta := map[string]acpAPIKeyMethodInfo{"api-key:minimax": {Name: piNorm[1].Name, Description: piNorm[1].Description}}
 	aug := augmentPiDomesticAPIKeyMethods(piNorm, apiKeyMeta)
-	if len(aug) != 8 || aug[2].ID != "api-key:minimax-cn" || aug[2].Name != "MiniMax 国内站 API Key (minimaxi.com)" || aug[3].ID != "api-key:zai-coding-cn" || aug[4].ID != "api-key:moonshotai-cn" || aug[5].ID != "api-key:qwen-token-plan-cn" || aug[6].ID != "api-key:openai" {
+	if len(aug) != 9 || aug[1].ID != "api-key:minimax-cn" || aug[1].Name != "MiniMax 国内站 API Key (minimaxi.com)" || aug[2].ID != "api-key:minimax" || aug[3].ID != "api-key:zai-coding-cn" || aug[4].ID != "api-key:moonshotai-cn" || aug[5].ID != "api-key:qwen-token-plan-cn" || aug[6].ID != "api-key:qwen-token-plan-individual-cn" || aug[7].ID != "api-key:openai" {
 		t.Fatalf("unexpected augmented pi methods: %+v", aug)
 	}
-	for _, id := range []string{"api-key:minimax-cn", "api-key:zai-coding-cn", "api-key:moonshotai-cn", "api-key:qwen-token-plan-cn"} {
+	for _, id := range []string{"api-key:minimax-cn", "api-key:zai-coding-cn", "api-key:moonshotai-cn", "api-key:qwen-token-plan-cn", "api-key:qwen-token-plan-individual-cn"} {
 		if _, ok := apiKeyMeta[id]; !ok {
 			t.Fatalf("synthesized %s missing from apiKeyMethods", id)
 		}

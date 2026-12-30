@@ -135,12 +135,8 @@ func mergeMachineAgents(
 		// SystemPrompt is strictly Hub-managed; always project the current effective value (including empty after clearing).
 		probe.SystemPrompt = ec.SystemPrompt
 		if hasEff {
-			if ec.DefaultModel != "" {
-				probe.DefaultModel = ec.DefaultModel
-			}
-			if ec.DefaultEffort != "" {
-				probe.DefaultEffort = ec.DefaultEffort
-			}
+			probe.DefaultModel = ec.DefaultModel
+			probe.DefaultEffort = ec.DefaultEffort
 			if ec.MaxLiveWorkers > 0 && !slices.Contains(locked, "maxLiveWorkers") {
 				probe.MaxLiveWorkers = ec.MaxLiveWorkers
 			}
@@ -355,7 +351,26 @@ func (s *Server) handleTestMachineAgent(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusNotImplemented, "ERR_CAPABILITY_UNSUPPORTED", "runner does not support remote agent test")
 		return
 	}
-	res, err := s.runners.CallRPC(r.Context(), machineID, "test_agent", map[string]any{"adapter": string(adp)}, 60*time.Second)
+	var req protocol.TestMachineAgentRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<14)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
+			return
+		}
+	}
+	model := strings.TrimSpace(req.Model)
+	if len(model) > 256 || strings.ContainsAny(model, "\r\n\x00") {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "invalid model")
+		return
+	}
+	rpcArgs := map[string]any{"adapter": string(adp)}
+	if req.LivePrompt {
+		rpcArgs["livePrompt"] = true
+	}
+	if model != "" {
+		rpcArgs["model"] = model
+	}
+	res, err := s.runners.CallRPC(r.Context(), machineID, "test_agent", rpcArgs, 60*time.Second)
 	if err != nil {
 		writeAPIError(w, http.StatusBadGateway, "ERR_RUNNER_RPC", err.Error())
 		return
@@ -535,14 +550,24 @@ func (s *Server) handleUpdateMachineAgent(w http.ResponseWriter, r *http.Request
 		})
 	}
 
-	// Update cached probes enabled state immediately if runner is offline.
+	// Update cached probes immediately so enabled=false and cleared defaults never wait on async runner re-probe.
 	probes, _ := s.store.GetMachineAgentProbes(r.Context(), machineID)
-	if req.Enabled != nil && len(probes) > 0 {
+	clearModel := req.DefaultModel != nil && strings.TrimSpace(*req.DefaultModel) == ""
+	clearEffort := req.DefaultEffort != nil && strings.TrimSpace(*req.DefaultEffort) == ""
+	if (req.Enabled != nil || clearModel || clearEffort) && len(probes) > 0 {
 		for i := range probes {
 			if probes[i].Adapter == adp {
-				probes[i].Enabled = *req.Enabled
-				if !*req.Enabled {
-					probes[i].State = protocol.AgentStateDisabled
+				if req.Enabled != nil {
+					probes[i].Enabled = *req.Enabled
+					if !*req.Enabled {
+						probes[i].State = protocol.AgentStateDisabled
+					}
+				}
+				if clearModel {
+					probes[i].DefaultModel = ""
+				}
+				if clearEffort {
+					probes[i].DefaultEffort = ""
 				}
 			}
 		}
@@ -571,9 +596,52 @@ func (s *Server) handleUpdateMachineAgent(w http.ResponseWriter, r *http.Request
 	})
 }
 
+func (s *Server) isAdapterExplicitlyDisabled(ctx context.Context, machineID string, adp protocol.Adapter) bool {
+	if s == nil || s.store == nil || !protocol.SessionAdapter(adp).IsValid() {
+		return false
+	}
+	settings, _, err := s.store.GetMachineAgentSettings(ctx, machineID)
+	if err != nil {
+		return false
+	}
+	if cfg, ok := settings[string(adp)]; ok && cfg.Enabled != nil && !*cfg.Enabled {
+		return true
+	}
+	return false
+}
+
+func (s *Server) effectiveReportedAdapters(ctx context.Context, machineID string) []protocol.Adapter {
+	raw := s.runners.ReportedAdapters(machineID)
+	if len(raw) == 0 || s.store == nil {
+		return raw
+	}
+	settings, _, err := s.store.GetMachineAgentSettings(ctx, machineID)
+	if err != nil || len(settings) == 0 {
+		return raw
+	}
+	out := make([]protocol.Adapter, 0, len(raw))
+	for _, adp := range raw {
+		if cfg, ok := settings[string(adp)]; ok && cfg.Enabled != nil && !*cfg.Enabled {
+			continue
+		}
+		out = append(out, adp)
+	}
+	return out
+}
+
 func (s *Server) pickReadyAdapterForMachine(ctx context.Context, machineID string) protocol.Adapter {
+	settings, _, _ := s.store.GetMachineAgentSettings(ctx, machineID)
+	isEnabled := func(adp protocol.Adapter) bool {
+		if cfg, ok := settings[string(adp)]; ok && cfg.Enabled != nil && !*cfg.Enabled {
+			return false
+		}
+		return true
+	}
 	if probes, err := s.store.GetMachineAgentProbes(ctx, machineID); err == nil {
 		for _, pref := range protocol.Phase1ImplementedSessionAdapters {
+			if !isEnabled(pref) {
+				continue
+			}
 			for _, p := range probes {
 				if p.Adapter == pref && p.State == protocol.AgentStateReady && p.Enabled {
 					return pref
@@ -581,8 +649,13 @@ func (s *Server) pickReadyAdapterForMachine(ctx context.Context, machineID strin
 			}
 		}
 	}
-	if reported := s.runners.ReportedAdapters(machineID); len(reported) > 0 {
+	if reported := s.effectiveReportedAdapters(ctx, machineID); len(reported) > 0 {
 		return reported[0]
+	}
+	for _, pref := range protocol.Phase1ImplementedSessionAdapters {
+		if isEnabled(pref) {
+			return pref
+		}
 	}
 	return protocol.AdapterAgy
 }

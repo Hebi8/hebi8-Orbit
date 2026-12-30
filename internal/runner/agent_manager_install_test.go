@@ -25,20 +25,20 @@ func TestProbeBridgeInstallWithoutMainCLI(t *testing.T) {
 		probes:     map[protocol.Adapter]protocol.AgentProbe{},
 		capCache:   map[string]cachedAgentCaps{},
 	}
-	for _, adp := range []protocol.Adapter{protocol.AdapterClaude, protocol.AdapterCodex} {
-		probe := m.ProbeOne(context.Background(), adp)
-		if probe.MainCLI != "" || probe.HintCode != "missing_npm" {
-			t.Fatalf("%s: %+v", adp, probe)
-		}
+	if probe := m.ProbeOne(context.Background(), protocol.AdapterClaude); probe.MainCLI != "" || probe.State != protocol.AgentStateNotInstalled || probe.HintCode != "missing_main_cli" {
+		t.Fatalf("claude without main CLI: %+v", probe)
+	}
+	if probe := m.ProbeOne(context.Background(), protocol.AdapterCodex); probe.MainCLI != "" || probe.HintCode != "missing_npm" {
+		t.Fatalf("codex without npm: %+v", probe)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "npm"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, adp := range []protocol.Adapter{protocol.AdapterClaude, protocol.AdapterCodex} {
-		probe := m.ProbeOne(context.Background(), adp)
-		if probe.MainCLI != "" || probe.State != protocol.AgentStateMissingBridge || probe.HintCode != "missing_bridge" {
-			t.Fatalf("%s: %+v", adp, probe)
-		}
+	if probe := m.ProbeOne(context.Background(), protocol.AdapterClaude); probe.MainCLI != "" || probe.State != protocol.AgentStateNotInstalled || probe.HintCode != "missing_main_cli" {
+		t.Fatalf("claude without main CLI (with npm): %+v", probe)
+	}
+	if probe := m.ProbeOne(context.Background(), protocol.AdapterCodex); probe.MainCLI != "" || probe.State != protocol.AgentStateMissingBridge || probe.HintCode != "missing_bridge" {
+		t.Fatalf("codex with npm: %+v", probe)
 	}
 	// The fake npm installs a working ACP fixture only inside the requested prefix.
 	fakeNPM := `#!/bin/sh

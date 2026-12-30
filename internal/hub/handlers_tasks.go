@@ -1003,15 +1003,7 @@ func (s *Server) followupTaskInternal(
 			createdBy = protocol.TaskCreatedByPA
 		}
 		parentCfg, parentRes, _ := s.store.GetTaskExecutionDefaults(ctx, task.TaskID)
-		forkCfg := map[string]string{}
-		for k, v := range parentCfg {
-			forkCfg[k] = v
-		}
-		for k, v := range req.Config {
-			if strings.TrimSpace(v) != "" {
-				forkCfg[k] = v
-			}
-		}
+		forkCfg := s.mergeForkFollowupConfig(ctx, task.ProjectID, route.MachineID, task.PreferredAdapter, route.Adapter, parentCfg, req.Config)
 		forkExplicitFull := req.ExplicitFullPermission
 		forkReqMode := strings.TrimSpace(req.Config["mode"])
 		if s.isTaskFullPermission(ctx, task.TaskID, task.ActiveAttemptID) && (forkReqMode == "" || protocol.IsFullBypassMode(forkReqMode)) {
@@ -1225,7 +1217,7 @@ func (s *Server) followupTaskInternal(
 		LocationID:             route.LocationID,
 		Isolation:              effectiveIsolation,
 		RouteExplicit:          routeExplicit,
-		DesiredConfig:          req.Config,
+		DesiredConfig:          s.mergeFollowupAdapterSwitchDefaults(ctx, task.ProjectID, route.MachineID, task.PreferredAdapter, route.Adapter, req.Config),
 		ExplicitFullPermission: req.ExplicitFullPermission,
 		PreserveFullPermission: runnerGuard != nil || reviewGateClear != nil,
 		RequiredResources:      req.RequiredResources,

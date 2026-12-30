@@ -87,11 +87,16 @@ type agentAuthSession struct {
 	id      string
 	adapter protocol.Adapter
 
-	ctx       context.Context
-	cancel    context.CancelFunc
-	cancelled atomic.Bool
-	timedOut  atomic.Bool
-	done      chan struct{}
+	ctx          context.Context
+	cancel       context.CancelFunc
+	startedAt    time.Time
+	timerMu      sync.Mutex
+	timeout      time.Duration
+	timer        *time.Timer
+	timerStopped bool
+	cancelled    atomic.Bool
+	timedOut     atomic.Bool
+	done         chan struct{}
 
 	mu   sync.Mutex
 	view protocol.AgentAuthSessionView
@@ -106,6 +111,51 @@ type agentAuthSession struct {
 
 	methodCh chan string
 	formCh   chan map[string]string
+}
+
+func (s *agentAuthSession) armTimeoutLocked(d time.Duration) {
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	s.timeout = d
+	remaining := time.Until(s.startedAt.Add(d))
+	if remaining <= 0 {
+		remaining = time.Millisecond
+	}
+	expected := d
+	s.timer = time.AfterFunc(remaining, func() {
+		s.timerMu.Lock()
+		if s.timerStopped || s.timeout != expected {
+			s.timerMu.Unlock()
+			return
+		}
+		s.timerMu.Unlock()
+		if !s.cancelled.Load() {
+			s.timedOut.Store(true)
+		}
+		s.cancel()
+		s.terminateResources()
+	})
+}
+
+func (s *agentAuthSession) extendTimeout(target time.Duration) {
+	s.timerMu.Lock()
+	defer s.timerMu.Unlock()
+	if s.timerStopped || target <= s.timeout || s.cancelled.Load() || s.timedOut.Load() || s.ctx.Err() != nil {
+		return
+	}
+	s.armTimeoutLocked(target)
+}
+
+func (s *agentAuthSession) stopTimer() {
+	s.timerMu.Lock()
+	s.timerStopped = true
+	t := s.timer
+	s.timer = nil
+	s.timerMu.Unlock()
+	if t != nil {
+		t.Stop()
+	}
 }
 
 func (s *agentAuthSession) snapshot() protocol.AgentAuthSessionView {
@@ -316,14 +366,16 @@ func (m *AgentAuthManager) Start(ctx context.Context, adp protocol.Adapter, meth
 		}
 	}
 
-	sessCtx, cancel := context.WithTimeout(m.baseCtx, m.cfg.Timeout)
+	sessCtx, cancel := context.WithCancel(m.baseCtx)
 	sessID := "auth_" + ulid.Make().String()
+	now := time.Now()
 	sess := &agentAuthSession{
-		id:      sessID,
-		adapter: adp,
-		ctx:     sessCtx,
-		cancel:  cancel,
-		done:    make(chan struct{}),
+		id:        sessID,
+		adapter:   adp,
+		ctx:       sessCtx,
+		cancel:    cancel,
+		startedAt: now,
+		done:      make(chan struct{}),
 		view: protocol.AgentAuthSessionView{
 			SessionID:        sessID,
 			MachineID:        m.cfg.MachineID,
@@ -332,11 +384,14 @@ func (m *AgentAuthManager) Start(ctx context.Context, adp protocol.Adapter, meth
 			Version:          1,
 			SelectedMethodID: methodID,
 			Message:          "正在准备登录认证...",
-			UpdatedAt:        time.Now().UnixMilli(),
+			UpdatedAt:        now.UnixMilli(),
 		},
 		methodCh: make(chan string, 1),
 		formCh:   make(chan map[string]string, 1),
 	}
+	sess.timerMu.Lock()
+	sess.armTimeoutLocked(effectiveAuthSessionTimeout(m.cfg.Timeout, methodID, nil))
+	sess.timerMu.Unlock()
 	m.activeByAdapter[adp] = sess
 	m.sessions[sessID] = sess
 	m.pruneRetainedLocked()
@@ -378,6 +433,26 @@ func (m *AgentAuthManager) Cancel(sessionID string, adp protocol.Adapter) (proto
 	case <-timer.C:
 	}
 	return sess.snapshot(), nil
+}
+
+// CancelActive cancels any active interactive login session for adp and waits boundedly for cleanup.
+func (m *AgentAuthManager) CancelActive(adp protocol.Adapter) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	sess := m.activeByAdapter[adp]
+	m.mu.Unlock()
+	if sess == nil {
+		return
+	}
+	sess.requestCancel()
+	timer := time.NewTimer(m.cfg.CancelGrace)
+	defer timer.Stop()
+	select {
+	case <-sess.done:
+	case <-timer.C:
+	}
 }
 
 // SubmitInput delivers user method selection, authorization code, API key, or structured form content
@@ -638,6 +713,7 @@ func (m *AgentAuthManager) updateView(sess *agentAuthSession, mutate func(*proto
 		sess.view.Message != before.Message ||
 		sess.view.ErrorCode != before.ErrorCode ||
 		sess.view.Error != before.Error ||
+		sess.view.OutputTail != before.OutputTail ||
 		!slices.Equal(sess.view.AuthMethods, before.AuthMethods) ||
 		!reflect.DeepEqual(sess.view.Form, before.Form)
 	if changed {
@@ -662,6 +738,7 @@ func (m *AgentAuthManager) runSession(sess *agentAuthSession, requestedMethod st
 	runDone := make(chan struct{})
 	defer func() {
 		close(runDone)
+		sess.stopTimer()
 		sess.terminateResources()
 		sess.clearProcess()
 		sess.cancel()
@@ -762,20 +839,29 @@ func (m *AgentAuthManager) finishCancelled(sess *agentAuthSession) {
 		}
 		v.Status = protocol.AgentAuthCancelled
 		resetTransientAuthFields(v)
+		v.OutputTail = ""
 		v.Message, v.ErrorCode, v.Error = "已取消登录", "", ""
 	})
 }
 
 func (m *AgentAuthManager) finishControlledError(sess *agentAuthSession, errCode, fixedMsg string) {
+	m.finishControlledErrorWithTail(sess, errCode, fixedMsg, "")
+}
+
+func (m *AgentAuthManager) finishControlledErrorWithTail(sess *agentAuthSession, errCode, fixedMsg, outputTail string) {
 	if fixedMsg == "" {
 		fixedMsg = "登录认证失败，请重试"
 	}
+	sanitizedTail := SanitizeAuthOutputTail(outputTail)
 	m.updateView(sess, func(v *protocol.AgentAuthSessionView) {
 		if v.Status.IsTerminal() {
 			return
 		}
 		v.Status = protocol.AgentAuthError
 		resetTransientAuthFields(v)
+		if sanitizedTail != "" {
+			v.OutputTail = sanitizedTail
+		}
 		v.Message, v.ErrorCode, v.Error = "", errCode, fixedMsg
 	})
 }
@@ -806,6 +892,7 @@ func (m *AgentAuthManager) finishAuthenticated(sess *agentAuthSession) {
 			}
 			v.Status = protocol.AgentAuthAuthenticated
 			resetTransientAuthFields(v)
+			v.OutputTail = ""
 			v.Message, v.ErrorCode, v.Error = "登录成功，Agent 已就绪", "", ""
 		})
 	case protocol.AgentStateDisabled:
@@ -842,6 +929,7 @@ func (m *AgentAuthManager) runCLILogin(sess *agentAuthSession, requestedMethod s
 }
 
 func (m *AgentAuthManager) runCLISpec(sess *agentAuthSession, spec CLIAuthLaunchSpec) {
+	sess.extendTimeout(effectiveAuthSessionTimeout(m.cfg.Timeout, spec.MethodID, nil))
 	var apiKeyInput string
 	if spec.NeedsAPIKey {
 		prompt := spec.Message
@@ -941,7 +1029,12 @@ func (m *AgentAuthManager) runCLISpec(sess *agentAuthSession, spec CLIAuthLaunch
 	}
 
 	parser := NewAgentAuthOutputParser(sess.adapter, spec.MethodID, spec.AcceptsCode)
-	applyParsed := func(parsed *ParsedAgentAuthorization) {
+	rawTail := newBoundedTailBuffer(maxAgentAuthOutputBufferBytes)
+	applyParsed := func(parsed *ParsedAgentAuthorization, tail string) {
+		sess.extendTimeout(effectiveAuthSessionTimeout(m.cfg.Timeout, spec.MethodID, parsed))
+		sess.procMu.Lock()
+		submitted := sess.codeSubmitted
+		sess.procMu.Unlock()
 		m.updateView(sess, func(v *protocol.AgentAuthSessionView) {
 			if v.Status.IsTerminal() {
 				return
@@ -952,11 +1045,34 @@ func (m *AgentAuthManager) runCLISpec(sess *agentAuthSession, spec CLIAuthLaunch
 			}
 			v.AuthMethods = nil
 			v.AuthorizationURL = parsed.AuthorizationURL
-			v.UserCode = parsed.UserCode
-			v.AcceptsCode = parsed.AcceptsCode
-			v.ExpiresInSeconds = parsed.ExpiresInSeconds
-			v.Message = formatAuthAuthorizationMessage(*parsed)
+			if parsed.UserCode != "" {
+				v.UserCode = parsed.UserCode
+			}
+			v.AcceptsCode = parsed.AcceptsCode && !submitted
+			if parsed.ExpiresInSeconds > 0 {
+				v.ExpiresInSeconds = parsed.ExpiresInSeconds
+			}
+			if tail != "" {
+				v.OutputTail = tail
+			}
+			effectiveParsed := *parsed
+			if effectiveParsed.UserCode == "" {
+				effectiveParsed.UserCode = v.UserCode
+			}
+			effectiveParsed.AcceptsCode = v.AcceptsCode
+			v.Message = formatAuthAuthorizationMessage(effectiveParsed)
 			v.ErrorCode, v.Error = "", ""
+		})
+	}
+	updateTailOnly := func(tail string) {
+		if tail == "" {
+			return
+		}
+		m.updateView(sess, func(v *protocol.AgentAuthSessionView) {
+			if v.Status.IsTerminal() {
+				return
+			}
+			v.OutputTail = tail
 		})
 	}
 	consumeStream := func(r io.Reader) {
@@ -964,13 +1080,21 @@ func (m *AgentAuthManager) runCLISpec(sess *agentAuthSession, spec CLIAuthLaunch
 		for {
 			n, rerr := r.Read(buf)
 			if n > 0 {
-				if parsed, updated := parser.Push(string(buf[:n])); updated {
-					applyParsed(parsed)
+				chunk := string(buf[:n])
+				_, _ = rawTail.Write(buf[:n])
+				tail := SanitizeAuthOutputTail(rawTail.String())
+				if parsed, updated := parser.Push(chunk); updated {
+					applyParsed(parsed, tail)
+				} else {
+					updateTailOnly(tail)
 				}
 			}
 			if rerr != nil {
+				tail := SanitizeAuthOutputTail(rawTail.String())
 				if parsed, updated := parser.Flush(); updated {
-					applyParsed(parsed)
+					applyParsed(parsed, tail)
+				} else {
+					updateTailOnly(tail)
 				}
 				return
 			}
@@ -990,13 +1114,14 @@ func (m *AgentAuthManager) runCLISpec(sess *agentAuthSession, spec CLIAuthLaunch
 	if m.checkInterrupted(sess) {
 		return
 	}
+	finalTail := SanitizeAuthOutputTail(rawTail.String())
 	if waitErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() >= 0 {
-			m.finishControlledError(sess, AuthErrProcessFailed, fmt.Sprintf("登录进程未成功完成（退出码 %d），请重试", exitErr.ExitCode()))
+			m.finishControlledErrorWithTail(sess, AuthErrProcessFailed, fmt.Sprintf("登录进程未成功完成（退出码 %d），请重试", exitErr.ExitCode()), finalTail)
 			return
 		}
-		m.finishControlledError(sess, AuthErrProcessFailed, "登录认证未完成，请重试")
+		m.finishControlledErrorWithTail(sess, AuthErrProcessFailed, "登录认证未完成，请重试", finalTail)
 		return
 	}
 	m.finishAuthenticated(sess)
@@ -1048,13 +1173,12 @@ func (m *AgentAuthManager) resolveManagedAdapterBin(name string) string {
 }
 
 func (m *AgentAuthManager) resolveCodexCLIBin() string {
-	if bin := m.resolveManagedAdapterBin("codex"); bin != "" {
-		return bin
-	}
 	if m.cfg.AgentMgr != nil {
-		return m.cfg.AgentMgr.ResolveMainCLIBin(protocol.AdapterCodex)
+		if bin := m.cfg.AgentMgr.ResolveMainCLIBin(protocol.AdapterCodex); bin != "" {
+			return bin
+		}
 	}
-	return ""
+	return m.resolveManagedAdapterBin("codex")
 }
 
 func (m *AgentAuthManager) resolveClaudeBridgeBin() (string, []string) {

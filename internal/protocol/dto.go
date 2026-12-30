@@ -1499,6 +1499,12 @@ type InstallMachineAgentRequest struct {
 	Upgrade bool `json:"upgrade,omitempty"`
 }
 
+// TestMachineAgentRequest configures an optional live 1-token inference probe on agent testing.
+type TestMachineAgentRequest struct {
+	LivePrompt bool   `json:"livePrompt,omitempty"`
+	Model      string `json:"model,omitempty"`
+}
+
 // MachineAgentActionResponse returns updated agent probe(s) after probe/test/install/update.
 type MachineAgentActionResponse struct {
 	MachineID   string               `json:"machineId"`

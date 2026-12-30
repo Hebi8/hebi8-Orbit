@@ -198,6 +198,7 @@ func (s *Server) registerAgentRoutes(api chi.Router) {
 	api.Post("/machines/{machineId}/agents/{adapter}/test", s.handleTestMachineAgent)
 	api.Post("/machines/{machineId}/agents/{adapter}/install", s.handleInstallMachineAgent)
 	api.Post("/machines/{machineId}/agents/{adapter}/auth/start", s.handleStartAgentAuth)
+	api.Post("/machines/{machineId}/agents/{adapter}/auth/logout", s.handleLogoutAgentAuth)
 	api.Get("/machines/{machineId}/agents/{adapter}/auth/{sessionId}", s.handleGetAgentAuthStatus)
 	api.Post("/machines/{machineId}/agents/{adapter}/auth/{sessionId}/input", s.handleSubmitAgentAuthInput)
 	api.Post("/machines/{machineId}/agents/{adapter}/auth/{sessionId}/cancel", s.handleCancelAgentAuth)
@@ -263,6 +264,12 @@ func (s *Server) handleUpdateGlobalAgentDefault(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	clearModel := req.DefaultModel != nil && strings.TrimSpace(*req.DefaultModel) == ""
+	clearEffort := req.DefaultEffort != nil && strings.TrimSpace(*req.DefaultEffort) == ""
+	if clearModel || clearEffort {
+		s.clearStaleCachedProbeDefaults(r.Context(), adp, clearModel, clearEffort)
+	}
+
 	s.pushEffectiveConfigToAllConnectedRunners(r.Context())
 	s.broker.Notify()
 
@@ -274,4 +281,142 @@ func (s *Server) handleUpdateGlobalAgentDefault(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, protocol.GlobalAgentDefaultsResponse{
 		AgentDefaults: defaults,
 	})
+}
+
+func (s *Server) clearStaleCachedProbeDefaults(ctx context.Context, adp protocol.Adapter, clearModel, clearEffort bool) {
+	if s == nil || s.store == nil || (!clearModel && !clearEffort) {
+		return
+	}
+	machineSet := map[string]struct{}{}
+	if reg, err := s.store.ListRegistryMachines(ctx); err == nil {
+		for id := range reg {
+			machineSet[id] = struct{}{}
+		}
+	}
+	if s.runners != nil {
+		for _, id := range s.runners.ConnectedMachineIDs() {
+			machineSet[id] = struct{}{}
+		}
+	}
+	for mid := range machineSet {
+		localSettings, _, _ := s.store.GetMachineAgentSettings(ctx, mid)
+		lc := localSettings[string(adp)]
+		probes, err := s.store.GetMachineAgentProbes(ctx, mid)
+		if err != nil || len(probes) == 0 {
+			continue
+		}
+		changed := false
+		for i := range probes {
+			if probes[i].Adapter != adp {
+				continue
+			}
+			if clearModel && lc.DefaultModel == "" && probes[i].DefaultModel != "" {
+				probes[i].DefaultModel = ""
+				changed = true
+			}
+			if clearEffort && lc.DefaultEffort == "" && probes[i].DefaultEffort != "" {
+				probes[i].DefaultEffort = ""
+				changed = true
+			}
+		}
+		if changed {
+			if ev, err := s.store.SaveMachineAgentProbes(ctx, mid, probes, nil); err == nil && ev != nil {
+				s.broker.Broadcast(*ev)
+			}
+		}
+	}
+}
+
+func (s *Server) effectiveAdapterModelEffortDefaults(ctx context.Context, projectID, machineID string, adapter protocol.Adapter) (defaultModel, defaultEffort string) {
+	if s == nil || s.store == nil || !protocol.SessionAdapter(adapter).IsValid() {
+		return "", ""
+	}
+	if globalSettings, _, err := s.store.GetMachineAgentSettings(ctx, protocol.GlobalAgentSettingsScope); err == nil {
+		if gc, ok := globalSettings[string(adapter)]; ok {
+			if m := strings.TrimSpace(gc.DefaultModel); m != "" {
+				defaultModel = m
+			}
+			if e := strings.TrimSpace(gc.DefaultEffort); e != "" {
+				defaultEffort = e
+			}
+		}
+	}
+	s.mu.RLock()
+	if pCfg, ok := s.projects.Projects[projectID]; ok {
+		sameAdapter := pCfg.DefaultAdapter == "" || pCfg.DefaultAdapter == adapter
+		if sameAdapter && strings.TrimSpace(pCfg.DefaultModelConfig.Model) != "" {
+			defaultModel = strings.TrimSpace(pCfg.DefaultModelConfig.Model)
+		}
+		if sameAdapter && strings.TrimSpace(pCfg.DefaultModelConfig.ThoughtLevel) != "" {
+			defaultEffort = strings.TrimSpace(pCfg.DefaultModelConfig.ThoughtLevel)
+		}
+	}
+	s.mu.RUnlock()
+	if localSettings, _, err := s.store.GetMachineAgentSettings(ctx, machineID); err == nil {
+		if lc, ok := localSettings[string(adapter)]; ok {
+			if m := strings.TrimSpace(lc.DefaultModel); m != "" {
+				defaultModel = m
+			}
+			if e := strings.TrimSpace(lc.DefaultEffort); e != "" {
+				defaultEffort = e
+			}
+		}
+	}
+	return defaultModel, defaultEffort
+}
+
+func (s *Server) mergeFollowupAdapterSwitchDefaults(
+	ctx context.Context,
+	projectID, machineID string,
+	prevAdapter, nextAdapter protocol.Adapter,
+	reqCfg map[string]string,
+) map[string]string {
+	if nextAdapter == "" || prevAdapter == "" || nextAdapter == prevAdapter {
+		return reqCfg
+	}
+	hasModel := strings.TrimSpace(reqCfg["model"]) != ""
+	hasEffort := strings.TrimSpace(reqCfg["thought_level"]) != "" ||
+		strings.TrimSpace(reqCfg["effort"]) != "" ||
+		strings.TrimSpace(reqCfg["reasoning_effort"]) != ""
+	if hasModel && hasEffort {
+		return reqCfg
+	}
+	defModel, defEffort := s.effectiveAdapterModelEffortDefaults(ctx, projectID, machineID, nextAdapter)
+	if (hasModel || defModel == "") && (hasEffort || defEffort == "") {
+		return reqCfg
+	}
+	out := make(map[string]string, len(reqCfg)+2)
+	for k, v := range reqCfg {
+		out[k] = v
+	}
+	if !hasModel && defModel != "" {
+		out["model"] = defModel
+	}
+	if !hasEffort && defEffort != "" {
+		out["thought_level"] = defEffort
+	}
+	return out
+}
+
+func (s *Server) mergeForkFollowupConfig(
+	ctx context.Context,
+	projectID, machineID string,
+	prevAdapter, nextAdapter protocol.Adapter,
+	parentCfg, reqCfg map[string]string,
+) map[string]string {
+	adapterChanged := nextAdapter != "" && prevAdapter != "" && nextAdapter != prevAdapter
+	out := map[string]string{}
+	for k, v := range parentCfg {
+		if adapterChanged && (k == "model" || k == "thought_level" || k == "effort" || k == "reasoning_effort") {
+			continue
+		}
+		out[k] = v
+	}
+	effectiveReq := s.mergeFollowupAdapterSwitchDefaults(ctx, projectID, machineID, prevAdapter, nextAdapter, reqCfg)
+	for k, v := range effectiveReq {
+		if strings.TrimSpace(v) != "" {
+			out[k] = v
+		}
+	}
+	return out
 }

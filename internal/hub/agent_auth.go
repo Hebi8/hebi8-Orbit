@@ -7,11 +7,13 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
@@ -24,9 +26,23 @@ const (
 	maxHubAuthFormFields       = 16
 	maxHubAuthFormOptions      = 64
 	maxHubRetainedAuthSessions = 64
+	maxHubAuthOutputTailLines  = 6
+	maxHubAuthOutputTailRunes  = 600
 )
 
-var reHubStrictUserCode = regexp.MustCompile(`^[A-Za-z0-9]{3,8}(?:-[A-Za-z0-9]{3,8})+$`)
+var (
+	reHubStrictUserCode   = regexp.MustCompile(`^[A-Za-z0-9]{3,8}(?:-[A-Za-z0-9]{3,8})+$`)
+	reHubANSIOSC          = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	reHubANSICSI          = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+	reHubANSIEsc          = regexp.MustCompile(`\x1b[@-Z\\-_]`)
+	reHubCandidateURL     = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	reHubHeaderSecret     = regexp.MustCompile(`(?im)^([ \t]*(?:set-)?cookie|authorization|proxy-authorization|x-api-key)\s*:\s*.*$`)
+	reHubBearerToken      = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}`)
+	reHubSecretPrefix     = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|sk_[A-Za-z0-9_-]{8,}|pk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|ort_[A-Za-z0-9_-]{8,}|ock_[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*)?)`)
+	reHubSensitiveKV      = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|auth[_-]?token|bearer[_-]?token|secret[_-]?key|password|passwd|session[_-]?token|session[_-]?id)\s*([=:])\s*["']?[^\s"',;}{]+["']?`)
+	reHubGenericKV        = regexp.MustCompile(`(?i)\b(token|secret|auth[_-]?code|authorization[_-]?code)\s*([=:])\s*["']?[^\s"',;}{]{6,}["']?`)
+	reHubLongCodeKV       = regexp.MustCompile(`(?i)\b(code)\s*=\s*["']?([^\s"',;}{]{12,})["']?`)
+)
 
 // agentAuthCacheKey isolates cached sessions strictly by (machineId, adapter, sessionId)
 // so two machines can never collide or hijack each other's session entries.
@@ -481,6 +497,81 @@ func (s *Server) handleCancelAgentAuth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, protocol.AgentAuthSessionResponse{Session: latest})
 }
 
+func (s *Server) handleLogoutAgentAuth(w http.ResponseWriter, r *http.Request) {
+	machineID, adp, ok := s.validateAgentAuthTarget(w, r)
+	if !ok {
+		return
+	}
+
+	var req protocol.LogoutAgentAuthRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<14)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
+			return
+		}
+	}
+	providerID := strings.TrimSpace(req.ProviderID)
+	if len(providerID) > 128 || strings.ContainsAny(providerID, " \t\r\n\x00") {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "invalid providerId")
+		return
+	}
+	if providerID != "" && adp != protocol.AdapterPi {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "providerId is only supported for pi")
+		return
+	}
+
+	rpcArgs := map[string]any{"adapter": string(adp)}
+	if providerID != "" {
+		rpcArgs["providerId"] = providerID
+	}
+
+	res, err := s.runners.CallRPC(r.Context(), machineID, protocol.RunnerRPCAgentAuthLogout, rpcArgs, 30*time.Second)
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "ERR_RUNNER_RPC", "failed to logout agent credentials on runner")
+		return
+	}
+	if !res.OK {
+		if strings.Contains(strings.ToLower(res.Error), "unknown rpc op") {
+			writeAPIError(w, http.StatusNotImplemented, "ERR_CAPABILITY_UNSUPPORTED", "runner version does not support agent logout")
+			return
+		}
+		status, code, msg := mapAgentAuthRPCError(res)
+		writeAPIError(w, status, code, msg)
+		return
+	}
+
+	cleared := decodeRPCField[[]string](res.Data, "cleared")
+	probes := decodeRPCField[[]protocol.AgentProbe](res.Data, "agents")
+	probe := decodeRPCField[*protocol.AgentProbe](res.Data, "probe")
+	if len(probes) > 0 {
+		if ev, err := s.store.SaveMachineAgentProbes(r.Context(), machineID, probes, nil); err == nil && ev != nil {
+			s.broker.Broadcast(*ev)
+		}
+		probes = s.mergeMachineAgentsForMachine(r.Context(), machineID, probes)
+		for i := range probes {
+			if probes[i].Adapter == adp {
+				p := probes[i]
+				probe = &p
+				break
+			}
+		}
+	} else if probe != nil {
+		merged := s.mergeMachineAgentsForMachine(r.Context(), machineID, []protocol.AgentProbe{*probe})
+		for i := range merged {
+			if merged[i].Adapter == adp {
+				p := merged[i]
+				probe = &p
+				break
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, protocol.LogoutAgentAuthResponse{
+		Cleared: cleared,
+		Probe:   probe,
+	})
+}
+
 func (s *Server) handleRunnerAgentAuthUpdate(ctx context.Context, machineID string, frame protocol.RunnerAgentAuthUpdateFrame) {
 	view := frame.Session
 	if strings.TrimSpace(view.SessionID) == "" ||
@@ -645,10 +736,83 @@ func sanitizeHubAuthSessionView(v protocol.AgentAuthSessionView) protocol.AgentA
 		v.Message = controlledHubAuthMessage(v)
 	}
 
+	if v.Status == protocol.AgentAuthAuthenticated || v.Status == protocol.AgentAuthCancelled {
+		v.OutputTail = ""
+	} else if v.OutputTail != "" {
+		v.OutputTail = sanitizeHubAuthOutputTail(v.OutputTail)
+	}
+
 	if v.UpdatedAt == 0 {
 		v.UpdatedAt = time.Now().UnixMilli()
 	}
 	return v
+}
+
+func sanitizeHubAuthOutputTail(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	clean := reHubANSIOSC.ReplaceAllString(raw, "")
+	clean = reHubANSICSI.ReplaceAllString(clean, "")
+	clean = reHubANSIEsc.ReplaceAllString(clean, "")
+	clean = strings.ReplaceAll(clean, "\r", "")
+	clean = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if r < 0x20 || r == 0x7f || !unicode.IsPrint(r) {
+			return ' '
+		}
+		return r
+	}, clean)
+	clean = reHubCandidateURL.ReplaceAllStringFunc(clean, func(rawURL string) string {
+		trimmed := strings.TrimRight(rawURL, "),.;]\"'")
+		suffix := rawURL[len(trimmed):]
+		if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" && u.Host != "" {
+			return u.Scheme + "://" + u.Host + u.Path + suffix
+		}
+		if idx := strings.IndexAny(trimmed, "?#"); idx >= 0 {
+			trimmed = trimmed[:idx]
+		}
+		return trimmed + suffix
+	})
+	clean = reHubHeaderSecret.ReplaceAllString(clean, "$1: [REDACTED]")
+	clean = reHubBearerToken.ReplaceAllString(clean, "$1 [REDACTED]")
+	clean = reHubSecretPrefix.ReplaceAllString(clean, "[REDACTED]")
+	clean = reHubSensitiveKV.ReplaceAllString(clean, "$1$2[REDACTED]")
+	clean = reHubGenericKV.ReplaceAllString(clean, "$1$2[REDACTED]")
+	clean = reHubLongCodeKV.ReplaceAllStringFunc(clean, func(match string) string {
+		sub := reHubLongCodeKV.FindStringSubmatch(match)
+		if len(sub) == 3 && reHubStrictUserCode.MatchString(sub[2]) {
+			return match
+		}
+		if len(sub) >= 2 {
+			return sub[1] + "=[REDACTED]"
+		}
+		return "code=[REDACTED]"
+	})
+
+	rawLines := strings.Split(clean, "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			lines = append(lines, trimmed)
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	if len(lines) > maxHubAuthOutputTailLines {
+		lines = lines[len(lines)-maxHubAuthOutputTailLines:]
+	}
+	for len(lines) > 1 && utf8.RuneCountInString(strings.Join(lines, "\n")) > maxHubAuthOutputTailRunes {
+		lines = lines[1:]
+	}
+	out := strings.Join(lines, "\n")
+	if runes := []rune(out); len(runes) > maxHubAuthOutputTailRunes {
+		return "..." + string(runes[len(runes)-(maxHubAuthOutputTailRunes-3):])
+	}
+	return out
 }
 
 func sanitizeHubAuthForm(raw *protocol.AgentAuthForm) *protocol.AgentAuthForm {

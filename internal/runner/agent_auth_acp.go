@@ -27,7 +27,7 @@ var (
 	reANSIEsc = regexp.MustCompile(`\x1b[@-Z\\-_]`)
 
 	reCandidateURL      = regexp.MustCompile(`https?://[^\s"'<>]+`)
-	reDeviceUserCode    = regexp.MustCompile(`\b[A-Z0-9]{4,8}(?:-[A-Z0-9]{4,8})+\b`)
+	reDeviceUserCode    = regexp.MustCompile(`\b[A-Z0-9]{3,8}(?:-[A-Z0-9]{3,8})+\b`)
 	reStrictUserCode    = regexp.MustCompile(`^[A-Za-z0-9]{3,8}(?:-[A-Za-z0-9]{3,8})+$`)
 	reExpiresSeconds    = regexp.MustCompile(`(?i)\bexpires in (\d+)\s*(?:s|sec|secs|seconds?)\b`)
 	reExpiresMinutes    = regexp.MustCompile(`(?i)\bexpires in (\d+)\s*(?:m|min|mins|minutes?)\b`)
@@ -434,6 +434,11 @@ func (m *AgentAuthManager) tryACPAuth(sess *agentAuthSession, requestedMethod st
 				return
 			}
 			parsed.AuthorizationURL = validURL
+			sess.extendTimeout(effectiveAuthSessionTimeout(m.cfg.Timeout, selected.ID, &parsed))
+			tail := ""
+			if tp, ok := handle.(acpAuthTailProvider); ok {
+				tail = tp.OutputTail()
+			}
 			m.updateView(sess, func(v *protocol.AgentAuthSessionView) {
 				if v.Status.IsTerminal() {
 					return
@@ -448,6 +453,9 @@ func (m *AgentAuthManager) tryACPAuth(sess *agentAuthSession, requestedMethod st
 				v.AcceptsCode = parsed.AcceptsCode
 				if parsed.ExpiresInSeconds > 0 {
 					v.ExpiresInSeconds = parsed.ExpiresInSeconds
+				}
+				if tail != "" {
+					v.OutputTail = tail
 				}
 				v.Message = formatAuthAuthorizationMessage(parsed)
 				v.ErrorCode, v.Error = "", ""
@@ -490,7 +498,11 @@ func (m *AgentAuthManager) tryACPAuth(sess *agentAuthSession, requestedMethod st
 		return true
 	}
 	if authErr != nil {
-		m.finishControlledError(sess, AuthErrACPFailed, "ACP 认证未完成，请重试")
+		tail := ""
+		if tp, ok := handle.(acpAuthTailProvider); ok {
+			tail = tp.OutputTail()
+		}
+		m.finishControlledErrorWithTail(sess, AuthErrACPFailed, "ACP 认证未完成，请重试", tail)
 		return true
 	}
 	m.finishAuthenticated(sess)
@@ -522,6 +534,7 @@ type realACPAuthHandle struct {
 	methods       []protocol.AgentAuthMethod
 	terminalSpecs map[string]CLIAuthLaunchSpec
 	apiKeyMethods map[string]acpAPIKeyMethodInfo
+	stderrTail    *boundedTailBuffer
 	closeMu       sync.Mutex
 	closed        bool
 	stderrWG      sync.WaitGroup
@@ -1005,6 +1018,7 @@ func (m *AgentAuthManager) defaultProbeACP(ctx context.Context, adp protocol.Ada
 		adapter: adp, cmd: cmd, tree: tree, stdin: stdin, conn: conn, client: client,
 		terminalSpecs: map[string]CLIAuthLaunchSpec{},
 		apiKeyMethods: map[string]acpAPIKeyMethodInfo{},
+		stderrTail:    newBoundedTailBuffer(maxAgentAuthOutputBufferBytes),
 	}
 	parser := NewAgentAuthOutputParser(adp, "", false)
 	h.stderrWG.Add(1)
@@ -1014,6 +1028,7 @@ func (m *AgentAuthManager) defaultProbeACP(ctx context.Context, adp protocol.Ada
 		for {
 			n, rerr := stderr.Read(buf)
 			if n > 0 {
+				_, _ = h.stderrTail.Write(buf[:n])
 				if parsed, updated := parser.Push(string(buf[:n])); updated {
 					client.emitAuthorization(*parsed)
 				}
