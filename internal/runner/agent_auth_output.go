@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -16,8 +17,9 @@ import (
 )
 
 const (
-	maxAgentAuthTimeout   = 15 * time.Minute
-	defaultAuthLogoutWait = 15 * time.Second
+	maxAgentAuthTimeout     = 15 * time.Minute
+	defaultAuthLogoutWait   = 15 * time.Second
+	maxAuthPendingLineBytes = 8192
 )
 
 // SanitizeAuthOutputTail delegates to the shared protocol sanitizer so Runner and Hub
@@ -34,6 +36,61 @@ func sanitizeCompleteAuthOutputLines(raw string) string {
 		return ""
 	}
 	return protocol.SanitizeAuthOutputTail(raw[:idx+1])
+}
+
+// authLineTailBuffer frames arbitrary stream chunks into complete newline-terminated lines
+// before writing to a boundedTailBuffer, holding partial fragments until `\n` or Flush on EOF.
+type authLineTailBuffer struct {
+	dst     *boundedTailBuffer
+	pending strings.Builder
+}
+
+func (b *authLineTailBuffer) WriteChunk(chunk string) {
+	b.pending.WriteString(chunk)
+	s := b.pending.String()
+	if idx := strings.LastIndexByte(s, '\n'); idx >= 0 {
+		_, _ = b.dst.Write([]byte(s[:idx+1]))
+		b.pending.Reset()
+		b.pending.WriteString(s[idx+1:])
+	} else if b.pending.Len() > maxAuthPendingLineBytes {
+		// Bound pathological newline-less streams while keeping the latest suffix.
+		kept := s[len(s)-maxAuthPendingLineBytes:]
+		b.pending.Reset()
+		b.pending.WriteString(kept)
+	}
+}
+
+func (b *authLineTailBuffer) Flush() {
+	if b.pending.Len() > 0 {
+		_, _ = b.dst.Write([]byte(b.pending.String() + "\n"))
+		b.pending.Reset()
+	}
+}
+
+func consumeACPAuthStderr(r io.Reader, dst *boundedTailBuffer, parser *AgentAuthOutputParser, emit func(ParsedAgentAuthorization)) {
+	buf := make([]byte, 4096)
+	lb := &authLineTailBuffer{dst: dst}
+	for {
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			chunk := string(buf[:n])
+			lb.WriteChunk(chunk)
+			if parser != nil && emit != nil {
+				if parsed, updated := parser.Push(chunk); updated {
+					emit(*parsed)
+				}
+			}
+		}
+		if rerr != nil {
+			lb.Flush()
+			if parser != nil && emit != nil {
+				if parsed, updated := parser.Flush(); updated {
+					emit(*parsed)
+				}
+			}
+			return
+		}
+	}
 }
 
 // effectiveAuthSessionTimeout relaxes the auth session timeout up to 15 minutes when
@@ -72,7 +129,7 @@ func (h *realACPAuthHandle) OutputTail() string {
 	if h == nil || h.stderrTail == nil {
 		return ""
 	}
-	return SanitizeAuthOutputTail(h.stderrTail.String())
+	return sanitizeCompleteAuthOutputLines(h.stderrTail.String())
 }
 
 func (c *acpAuthClient) HandleExtensionMethod(_ context.Context, method string, _ json.RawMessage) (any, error) {

@@ -238,16 +238,6 @@ func (m *AgentManager) adapterRevAndEpoch(adp protocol.Adapter) (int64, uint64) 
 	return m.configRev, m.cacheEpoch[adp]
 }
 
-// RecordUnavailableModel records a model -> short reason entry in memory for adp and updates its cached probe.
-func (m *AgentManager) RecordUnavailableModel(adp protocol.Adapter, model, reason string) bool {
-	if m == nil || !protocol.SessionAdapter(adp).IsValid() {
-		return false
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.recordUnavailableModelLocked(adp, model, reason)
-}
-
 func (m *AgentManager) recordUnavailableModelIfRevAndEpoch(adp protocol.Adapter, model, reason string, expectedRev int64, expectedEpoch uint64) bool {
 	if m == nil || !protocol.SessionAdapter(adp).IsValid() {
 		return false
@@ -289,16 +279,6 @@ func (m *AgentManager) recordUnavailableModelLocked(adp protocol.Adapter, model,
 		m.probes[adp] = p
 	}
 	return true
-}
-
-// ClearUnavailableModel removes a single model from adp's unavailableModels map once it succeeds.
-func (m *AgentManager) ClearUnavailableModel(adp protocol.Adapter, model string) bool {
-	if m == nil || !protocol.SessionAdapter(adp).IsValid() {
-		return false
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.clearUnavailableModelLocked(adp, model)
 }
 
 func (m *AgentManager) clearUnavailableModelIfRevAndEpoch(adp protocol.Adapter, model string, expectedRev int64, expectedEpoch uint64) bool {
@@ -550,15 +530,78 @@ func piModelMatchesRequested(actual, requested string) bool {
 	return false
 }
 
-func (m *AgentManager) invalidateAdapterCapCacheIfRevAndEpochLocked(adp protocol.Adapter, expectedRev int64, expectedEpoch uint64, keys ...string) {
-	if m.configRev != expectedRev || m.cacheEpoch[adp] != expectedEpoch {
-		return
+type agentTestCommit struct {
+	probe             protocol.AgentProbe
+	lastTest          protocol.AgentTestResult
+	now               int64
+	invalidateCapKeys []string
+	storeCapKey       string
+	storeCaps         *cachedAgentCaps
+	recordUnavailable string
+	unavailableReason string
+	clearUnavailable  string
+}
+
+func needsLoginCachedCaps(bridgeVersion, detail string, providers []protocol.AgentAuthProviderStatus, now int64) *cachedAgentCaps {
+	return &cachedAgentCaps{
+		state:         protocol.AgentStateNeedsLogin,
+		hintCode:      "needs_login",
+		bridgeVersion: bridgeVersion,
+		authChecked:   true,
+		authProviders: append([]protocol.AgentAuthProviderStatus(nil), providers...),
+		needsLogin:    true,
+		detail:        detail,
+		probedAt:      now,
 	}
-	for _, k := range keys {
+}
+
+// commitAgentTestResult atomically commits a TestAgentWithOptions outcome under (startRev, startEpoch).
+// When the rev and epoch still match, it advances m.cacheEpoch[adp]++ so any concurrent slow periodic
+// handshake probe started in the same old epoch is automatically discarded upon completion and cannot
+// revert a fresher live-test outcome (such as a 401 failure) back to stale Ready / OK=true.
+func (m *AgentManager) commitAgentTestResult(
+	adp protocol.Adapter,
+	startRev int64,
+	startEpoch uint64,
+	c agentTestCommit,
+) protocol.AgentProbe {
+	lt := c.lastTest
+	c.probe.LastTest = &lt
+	c.probe.ProbedAt = c.now
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.configRev != startRev || m.cacheEpoch[adp] != startEpoch {
+		if cur, ok := m.probes[adp]; ok {
+			return cur
+		}
+		return c.probe
+	}
+
+	if m.cacheEpoch == nil {
+		m.cacheEpoch = map[protocol.Adapter]uint64{}
+	}
+	newEpoch := startEpoch + 1
+	m.cacheEpoch[adp] = newEpoch
+
+	if c.recordUnavailable != "" && c.unavailableReason != "" {
+		m.recordUnavailableModelLocked(adp, c.recordUnavailable, c.unavailableReason)
+	}
+	if c.clearUnavailable != "" {
+		m.clearUnavailableModelLocked(adp, c.clearUnavailable)
+	}
+	for _, k := range c.invalidateCapKeys {
 		if k != "" {
 			delete(m.capCache, k)
 		}
 	}
+	if c.storeCapKey != "" && c.storeCaps != nil {
+		m.storeCachedCapsLocked(adp, c.storeCapKey, newEpoch, *c.storeCaps)
+	}
+
+	c.probe.UnavailableModels = m.snapshotUnavailableModelsLocked(adp)
+	m.probes[adp] = c.probe
+	return c.probe
 }
 
 // TestAgentWithOptions runs an active ACP initialize + session/new connectivity & auth check
@@ -584,23 +627,12 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 		}
 		errMsg := sanitizeLiveTestError(errors.New(detail))
 		now := m.now().UnixMilli()
-		probe.LastTest = &protocol.AgentTestResult{
-			OK:    false,
-			At:    now,
-			Error: errMsg,
-			Live:  opts.LivePrompt,
-			Model: requestedModel,
-		}
-		probe.ProbedAt = now
-		m.mu.Lock()
-		m.invalidateAdapterCapCacheIfRevAndEpochLocked(adp, startRev, startEpoch, probedCapKey)
-		probe.UnavailableModels = m.snapshotUnavailableModelsLocked(adp)
-		if m.configRev == startRev && m.cacheEpoch[adp] == startEpoch {
-			m.probes[adp] = probe
-		} else if cur, ok := m.probes[adp]; ok {
-			probe = cur
-		}
-		m.mu.Unlock()
+		probe = m.commitAgentTestResult(adp, startRev, startEpoch, agentTestCommit{
+			probe:             probe,
+			lastTest:          protocol.AgentTestResult{OK: false, At: now, Error: errMsg, Live: opts.LivePrompt, Model: requestedModel},
+			now:               now,
+			invalidateCapKeys: []string{probedCapKey},
+		})
 		return probe, startRev, errors.New(errMsg)
 	}
 
@@ -608,15 +640,12 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 	if err != nil {
 		errMsg := sanitizeLiveTestError(err)
 		now := m.now().UnixMilli()
-		probe.LastTest = &protocol.AgentTestResult{
-			OK:    false,
-			At:    now,
-			Error: errMsg,
-			Live:  opts.LivePrompt,
-			Model: requestedModel,
-		}
-		probe.ProbedAt = now
-		probe, _ = m.storeProbeIfRevAndEpoch(adp, probe, startRev, startEpoch)
+		probe = m.commitAgentTestResult(adp, startRev, startEpoch, agentTestCommit{
+			probe:             probe,
+			lastTest:          protocol.AgentTestResult{OK: false, At: now, Error: errMsg, Live: opts.LivePrompt, Model: requestedModel},
+			now:               now,
+			invalidateCapKeys: []string{probedCapKey},
+		})
 		return probe, startRev, err
 	}
 	defer os.RemoveAll(tmpDir)
@@ -708,26 +737,13 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 			isExplicitModelOnly := strings.TrimSpace(opts.Model) != "" && probe.State == protocol.AgentStateReady
 			if modelReason != "" || isExplicitModelOnly {
 				errDetail := sanitizeLiveTestError(err)
-				probe.LastTest = &protocol.AgentTestResult{
-					OK:        false,
-					At:        now,
-					LatencyMs: latencyMs,
-					Error:     errDetail,
-					Live:      true,
-					Model:     requestedModel,
-				}
-				probe.ProbedAt = now
-				m.mu.Lock()
-				if m.configRev == startRev && m.cacheEpoch[adp] == startEpoch {
-					if modelReason != "" {
-						m.recordUnavailableModelLocked(adp, requestedModel, modelReason)
-					}
-					probe.UnavailableModels = m.snapshotUnavailableModelsLocked(adp)
-					m.probes[adp] = probe
-				} else if cur, ok := m.probes[adp]; ok {
-					probe = cur
-				}
-				m.mu.Unlock()
+				probe = m.commitAgentTestResult(adp, startRev, startEpoch, agentTestCommit{
+					probe:             probe,
+					lastTest:          protocol.AgentTestResult{OK: false, At: now, LatencyMs: latencyMs, Error: errDetail, Live: true, Model: requestedModel},
+					now:               now,
+					recordUnavailable: requestedModel,
+					unavailableReason: modelReason,
+				})
 				return probe, startRev, errors.New(errDetail)
 			}
 		}
@@ -754,14 +770,6 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 				probe.BridgeVersion = m.readManagedPackageVersion(adp)
 			}
 		}
-		probe.LastTest = &protocol.AgentTestResult{
-			OK:        false,
-			At:        now,
-			LatencyMs: latencyMs,
-			Error:     detail,
-			Live:      opts.LivePrompt,
-			Model:     requestedModel,
-		}
 		probe.AuthChecked = true
 		if isAuth {
 			probe.State = protocol.AgentStateNeedsLogin
@@ -772,28 +780,17 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 			probe.HintCode = "test_error"
 			probe.Detail = detail
 		}
-		probe.ProbedAt = now
-		m.mu.Lock()
-		if m.configRev == startRev && m.cacheEpoch[adp] == startEpoch {
-			m.invalidateAdapterCapCacheIfRevAndEpochLocked(adp, startRev, startEpoch, probedCapKey, capKey)
-			if isAuth && hasCapKey {
-				m.storeCachedCapsLocked(adp, capKey, startEpoch, cachedAgentCaps{
-					state:         protocol.AgentStateNeedsLogin,
-					hintCode:      "needs_login",
-					bridgeVersion: probe.BridgeVersion,
-					authChecked:   true,
-					authProviders: append([]protocol.AgentAuthProviderStatus(nil), probe.AuthProviders...),
-					needsLogin:    true,
-					detail:        detail,
-					probedAt:      now,
-				})
-			}
-			probe.UnavailableModels = m.snapshotUnavailableModelsLocked(adp)
-			m.probes[adp] = probe
-		} else if cur, ok := m.probes[adp]; ok {
-			probe = cur
+		commit := agentTestCommit{
+			probe:             probe,
+			lastTest:          protocol.AgentTestResult{OK: false, At: now, LatencyMs: latencyMs, Error: detail, Live: opts.LivePrompt, Model: requestedModel},
+			now:               now,
+			invalidateCapKeys: []string{probedCapKey, capKey},
 		}
-		m.mu.Unlock()
+		if isAuth && hasCapKey {
+			commit.storeCapKey = capKey
+			commit.storeCaps = needsLoginCachedCaps(probe.BridgeVersion, detail, probe.AuthProviders, now)
+		}
+		probe = m.commitAgentTestResult(adp, startRev, startEpoch, commit)
 		return probe, startRev, errors.New(detail)
 	}
 
@@ -846,57 +843,25 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 			probe.HintCode = "needs_login"
 			probe.Detail = errDetail
 		}
-		probe.LastTest = &protocol.AgentTestResult{
-			OK:        false,
-			At:        now,
-			LatencyMs: latencyMs,
-			Error:     errDetail,
-			Live:      true,
-			Model:     liveModel,
+		commit := agentTestCommit{
+			probe:             probe,
+			lastTest:          protocol.AgentTestResult{OK: false, At: now, LatencyMs: latencyMs, Error: errDetail, Live: true, Model: liveModel},
+			now:               now,
+			recordUnavailable: liveModel,
+			unavailableReason: modelReason,
 		}
-		probe.ProbedAt = now
-
-		m.mu.Lock()
-		if m.configRev == startRev && m.cacheEpoch[adp] == startEpoch {
-			if modelReason != "" && liveModel != "" {
-				m.recordUnavailableModelLocked(adp, liveModel, modelReason)
-			}
-			// Always invalidate stale handshake Ready cache when default-model live test fails;
-			// persist NeedsLogin cache entry on default-model auth failure so periodic sweeps stay consistent.
-			if isDefaultAuthFailure {
-				m.invalidateAdapterCapCacheIfRevAndEpochLocked(adp, startRev, startEpoch, probedCapKey, capKey)
-				if hasCapKey {
-					m.storeCachedCapsLocked(adp, capKey, startEpoch, cachedAgentCaps{
-						state:         protocol.AgentStateNeedsLogin,
-						hintCode:      "needs_login",
-						bridgeVersion: probe.BridgeVersion,
-						authChecked:   true,
-						authProviders: append([]protocol.AgentAuthProviderStatus(nil), caps.authProviders...),
-						needsLogin:    true,
-						detail:        errDetail,
-						probedAt:      now,
-					})
-				}
-			} else if strings.TrimSpace(opts.Model) == "" {
-				m.invalidateAdapterCapCacheIfRevAndEpochLocked(adp, startRev, startEpoch, probedCapKey, capKey)
-			}
-			probe.UnavailableModels = m.snapshotUnavailableModelsLocked(adp)
-			m.probes[adp] = probe
-		} else if cur, ok := m.probes[adp]; ok {
-			probe = cur
+		// Always invalidate stale handshake Ready cache when default-model live test fails;
+		// persist NeedsLogin cache entry on default-model auth failure so periodic sweeps stay consistent.
+		if isDefaultAuthFailure || strings.TrimSpace(opts.Model) == "" {
+			commit.invalidateCapKeys = []string{probedCapKey, capKey}
 		}
-		m.mu.Unlock()
+		if isDefaultAuthFailure && hasCapKey {
+			commit.storeCapKey = capKey
+			commit.storeCaps = needsLoginCachedCaps(probe.BridgeVersion, errDetail, caps.authProviders, now)
+		}
+		probe = m.commitAgentTestResult(adp, startRev, startEpoch, commit)
 		return probe, startRev, errors.New(errDetail)
 	}
-
-	probe.LastTest = &protocol.AgentTestResult{
-		OK:        true,
-		At:        now,
-		LatencyMs: latencyMs,
-		Live:      opts.LivePrompt,
-		Model:     liveModel,
-	}
-	probe.ProbedAt = now
 
 	caps.state = protocol.AgentStateReady
 	caps.hintCode = ""
@@ -906,20 +871,19 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 	afterMainCLI, afterMainSrc, _ := m.resolveMainCLI(adp, hubCfg)
 	afterCapKey, hasAfterCapKey := m.probeCacheKey(adp, hubCfg, afterMainCLI, afterMainSrc, binPath, args)
 
-	m.mu.Lock()
-	if m.configRev == startRev && m.cacheEpoch[adp] == startEpoch {
-		if opts.LivePrompt && liveModel != "" {
-			m.clearUnavailableModelLocked(adp, liveModel)
-		}
-		if hasCapKey && hasAfterCapKey && afterCapKey == capKey {
-			m.storeCachedCapsLocked(adp, capKey, startEpoch, caps)
-		}
-		probe.UnavailableModels = m.snapshotUnavailableModelsLocked(adp)
-		m.probes[adp] = probe
-	} else if cur, ok := m.probes[adp]; ok {
-		probe = cur
+	commit := agentTestCommit{
+		probe:    probe,
+		lastTest: protocol.AgentTestResult{OK: true, At: now, LatencyMs: latencyMs, Live: opts.LivePrompt, Model: liveModel},
+		now:      now,
 	}
-	m.mu.Unlock()
+	if opts.LivePrompt && liveModel != "" {
+		commit.clearUnavailable = liveModel
+	}
+	if hasCapKey && hasAfterCapKey && afterCapKey == capKey {
+		commit.storeCapKey = capKey
+		commit.storeCaps = &caps
+	}
+	probe = m.commitAgentTestResult(adp, startRev, startEpoch, commit)
 	return probe, startRev, nil
 }
 

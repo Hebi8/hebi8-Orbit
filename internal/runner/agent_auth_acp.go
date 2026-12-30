@@ -498,6 +498,8 @@ func (m *AgentAuthManager) tryACPAuth(sess *agentAuthSession, requestedMethod st
 		return true
 	}
 	if authErr != nil {
+		sess.detachACPHandle()
+		_ = handle.Close()
 		tail := ""
 		if tp, ok := handle.(acpAuthTailProvider); ok {
 			tail = tp.OutputTail()
@@ -1024,22 +1026,7 @@ func (m *AgentAuthManager) defaultProbeACP(ctx context.Context, adp protocol.Ada
 	h.stderrWG.Add(1)
 	go func() {
 		defer h.stderrWG.Done()
-		buf := make([]byte, 4096)
-		for {
-			n, rerr := stderr.Read(buf)
-			if n > 0 {
-				_, _ = h.stderrTail.Write(buf[:n])
-				if parsed, updated := parser.Push(string(buf[:n])); updated {
-					client.emitAuthorization(*parsed)
-				}
-			}
-			if rerr != nil {
-				if parsed, updated := parser.Flush(); updated {
-					client.emitAuthorization(*parsed)
-				}
-				return
-			}
-		}
+		consumeACPAuthStderr(stderr, h.stderrTail, parser, client.emitAuthorization)
 	}()
 
 	initCtx, cancel := context.WithTimeout(ctx, defaultACPAuthProbeTimeout)

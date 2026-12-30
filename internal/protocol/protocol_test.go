@@ -405,4 +405,52 @@ func TestAgentAuthLogoutAndLiveTestDTOsRegisteredAndOmitEmpty(t *testing.T) {
 			t.Fatalf("expected %q preserved by protocol.SanitizeAuthOutputTail, got:\n%s", keep, cleanDiag)
 		}
 	}
+
+	// Unclosed/truncated quoted sensitive fields at EOL and hyphen-segmented sensitive values
+	// (e.g. UUID-shaped tokens/keys) MUST be redacted unconditionally (never exempted as device codes),
+	// while genuine 2-segment short device codes remain readable.
+	uuidSecret := "12345678-1234-1234-abcd-12345678"
+	edgeInputs := []struct {
+		name      string
+		raw       string
+		mustHide  []string
+		mustKeep  []string
+	}{
+		{
+			name:     "unclosed_json_double_quote",
+			raw:      `{"apiKey":"dummy12345678`,
+			mustHide: []string{"dummy12345678"},
+			mustKeep: []string{`"apiKey":"[REDACTED]`},
+		},
+		{
+			name:     "unclosed_escaped_json_and_single_quote",
+			raw:      "{\\\"apiKey\\\":\\\"escapedTrunc999\n{'password':'passTrunc555\n{\"token\":\"tokTrunc777",
+			mustHide: []string{"escapedTrunc999", "passTrunc555", "tokTrunc777"},
+			mustKeep: []string{`\"apiKey\":\"[REDACTED]`, `'password':'[REDACTED]`, `"token":"[REDACTED]`},
+		},
+		{
+			name: "hyphen_segmented_sensitive_values_never_exempt",
+			raw: strings.Join([]string{
+				`{"apiKey":"` + uuidSecret + `","token":"` + uuidSecret + `","secret":"` + uuidSecret + `"}`,
+				`api_key=` + uuidSecret + ` access_token=` + uuidSecret + ` refresh_token=` + uuidSecret,
+				`auth_token=` + uuidSecret + ` password=` + uuidSecret + ` authorization=` + uuidSecret,
+				`code=` + uuidSecret + ` Device code: ABCD-12345 code=ABCD12-345678`,
+			}, "\n"),
+			mustHide: []string{uuidSecret},
+			mustKeep: []string{"ABCD-12345", "code=ABCD12-345678"},
+		},
+	}
+	for _, tc := range edgeInputs {
+		got := protocol.SanitizeAuthOutputTail(tc.raw)
+		for _, secret := range tc.mustHide {
+			if strings.Contains(got, secret) {
+				t.Fatalf("%s: expected %q redacted, got:\n%s", tc.name, secret, got)
+			}
+		}
+		for _, keep := range tc.mustKeep {
+			if !strings.Contains(got, keep) {
+				t.Fatalf("%s: expected %q preserved, got:\n%s", tc.name, keep, got)
+			}
+		}
+	}
 }

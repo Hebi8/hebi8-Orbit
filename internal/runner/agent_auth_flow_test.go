@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -151,6 +152,46 @@ exit 1
 	mu.Unlock()
 	if !sawCode {
 		t.Fatalf("expected Authorization view with UserCode=XYZ-9876")
+	}
+
+	// Verify ACP stderr stream line-buffering: partial chunks never emit unclosed secrets while open,
+	// complete lines redact cleanly, and stream EOF flushes and redacts trailing unclosed JSON fields.
+	pr, pw := io.Pipe()
+	h := &realACPAuthHandle{stderrTail: newBoundedTailBuffer(maxAgentAuthOutputBufferBytes)}
+	doneStderr := make(chan struct{})
+	go func() {
+		defer close(doneStderr)
+		consumeACPAuthStderr(pr, h.stderrTail, nil, nil)
+	}()
+
+	if _, err := io.WriteString(pw, `{"apiKey":"dum`); err != nil {
+		t.Fatal(err)
+	}
+	// Give the reader goroutine a moment to consume chunk 1, then write a sentinel complete line
+	// only after checking that the partial chunk stays hidden.
+	if got := h.OutputTail(); strings.Contains(got, "dum") || got != "" {
+		t.Fatalf("expected partial ACP stderr chunk hidden before newline, got %q", got)
+	}
+	if _, err := io.WriteString(pw, "my12345678\"}\n{\"token\":\"unclosed_acp_secret_777"); err != nil {
+		t.Fatal(err)
+	}
+	// Wait deterministically until the completed first line is visible in stderrTail.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(h.OutputTail(), `"apiKey":"[REDACTED]"`) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	midTail := h.OutputTail()
+	if !strings.Contains(midTail, `"apiKey":"[REDACTED]"`) || strings.Contains(midTail, "dummy12345678") || strings.Contains(midTail, "unclosed_acp_secret_777") {
+		t.Fatalf("unexpected mid-stream ACP OutputTail: %q", midTail)
+	}
+	_ = pw.Close()
+	<-doneStderr
+	finalACPTail := h.OutputTail()
+	if !strings.Contains(finalACPTail, `"token":"[REDACTED]`) || strings.Contains(finalACPTail, "unclosed_acp_secret_777") || strings.Contains(finalACPTail, "dummy12345678") {
+		t.Fatalf("unexpected flushed ACP OutputTail on close: %q", finalACPTail)
 	}
 }
 
@@ -716,6 +757,155 @@ npm ERR!     /home/orbit/.npm/_logs/2026-12-30-debug.log`
 	gotNet := extractNPMInstallError(npmNet)
 	if strings.Contains(gotNet, "complete log") || strings.Contains(gotNet, "_logs") || !strings.Contains(gotNet, "getaddrinfo ENOTFOUND") {
 		t.Fatalf("expected real network cause, got %q", gotNet)
+	}
+}
+
+func TestLiveProbe401BlocksConcurrentPeriodicProbeOverwrite(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	dir := testutil.TempDir(t)
+	preProbeEntered := filepath.Join(dir, "preprobe-entered")
+	periodicEntered := filepath.Join(dir, "periodic-entered")
+	liveDone := filepath.Join(dir, "live-done")
+	lockDir := filepath.Join(dir, "call-lock")
+	counterFile := filepath.Join(dir, "call-count")
+	bridgePath := filepath.Join(dir, "pi-acp")
+
+	// Deterministic barrier script:
+	// - Call 1 (TestAgentWithOptions pre-probe): signals preprobe-entered, waits for periodic-entered, returns Ready.
+	// - Call 2 (concurrent periodic ProbeAllWithRev started in the SAME cacheEpoch): signals periodic-entered,
+	//   waits for live-done (so it finishes AFTER TestAgentWithOptions commits 401), then returns handshake Ready.
+	// - Call 3 (TestAgentWithOptions live session/prompt): opens session Ready, returns 401 unauthorized on prompt.
+	script := fmt.Sprintf(`#!/bin/sh
+PATH="/bin:/usr/bin:$PATH"
+while ! mkdir %q 2>/dev/null; do sleep 0.01; done
+n=0
+if [ -f %q ]; then n=$(cat %q); fi
+n=$((n + 1))
+printf '%%s' "$n" > %q
+rmdir %q
+
+while IFS= read -r line; do
+  id=$(printf '%%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}},"agentInfo":{"name":"pi-acp","version":"0.3.6"}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      if [ "$n" = "1" ]; then
+        : > %q
+        while [ ! -f %q ]; do sleep 0.01; done
+      elif [ "$n" = "2" ]; then
+        : > %q
+        while [ ! -f %q ]; do sleep 0.01; done
+      fi
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"s-%%s","configOptions":[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"minimax/MiniMax-M2","options":[{"value":"minimax/MiniMax-M2","name":"MiniMax M2"}]}]}}\n' "$id" "$n"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"error":{"code":-32000,"message":"401 unauthorized invalid api key"}}\n' "$id"
+      ;;
+    *'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+`, lockDir, counterFile, counterFile, counterFile, lockDir, preProbeEntered, periodicEntered, periodicEntered, liveDone)
+	if err := os.WriteFile(bridgePath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	am := &AgentManager{
+		cfg:               AgentManagerConfig{DataDir: dir, RunnerVersion: "0.3.30"},
+		mergedPATH:        dir,
+		hubConfigs:        map[string]protocol.RunnerAgentConfig{},
+		probes:            map[protocol.Adapter]protocol.AgentProbe{},
+		capCache:          map[string]cachedAgentCaps{},
+		unavailableModels: map[protocol.Adapter]map[string]string{},
+	}
+	// Seed a stale prior Ready + LastTest{OK:true} to verify the concurrent periodic probe
+	// cannot resurrect either Ready or OK=true after livePrompt fails with 401.
+	am.probes[protocol.AdapterPi] = protocol.AgentProbe{
+		Adapter:  protocol.AdapterPi,
+		State:    protocol.AgentStateReady,
+		Enabled:  true,
+		LastTest: &protocol.AgentTestResult{OK: true, At: 1, Live: true},
+	}
+
+	waitForFile := func(path string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(path); err == nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for barrier file %s", path)
+	}
+
+	type testOutcome struct {
+		probe protocol.AgentProbe
+		err   error
+	}
+	liveCh := make(chan testOutcome, 1)
+	go func() {
+		p, _, err := am.TestAgentWithOptions(context.Background(), protocol.AdapterPi, TestAgentOptions{LivePrompt: true})
+		liveCh <- testOutcome{probe: p, err: err}
+	}()
+
+	// Wait until TestAgentWithOptions has bumped epoch and entered Call 1 (pre-probe) with empty capCache.
+	waitForFile(preProbeEntered)
+
+	// Start a concurrent periodic probe in the EXACT same epoch before TestAgentWithOptions completes.
+	type periodicOutcome struct {
+		fresh bool
+	}
+	periodicCh := make(chan periodicOutcome, 1)
+	go func() {
+		_, _, fresh := am.ProbeAllWithRev(context.Background())
+		periodicCh <- periodicOutcome{fresh: fresh}
+	}()
+
+	// TestAgentWithOptions should finish with 401 -> NeedsLogin, LastTest{OK:false}, and bump cacheEpoch++.
+	liveRes := <-liveCh
+	if liveRes.err == nil || liveRes.probe.State != protocol.AgentStateNeedsLogin || liveRes.probe.LastTest == nil || liveRes.probe.LastTest.OK || !liveRes.probe.LastTest.Live {
+		t.Fatalf("expected live 401 NeedsLogin with failed LastTest, got probe=%+v err=%v", liveRes.probe, liveRes.err)
+	}
+
+	// Unblock the slow periodic probe from the old epoch and wait for it to finish.
+	if err := os.WriteFile(liveDone, []byte("done"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	perRes := <-periodicCh
+	if perRes.fresh {
+		t.Fatalf("expected stale concurrent ProbeAllWithRev to be discarded (fresh=false)")
+	}
+
+	// Cached probe in AgentManager MUST still reflect NeedsLogin + LastTest{OK:false}.
+	var piProbe protocol.AgentProbe
+	for _, p := range am.SnapshotProbes() {
+		if p.Adapter == protocol.AdapterPi {
+			piProbe = p
+		}
+	}
+	if piProbe.State != protocol.AgentStateNeedsLogin || piProbe.LastTest == nil || piProbe.LastTest.OK {
+		t.Fatalf("concurrent periodic probe overwrote 401 live failure: %+v", piProbe)
+	}
+
+	// A subsequent periodic probe (in the new epoch) MUST hit cached NeedsLogin and preserve LastTest{OK:false}.
+	nextProbes, _, nextFresh := am.ProbeAllWithRev(context.Background())
+	if !nextFresh {
+		t.Fatalf("expected subsequent ProbeAllWithRev to succeed cleanly")
+	}
+	for _, p := range nextProbes {
+		if p.Adapter == protocol.AdapterPi {
+			if p.State != protocol.AgentStateNeedsLogin || p.LastTest == nil || p.LastTest.OK {
+				t.Fatalf("subsequent periodic sweep lost NeedsLogin/failed LastTest: %+v", p)
+			}
+		}
 	}
 }
 

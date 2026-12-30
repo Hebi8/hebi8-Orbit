@@ -1077,27 +1077,12 @@ func (m *AgentAuthManager) runCLISpec(sess *agentAuthSession, spec CLIAuthLaunch
 	}
 	consumeStream := func(r io.Reader) {
 		buf := make([]byte, 4096)
-		var lineBuf strings.Builder
-		const maxPendingLineBytes = 8192
-		flushCompleteLines := func(chunk string) {
-			lineBuf.WriteString(chunk)
-			s := lineBuf.String()
-			if idx := strings.LastIndexByte(s, '\n'); idx >= 0 {
-				_, _ = rawTail.Write([]byte(s[:idx+1]))
-				lineBuf.Reset()
-				lineBuf.WriteString(s[idx+1:])
-			} else if lineBuf.Len() > maxPendingLineBytes {
-				// Bound pathological newline-less streams while keeping the latest suffix.
-				kept := s[len(s)-maxPendingLineBytes:]
-				lineBuf.Reset()
-				lineBuf.WriteString(kept)
-			}
-		}
+		lb := &authLineTailBuffer{dst: rawTail}
 		for {
 			n, rerr := r.Read(buf)
 			if n > 0 {
 				chunk := string(buf[:n])
-				flushCompleteLines(chunk)
+				lb.WriteChunk(chunk)
 				tail := sanitizeCompleteAuthOutputLines(rawTail.String())
 				if parsed, updated := parser.Push(chunk); updated {
 					applyParsed(parsed, tail)
@@ -1106,10 +1091,7 @@ func (m *AgentAuthManager) runCLISpec(sess *agentAuthSession, spec CLIAuthLaunch
 				}
 			}
 			if rerr != nil {
-				if lineBuf.Len() > 0 {
-					_, _ = rawTail.Write([]byte(lineBuf.String() + "\n"))
-					lineBuf.Reset()
-				}
+				lb.Flush()
 				tail := SanitizeAuthOutputTail(rawTail.String())
 				if parsed, updated := parser.Flush(); updated {
 					applyParsed(parsed, tail)

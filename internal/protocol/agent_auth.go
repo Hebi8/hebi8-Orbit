@@ -517,10 +517,10 @@ const (
 )
 
 var (
-	reAuthTailANSIOSC  = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
-	reAuthTailANSICSI  = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
-	reAuthTailANSIEsc  = regexp.MustCompile(`\x1b[@-Z\\-_]`)
-	reAuthTailStrictUC = regexp.MustCompile(`^[A-Za-z0-9]{3,8}(?:-[A-Za-z0-9]{3,8})+$`)
+	reAuthTailANSIOSC         = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	reAuthTailANSICSI         = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+	reAuthTailANSIEsc         = regexp.MustCompile(`\x1b[@-Z\\-_]`)
+	reAuthTailShortDeviceCode = regexp.MustCompile(`^[A-Za-z0-9]{3,8}-[A-Za-z0-9]{3,8}$`)
 
 	// Matches both http(s):// and custom-scheme OAuth callback URIs (scheme://host/path?... and RFC 8252 scheme:/path?...).
 	reAuthTailAnyURL = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]{1,63}:(?://[^\s"'<>]+|/[^\s"'<>]*[?#][^\s"'<>]*)`)
@@ -529,33 +529,35 @@ var (
 	reAuthTailBearerToken  = regexp.MustCompile(`(?i)\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{6,}`)
 	reAuthTailSecretPrefix = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|sk_[A-Za-z0-9_-]{8,}|pk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|ort_[A-Za-z0-9_-]{8,}|ock_[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*)?)`)
 
-	// Strict sensitive key/value patterns covering JSON-quoted & JSON-escaped keys
-	// ({"apiKey":"..."}, {\"apiKey\":\"...\"}), vendor-prefixed env vars (MINIMAX_API_KEY=...),
-	// and plain key=val / key:val forms.
-	reAuthTailSensitiveDoubleQ = regexp.MustCompile(`(?i)(\\*["']?)([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?key|access[_-]?key|private[_-]?key|session[_-]?token|session[_-]?id|password|passwd|credential|authorization|cookie))(\\*["']?)(\s*[=:]\s*)(\\*")([^"\\\r\n]+)(\\*")`)
-	reAuthTailSensitiveSingleQ = regexp.MustCompile(`(?i)(\\*["']?)([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?key|access[_-]?key|private[_-]?key|session[_-]?token|session[_-]?id|password|passwd|credential|authorization|cookie))(\\*["']?)(\s*[=:]\s*)(\\*')([^'\\\r\n]+)(\\*')`)
-	reAuthTailSensitiveBare    = regexp.MustCompile(`(?i)(\\*["']?)([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?key|access[_-]?key|private[_-]?key|session[_-]?token|session[_-]?id|password|passwd|credential|authorization|cookie))(\\*["']?)(\s*[=:]\s*)()([^\s"'\\,;}{]+)()`)
+	// Strict sensitive key/value patterns covering JSON-quoted, JSON-escaped, and unclosed/truncated
+	// end-of-line quotes ({"apiKey":"..."}, {\"apiKey\":\"...\"}, {"apiKey":"trunc), vendor-prefixed
+	// env vars (MINIMAX_API_KEY=...), and plain key=val / key:val forms.
+	reAuthTailSensitiveDoubleQ = regexp.MustCompile(`(?im)(\\*["']?)([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?key|access[_-]?key|private[_-]?key|session[_-]?token|session[_-]?id|password|passwd|credential|authorization|cookie))(\\*["']?)(\s*[=:]\s*)(\\*")((?:\\[^"\\\r\n]|[^"\\\r\n])+)(\\*"|\\*$)`)
+	reAuthTailSensitiveSingleQ = regexp.MustCompile(`(?im)(\\*["']?)([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?key|access[_-]?key|private[_-]?key|session[_-]?token|session[_-]?id|password|passwd|credential|authorization|cookie))(\\*["']?)(\s*[=:]\s*)(\\*')((?:\\[^'\\\r\n]|[^'\\\r\n])+)(\\*'|\\*$)`)
+	reAuthTailSensitiveBare    = regexp.MustCompile(`(?i)(\\*["']?)([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?key|access[_-]?key|private[_-]?key|session[_-]?token|session[_-]?id|password|passwd|credential|authorization|cookie))(\\*["']?)(\s*[=:]\s*)()([^\s"'\\,;}{]+)`)
 
-	// Generic token/secret/auth_code keys (including JSON-quoted, JSON-escaped, and vendor-prefixed env vars like FOO_TOKEN=...).
-	reAuthTailGenericDoubleQ = regexp.MustCompile(`(?i)(\\*["']?)([A-Za-z0-9_.-]*?(?:^|[_.-])?(?:token|secret|auth[_-]?code|authorization[_-]?code))(\\*["']?)(\s*[=:]\s*)(\\*")([^"\\\r\n]{4,})(\\*")`)
-	reAuthTailGenericSingleQ = regexp.MustCompile(`(?i)(\\*["']?)([A-Za-z0-9_.-]*?(?:^|[_.-])?(?:token|secret|auth[_-]?code|authorization[_-]?code))(\\*["']?)(\s*[=:]\s*)(\\*')([^'\\\r\n]{4,})(\\*')`)
-	reAuthTailGenericBare    = regexp.MustCompile(`(?i)(\\*["']?)([A-Za-z0-9_.-]*?(?:^|[_.-])?(?:token|secret|auth[_-]?code|authorization[_-]?code))(\\*["']?)(\s*[=:]\s*)()([^\s"'\\,;}{]{4,})()`)
+	// Generic token/secret/auth_code keys (JSON-quoted, JSON-escaped, unclosed/truncated quotes,
+	// and vendor-prefixed env vars like FOO_TOKEN=...). Sensitive values are redacted unconditionally
+	// (no hyphenated device-code exemption).
+	reAuthTailGenericDoubleQ = regexp.MustCompile(`(?im)(\\*["']?)([A-Za-z0-9_.-]*?(?:^|[_.-])?(?:token|secret|auth[_-]?code|authorization[_-]?code))(\\*["']?)(\s*[=:]\s*)(\\*")((?:\\[^"\\\r\n]|[^"\\\r\n])+)(\\*"|\\*$)`)
+	reAuthTailGenericSingleQ = regexp.MustCompile(`(?im)(\\*["']?)([A-Za-z0-9_.-]*?(?:^|[_.-])?(?:token|secret|auth[_-]?code|authorization[_-]?code))(\\*["']?)(\s*[=:]\s*)(\\*')((?:\\[^'\\\r\n]|[^'\\\r\n])+)(\\*'|\\*$)`)
+	reAuthTailGenericBare    = regexp.MustCompile(`(?i)(\\*["']?)([A-Za-z0-9_.-]*?(?:^|[_.-])?(?:token|secret|auth[_-]?code|authorization[_-]?code))(\\*["']?)(\s*[=:]\s*)()([^\s"'\\,;}{]+)`)
 
-	// Standalone/suffixed key=... assignments with >= 8-char values (excluding short device codes).
-	reAuthTailKeyDoubleQ = regexp.MustCompile(`(?i)(^|[\s,{(&"'\\])((?:[A-Za-z0-9_.-]+[_.-])?key)(\\*["']?)(\s*[=:]\s*)(\\*")([^"\\\r\n]{8,})(\\*")`)
-	reAuthTailKeySingleQ = regexp.MustCompile(`(?i)(^|[\s,{(&"'\\])((?:[A-Za-z0-9_.-]+[_.-])?key)(\\*["']?)(\s*[=:]\s*)(\\*')([^'\\\r\n]{8,})(\\*')`)
-	reAuthTailKeyBare    = regexp.MustCompile(`(?i)(^|[\s,{(&"'\\])((?:[A-Za-z0-9_.-]+[_.-])?key)(\\*["']?)(\s*[=:]\s*)()([^\s"'\\,;}{]{8,})()`)
+	// Standalone/suffixed key=... assignments with >= 8-char values (including unclosed EOL quotes).
+	reAuthTailKeyDoubleQ = regexp.MustCompile(`(?im)(^|[\s,{(&"'\\])((?:[A-Za-z0-9_.-]+[_.-])?key)(\\*["']?)(\s*[=:]\s*)(\\*")((?:\\[^"\\\r\n]|[^"\\\r\n]){8,})(\\*"|\\*$)`)
+	reAuthTailKeySingleQ = regexp.MustCompile(`(?im)(^|[\s,{(&"'\\])((?:[A-Za-z0-9_.-]+[_.-])?key)(\\*["']?)(\s*[=:]\s*)(\\*')((?:\\[^'\\\r\n]|[^'\\\r\n]){8,})(\\*'|\\*$)`)
+	reAuthTailKeyBare    = regexp.MustCompile(`(?i)(^|[\s,{(&"'\\])((?:[A-Za-z0-9_.-]+[_.-])?key)(\\*["']?)(\s*[=:]\s*)()([^\s"'\\,;}{]{8,})`)
 
-	// Long OAuth callback code=... values (preserving short device codes like ABCD-12345).
-	reAuthTailLongCodeKV = regexp.MustCompile(`(?i)(^|[\s,{(&"'])(code)(\\*["']?)(\s*[=:]\s*)(\\*["']?)([^\s"'\\,;}{]{12,})(\\*["']?)`)
+	// Long OAuth callback code=... values (preserving only 2-segment short device user codes like ABCD-12345).
+	reAuthTailLongCodeKV = regexp.MustCompile(`(?im)(^|[\s,{(&"'])(code)(\\*["']?)(\s*[=:]\s*)(\\*["']?)([^\s"'\\,;}{]{12,})(\\*["']?)`)
 )
 
 // SanitizeAuthOutputTail is the single shared sanitizer for CLI/ACP authentication output tails
 // and live-test diagnostics across Runner and Hub. It strips ANSI sequences, removes URL
 // userinfo/query/fragment from both HTTP(S) and custom-scheme URIs, redacts HTTP auth headers,
-// Bearer/API-key/JWT tokens, JSON-quoted sensitive fields, and vendor-prefixed secret env vars,
-// keeps short device codes (e.g. ABCD-12345) readable, and retains at most 6 non-empty lines
-// within 600 runes.
+// Bearer/API-key/JWT tokens, JSON-quoted (including unclosed/truncated) sensitive fields, and
+// vendor-prefixed secret env vars, keeps short device codes (e.g. ABCD-12345) readable, and
+// retains at most 6 non-empty lines within 600 runes.
 func SanitizeAuthOutputTail(raw string) string {
 	if strings.TrimSpace(raw) == "" {
 		return ""
@@ -592,7 +594,7 @@ func SanitizeAuthOutputTail(raw string) string {
 		if len(sub) != 8 {
 			return match
 		}
-		if reAuthTailStrictUC.MatchString(sub[6]) {
+		if reAuthTailShortDeviceCode.MatchString(sub[6]) {
 			return match
 		}
 		return sub[1] + sub[2] + sub[3] + sub[4] + sub[5] + "[REDACTED]" + sub[7]
@@ -621,23 +623,32 @@ func SanitizeAuthOutputTail(raw string) string {
 	return out
 }
 
-func redactAuthKVPattern(text string, re *regexp.Regexp, skipBenignLiterals bool) string {
+func redactAuthKVPattern(text string, re *regexp.Regexp, skipBenignBareLiterals bool) string {
 	return re.ReplaceAllStringFunc(text, func(match string) string {
 		sub := re.FindStringSubmatch(match)
-		if len(sub) != 8 {
+		if len(sub) < 7 {
 			return match
 		}
 		val := strings.TrimSpace(sub[6])
 		if val == "[REDACTED]" {
 			return match
 		}
-		if skipBenignLiterals {
+		// Never exempt quoted values or hyphen-segmented tokens (e.g. UUID-shaped keys/tokens);
+		// only preserve bare unquoted JSON/code literals (null/true/false/none/undefined/small ints).
+		if skipBenignBareLiterals && sub[5] == "" {
 			low := strings.ToLower(val)
-			if low == "null" || low == "true" || low == "false" || low == "none" || low == "undefined" || isSmallDigits(val) || reAuthTailStrictUC.MatchString(val) {
+			if low == "null" || low == "true" || low == "false" || low == "none" || low == "undefined" || isSmallDigits(val) {
 				return match
 			}
 		}
-		return sub[1] + sub[2] + sub[3] + sub[4] + sub[5] + "[REDACTED]" + sub[7]
+		closing := ""
+		if len(sub) >= 8 {
+			closing = sub[7]
+		}
+		if sub[5] != "" && !strings.ContainsAny(closing, `"'`) {
+			closing = ""
+		}
+		return sub[1] + sub[2] + sub[3] + sub[4] + sub[5] + "[REDACTED]" + closing
 	})
 }
 
