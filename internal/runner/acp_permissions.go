@@ -14,6 +14,28 @@ import (
 	"time"
 )
 
+const maxAgyBannerBytes = 600
+
+// trackAgyStepLocked retains only the current message step. A thought or tool
+// supersedes it, while usage and other bookkeeping updates leave it alone.
+func (att *attemptContext) trackAgyStepLocked(u acp.SessionUpdate, messageID string) {
+	msg := u.AgentMessageChunk
+	if msg == nil || msg.Content.Text == nil {
+		att.lastStepWasMessage = false
+		att.lastMsgStepID = ""
+		att.lastMsgStepText = ""
+		return
+	}
+	if messageID != att.lastMsgStepID {
+		att.lastMsgStepID = messageID
+		att.lastMsgStepText = ""
+	}
+	// Keep one overflow byte so a truncated Markdown reply cannot pass as a banner.
+	text := msg.Content.Text.Text
+	att.lastMsgStepText += text[:min(len(text), maxAgyBannerBytes+1-len(att.lastMsgStepText))]
+	att.lastStepWasMessage = true
+}
+
 // handleSessionUpdate is the persistent session-level ACP SessionUpdate callback (Boundary #1).
 // Never unbinds when Prompt() returns so unsolicited Swarm tail frames keep attributing to the owning Attempt.
 func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotification) error {
@@ -64,12 +86,22 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 	}
 	leaseToken := att.dispatch.LeaseToken
 	unsolicited := att.promptReturned
+	u := note.Update
+	var meta ChunkMeta
+	if u.AgentMessageChunk != nil && u.AgentMessageChunk.Content.Text != nil {
+		meta = messageChunkMeta(u.AgentMessageChunk, unsolicited)
+	}
+	if u.AgentMessageChunk != nil || u.AgentThoughtChunk != nil || u.ToolCall != nil || u.ToolCallUpdate != nil {
+		att.receivedOutputFrame = true
+		if !unsolicited && att.dispatch.Adapter == protocol.AdapterAgy {
+			att.trackAgyStepLocked(u, meta.MessageID)
+		}
+	}
 	att.mu.Unlock()
 
 	r.resetSwarmIdleTimerIfMonitoring(att)
 	r.flushPendingSteeringOnFirstUpdate(att)
 
-	u := note.Update
 	switch {
 	case u.UserMessageChunk != nil:
 		// Suppress echoed steering/hook user_message_chunk frames so injected user text
@@ -77,25 +109,16 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 		return nil
 
 	case u.AgentMessageChunk != nil:
-		att.mu.Lock()
-		att.receivedOutputFrame = true
-		att.mu.Unlock()
 		if u.AgentMessageChunk.Content.Text != nil {
-			r.coalescer.Append(attemptID, leaseToken, protocol.EventACPMessageBatch, u.AgentMessageChunk.Content.Text.Text, messageChunkMeta(u.AgentMessageChunk, unsolicited))
+			r.coalescer.Append(attemptID, leaseToken, protocol.EventACPMessageBatch, u.AgentMessageChunk.Content.Text.Text, meta)
 		}
 
 	case u.AgentThoughtChunk != nil:
-		att.mu.Lock()
-		att.receivedOutputFrame = true
-		att.mu.Unlock()
 		if u.AgentThoughtChunk.Content.Text != nil {
 			r.coalescer.Append(attemptID, leaseToken, protocol.EventACPThoughtBatch, u.AgentThoughtChunk.Content.Text.Text, ChunkMeta{Unsolicited: unsolicited})
 		}
 
 	case u.ToolCall != nil:
-		att.mu.Lock()
-		att.receivedOutputFrame = true
-		att.mu.Unlock()
 		// B15: Flush any buffered thought/message chunks strictly BEFORE tool call events!
 		r.coalescer.FlushAttempt(attemptID)
 		proj := att.tracker.ObserveToolCall(u.ToolCall)
@@ -127,9 +150,6 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 		r.emitSwarmProjections(attemptID, leaseToken, proj)
 
 	case u.ToolCallUpdate != nil:
-		att.mu.Lock()
-		att.receivedOutputFrame = true
-		att.mu.Unlock()
 		r.coalescer.FlushAttempt(attemptID)
 		proj := att.tracker.ObserveToolCallUpdate(u.ToolCallUpdate)
 		evPayload := map[string]any{

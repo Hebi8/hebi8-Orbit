@@ -148,6 +148,9 @@ type attemptContext struct {
 	lastStopReason           acp.StopReason
 	usageUpdated             bool
 	receivedOutputFrame      bool
+	lastMsgStepID            string
+	lastMsgStepText          string
+	lastStepWasMessage       bool
 	commandsMu               sync.Mutex
 	liveCommandsSeen         bool
 	sessionTitle             string

@@ -39,6 +39,7 @@ type ElicitationWriteMeta struct {
 type permWriteMetaContextKey struct{}
 type elicitWriteMetaContextKey struct{}
 type sessionMCPServersContextKey struct{}
+type sessionSystemPromptAppendContextKey struct{}
 type sessionMCPAttachReportContextKey struct{}
 type sessionMCPRequiredContextKey struct{}
 
@@ -60,6 +61,31 @@ func SessionMCPServersFromContext(ctx context.Context) []acp.McpServer {
 		return append([]acp.McpServer(nil), servers...)
 	}
 	return nil
+}
+
+// WithSessionSystemPromptAppend carries the same session contract across cold recovery.
+func WithSessionSystemPromptAppend(ctx context.Context, text string) context.Context {
+	return context.WithValue(ctx, sessionSystemPromptAppendContextKey{}, text)
+}
+
+// SessionSystemPromptAppendFromContext returns the contract, if present.
+func SessionSystemPromptAppendFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	text, _ := ctx.Value(sessionSystemPromptAppendContextKey{}).(string)
+	return text
+}
+
+func buildAgySystemPromptMeta(appendText string) (acp.Meta, error) {
+	if strings.TrimSpace(appendText) == "" {
+		return nil, nil
+	}
+	return acp.NewMeta(map[string]any{
+		"antigravity": map[string]any{
+			"systemPrompt": map[string]any{"append": appendText},
+		},
+	})
 }
 
 // WithSessionMCPAttachReport attaches a bool pointer that ACP drivers set to true ONLY when
@@ -1011,24 +1037,18 @@ func (d *AgyAcpDriver) NewSession(ctx context.Context, cwd, systemPromptAppend s
 	if mcpServers == nil {
 		mcpServers = []acp.McpServer{}
 	}
+	if strings.TrimSpace(systemPromptAppend) == "" {
+		systemPromptAppend = SessionSystemPromptAppendFromContext(ctx)
+	}
+	meta, err := buildAgySystemPromptMeta(systemPromptAppend)
+	if err != nil {
+		return acp.NewSessionResponse{}, err
+	}
 	req := acp.NewSessionRequest{
+		Meta:       meta,
 		Cwd:        absCWD,
 		McpServers: mcpServers,
 	}
-	if strings.TrimSpace(systemPromptAppend) != "" {
-		meta, err := acp.NewMeta(map[string]any{
-			"antigravity": map[string]any{
-				"systemPrompt": map[string]any{
-					"append": systemPromptAppend,
-				},
-			},
-		})
-		if err != nil {
-			return acp.NewSessionResponse{}, err
-		}
-		req.Meta = meta
-	}
-
 	resp, err := conn.NewSession(ctx, req)
 	mcpAttached := err == nil && len(mcpServers) > 0
 	if err != nil && len(mcpServers) > 0 && isMCPUnsupportedError(err) && !SessionMCPRequiredFromContext(ctx) {
@@ -1061,7 +1081,12 @@ func (d *AgyAcpDriver) ResumeSession(ctx context.Context, sid acp.SessionId, cwd
 	if mcpServers == nil {
 		mcpServers = []acp.McpServer{}
 	}
+	meta, err := buildAgySystemPromptMeta(SessionSystemPromptAppendFromContext(ctx))
+	if err != nil {
+		return acp.ResumeSessionResponse{}, err
+	}
 	req := acp.ResumeSessionRequest{
+		Meta:       meta,
 		SessionId:  sid,
 		Cwd:        absCWD,
 		McpServers: mcpServers,
@@ -1108,7 +1133,12 @@ func (d *AgyAcpDriver) LoadSession(ctx context.Context, sid acp.SessionId, cwd s
 	if mcpServers == nil {
 		mcpServers = []acp.McpServer{}
 	}
+	meta, err := buildAgySystemPromptMeta(SessionSystemPromptAppendFromContext(ctx))
+	if err != nil {
+		return acp.LoadSessionResponse{}, err
+	}
 	req := acp.LoadSessionRequest{
+		Meta:       meta,
 		SessionId:  sid,
 		Cwd:        absCWD,
 		McpServers: mcpServers,

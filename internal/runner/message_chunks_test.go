@@ -2,6 +2,7 @@ package runner
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,5 +32,30 @@ func TestCoalescePreservesMessageIDsAndExplicitAnswerPhase(t *testing.T) {
 	c.Close()
 	if len(chunks) != 3 || chunks[0] != "m1:commentary:status" || chunks[1] != "m2:final_answer:first second" || chunks[2] != "m3::other" {
 		t.Fatalf("chunks: %q", chunks)
+	}
+}
+
+func TestStandaloneAgyQuotaBanner(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 41m18s.\n", true},
+		{"⚠️ QUOTA EXCEEDED", true},
+		{"⚠ Usage limit reached.", true},
+		{"", false},
+		{"Individual quota reached.", false},
+		{"See ⚠ Individual quota reached.", false},
+		{"⚠ `Individual quota reached.`", false},
+		{"⚠ Individual quota reached.\n| reason | 429 |", false},
+		{"⚠ Low quota", false},
+		{"⚠ quota reached " + strings.Repeat("长", 304), true},
+		{"⚠ quota reached " + strings.Repeat("长", 305), false},
+	} {
+		got, ok := isStandaloneAgyQuotaBanner(tc.text)
+		if ok != tc.want || ok && got != strings.TrimSpace(tc.text) {
+			t.Errorf("banner(%q) = %q, %t", tc.text, got, ok)
+		}
 	}
 }

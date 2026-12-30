@@ -233,22 +233,30 @@ func TestWorkingView_PolaritySafeTrimmingBudgetsAndPacking(t *testing.T) {
 			}
 		}
 
-		// Worker task spine cap <= 550 units.
-		child, err := env.st.CreateTask(ctx, store.CreateTaskParams{
-			ProjectID: "demo-app", ParentTaskID: taskID, Title: "Worker budget check", Goal: "Bounded worker goal",
-			MachineID: "hub-node", Adapter: protocol.AdapterAgy, ActorKind: protocol.ActorAgent, InputProvenance: protocol.InputProvenanceAgentDelegation,
-		})
-		if err != nil {
-			t.Fatalf("CreateTask worker: %v", err)
-		}
-		wvWorker, err := env.srv.AssembleWorkingView(ctx, hub.WorkingViewRequest{
-			TaskID: child.Task.TaskID, TargetAdapter: protocol.AdapterAgy, Purpose: "inspect",
-		})
-		if err != nil {
-			t.Fatalf("AssembleWorkingView worker: %v", err)
-		}
-		if wvWorker.Tier != protocol.ContinuityTierWorker || wvWorker.SubjectUnits > hub.WorkingViewSpineWorkerCap || wvWorker.TotalUnits > hub.WorkingViewMaxTotalUnits {
-			t.Fatalf("worker budget violation: tier=%s subj=%d total=%d", wvWorker.Tier, wvWorker.SubjectUnits, wvWorker.TotalUnits)
+		// Budget tier is independent of delegation depth.
+		for _, tc := range []struct{ parent, depth string }{
+			{"", "delegation depth = 0"},
+			{taskID, "sub-session depth = 1"},
+		} {
+			worker, err := env.st.CreateTask(ctx, store.CreateTaskParams{
+				ProjectID: "demo-app", ParentTaskID: tc.parent, Title: "Worker budget check", Goal: "Bounded worker goal",
+				MachineID: "hub-node", Adapter: protocol.AdapterAgy, ActorKind: protocol.ActorAgent, InputProvenance: protocol.InputProvenanceAgentDelegation,
+			})
+			if err != nil {
+				t.Fatalf("CreateTask worker: %v", err)
+			}
+			wvWorker, err := env.srv.AssembleWorkingView(ctx, hub.WorkingViewRequest{
+				TaskID: worker.Task.TaskID, TargetAdapter: protocol.AdapterAgy, Purpose: "inspect",
+			})
+			if err != nil {
+				t.Fatalf("AssembleWorkingView worker: %v", err)
+			}
+			if wvWorker.Tier != protocol.ContinuityTierWorker || wvWorker.SubjectUnits > hub.WorkingViewSpineWorkerCap || wvWorker.TotalUnits > hub.WorkingViewMaxTotalUnits {
+				t.Fatalf("worker budget violation: tier=%s subj=%d total=%d", wvWorker.Tier, wvWorker.SubjectUnits, wvWorker.TotalUnits)
+			}
+			if !strings.Contains(wvWorker.Rendered, tc.depth) || strings.Contains(wvWorker.Rendered, "orbit_spawn_child") != (tc.parent == "") || strings.Contains(wvWorker.Rendered, "grandchild") != (tc.parent != "") {
+				t.Fatalf("unexpected worker topology for parent %q: %s", tc.parent, wvWorker.Rendered)
+			}
 		}
 	})
 

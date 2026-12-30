@@ -1077,7 +1077,8 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 	if req.IncludeRead || reqMsgID != "" {
 		effectiveWaitMs = 0
 	}
-	if effectiveWaitMs > 0 {
+	standbyRequested := effectiveWaitMs > 0
+	if standbyRequested {
 		att, aErr := s.store.GetAttemptRecord(r.Context(), req.CallerAttemptID)
 		if aErr != nil || !protocol.IsActiveAttemptState(att.State) || att.CancelRequested || att.SteerInputID != "" {
 			effectiveWaitMs = 0
@@ -1191,6 +1192,10 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 	}
 
 	resp := pass.resp
+	if standbyRequested && effectiveWaitMs == 0 && len(resp.Messages) == 0 {
+		resp.StandbyIgnored = true
+		resp.StandbyNote = "wait_ms standby is disabled in unattended/background turns; do not poll bus_read in a loop—end your turn (or use h8o bg run for local long commands) and Orbit will wake this session on new mail or job completion."
+	}
 	if ur, uErr := s.store.GetTaskHumanReadStatus(r.Context(), req.CallerTaskID); uErr == nil && ur != "" {
 		resp.UserRead = ur
 	}

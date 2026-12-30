@@ -26,19 +26,49 @@ func queueUserText(t *testing.T, env *busHubTestEnv, taskID, body string) string
 func TestInTurnInputPriorityReplayAndHistory(t *testing.T) {
 	t.Parallel()
 	env, _, parent, child := setupParentAndChild(t)
-	say := func() {
+	say := func(t *testing.T) {
 		t.Helper()
 		code, b := env.doRunnerDelegate(t, "bus-say", map[string]any{"callerTaskId": child.TaskID, "callerAttemptId": child.AttemptID, "to": "@parent", "body": "worker report"})
 		if code != 200 {
 			t.Fatalf("send: %d %s", code, b)
 		}
 	}
+	t.Run("standby_by_presence", func(t *testing.T) {
+		for _, tc := range []struct {
+			mode              string
+			withMail, ignored bool
+		}{
+			{protocol.TurnPresenceUnattended, false, true},
+			{protocol.TurnPresenceUnattended, true, false},
+			{protocol.TurnPresenceHebi8Patrol, false, true},
+			{protocol.TurnPresenceSubscribedWakeup, false, true},
+			{protocol.TurnPresenceHumanPresent, false, false},
+		} {
+			if _, err := env.st.WriteDB().Exec("UPDATE attempts SET turn_presence_mode = ? WHERE attempt_id = ?", tc.mode, parent.AttemptID); err != nil {
+				t.Fatal(err)
+			}
+			if tc.withMail {
+				say(t)
+			}
+			code, raw := env.doRunnerDelegate(t, "bus-read", map[string]any{
+				"callerTaskId": parent.TaskID, "callerAttemptId": parent.AttemptID, "wait_ms": 10, "defer_ack": true,
+			})
+			var resp struct {
+				Messages []json.RawMessage `json:"messages"`
+				Ignored  bool              `json:"standby_ignored"`
+				Note     string            `json:"standby_note"`
+			}
+			if code != http.StatusOK || json.Unmarshal(raw, &resp) != nil || (len(resp.Messages) > 0) != tc.withMail || resp.Ignored != tc.ignored || (resp.Note != "") != tc.ignored {
+				t.Fatalf("standby mode %+v: %d %s", tc, code, raw)
+			}
+		}
+	})
 	for range 21 {
-		say()
+		say(t)
 	}
 	const original = "Use the new draft"
 	inputID := queueUserText(t, env, parent.TaskID, original)
-	say()
+	say(t)
 	base := map[string]any{"callerTaskId": parent.TaskID, "callerAttemptId": parent.AttemptID}
 	code, hint := env.doRunnerDelegate(t, "bus-hook-check", base)
 	if code != 200 || !bytes.Contains(hint, []byte(original)) {

@@ -325,6 +325,8 @@ func TestAgyAcpDriver_MCPInjectionAndGracefulFallback(t *testing.T) {
 				},
 			}
 			mcpCtx := runner.WithSessionMCPServers(ctx, mcpServers)
+			const contract = "  Orbit 契约\nsecond line\n"
+			mcpCtx = runner.WithSessionSystemPromptAppend(mcpCtx, contract)
 
 			resp, err := drv.NewSession(mcpCtx, t.TempDir(), "")
 			if err != nil {
@@ -353,6 +355,16 @@ func TestAgyAcpDriver_MCPInjectionAndGracefulFallback(t *testing.T) {
 			}
 			if len(agent.resumeCalls) != tc.wantAttempts || len(agent.loadCalls) != tc.wantAttempts {
 				t.Fatalf("expected %d Resume/Load attempts, got resume=%d load=%d", tc.wantAttempts, len(agent.resumeCalls), len(agent.loadCalls))
+			}
+			for i := range tc.wantAttempts {
+				for op, meta := range map[string]acp.Meta{
+					"new": agent.newCalls[i].Meta, "resume": agent.resumeCalls[i].Meta, "load": agent.loadCalls[i].Meta,
+				} {
+					var got struct{ SystemPrompt struct{ Append string } }
+					if err := meta.Get("antigravity", &got); err != nil || got.SystemPrompt.Append != contract {
+						t.Fatalf("%s call %d: append=%q err=%v", op, i, got.SystemPrompt.Append, err)
+					}
+				}
 			}
 		})
 	}
@@ -1354,6 +1366,7 @@ func TestRunner_ColdRecoveryRevokesFailedResumeAndLoadTokens(t *testing.T) {
 
 	drv := NewFakeAcpDriver()
 	var mu sync.Mutex
+	const contract = "cold recovery contract"
 	var resumeTok, loadTok, newTok string
 	promptReady := make(chan struct{})
 	releasePrompt := make(chan struct{})
@@ -1362,12 +1375,18 @@ func TestRunner_ColdRecoveryRevokesFailedResumeAndLoadTokens(t *testing.T) {
 	drv.OnResumeSession = func(rctx context.Context, _ acp.SessionId, _ string) error {
 		mu.Lock()
 		resumeTok = extractDelegateTokenFromMCPCtx(rctx)
+		if got := runner.SessionSystemPromptAppendFromContext(rctx); got != contract {
+			t.Errorf("resume contract=%q", got)
+		}
 		mu.Unlock()
 		return errors.New("resume session not found")
 	}
 	drv.OnLoadSession = func(lctx context.Context, _ acp.SessionId, _ string) error {
 		mu.Lock()
 		loadTok = extractDelegateTokenFromMCPCtx(lctx)
+		if got := runner.SessionSystemPromptAppendFromContext(lctx); got != contract {
+			t.Errorf("load contract=%q", got)
+		}
 		mu.Unlock()
 		return errors.New("load session corrupted")
 	}
@@ -1446,6 +1465,7 @@ func TestRunner_ColdRecoveryRevokesFailedResumeAndLoadTokens(t *testing.T) {
 		RepoPath:           workDir,
 		ProviderSessionID:  string(sid1),
 		ExpectedSessionCWD: cwd1,
+		SystemPromptAppend: contract,
 		Prompt:             "turn 2 cold recovery",
 	})
 	select {

@@ -3,6 +3,7 @@ package runner_test
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -162,5 +163,95 @@ func TestRunner_NonZeroExitSucceedsWhileToolRejectionStillNeedsVerification(t *t
 	}
 	if fin2.Payload["state"] != string(protocol.AttemptNeedsVerification) || fin2.Payload["errorCode"] != "UNRESOLVED_TOOL_FAILURE" {
 		t.Fatalf("expected explicit rejection to settle as needs_verification/UNRESOLVED_TOOL_FAILURE, got %+v", fin2.Payload)
+	}
+}
+
+func TestRunner_AgyQuotaTerminalStep(t *testing.T) {
+	t.Parallel()
+	const banner = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 41m18s."
+	msg := func(id acp.MessageId, text string) acp.SessionUpdate {
+		u := acp.UpdateAgentMessageText(text)
+		u.AgentMessageChunk.MessageId = &id
+		return u
+	}
+	warning := msg("step-1", "\n"+banner+"\n")
+	for _, tc := range []struct {
+		name    string
+		prompt  string
+		adapter protocol.Adapter
+		stop    acp.StopReason
+		updates []acp.SessionUpdate
+		quota   bool
+	}{
+		{"split", "check status", protocol.AdapterAgy, acp.StopReasonEndTurn, []acp.SessionUpdate{msg("step-0", "progress"), msg("step-1", "\n"+banner[:15]), msg("step-1", banner[15:]+"\n")}, true},
+		{"split_empty_id", "check status", protocol.AdapterAgy, acp.StopReasonEndTurn, []acp.SessionUpdate{msg("", banner[:15]), msg("", banner[15:])}, true},
+		{"id_to_empty", "check status", protocol.AdapterAgy, acp.StopReasonEndTurn, []acp.SessionUpdate{msg("step-0", "progress"), msg("", "\n"+banner+"\n")}, true},
+		{"later_image", "check status", protocol.AdapterAgy, acp.StopReasonEndTurn, []acp.SessionUpdate{warning, acp.UpdateAgentMessage(acp.ImageBlock("AA==", "image/png"))}, false},
+		{"compact_quota", "/compact", protocol.AdapterAgy, acp.StopReasonEndTurn, []acp.SessionUpdate{warning}, true},
+		{"empty_stop", "check status", protocol.AdapterAgy, "", []acp.SessionUpdate{warning}, true},
+		{"report", "check status", protocol.AdapterAgy, acp.StopReasonEndTurn, []acp.SessionUpdate{warning, msg("step-1", "This was the prior warning.")}, false},
+		{"long_report", "check status", protocol.AdapterAgy, acp.StopReasonEndTurn, []acp.SessionUpdate{msg("step-1", banner+strings.Repeat(" ", 700)+"\nReport")}, false},
+		{"later_message", "check status", protocol.AdapterAgy, acp.StopReasonEndTurn, []acp.SessionUpdate{warning, msg("step-2", "Done")}, false},
+		{"later_thought", "check status", protocol.AdapterAgy, acp.StopReasonEndTurn, []acp.SessionUpdate{warning, acp.UpdateAgentThoughtText("checking")}, false},
+		{"later_tool", "check status", protocol.AdapterAgy, acp.StopReasonEndTurn, []acp.SessionUpdate{warning, {ToolCallUpdate: &acp.SessionToolCallUpdate{ToolCallId: "tc_1", Status: acp.PatchSet(acp.ToolCallStatusCompleted)}}}, false},
+		{"codex", "check status", protocol.AdapterCodex, acp.StopReasonEndTurn, []acp.SessionUpdate{warning}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			drv := NewFakeAcpDriver()
+			drv.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, _ string) (acp.PromptResponse, error) {
+				for _, update := range tc.updates {
+					if err := d.EmitUpdate(ctx, sid, update); err != nil {
+						return acp.PromptResponse{}, err
+					}
+				}
+				return acp.PromptResponse{StopReason: tc.stop}, nil
+			}
+			r, err := runner.New(ctx, runner.Config{
+				MachineID: "hub-node", DataDir: testutil.TempDir(t), Driver: drv, SupportedAdapters: []protocol.Adapter{tc.adapter},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close(context.Background())
+			if err := r.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			r.HandleDispatch(protocol.AttemptDispatchFrame{
+				AttemptID: "att_quota", TaskID: "tsk_quota", ProjectID: protocol.ScratchProjectID, LeaseToken: "lease_quota",
+				Adapter: tc.adapter, WBSessionID: "ses_quota", Prompt: tc.prompt,
+			})
+			if err := r.WaitAttemptDone(ctx, "att_quota"); err != nil {
+				t.Fatal(err)
+			}
+			_, items, err := r.Outbox().ReadUnacked(ctx, "att_quota", 0, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var final map[string]any
+			var compactDone bool
+			for _, item := range items {
+				if item.FrameType == protocol.OutboxFrameState {
+					final = item.Payload
+				}
+				if item.FrameType == protocol.OutboxFrameEvents && item.Payload["kind"] == string(protocol.EventACPCompactDone) {
+					compactDone = true
+					payload, _ := item.Payload["payload"].(map[string]any)
+					if payload["status"] != "failed" {
+						t.Fatalf("expected failed compact, got %v", payload)
+					}
+				}
+			}
+			if compactDone != (tc.prompt == "/compact") {
+				t.Fatalf("prompt %q: compact event present=%v", tc.prompt, compactDone)
+			}
+			if tc.quota {
+				if final["state"] != string(protocol.AttemptFailed) || final["errorCode"] != "QUOTA_EXHAUSTED" || final["errorDetail"] != banner || final["stopReason"] != string(tc.stop) {
+					t.Fatalf("expected quota failure, got %v", final)
+				}
+			} else if final["state"] != string(protocol.AttemptSucceeded) {
+				t.Fatalf("expected success, got %v", final)
+			}
+		})
 	}
 }

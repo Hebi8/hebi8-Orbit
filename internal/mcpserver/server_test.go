@@ -1029,20 +1029,23 @@ func (s *deadlineSpyRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 func TestMCPServer_BusReadWaitMsSchemaClampingAndDeadline(t *testing.T) {
 	t.Parallel()
 
-	// 1. Verify wait_ms schema property exists on bus_read across every profile.
+	// 1. Only top-level sessions can request standby.
 	for _, profile := range []string{ProfileTop, ProfilePA, ProfileChild, ProfileReviewer} {
-		var found bool
+		var props map[string]any
 		for _, def := range ToolDefinitionsForProfile(profile) {
-			if def.Name != "bus_read" {
-				continue
-			}
-			props, _ := def.InputSchema["properties"].(map[string]any)
-			if wm, ok := props["wait_ms"].(map[string]any); ok && wm["type"] == "integer" {
-				found = true
+			if def.Name == "bus_read" {
+				props, _ = def.InputSchema["properties"].(map[string]any)
 			}
 		}
-		if !found {
-			t.Fatalf("profile %q: bus_read schema missing integer wait_ms property", profile)
+		if props == nil {
+			t.Fatalf("profile %q: missing bus_read schema", profile)
+		}
+		if profile == ProfileTop || profile == ProfilePA {
+			if wm, _ := props["wait_ms"].(map[string]any); wm["type"] != "integer" {
+				t.Fatalf("profile %q: missing integer wait_ms", profile)
+			}
+		} else if _, ok := props["wait_ms"]; ok {
+			t.Fatalf("profile %q: unexpected wait_ms", profile)
 		}
 	}
 

@@ -650,6 +650,7 @@ func buildOrbitSystemPromptAppendWithAgent(taskID, projectID string, isPlainFold
 		}
 	default:
 		base += "\n\nOrbit Sub-Session Delegation:\n" +
+			"- You are a top-level parent session (delegation depth = 0; you are NOT a delegated child session, and orbit_spawn_child is enabled).\n" +
 			"- When splitting independent/parallel subtasks or delegating work to another machine, model, or project, prefer Orbit sub-session tools (`orbit_spawn_child`).\n" +
 			"- Delegated sub-sessions are live-observable in the Orbit UI so the user can inspect, take over, steer, or approve them directly.\n" +
 			"- When a child session finishes, Orbit automatically delivers its summary back to you; inspect child delivery diffs with `h8o deliveries diff <deliveryId>` and do not poll in a loop."
@@ -664,10 +665,11 @@ func buildOrbitSystemPromptAppendWithAgent(taskID, projectID string, isPlainFold
 	}
 	if mcpProfile == "child" || mcpProfile == "reviewer" {
 		base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`) and `bus_read` for live mid-turn replies and async mail."
+		base += "\nCall `bus_read` when notified of unread messages or at mid-run checkpoints during long multi-step work (adapt without cancelling and drain remaining unread pages as needed); never poll `bus_read` in a loop."
 	} else {
 		base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`), `bus_read`, `bus_news`, and `bus_subscribe` for live mid-turn replies, async mail, and wakeups—prefer event wakeups (`webhook:<source>`, RSS `add_rss`, or `github:<owner>/<repo>` via `add_github`) over fallback `cron`/timers (alias `bus_schedule` / `h8o bus sched`). For multi-workflow GitHub CI/releases, prefer `wake_mode=\"match\"` with `wake_filter=\"severity:urgent|important,release\"` (filters unrelated routine runs; note keyword clauses substring-match workflow titles/payloads) or `h8o bus gate` for strict multi-fact convergence."
+		base += "\nCall `bus_read` when notified of unread messages, at mid-run checkpoints during long multi-step work (adapt without cancelling and drain remaining unread pages as needed), or with bounded `wait_ms` standby when directed by `<turn_presence>`; do not blindly poll `bus_read` without `wait_ms` on short turns."
 	}
-	base += "\nCall `bus_read` when notified of unread messages, at mid-run checkpoints during long multi-step work (adapt without cancelling and drain remaining unread pages as needed), or with bounded `wait_ms` standby when directed by `<turn_presence>`; do not blindly poll `bus_read` without `wait_ms` on short turns."
 	if mcpProfile == "top" {
 		base += "\nFor local long-running shell commands (builds, large test suites, syncs), start them via `h8o bg run -- <cmd>` and end your turn immediately to sleep at zero tokens; NEVER use `h8o bg run` to poll remote GitHub CI/releases (`gh run watch`)—use `bus_subscribe` (`add_github` / `add_rss` / `webhook:*`) instead."
 	} else if mcpProfile == "child" {

@@ -354,6 +354,14 @@ func allToolDefinitions(profile string) []mcpToolDef {
 			},
 		}
 	}
+	busReadProps := map[string]any{
+		"limit":        map[string]any{"type": "integer", "description": "Max messages (default 20, max 100)"},
+		"include_read": map[string]any{"type": "boolean", "description": "Include read messages (default false)"},
+		"msg_id":       map[string]any{"type": "string", "description": "Fetch exact message ID full body"},
+	}
+	if isTopOrPA {
+		busReadProps["wait_ms"] = map[string]any{"type": "integer", "description": "Optional bounded standby wait in ms (0..60000) when mailbox is currently empty; e.g. 45000 in Voice Mode or 20000 after a short concluding bus_say(end=true) Q&A turn (skip when delivering file edits, concluding native Detail reports, or orbit-ui panels)"}
+	}
 	adapterEnum := make([]string, len(protocol.AllSessionAdapters))
 	for i, a := range protocol.AllSessionAdapters {
 		adapterEnum[i] = string(a)
@@ -361,7 +369,7 @@ func allToolDefinitions(profile string) []mcpToolDef {
 	return []mcpToolDef{
 		{
 			Name:        "orbit_spawn_child",
-			Description: "Spawn an observable Orbit child session (max depth = 1; child sessions cannot spawn grandchildren). Results auto-deliver to parent.",
+			Description: "Spawn an observable Orbit child session from this top-level parent session (parent depth = 0 -> child depth = 1; child sessions cannot spawn grandchildren). Results auto-deliver to parent.",
 			Annotations: coord(),
 			Meta:        topOrPAAlwaysLoad(),
 			InputSchema: map[string]any{
@@ -472,13 +480,8 @@ func allToolDefinitions(profile string) []mcpToolDef {
 			Annotations: readOnly(),
 			Meta:        alwaysLoadMeta(),
 			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"limit":        map[string]any{"type": "integer", "description": "Max messages (default 20, max 100)"},
-					"include_read": map[string]any{"type": "boolean", "description": "Include read messages (default false)"},
-					"msg_id":       map[string]any{"type": "string", "description": "Fetch exact message ID full body"},
-					"wait_ms":      map[string]any{"type": "integer", "description": "Optional bounded standby wait in ms (0..60000) when mailbox is currently empty; e.g. 45000 in Voice Mode or 20000 after a short concluding bus_say(end=true) Q&A turn (skip when delivering file edits, concluding native Detail reports, or orbit-ui panels)"},
-				},
+				"type":       "object",
+				"properties": busReadProps,
 			},
 		},
 		{

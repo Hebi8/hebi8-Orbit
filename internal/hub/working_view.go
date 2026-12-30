@@ -744,7 +744,11 @@ func buildWorkingViewSec5Entrypoints(snap store.WorkingSetSnapshot, now time.Tim
 		lines = append(lines, "- Role: Hebi8 main assistant across projects (keep _pa context thin: offload >2-step probes via lightweight orbit_spawn_child, reuse active project sessions before spawning new ones; summaries are cache, raw transcripts are evidence).")
 		lines = append(lines, "- High-risk gate: confirm with human before destructive ops, external sends, git push, or production changes.")
 	case protocol.ContinuityTierWorker:
-		lines = append(lines, "- Role: bounded worker session (max sub-session depth = 1; do not spawn grandchild sessions; report clear final summary).")
+		if strings.TrimSpace(snap.Task.ParentTaskID) != "" {
+			lines = append(lines, "- Role: bounded child worker session (sub-session depth = 1; do not spawn grandchild sessions; report clear final summary).")
+		} else {
+			lines = append(lines, "- Role: top-level project session (delegation depth = 0; orbit_spawn_child available for sub-tasks; do not git push, tag releases, or modify production services without explicit human confirmation).")
+		}
 	default:
 		lines = append(lines, "- High-risk gate: do not git push, tag releases, or modify production services without explicit human confirmation.")
 	}

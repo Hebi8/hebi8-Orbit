@@ -12,7 +12,30 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
+
+func isStandaloneAgyQuotaBanner(text string) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > 320 || strings.ContainsAny(trimmed, "\n`") {
+		return "", false
+	}
+	if !strings.HasPrefix(trimmed, "⚠ ") && !strings.HasPrefix(trimmed, "⚠️ ") {
+		return "", false
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "quota reached") || strings.Contains(lower, "quota exceeded") || strings.Contains(lower, "usage limit reached") {
+		return trimmed, true
+	}
+	return "", false
+}
+
+func (att *attemptContext) standaloneAgyQuotaBannerLocked() (string, bool) {
+	if att.dispatch.Adapter != protocol.AdapterAgy || !att.lastStepWasMessage || len(att.lastMsgStepText) > maxAgyBannerBytes {
+		return "", false
+	}
+	return isStandaloneAgyQuotaBanner(att.lastMsgStepText)
+}
 
 // HandleDispatch accepts an attempt.dispatch frame (deduplicated by attemptId) and starts execution.
 // B10: Rejects any attemptId already cancelled locally (in-memory or persisted in Outbox cancelled_attempts).
@@ -534,7 +557,11 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		}
 	}
 	if explicitCompact {
-		completed := promptErr == nil && (promptResp.StopReason == acp.StopReasonEndTurn || promptResp.StopReason == "")
+		att.mu.Lock()
+		usageUpdated := att.usageUpdated
+		_, quotaExhausted := att.standaloneAgyQuotaBannerLocked()
+		att.mu.Unlock()
+		completed := promptErr == nil && !quotaExhausted && (promptResp.StopReason == acp.StopReasonEndTurn || promptResp.StopReason == "")
 		status, summary := "completed", "上下文压缩已完成"
 		if !completed {
 			status, summary = "failed", "上下文压缩未完成"
@@ -546,9 +573,6 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		r.mu.Lock()
 		usedAfter, hasUsedAfter := r.usageBySession[sid]
 		r.mu.Unlock()
-		att.mu.Lock()
-		usageUpdated := att.usageUpdated
-		att.mu.Unlock()
 		if hasUsedAfter && usageUpdated {
 			payload["usedAfter"] = usedAfter
 		}
@@ -675,6 +699,18 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	att.mu.Lock()
 	if att.cancelRequested || att.finalized || att.finalizing {
 		att.mu.Unlock()
+		return
+	}
+	// agy can return end_turn after a standalone quota warning.
+	if banner, ok := att.standaloneAgyQuotaBannerLocked(); ok {
+		att.mu.Unlock()
+		r.coalescer.FlushAttempt(dispatch.AttemptID)
+		r.finalizeAttemptDurable(att, protocol.AttemptFailed, map[string]any{
+			"state":       string(protocol.AttemptFailed),
+			"stopReason":  string(promptResp.StopReason),
+			"errorCode":   "QUOTA_EXHAUSTED",
+			"errorDetail": banner,
+		})
 		return
 	}
 	att.promptAdjudicatedClean = att.inFlightPrompts == 0 && !att.leaseLost

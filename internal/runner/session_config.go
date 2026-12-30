@@ -529,6 +529,9 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		mcpServers = append(mcpServers, externalMCPs...)
 		mcpAttached = false
 		sctx := WithSessionMCPAttachReport(WithSessionMCPServers(ctx, mcpServers), &mcpAttached)
+		if drv != nil && drv.SupportsMetaSystemPrompt() && strings.TrimSpace(d.SystemPromptAppend) != "" {
+			sctx = WithSessionSystemPromptAppend(sctx, d.SystemPromptAppend)
+		}
 		if externalMCPRequired {
 			sctx = WithSessionMCPRequired(sctx, true)
 		}

@@ -15,14 +15,14 @@ func TestPerAttemptPresencePromptContract(t *testing.T) {
 	t.Parallel()
 
 	paPrompt := buildOrbitSystemPromptAppend("pa_main", protocol.PAProjectID, false, "", "", "")
-	for _, want := range []string{"bus_say", "edit_of", "orbit_spawn_child", "h8o tasks new", "--watch"} {
+	for _, want := range []string{"bus_say", "wait_ms", "edit_of", "orbit_spawn_child", "h8o tasks new", "--watch"} {
 		if !strings.Contains(paPrompt, want) {
 			t.Fatalf("expected Hebi8 prompt to expose structural identifier %q:\n%s", want, paPrompt)
 		}
 	}
 
 	topPrompt := buildOrbitSystemPromptAppend("tsk_1", "demo-app", false, "", "", "")
-	for _, want := range []string{"bus_say", "bus_read", "orbit_spawn_child", "h8o bg run"} {
+	for _, want := range []string{"delegation depth = 0", "bus_say", "bus_read", "wait_ms", "orbit_spawn_child", "h8o bg run"} {
 		if !strings.Contains(topPrompt, want) {
 			t.Fatalf("expected top-level prompt to expose structural identifier %q:\n%s", want, topPrompt)
 		}
@@ -31,10 +31,18 @@ func TestPerAttemptPresencePromptContract(t *testing.T) {
 		t.Fatalf("PA prompt must not include h8o bg run guidance:\n%s", paPrompt)
 	}
 	childWorkerPrompt := buildOrbitSystemPromptAppend("tsk_c1", "demo-app", false, "", "tsk_1", "worker")
+	if strings.Contains(childWorkerPrompt, "delegation depth = 0") {
+		t.Fatal("child inherited top-level identity")
+	}
 	if !strings.Contains(childWorkerPrompt, "h8o bg run") {
 		t.Fatalf("child worker prompt should include h8o bg run guidance:\n%s", childWorkerPrompt)
 	}
 	reviewerPrompt := buildOrbitSystemPromptAppend("tsk_r1", "demo-app", false, "", "tsk_1", "reviewer")
+	for _, prompt := range []string{childWorkerPrompt, reviewerPrompt} {
+		if !strings.Contains(prompt, "bus_read") || strings.Contains(prompt, "wait_ms") {
+			t.Errorf("delegated session must expose bus_read without standby")
+		}
+	}
 	if strings.Contains(reviewerPrompt, "h8o bg run") {
 		t.Fatalf("read-only reviewer prompt must NOT include h8o bg run guidance:\n%s", reviewerPrompt)
 	}
