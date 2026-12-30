@@ -646,6 +646,9 @@ export const Turn = memo(function Turn({
   const activeTypingLive =
     live && attempt.state !== 'waiting_approval' && attempt.state !== 'waiting_resource';
   const showSegmentsContent = !((!rawEnabled || raw.isLoading) && !raw.data && !savedProse.length && !raw.isError);
+  const rawSettledForHeader =
+    live || raw.isError || Boolean(raw.data) || savedProse.length > 0 || attempt.replyKind !== undefined;
+  const expectBusSayForHeader = hasVisibleBusSay || attempt.replyKind === 'bus_say';
   const attachRunTriggerToSegments = Boolean(runInspectorTrigger && showSegmentsContent && hasVisibleBubble);
   const workMap = useMemo(() => buildTurnWorkMap(projectedSegs), [projectedSegs]);
   const turnLayout = useMemo(
@@ -678,7 +681,7 @@ export const Turn = memo(function Turn({
 
   const turnContent = (
     <div
-      className="turn"
+      className={`turn${live ? ' is-live' : ''}`}
       id={`turn-${attempt.attemptId}`}
       data-turn={index}
       data-attempt-id={attempt.attemptId}
@@ -704,7 +707,7 @@ export const Turn = memo(function Turn({
         ))
       )}
       {isPAChildResult ? (
-        hasVisibleBusSay || live ? null : (
+        expectBusSayForHeader || live || !rawSettledForHeader ? null : (
           <WakeupRail
             reason={attempt.busWakeReason || 'child_result'}
             rawText={effectivePromptText || attempt.promptText || ''}

@@ -213,6 +213,9 @@ export type MachineMCPTransport = (typeof MachineMCPTransportValues)[number];
 export const BgJobStateValues = ["running", "exited", "timed_out", "killed"] as const;
 export type BgJobState = (typeof BgJobStateValues)[number];
 
+export const AttemptReplyKindValues = ["none", "bus_say", "prose"] as const;
+export type AttemptReplyKind = (typeof AttemptReplyKindValues)[number];
+
 export interface APIError {
   code: string;
   message: string;
@@ -900,6 +903,7 @@ export interface AttemptView {
   folderChanges?: FolderChangesSummary | null;
   tokenUsage?: TokenUsage | null;
   sessionResetReason?: SessionResetReason;
+  replyKind?: AttemptReplyKind;
   state: AttemptState;
   completionSource?: CompletionSource | null;
   errorCode?: string;

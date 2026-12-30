@@ -191,7 +191,7 @@ test('hover and focus prefetch once per fresh interval for project, child and He
   await tick();
   expect(main).toHaveBeenCalledOnce();
   expect(read).toHaveBeenCalledTimes(3);
-  expect(read).toHaveBeenCalledWith('hebi8');
+  expect(read).toHaveBeenCalledWith('hebi8', { inlineRecentRaw: true });
   expect(readTimeline('hebi8')).toBeUndefined();
   await tick(15_001);
   await hover(nodes[2]);

@@ -15,90 +15,21 @@ import {
   type Segment,
 } from '../lib/segments';
 import {
+  hasVoicePrewarmVisibleEvidence,
   isBusOrSystemWakeup,
   isDelegatedInitialAttempt,
+  isEmptyVoicePrewarmAttempt,
   isNonHumanWakeupAttempt,
 } from '../lib/wakeup';
 import { stripChildReceiptLinesFromMixedWakeup } from './CommRails';
+
+export { hasVoicePrewarmVisibleEvidence, isEmptyVoicePrewarmAttempt };
 
 export const LONG_PRESS_DELAY_MS = 420;
 export const LONG_PRESS_MOVE_THRESHOLD_PX = 8;
 
 const INTERACTIVE_TARGET_SELECTOR =
   'button, a, input, textarea, select, label, summary, [role="button"], [contenteditable="true"]';
-
-function isSilentPrewarmReplyText(text: string): boolean {
-  const t = text.trim();
-  return t === '' || t === 'Done.' || t === 'Done';
-}
-
-function eventTextNonSilent(ev: EventRecord): boolean {
-  const p = ev.payload ?? {};
-  const source = typeof p.source === 'string' ? p.source : '';
-  if (source === 'bus_say') {
-    const body = typeof p.body === 'string' ? p.body : typeof p.text === 'string' ? p.text : '';
-    const detail = typeof p.detail === 'string' ? p.detail : '';
-    const spoken = typeof p.spoken === 'string' ? p.spoken : '';
-    return Boolean(body.trim() || detail.trim() || spoken.trim());
-  }
-  const messages = Array.isArray(p.messages) ? p.messages : [];
-  for (const m of messages) {
-    if (!m || typeof m !== 'object') continue;
-    const rec = m as Record<string, unknown>;
-    if (rec.kind === 'thought' || rec.kind === 'tool_call' || rec.kind === 'tool_result') continue;
-    const txt = typeof rec.text === 'string' ? rec.text : typeof rec.body === 'string' ? rec.body : '';
-    if (!isSilentPrewarmReplyText(txt)) return true;
-  }
-  const direct = typeof p.text === 'string' ? p.text : typeof p.body === 'string' ? p.body : '';
-  return !isSilentPrewarmReplyText(direct);
-}
-
-/**
- * Reports whether a `voice_prewarm` attempt already has any user-visible evidence
- * (prompt, injected human input, bus_say / non-"Done." prose, delivery, folder changes, or approval).
- */
-export function hasVoicePrewarmVisibleEvidence(
-  attempt: AttemptView,
-  tl: TaskTimelineResponse,
-  rawEvents?: readonly EventRecord[],
-): boolean {
-  if ((attempt.promptText ?? '').trim() !== '') return true;
-  if (attempt.outputDeliveryId) return true;
-  if ((attempt.folderChanges?.files?.length ?? 0) > 0) return true;
-  if (tl.inTurnInputs?.some((inp) => inp.attemptId === attempt.attemptId)) return true;
-  if (tl.approvals.some((ap) => ap.attemptId === attempt.attemptId)) return true;
-  if (tl.deliveries.some((d) => d.attemptId === attempt.attemptId)) return true;
-  for (const ev of tl.events) {
-    if (ev.attemptId !== attempt.attemptId) continue;
-    if (ev.kind === 'attempt.input_injected' || ev.kind === 'delivery.published') return true;
-    if (ev.kind === 'acp.message_batch' && eventTextNonSilent(ev)) return true;
-  }
-  if (rawEvents) {
-    for (const ev of rawEvents) {
-      if (ev.attemptId && ev.attemptId !== attempt.attemptId) continue;
-      if (ev.kind === 'attempt.input_injected') return true;
-      if (ev.kind === 'acp.message_batch' && eventTextNonSilent(ev)) return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Reports whether a `voice_prewarm` attempt is a confirmed empty standby shell that must be hidden.
- * For terminal historical attempts whose raw stream has not finished loading (`rawComplete === false`),
- * returns `false` until raw hydration completes so real historical `bus_say` replies are never masked.
- */
-export function isEmptyVoicePrewarmAttempt(
-  attempt: AttemptView,
-  tl: TaskTimelineResponse,
-  rawEvents?: readonly EventRecord[],
-  rawComplete = true,
-): boolean {
-  if (attempt.triggerKind !== 'voice_prewarm') return false;
-  if (hasVoicePrewarmVisibleEvidence(attempt, tl, rawEvents)) return false;
-  if (!isAttemptLive(attempt.state) && !rawComplete) return false;
-  return true;
-}
 
 /** True when a turn itself originated from voice (attempt.voiceMode, voice_prewarm, or voice in-turn inputs). */
 export function isNativeVoiceTurn(

@@ -246,3 +246,154 @@ func TestGetTaskTimeline_InlinesTailRecentAttemptRawOnlyWhenOptedIn(t *testing.T
 		t.Fatalf("expected RecentAttemptRaw omitted when includeRaw=true, got %d", len(rawTL.RecentAttemptRaw))
 	}
 }
+
+func TestGetTaskTimeline_PopulatesReplyKindsAndSkipsFoldedPatrolsInInlineBudget(t *testing.T) {
+	t.Parallel()
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	paTask, _, err := s.EnsureHebi8MainTask(ctx, protocol.AdapterAgy)
+	if err != nil {
+		t.Fatalf("EnsureHebi8MainTask failed: %v", err)
+	}
+	taskID := paTask.TaskID
+	now := time.Now().UnixMilli()
+
+	// Seed 12 attempts on _pa:
+	// - pa_1..pa_3: visible human turns (bus_say / prose / bus_say)
+	// - pa_4: child_result wakeup that spoke via bus_say (visible -> MUST stay in budget)
+	// - pa_5: visible human turn with native Detail prose
+	// - pa_6..pa_9: 4 silent background patrols (child_result / schedule wakeup, thoughts/Done. only -> ReplyKind="none", skipped)
+	// - pa_10: empty terminal voice_prewarm standby shell (ReplyKind="none", skipped)
+	// - pa_11: voice_prewarm turn where assistant spoke via bus_say (ReplyKind="bus_say", visible -> MUST stay in budget)
+	// - pa_12: active running human turn (ReplyKind="", visible -> MUST stay in budget)
+	err = s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		insertAttempt := func(id string, no int, trig protocol.TriggerKind, actor protocol.ActorKind, prompt string, st protocol.AttemptState) error {
+			trigPayload := fmt.Sprintf(`{"prompt":%q,"initiatorActorKind":%q}`, prompt, string(actor))
+			_, e := tx.ExecContext(ctx, `
+				INSERT INTO attempts (
+					attempt_id, task_id, project_id, attempt_no, machine_id, adapter,
+					trigger_kind, trigger_payload_json, state,
+					lease_token, lease_expires_at, started_at
+				) VALUES (?, ?, '_pa', ?, 'hub-node', 'agy', ?, ?, ?, ?, ?, ?)
+			`, id, taskID, no, string(trig), trigPayload, string(st), "lease_"+id, now+60_000, now+int64(no)*100)
+			return e
+		}
+		specs := []struct {
+			id     string
+			no     int
+			trig   protocol.TriggerKind
+			actor  protocol.ActorKind
+			prompt string
+			state  protocol.AttemptState
+		}{
+			{"pa_1", 1, protocol.TriggerInitial, protocol.ActorHuman, "hi 1", protocol.AttemptSucceeded},
+			{"pa_2", 2, protocol.TriggerFollowup, protocol.ActorHuman, "hi 2", protocol.AttemptSucceeded},
+			{"pa_3", 3, protocol.TriggerFollowup, protocol.ActorHuman, "hi 3", protocol.AttemptSucceeded},
+			{"pa_4", 4, protocol.TriggerChildResult, protocol.ActorSystem, "[Bus Wakeup · direct_message]\nchild done", protocol.AttemptSucceeded},
+			{"pa_5", 5, protocol.TriggerFollowup, protocol.ActorHuman, "show table", protocol.AttemptSucceeded},
+			{"pa_6", 6, protocol.TriggerChildResult, protocol.ActorSystem, "[Bus Wakeup · direct_message]\npatrol 1", protocol.AttemptSucceeded},
+			{"pa_7", 7, protocol.TriggerFollowup, protocol.ActorSystem, "[Bus Wakeup · schedule]\npatrol 2", protocol.AttemptSucceeded},
+			{"pa_8", 8, protocol.TriggerChildResult, protocol.ActorSystem, "[Bus Wakeup · direct_message]\npatrol 3", protocol.AttemptSucceeded},
+			{"pa_9", 9, protocol.TriggerFollowup, protocol.ActorSystem, "[Bus Wakeup · schedule]\npatrol 4", protocol.AttemptSucceeded},
+			{"pa_10", 10, protocol.TriggerVoicePrewarm, protocol.ActorSystem, "", protocol.AttemptSucceeded},
+			{"pa_11", 11, protocol.TriggerVoicePrewarm, protocol.ActorSystem, "", protocol.AttemptSucceeded},
+			{"pa_12", 12, protocol.TriggerFollowup, protocol.ActorHuman, "live question", protocol.AttemptRunning},
+		}
+		for _, sp := range specs {
+			if e := insertAttempt(sp.id, sp.no, sp.trig, sp.actor, sp.prompt, sp.state); e != nil {
+				return e
+			}
+		}
+
+		seqNo := 0
+		insertEv := func(attID string, kind protocol.EventKind, payload string) error {
+			seqNo++
+			_, e := tx.ExecContext(ctx, `
+				INSERT INTO events (
+					event_id, stream_id, project_id, task_id, attempt_id,
+					actor_kind, actor_id, kind, visibility, payload_json, created_at
+				) VALUES (?, ?, '_pa', ?, ?, 'agent', 'agy', ?, 'raw_acp', ?, ?)
+			`, fmt.Sprintf("ev_pa_%d", seqNo), attID, taskID, attID, string(kind), payload, now+int64(seqNo))
+			return e
+		}
+
+		if e := insertEv("pa_1", protocol.EventACPMessageBatch, `{"source":"bus_say","text":"say 1"}`); e != nil {
+			return e
+		}
+		if e := insertEv("pa_2", protocol.EventACPMessageBatch, `{"text":"prose 2"}`); e != nil {
+			return e
+		}
+		if e := insertEv("pa_3", protocol.EventACPMessageBatch, `{"source":"bus_say","text":"say 3"}`); e != nil {
+			return e
+		}
+		if e := insertEv("pa_4", protocol.EventACPMessageBatch, `{"source":"bus_say","text":"child summary"}`); e != nil {
+			return e
+		}
+		if e := insertEv("pa_5", protocol.EventACPMessageBatch, `{"text":"detail markdown"}`); e != nil {
+			return e
+		}
+		// Silent patrols: only thoughts or silent "Done." token
+		if e := insertEv("pa_6", protocol.EventACPThoughtBatch, `{"text":"all quiet"}`); e != nil {
+			return e
+		}
+		if e := insertEv("pa_7", protocol.EventACPMessageBatch, `{"text":"Done."}`); e != nil {
+			return e
+		}
+		if e := insertEv("pa_8", protocol.EventACPThoughtBatch, `{"text":"still quiet"}`); e != nil {
+			return e
+		}
+		// pa_9 and pa_10 have 0 raw events.
+		if e := insertEv("pa_11", protocol.EventACPMessageBatch, `{"source":"bus_say","text":"voice reply"}`); e != nil {
+			return e
+		}
+		if e := insertEv("pa_12", protocol.EventACPThoughtBatch, `{"text":"thinking live"}`); e != nil {
+			return e
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed _pa attempts failed: %v", err)
+	}
+
+	tl, err := s.GetTaskTimelineWithOptions(ctx, taskID, store.TimelineOptions{InlineRecentRaw: true})
+	if err != nil {
+		t.Fatalf("GetTaskTimelineWithOptions failed: %v", err)
+	}
+
+	wantReplyKind := map[string]protocol.AttemptReplyKind{
+		"pa_1":  protocol.AttemptReplyBusSay,
+		"pa_2":  protocol.AttemptReplyProse,
+		"pa_3":  protocol.AttemptReplyBusSay,
+		"pa_4":  protocol.AttemptReplyBusSay,
+		"pa_5":  protocol.AttemptReplyProse,
+		"pa_6":  protocol.AttemptReplyNone,
+		"pa_7":  protocol.AttemptReplyNone,
+		"pa_8":  protocol.AttemptReplyNone,
+		"pa_9":  protocol.AttemptReplyNone,
+		"pa_10": protocol.AttemptReplyNone,
+		"pa_11": protocol.AttemptReplyBusSay,
+		"pa_12": "",
+	}
+	for _, att := range tl.Attempts {
+		if got, want := att.ReplyKind, wantReplyKind[att.AttemptID]; got != want {
+			t.Fatalf("attempt %s ReplyKind=%q, want %q", att.AttemptID, got, want)
+		}
+	}
+
+	// Tail-6 visible inline budget must skip pa_6..pa_10 and cover pa_2, pa_3, pa_4, pa_5, pa_11, pa_12.
+	wantInlined := []string{"pa_2", "pa_3", "pa_4", "pa_5", "pa_11", "pa_12"}
+	if len(tl.RecentAttemptRaw) != len(wantInlined) {
+		t.Fatalf("RecentAttemptRaw count=%d, want %d (%v)", len(tl.RecentAttemptRaw), len(wantInlined), tl.RecentAttemptRaw)
+	}
+	for _, id := range wantInlined {
+		if _, ok := tl.RecentAttemptRaw[id]; !ok {
+			t.Fatalf("expected visible turn %s in RecentAttemptRaw", id)
+		}
+	}
+	for _, skipped := range []string{"pa_1", "pa_6", "pa_7", "pa_8", "pa_9", "pa_10"} {
+		if _, ok := tl.RecentAttemptRaw[skipped]; ok {
+			t.Fatalf("expected %s excluded from RecentAttemptRaw", skipped)
+		}
+	}
+}

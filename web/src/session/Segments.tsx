@@ -812,7 +812,7 @@ export function Segments({
             const groupLive = live && isLastGroup && (visible.at(-1)?.kind === 'work' || hasRunningStep);
             return (
               <ProcessGroup
-                key={`${s.key}-${groupLive ? 'live' : 'done'}`}
+                key={s.key}
                 segment={group}
                 live={groupLive}
                 tokenMeta={isLastGroup ? turnTokenMeta : undefined}

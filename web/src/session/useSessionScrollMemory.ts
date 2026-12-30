@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { api } from '../lib/api';
 import { humanNotifications } from '../lib/humanNotifications';
@@ -11,6 +11,8 @@ export interface SessionScrollSnapshot {
   anchorId?: string;
   anchorKind?: 'read' | 'turn';
   anchorOffset: number;
+  turnAnchorId?: string;
+  turnAnchorOffset?: number;
   scrollTop: number;
   lastSeenSeq: number;
   lastSeenEventSeq?: number;
@@ -57,6 +59,12 @@ export function createSessionScrollStore(
         ? Math.trunc(rec.lastSeenEventSeq)
         : undefined;
     const anchorKind = rec.anchorKind === 'read' ? 'read' : undefined;
+    const turnAnchorId =
+      typeof rec.turnAnchorId === 'string' && rec.turnAnchorId ? rec.turnAnchorId : undefined;
+    const turnAnchorOffset =
+      turnAnchorId && typeof rec.turnAnchorOffset === 'number' && Number.isFinite(rec.turnAnchorOffset)
+        ? Math.round(rec.turnAnchorOffset * 100) / 100
+        : undefined;
     return {
       atBottom: Boolean(rec.atBottom),
       anchorId: typeof rec.anchorId === 'string' && rec.anchorId ? rec.anchorId : undefined,
@@ -65,6 +73,8 @@ export function createSessionScrollStore(
         typeof rec.anchorOffset === 'number' && Number.isFinite(rec.anchorOffset)
           ? Math.round(rec.anchorOffset * 100) / 100
           : 0,
+      ...(turnAnchorId ? { turnAnchorId } : {}),
+      ...(turnAnchorOffset !== undefined ? { turnAnchorOffset } : {}),
       scrollTop:
         typeof rec.scrollTop === 'number' && Number.isFinite(rec.scrollTop) ? Math.max(0, Math.round(rec.scrollTop)) : 0,
       lastSeenSeq:
@@ -322,6 +332,12 @@ export function captureStageScrollSnapshot(
     ? (useReadAnchor ? bestNode.getAttribute('data-read-anchor') : bestNode.getAttribute('data-turn-anchor')) || undefined
     : undefined;
   const anchorOffset = bestNode ? Math.round((bestNode.getBoundingClientRect().top - stageTop) * 100) / 100 : 0;
+  const enclosingTurn = useReadAnchor && bestNode ? bestNode.closest<HTMLElement>('[data-turn-anchor]') : null;
+  const turnAnchorId = enclosingTurn?.getAttribute('data-turn-anchor') || undefined;
+  const turnAnchorOffset =
+    enclosingTurn && turnAnchorId && hasMeasuredRect(enclosingTurn)
+      ? Math.round((enclosingTurn.getBoundingClientRect().top - stageTop) * 100) / 100
+      : undefined;
   const lastSeenSeq = atBottom ? Math.max(prevLastSeenSeq, currentNotifySeq) : prevLastSeenSeq;
 
   const visibleRead = findHighestVisibleReadAnchor(stage);
@@ -333,6 +349,8 @@ export function captureStageScrollSnapshot(
     anchorId,
     ...(useReadAnchor && anchorId ? { anchorKind: 'read' as const } : {}),
     anchorOffset,
+    ...(turnAnchorId ? { turnAnchorId } : {}),
+    ...(turnAnchorOffset !== undefined ? { turnAnchorOffset } : {}),
     scrollTop: Math.max(0, Math.round(stage.scrollTop)),
     lastSeenSeq,
     ...(lastSeenEventSeq > 0 ? { lastSeenEventSeq } : {}),
@@ -352,7 +370,22 @@ export function restoreStageScrollSnapshot(stage: HTMLElement, saved: SessionScr
       anchorEl = findTurnAnchorElement(stage, saved.anchorId) ?? findReadAnchorElement(stage, saved.anchorId);
     }
   }
-  if (!anchorEl && saved.anchorKind === 'read' && saved.lastSeenEventSeq && saved.lastSeenEventSeq > 0) {
+  if (!anchorEl && saved.turnAnchorId) {
+    const turnEl = findTurnAnchorElement(stage, saved.turnAnchorId);
+    if (turnEl && hasMeasuredRect(turnEl) && saved.turnAnchorOffset !== undefined) {
+      const curTurnOffset = turnEl.getBoundingClientRect().top - stage.getBoundingClientRect().top;
+      stage.scrollTop = Math.max(0, stage.scrollTop + (curTurnOffset - saved.turnAnchorOffset));
+      return true;
+    }
+  }
+  if (
+    !anchorEl &&
+    saved.anchorKind === 'read' &&
+    !saved.turnAnchorId &&
+    saved.scrollTop <= 0 &&
+    saved.lastSeenEventSeq &&
+    saved.lastSeenEventSeq > 0
+  ) {
     anchorEl = findReadAnchorByMaxSeq(stage, saved.lastSeenEventSeq);
   }
   if (anchorEl) {
@@ -385,6 +418,7 @@ export interface UseSessionScrollMemoryResult {
   showScrollToBottom: boolean;
   hasNewReplies: boolean;
   scrollToBottom: () => void;
+  restoreTurnId?: string;
 }
 
 export function useSessionScrollMemory({
@@ -431,7 +465,13 @@ export function useSessionScrollMemory({
   const hydratedRealRef = useRef(false);
   const activeRestoreTargetRef = useRef<SessionScrollSnapshot | null>(null);
   const userScrolledRef = useRef(false);
+  const userInputUntilRef = useRef(0);
   const programmaticScrollRef = useRef(false);
+  const lastProgrammaticTopRef = useRef<number | null>(null);
+  const lastObservedDimsRef = useRef<{ scrollHeight: number; clientHeight: number }>({
+    scrollHeight: 0,
+    clientHeight: 0,
+  });
   const programmaticTimerRef = useRef<number | undefined>(undefined);
   const scrollingToBottomRef = useRef(false);
   const smoothScrollTimerRef = useRef<number | undefined>(undefined);
@@ -442,6 +482,40 @@ export function useSessionScrollMemory({
 
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [hasNewReplies, setHasNewReplies] = useState(false);
+  const [restoreClearedForKey, setRestoreClearedForKey] = useState<string | null>(null);
+  const [activeRestoreKey, setActiveRestoreKey] = useState(memoryKey);
+  if (activeRestoreKey !== memoryKey) {
+    setActiveRestoreKey(memoryKey);
+    if (restoreClearedForKey !== null) {
+      setRestoreClearedForKey(null);
+     }
+  }
+  const isRestoreCleared = activeRestoreKey === memoryKey && restoreClearedForKey === memoryKey;
+  const clearRestorePriority = useCallback(() => {
+    setRestoreClearedForKey((prev) => (prev === memoryKey ? prev : memoryKey));
+  }, [memoryKey]);
+  const restoreTurnId = useMemo(() => {
+    if (isRestoreCleared) return undefined;
+    const saved = loadSessionScrollSnapshot(memoryKey);
+    const localEventSeq = saved?.lastSeenEventSeq ?? 0;
+    const useRemote = !displayOnly && effectiveRemoteSeenSeq > 0 && (!saved || effectiveRemoteSeenSeq > localEventSeq);
+    if (useRemote) {
+      return effectiveRemoteSeenEventId || undefined;
+    }
+    const hasUnreadWhileAway = Boolean(!displayOnly && saved && humanNotifySeq > saved.lastSeenSeq);
+    const shouldStick = !saved || (saved.atBottom && !hasUnreadWhileAway);
+    if (shouldStick || !saved) return undefined;
+    return saved.turnAnchorId || saved.anchorId;
+  }, [displayOnly, effectiveRemoteSeenEventId, effectiveRemoteSeenSeq, humanNotifySeq, isRestoreCleared, memoryKey]);
+
+  const syncScrollManagedAttr = useCallback((stage: HTMLElement | null) => {
+    if (!stage) return;
+    if (stickRef.current || activeRestoreTargetRef.current !== null) {
+      stage.dataset.scrollManaged = 'true';
+    } else {
+      delete stage.dataset.scrollManaged;
+    }
+  }, []);
 
   const scheduleClearProgrammatic = useCallback((ms = 0) => {
     if (programmaticTimerRef.current !== undefined) {
@@ -545,6 +619,21 @@ export function useSessionScrollMemory({
       });
   }, [compact, displayOnly, qc, reviewCovered, taskId, worker]);
 
+  const writeProgrammaticScroll = useCallback(
+    (stage: HTMLElement, apply: () => void) => {
+      programmaticScrollRef.current = true;
+      syncScrollManagedAttr(stage);
+      apply();
+      lastProgrammaticTopRef.current = stage.scrollTop;
+      lastObservedDimsRef.current = {
+        scrollHeight: stage.scrollHeight,
+        clientHeight: stage.clientHeight,
+      };
+      scheduleClearProgrammatic();
+    },
+    [scheduleClearProgrammatic, syncScrollManagedAttr],
+  );
+
   const applyInitialPosition = useCallback(
     (
       stage: HTMLDivElement | null,
@@ -563,14 +652,15 @@ export function useSessionScrollMemory({
         if (remoteCoversLatest) {
           stickRef.current = true;
           activeRestoreTargetRef.current = null;
+          clearRestorePriority();
           lastSeenSeqRef.current = Math.max(saved?.lastSeenSeq ?? 0, currentSeq);
           lastSeenEventSeqRef.current = Math.max(remoteSeq, latestInStage?.seq ?? 0);
           setIsAtBottom(true);
           setHasNewReplies(false);
           if (stage) {
-            programmaticScrollRef.current = true;
-            stage.scrollTop = stage.scrollHeight;
-            scheduleClearProgrammatic();
+            writeProgrammaticScroll(stage, () => {
+              stage.scrollTop = stage.scrollHeight;
+            });
             latestSnapshotRef.current = captureStageScrollSnapshot(
               stage,
               lastSeenSeqRef.current,
@@ -601,9 +691,9 @@ export function useSessionScrollMemory({
           (latestInStage && latestInStage.seq > remoteSeq) || currentSeq > remoteSeq || unreadRef.current,
         );
         if (stage) {
-          programmaticScrollRef.current = true;
-          restoreStageScrollSnapshot(stage, remoteTarget);
-          scheduleClearProgrammatic();
+          writeProgrammaticScroll(stage, () => {
+            restoreStageScrollSnapshot(stage, remoteTarget);
+          });
           const dist = stage.scrollHeight - stage.scrollTop - stage.clientHeight;
           hideNonUnreadPill =
             !hasNewerAfterRemote &&
@@ -622,6 +712,7 @@ export function useSessionScrollMemory({
       if (shouldStick) {
         stickRef.current = true;
         activeRestoreTargetRef.current = null;
+        clearRestorePriority();
         lastSeenSeqRef.current = isPlaceholder
           ? (saved?.lastSeenSeq ?? 0)
           : Math.max(saved?.lastSeenSeq ?? 0, currentSeq);
@@ -629,9 +720,9 @@ export function useSessionScrollMemory({
         setIsAtBottom(true);
         setHasNewReplies(false);
         if (stage) {
-          programmaticScrollRef.current = true;
-          stage.scrollTop = stage.scrollHeight;
-          scheduleClearProgrammatic();
+          writeProgrammaticScroll(stage, () => {
+            stage.scrollTop = stage.scrollHeight;
+          });
           latestSnapshotRef.current = captureStageScrollSnapshot(
             stage,
             lastSeenSeqRef.current,
@@ -661,9 +752,9 @@ export function useSessionScrollMemory({
 
       let hideNonUnreadPill = false;
       if (stage) {
-        programmaticScrollRef.current = true;
-        restoreStageScrollSnapshot(stage, saved!);
-        scheduleClearProgrammatic();
+        writeProgrammaticScroll(stage, () => {
+          restoreStageScrollSnapshot(stage, saved!);
+        });
         const dist = stage.scrollHeight - stage.scrollTop - stage.clientHeight;
         hideNonUnreadPill =
           !hasUnreadWhileAway &&
@@ -678,7 +769,7 @@ export function useSessionScrollMemory({
       setIsAtBottom(hideNonUnreadPill);
       setHasNewReplies(hasUnreadWhileAway || (!isPlaceholder && unreadRef.current));
     },
-    [scheduleClearProgrammatic],
+    [clearRestorePriority, writeProgrammaticScroll],
   );
 
   // Restore saved reading position (or cross-device seenEventId fallback / stick to bottom) on mount / session switch.
@@ -692,6 +783,9 @@ export function useSessionScrollMemory({
     initialSavedRef.current = saved;
     hydratedRealRef.current = !isPlaceholder;
     userScrolledRef.current = false;
+    userInputUntilRef.current = 0;
+    lastProgrammaticTopRef.current = null;
+    lastObservedDimsRef.current = { scrollHeight: 0, clientHeight: 0 };
     lastAckedSeqRef.current = 0;
     lastSyncedEventSeqRef.current = remote.seq;
     clearSmoothScroll();
@@ -700,12 +794,40 @@ export function useSessionScrollMemory({
 
     const onUserScrollInput = (e: Event) => {
       if (e.type === 'pointerdown' && e.target !== stage) return;
+      userInputUntilRef.current = Date.now() + 600;
       userScrolledRef.current = true;
       programmaticScrollRef.current = false;
+      lastProgrammaticTopRef.current = null;
       activeRestoreTargetRef.current = null;
+      clearRestorePriority();
+      syncScrollManagedAttr(stage);
       if (scrollingToBottomRef.current) {
         clearSmoothScroll();
       }
+    };
+    const onScrollKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key !== 'PageUp' &&
+        e.key !== 'PageDown' &&
+        e.key !== 'Home' &&
+        e.key !== 'End' &&
+        e.key !== 'ArrowUp' &&
+        e.key !== 'ArrowDown' &&
+        e.key !== ' '
+      ) {
+        return;
+      }
+      const tgt = e.target as HTMLElement | null;
+      if (
+        tgt &&
+        (tgt.tagName === 'INPUT' ||
+          tgt.tagName === 'TEXTAREA' ||
+          tgt.tagName === 'SELECT' ||
+          tgt.isContentEditable)
+      ) {
+        return;
+      }
+      userInputUntilRef.current = Date.now() + 600;
     };
     const onTouchStart = () => {
       if (scrollingToBottomRef.current) {
@@ -716,6 +838,7 @@ export function useSessionScrollMemory({
     stage?.addEventListener('touchmove', onUserScrollInput, { passive: true });
     stage?.addEventListener('touchstart', onTouchStart, { passive: true });
     stage?.addEventListener('pointerdown', onUserScrollInput, { passive: true });
+    window.addEventListener('keydown', onScrollKeyDown, { passive: true });
 
     const ro =
       typeof ResizeObserver === 'function'
@@ -723,16 +846,16 @@ export function useSessionScrollMemory({
             const st = stageRef.current;
             if (!st) return;
             if (stickRef.current) {
-              programmaticScrollRef.current = true;
-              st.scrollTop = st.scrollHeight;
-              scheduleClearProgrammatic();
+              writeProgrammaticScroll(st, () => {
+                st.scrollTop = st.scrollHeight;
+              });
               scheduleReadEventSyncRef.current();
               return;
             }
             if (!userScrolledRef.current && activeRestoreTargetRef.current) {
-              programmaticScrollRef.current = true;
-              restoreStageScrollSnapshot(st, activeRestoreTargetRef.current);
-              scheduleClearProgrammatic();
+              writeProgrammaticScroll(st, () => {
+                restoreStageScrollSnapshot(st, activeRestoreTargetRef.current!);
+              });
             }
             const dist = st.scrollHeight - st.scrollTop - st.clientHeight;
             if (dist >= AT_BOTTOM_THRESHOLD_PX) {
@@ -775,6 +898,7 @@ export function useSessionScrollMemory({
       stage?.removeEventListener('touchmove', onUserScrollInput);
       stage?.removeEventListener('touchstart', onTouchStart);
       stage?.removeEventListener('pointerdown', onUserScrollInput);
+      window.removeEventListener('keydown', onScrollKeyDown);
       ro?.disconnect();
       mo?.disconnect();
 
@@ -837,7 +961,7 @@ export function useSessionScrollMemory({
         saveSessionScrollSnapshot(memoryKey, finalSnap);
       }
     };
-  }, [memoryKey, stageRef, tlRef, applyInitialPosition, clearSmoothScroll, scheduleClearProgrammatic]);
+  }, [memoryKey, stageRef, tlRef, applyInitialPosition, clearRestorePriority, clearSmoothScroll, syncScrollManagedAttr, writeProgrammaticScroll]);
 
   // Re-evaluate restore once the first real timeline replaces placeholder data (if user hasn't scrolled).
   useLayoutEffect(() => {
@@ -859,10 +983,10 @@ export function useSessionScrollMemory({
     const target = activeRestoreTargetRef.current;
     const stage = stageRef.current;
     if (!target || !stage || userScrolledRef.current || stickRef.current) return;
-    programmaticScrollRef.current = true;
-    restoreStageScrollSnapshot(stage, target);
-    scheduleClearProgrammatic();
-  }, [attemptCount, memoryKey, stageRef, scheduleClearProgrammatic]);
+    writeProgrammaticScroll(stage, () => {
+      restoreStageScrollSnapshot(stage, target);
+    });
+  }, [attemptCount, memoryKey, stageRef, writeProgrammaticScroll]);
 
   // Track incoming high-signal replies arriving while viewing the session.
   useEffect(() => {
@@ -940,7 +1064,34 @@ export function useSessionScrollMemory({
     if (!el) return;
     if (programmaticScrollRef.current) return;
 
-    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const hasRecentUserInput = Date.now() <= userInputUntilRef.current;
+    const curTop = el.scrollTop;
+    const curSH = el.scrollHeight;
+    const curCH = el.clientHeight;
+    const prevProgTop = lastProgrammaticTopRef.current;
+    const prevDims = lastObservedDimsRef.current;
+
+    if (!hasRecentUserInput) {
+      // Ignore delayed scroll events matching our last programmatic scrollTop (e.g. WebKit post-rAF scroll delivery)
+      // or streaming height growth where scrollTop itself did not move.
+      if (prevProgTop !== null && Math.abs(curTop - prevProgTop) <= 2) {
+        lastObservedDimsRef.current = { scrollHeight: curSH, clientHeight: curCH };
+        return;
+      }
+      // Ignore browser layout scroll clamping when content shrinks while restoring an unread/historical anchor.
+      if (
+        !userScrolledRef.current &&
+        activeRestoreTargetRef.current &&
+        prevDims.scrollHeight > 0 &&
+        curSH < prevDims.scrollHeight &&
+        curTop >= Math.max(0, curSH - curCH) - 2
+      ) {
+        lastObservedDimsRef.current = { scrollHeight: curSH, clientHeight: curCH };
+        return;
+      }
+    }
+
+    const dist = curSH - curTop - curCH;
     if (scrollingToBottomRef.current) {
       if (dist < AT_BOTTOM_THRESHOLD_PX) {
         clearSmoothScroll();
@@ -950,11 +1101,15 @@ export function useSessionScrollMemory({
     }
 
     userScrolledRef.current = true;
+    lastProgrammaticTopRef.current = null;
+    lastObservedDimsRef.current = { scrollHeight: curSH, clientHeight: curCH };
     activeRestoreTargetRef.current = null;
+    clearRestorePriority();
 
     const effectiveNotifySeq = hydratedRealRef.current ? notifySeqRef.current : lastSeenSeqRef.current;
     const snap = captureStageScrollSnapshot(el, lastSeenSeqRef.current, effectiveNotifySeq, lastSeenEventSeqRef.current);
     stickRef.current = snap.atBottom;
+    syncScrollManagedAttr(el);
     lastSeenSeqRef.current = snap.lastSeenSeq;
     if (snap.lastSeenEventSeq && snap.lastSeenEventSeq > lastSeenEventSeqRef.current) {
       lastSeenEventSeqRef.current = snap.lastSeenEventSeq;
@@ -975,13 +1130,15 @@ export function useSessionScrollMemory({
         }
       }, SCROLL_SAVE_THROTTLE_MS);
     }
-  }, [clearSmoothScroll, memoryKey, scheduleReadEventSync, stageRef]);
+  }, [clearRestorePriority, clearSmoothScroll, memoryKey, scheduleReadEventSync, stageRef, syncScrollManagedAttr]);
 
   const scrollToBottom = useCallback(() => {
     const st = stageRef.current;
     userScrolledRef.current = true;
     activeRestoreTargetRef.current = null;
+    clearRestorePriority();
     stickRef.current = true;
+    syncScrollManagedAttr(st);
     if (hydratedRealRef.current) {
       lastSeenSeqRef.current = Math.max(lastSeenSeqRef.current, notifySeqRef.current);
     }
@@ -1003,6 +1160,11 @@ export function useSessionScrollMemory({
       } else {
         st.scrollTop = st.scrollHeight;
       }
+      lastProgrammaticTopRef.current = st.scrollTop;
+      lastObservedDimsRef.current = {
+        scrollHeight: st.scrollHeight,
+        clientHeight: st.clientHeight,
+      };
 
       const latestRead = findLatestReadAnchorInStage(st);
       if (latestRead && latestRead.seq > lastSeenEventSeqRef.current) {
@@ -1023,12 +1185,13 @@ export function useSessionScrollMemory({
 
     flushVisibleReadEventNow(true);
     sendHumanAckNow();
-  }, [flushVisibleReadEventNow, memoryKey, sendHumanAckNow, stageRef]);
+  }, [clearRestorePriority, flushVisibleReadEventNow, memoryKey, sendHumanAckNow, stageRef, syncScrollManagedAttr]);
 
   return {
     onScroll,
     showScrollToBottom: !isAtBottom,
     hasNewReplies,
     scrollToBottom,
+    restoreTurnId,
   };
 }

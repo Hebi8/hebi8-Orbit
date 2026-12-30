@@ -35,6 +35,7 @@ import {
   type BoundAttemptRawSync,
 } from '../lib/attemptStream';
 import { isAttemptLive } from '../lib/format';
+import { selectVisibleTailAttempts } from '../lib/wakeup';
 import { isDesktopRemoteViewerOnly, readDesktopLocalMachineIdMeta, resolveClientLocalMachineId } from '../lib/ide';
 import { getPreferredIDEWriteSeq, hasPendingPreferredIDEWrite } from '../lib/idePreference';
 import { normalizeMCPNames, parseMCPNamesCSV } from '../lib/mcp';
@@ -599,10 +600,12 @@ export function cachedTaskSummary(qc: QueryClient, taskId: string, boot: Bootstr
 
 export function prefetchTimeline(qc: QueryClient, taskId: string) {
   if (isPreview) return;
+  if (getTimelineClientState(qc).activeHydrated.has(taskId)) return;
   void qc.prefetchQuery({
     queryKey: ['task-timeline', taskId],
     queryFn: async () => {
-      const tl = await api.getTaskTimeline(taskId);
+      const tl = await api.getTaskTimeline(taskId, { inlineRecentRaw: true });
+      seedTimelineAttemptRaw(qc, tl);
       const approvals = Array.isArray(tl?.approvals) ? mergeApprovalsListMonotonic(qc, taskId, tl.approvals) : tl?.approvals;
       return approvals && approvals !== tl.approvals ? { ...tl, approvals } : tl;
     },
@@ -733,12 +736,16 @@ export function useTimeline(taskId: string | undefined, remember = true) {
       const boundSync = getBoundAttemptRawSync(qc);
       const prevTl = qc.getQueryData<TaskTimelineResponse>(['task-timeline', id]);
       const prevState = qc.getQueryState(['task-timeline', id]);
-      const prevTail = prevTl?.attempts?.slice(-TIMELINE_INLINE_RECENT_TURNS) ?? [];
-      const isColdOrInactive = !activeTimelines.has(id) || !prevTl || prevTail.length === 0;
+      const prevTail = prevTl
+        ? selectVisibleTailAttempts(prevTl, TIMELINE_INLINE_RECENT_TURNS, (aid) =>
+            qc.getQueryData<EventRecord[]>(['attempt-raw', aid]) ?? prevTl.recentAttemptRaw?.[aid],
+          )
+        : [];
+      const isColdOrInactive = !activeTimelines.has(id) || !prevTl;
       const missingTailRaw =
         isColdOrInactive &&
         (!prevTl ||
-          prevTail.length === 0 ||
+          (prevTl.attempts?.length ?? 0) === 0 ||
           prevTail.some((a) => qc.getQueryData<EventRecord[]>(['attempt-raw', a.attemptId]) === undefined));
       const inactiveStale =
         !activeTimelines.has(id) &&

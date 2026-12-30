@@ -124,3 +124,337 @@ func listAttemptRawEventsPageTx(
 	}
 	return out, complete, nil
 }
+
+type timelineMessageProbe struct {
+	Source      string `json:"source"`
+	Text        string `json:"text"`
+	Body        string `json:"body"`
+	Detail      string `json:"detail"`
+	Spoken      string `json:"spoken"`
+	Phase       string `json:"phase"`
+	Unsolicited bool   `json:"unsolicited"`
+	LateArrival bool   `json:"late_arrival"`
+	Messages    []struct {
+		Kind string `json:"kind"`
+		Text string `json:"text"`
+		Body string `json:"body"`
+	} `json:"messages"`
+}
+
+func isTimelineMessagePayloadNonSilent(p timelineMessageProbe) (isBusSay, hasVisible bool) {
+	if p.Source == "bus_say" {
+		has := strings.TrimSpace(p.Text) != "" ||
+			strings.TrimSpace(p.Body) != "" ||
+			strings.TrimSpace(p.Detail) != "" ||
+			strings.TrimSpace(p.Spoken) != ""
+		return true, has
+	}
+	if p.Unsolicited || p.Phase == string(protocol.PhaseCommentary) {
+		return false, false
+	}
+	for _, m := range p.Messages {
+		if m.Kind == "thought" || m.Kind == "tool_call" || m.Kind == "tool_result" {
+			continue
+		}
+		txt := m.Text
+		if txt == "" {
+			txt = m.Body
+		}
+		if strings.TrimSpace(txt) != "" && !isSilentTurnCloseToken(txt) {
+			return false, true
+		}
+	}
+	direct := p.Text
+	if direct == "" {
+		direct = p.Body
+	}
+	return false, strings.TrimSpace(direct) != "" && !isSilentTurnCloseToken(direct)
+}
+
+// populateTimelineAttemptReplyKindsTx annotates terminal attempts with AttemptView.ReplyKind
+// ("bus_say" | "prose" | "none") so Frame-1 timeline mounts and persisted viewCache snapshots
+// fold silent background wakeups, hide empty voice_prewarm shells, and suppress fake child_result
+// wakeup rails synchronously without waiting for 2-by-2 historical /raw hydration.
+func populateTimelineAttemptReplyKindsTx(ctx context.Context, tx *sql.Tx, resp *protocol.TaskTimelineResponse) error {
+	if len(resp.Attempts) == 0 {
+		return nil
+	}
+	isPA := resp.Task.ProjectID == protocol.PAProjectID
+
+	replyEventIDs := make([]string, 0, len(resp.ReplyEventIDs))
+	seenEventIDs := make(map[string]struct{}, len(resp.ReplyEventIDs))
+	for i := range resp.Attempts {
+		att := &resp.Attempts[i]
+		if protocol.IsActiveAttemptState(att.State) {
+			continue
+		}
+		if rid := strings.TrimSpace(resp.ReplyEventIDs[att.AttemptID]); rid != "" {
+			if _, ok := seenEventIDs[rid]; !ok {
+				seenEventIDs[rid] = struct{}{}
+				replyEventIDs = append(replyEventIDs, rid)
+			}
+		}
+	}
+
+	sourceByEventID := make(map[string]string, len(replyEventIDs))
+	const sqlBatchSize = 200
+	for start := 0; start < len(replyEventIDs); start += sqlBatchSize {
+		end := min(start+sqlBatchSize, len(replyEventIDs))
+		chunk := replyEventIDs[start:end]
+		placeholders := strings.TrimRight(strings.Repeat("?,", len(chunk)), ",")
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := tx.QueryContext(ctx,
+			`SELECT event_id, COALESCE(json_extract(payload_json, '$.source'), '') FROM events WHERE event_id IN (`+placeholders+`)`,
+			args...,
+		)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var eid, src string
+			if scanErr := rows.Scan(&eid, &src); scanErr != nil {
+				rows.Close()
+				return scanErr
+			}
+			sourceByEventID[eid] = src
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			rows.Close()
+			return rowsErr
+		}
+		rows.Close()
+	}
+
+	var needScanIDs []string
+	idxByAttemptID := make(map[string]int, len(resp.Attempts))
+	for i := range resp.Attempts {
+		att := &resp.Attempts[i]
+		idxByAttemptID[att.AttemptID] = i
+		if protocol.IsActiveAttemptState(att.State) {
+			continue
+		}
+		rid := strings.TrimSpace(resp.ReplyEventIDs[att.AttemptID])
+		if rid != "" {
+			if sourceByEventID[rid] == "bus_say" {
+				att.ReplyKind = protocol.AttemptReplyBusSay
+				continue
+			}
+			if !isPA && att.TurnPresenceMode != protocol.TurnPresenceSubscribedWakeup {
+				att.ReplyKind = protocol.AttemptReplyProse
+				continue
+			}
+			// PA / subscribed_wakeup turn settled on native Detail prose; check whether an upfront bus_say also occurred.
+			att.ReplyKind = protocol.AttemptReplyProse
+			needScanIDs = append(needScanIDs, att.AttemptID)
+			continue
+		}
+		needScanIDs = append(needScanIDs, att.AttemptID)
+	}
+
+	if len(needScanIDs) == 0 {
+		return nil
+	}
+
+	hasBusSay := make(map[string]bool, len(needScanIDs))
+	hasVisibleOther := make(map[string]bool, len(needScanIDs))
+	for start := 0; start < len(needScanIDs); start += sqlBatchSize {
+		end := min(start+sqlBatchSize, len(needScanIDs))
+		chunk := needScanIDs[start:end]
+		placeholders := strings.TrimRight(strings.Repeat("?,", len(chunk)), ",")
+		args := make([]any, 0, len(chunk)+2)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		args = append(args, string(protocol.EventACPMessageBatch), string(protocol.EventAttemptInputInjected))
+		rows, err := tx.QueryContext(ctx,
+			`SELECT attempt_id, kind, payload_json FROM events WHERE attempt_id IN (`+placeholders+`) AND kind IN (?, ?)`,
+			args...,
+		)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var aid, kind, raw string
+			if scanErr := rows.Scan(&aid, &kind, &raw); scanErr != nil {
+				rows.Close()
+				return scanErr
+			}
+			if hasBusSay[aid] {
+				continue
+			}
+			var probe timelineMessageProbe
+			if json.Unmarshal([]byte(raw), &probe) != nil {
+				continue
+			}
+			if kind == string(protocol.EventAttemptInputInjected) {
+				if !probe.LateArrival {
+					hasVisibleOther[aid] = true
+				}
+				continue
+			}
+			isSay, visible := isTimelineMessagePayloadNonSilent(probe)
+			if isSay && visible {
+				hasBusSay[aid] = true
+			} else if visible {
+				hasVisibleOther[aid] = true
+			}
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			rows.Close()
+			return rowsErr
+		}
+		rows.Close()
+	}
+
+	for _, aid := range needScanIDs {
+		idx := idxByAttemptID[aid]
+		att := &resp.Attempts[idx]
+		if hasBusSay[aid] {
+			att.ReplyKind = protocol.AttemptReplyBusSay
+		} else if att.ReplyKind == protocol.AttemptReplyProse || hasVisibleOther[aid] {
+			att.ReplyKind = protocol.AttemptReplyProse
+		} else {
+			att.ReplyKind = protocol.AttemptReplyNone
+		}
+	}
+	return nil
+}
+
+func isApprovalTerminalState(st protocol.ApprovalState) bool {
+	return st == protocol.ApprovalConsumedAllowed ||
+		st == protocol.ApprovalConsumedRejected ||
+		st == protocol.ApprovalExpired
+}
+
+func isNonHumanWakeupAttemptForInline(att *protocol.AttemptView) bool {
+	if att.TriggerKind == protocol.TriggerManualImport {
+		return false
+	}
+	if att.TriggerKind == protocol.TriggerChildResult || att.ChildResult != nil || len(att.ChildResults) > 0 {
+		return true
+	}
+	if strings.TrimSpace(att.BusWakeReason) != "" || strings.TrimSpace(att.BusWakeTicketID) != "" {
+		return true
+	}
+	if _, matched := parseBusWakePromptPrefix(att.PromptText); matched {
+		return true
+	}
+	if att.InitiatorActorKind != "" && att.InitiatorActorKind != protocol.ActorHuman {
+		return true
+	}
+	return false
+}
+
+// buildFoldedOrHiddenAttemptSet identifies terminal attempts that collapse into SilentPatrolGroup
+// or hide as empty voice_prewarm standby shells on initial timeline render, so InlineRecentRaw
+// reserves all 6 inline turn slots for visible conversation turns.
+func buildFoldedOrHiddenAttemptSet(resp *protocol.TaskTimelineResponse) map[string]bool {
+	if len(resp.Attempts) == 0 {
+		return nil
+	}
+	isPA := resp.Task.ProjectID == protocol.PAProjectID
+
+	hasInTurnInput := make(map[string]bool, len(resp.InTurnInputs))
+	for _, inp := range resp.InTurnInputs {
+		if inp.AttemptID != "" {
+			hasInTurnInput[inp.AttemptID] = true
+		}
+	}
+	hasAnyApproval := make(map[string]bool, len(resp.Approvals))
+	hasBlockingSilentApproval := make(map[string]bool, len(resp.Approvals))
+	for _, ap := range resp.Approvals {
+		if ap.AttemptID == "" {
+			continue
+		}
+		hasAnyApproval[ap.AttemptID] = true
+		if ap.Kind == protocol.ApprovalACPElicitation || !isApprovalTerminalState(ap.State) {
+			hasBlockingSilentApproval[ap.AttemptID] = true
+		}
+	}
+	hasDelivery := make(map[string]bool, len(resp.Deliveries))
+	for _, d := range resp.Deliveries {
+		if d.AttemptID != "" {
+			hasDelivery[d.AttemptID] = true
+		}
+	}
+	hasNonPADelegation := make(map[string]bool)
+	if !isPA {
+		for _, ev := range resp.Events {
+			if ev.AttemptID != "" && ev.Kind == protocol.EventDelegationSent {
+				hasNonPADelegation[ev.AttemptID] = true
+			}
+		}
+		for _, ch := range resp.Children {
+			if ch.DelegatedByAttemptID != "" {
+				hasNonPADelegation[ch.DelegatedByAttemptID] = true
+			}
+		}
+	}
+
+	skip := make(map[string]bool)
+	for i := range resp.Attempts {
+		att := &resp.Attempts[i]
+		if protocol.IsActiveAttemptState(att.State) {
+			continue
+		}
+		hasFolderFiles := att.FolderChanges != nil && len(att.FolderChanges.Files) > 0
+		if att.TriggerKind == protocol.TriggerVoicePrewarm {
+			if att.ReplyKind == protocol.AttemptReplyNone &&
+				strings.TrimSpace(att.PromptText) == "" &&
+				att.OutputDeliveryID == "" &&
+				!hasFolderFiles &&
+				!hasInTurnInput[att.AttemptID] &&
+				!hasAnyApproval[att.AttemptID] &&
+				!hasDelivery[att.AttemptID] {
+				skip[att.AttemptID] = true
+			}
+			continue
+		}
+		if (isPA || att.TurnPresenceMode == protocol.TurnPresenceSubscribedWakeup) &&
+			att.State == protocol.AttemptSucceeded &&
+			isNonHumanWakeupAttemptForInline(att) &&
+			att.ReplyKind != protocol.AttemptReplyBusSay &&
+			att.OutputDeliveryID == "" &&
+			!hasFolderFiles &&
+			!hasInTurnInput[att.AttemptID] &&
+			!hasBlockingSilentApproval[att.AttemptID] &&
+			!hasDelivery[att.AttemptID] &&
+			!hasNonPADelegation[att.AttemptID] {
+			skip[att.AttemptID] = true
+		}
+	}
+	return skip
+}
+
+func inlineRecentVisibleAttemptRawTx(ctx context.Context, tx *sql.Tx, resp *protocol.TaskTimelineResponse) error {
+	if len(resp.Attempts) == 0 {
+		return nil
+	}
+	skip := buildFoldedOrHiddenAttemptSet(resp)
+	selected := make([]protocol.AttemptView, 0, TimelineInlineRecentAttempts)
+	for i := len(resp.Attempts) - 1; i >= 0 && len(selected) < TimelineInlineRecentAttempts; i-- {
+		att := resp.Attempts[i]
+		if skip[att.AttemptID] {
+			continue
+		}
+		selected = append(selected, att)
+	}
+	if len(selected) == 0 {
+		return nil
+	}
+	resp.RecentAttemptRaw = make(map[string][]protocol.EventRecord, len(selected))
+	resp.AttemptRawComplete = make(map[string]bool, len(selected))
+	for i := len(selected) - 1; i >= 0; i-- {
+		att := selected[i]
+		rawEvs, complete, rawErr := listAttemptRawEventsPageTx(ctx, tx, att.AttemptID, nil, 0, TimelineInlineAttemptRawLimit, true)
+		if rawErr != nil {
+			return rawErr
+		}
+		resp.RecentAttemptRaw[att.AttemptID] = rawEvs
+		resp.AttemptRawComplete[att.AttemptID] = complete
+	}
+	return nil
+}

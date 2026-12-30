@@ -6,7 +6,6 @@ import type {
   AttemptView,
   BoardMemberCursor,
   BootstrapResponse,
-  ChildResultMeta,
   ChildTaskView,
   EventRecord,
   PendingInput,
@@ -31,9 +30,9 @@ import { resolveSessionFileContext } from '../lib/ide';
 import { formatMCPNamesCSV, parseMCPNamesCSV, resolveMachineAvailableMCPs } from '../lib/mcp';
 import { navigate, paths } from '../lib/router';
 import {
-  isSilentBackgroundWakeupTurn,
   parseBusWakePrompt,
   partitionStandaloneChildReceipts,
+  projectTimelineWakeupEntries,
 } from '../lib/wakeup';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { Composer, type SessionComposerProps } from './Composer';
@@ -54,7 +53,7 @@ import {
   resolveVisibleAttemptEndTs,
   type FoldDividerInfo,
 } from './TimelineContextBars';
-import { ChildReceiptCommRail, HiddenVoicePrewarmRawLoader, InboundCommRail, Turn, WakeupRail, hasVoicePrewarmVisibleEvidence, isEmptyVoicePrewarmAttempt } from './Turn';
+import { ChildReceiptCommRail, HiddenVoicePrewarmRawLoader, InboundCommRail, Turn, WakeupRail } from './Turn';
 import { WorkerStream } from './WorkerStream';
 import { ScrollToBottomPill } from './ScrollToBottomPill';
 import { useLiveSayPacer } from './liveSayPacer';
@@ -98,6 +97,7 @@ function useEnabledAttemptRawSet(
   attempts: readonly AttemptView[],
   stageRef: RefObject<HTMLDivElement | null>,
   tlRef: RefObject<HTMLDivElement | null>,
+  priorityAttemptId?: string,
 ): ReadonlySet<string> {
   const hasAttempts = attempts.length > 0;
   const hasOffscreenHistory = attempts.length > TIMELINE_INLINE_RECENT_TURNS;
@@ -222,6 +222,21 @@ function useEnabledAttemptRawSet(
   }
 
   if (activeFetches < HISTORICAL_RAW_CONCURRENCY) {
+    if (priorityAttemptId) {
+      const pIdx = attempts.findIndex((a) => a.attemptId === priorityAttemptId);
+      if (pIdx >= 0) {
+        for (const idx of [pIdx, pIdx + 1]) {
+          if (idx < 0 || idx >= attempts.length || activeFetches >= HISTORICAL_RAW_CONCURRENCY) break;
+          const a = attempts[idx];
+          const aid = a.attemptId;
+          if (isAttemptLive(a.state) || enabled.has(aid)) continue;
+          const st = qc.getQueryState(['attempt-raw', aid]);
+          if (isTerminalSettled(aid, st)) continue;
+          enabled.add(aid);
+          activeFetches++;
+        }
+      }
+    }
     for (let i = attempts.length - 1; i >= tailStart && activeFetches < HISTORICAL_RAW_CONCURRENCY; i--) {
       const a = attempts[i];
       const aid = a.attemptId;
@@ -305,13 +320,19 @@ export function SessionConversation({
   const resting = useResting();
   const remember = useWorkbenchStore((s) => s.rememberPrompt);
   const [editing, setEditing] = useState<PendingInput | null>(null);
+  const [liveAnimReady, setLiveAnimReady] = useState(false);
   const sessBodyRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const tlRef = useRef<HTMLDivElement | null>(null);
   const composingRef = useRef(false);
   const lastTypedAtRef = useRef(0);
-  const enabledRawIds = useEnabledAttemptRawSet(qc, taskId, tl.attempts, stageRef, tlRef);
-  const { onScroll, showScrollToBottom, hasNewReplies, scrollToBottom } = useSessionScrollMemory({
+  useEffect(() => {
+    setLiveAnimReady(false);
+    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') return;
+    const id = window.requestAnimationFrame(() => setLiveAnimReady(true));
+    return () => window.cancelAnimationFrame(id);
+  }, [taskId]);
+  const { onScroll, showScrollToBottom, hasNewReplies, scrollToBottom, restoreTurnId } = useSessionScrollMemory({
     taskId,
     worker,
     stageRef,
@@ -836,152 +857,25 @@ export function SessionConversation({
     };
   }, [hasFoldableWakeups, qc, attemptIdsForPA, tl.attempts.length]);
 
-  const { timelineEntries, patrolGroupByAttemptId, hiddenAttemptIds, hiddenVoicePrewarmProbes, extraTailReceipts } = useMemo(() => {
-    type ReceiptItem = {
-      key: string;
-      createdAt: number;
-      meta: ChildResultMeta;
-      fullBody: string;
-    };
-    type Entry =
-      | {
-          kind: 'turn';
-          key: string;
-          attempt: AttemptView;
-          index: number;
-          beforeReceipts: ReceiptItem[];
-          afterDividers: FoldDividerInfo[];
-        }
-      | {
-          kind: 'silentPatrol';
-          key: string;
-          items: { attempt: AttemptView; index: number }[];
-          beforeReceipts: ReceiptItem[];
-          afterDividers: FoldDividerInfo[];
-        };
-
-    const sync = getAttemptRawSyncController(qc);
-    const isAttemptRawComplete = (aid: string): boolean => {
-      // Never allow collapsing while a fetch is still committing its merged result or failed,
-      // nor before terminal raw pagination is provably settled.
-      const qState = qc.getQueryState(['attempt-raw', aid]);
-      if (qState?.fetchStatus === 'fetching' || qState?.status === 'error') {
+  const { timelineEntries, patrolGroupByAttemptId, hiddenAttemptIds, hiddenVoicePrewarmProbes, extraTailReceipts } =
+    useMemo(() => {
+      const sync = getAttemptRawSyncController(qc);
+      const isAttemptRawComplete = (aid: string): boolean => {
+        const qState = qc.getQueryState(['attempt-raw', aid]);
+        if (qState?.fetchStatus === 'fetching' || qState?.status === 'error') return false;
+        if (sync.hasState(aid)) return sync.isSettled(aid);
+        if (tl.attemptRawComplete && aid in tl.attemptRawComplete) return tl.attemptRawComplete[aid] === true;
         return false;
-      }
-      if (sync.hasState(aid)) {
-        return sync.isSettled(aid);
-      }
-      if (tl.attemptRawComplete && aid in tl.attemptRawComplete) {
-        return tl.attemptRawComplete[aid] === true;
-      }
-      return false;
-    };
-
-    const entries: Entry[] = [];
-    const groupByAttempt = new Map<string, string>();
-    const hiddenIds = new Set<string>();
-    const rawProbes: AttemptView[] = [];
-    let carriedBeforeReceipts: ReceiptItem[] = [];
-    let currentPatrol: Extract<Entry, { kind: 'silentPatrol' }> | null = null;
-    const flushPatrol = () => {
-      if (currentPatrol) {
-        for (const item of currentPatrol.items) {
-          groupByAttempt.set(item.attempt.attemptId, currentPatrol.key);
-        }
-        entries.push(currentPatrol);
-        currentPatrol = null;
-      }
-    };
-
-    for (let i = 0; i < tl.attempts.length; i++) {
-      const a = tl.attempts[i];
-      const ownBeforeReceipts = standaloneReceiptsBeforeAttemptId.get(a.attemptId) ?? [];
-      const beforeReceipts = carriedBeforeReceipts.length > 0
-        ? [...carriedBeforeReceipts, ...ownBeforeReceipts]
-        : ownBeforeReceipts;
-      const afterDividers = foldDividersByAttemptId.get(a.attemptId) ?? [];
-
-      const cachedRawForAttempt =
-        a.triggerKind === 'voice_prewarm' || isPA || a.turnPresenceMode === 'subscribed_wakeup'
-          ? qc.getQueryData<EventRecord[]>(['attempt-raw', a.attemptId]) ?? tl.recentAttemptRaw?.[a.attemptId]
-          : undefined;
-      if (a.triggerKind === 'voice_prewarm') {
-        const prewarmLive = isAttemptLive(a.state);
-        const prewarmRawComplete = !prewarmLive && isAttemptRawComplete(a.attemptId);
-        const confirmedEmpty = isEmptyVoicePrewarmAttempt(a, tl, cachedRawForAttempt, prewarmRawComplete);
-        const pendingRawHydration =
-          !prewarmLive && !prewarmRawComplete && !hasVoicePrewarmVisibleEvidence(a, tl, cachedRawForAttempt);
-        if (confirmedEmpty || pendingRawHydration) {
-          hiddenIds.add(a.attemptId);
-          if (prewarmLive || pendingRawHydration) {
-            rawProbes.push(a);
-          }
-          carriedBeforeReceipts = beforeReceipts;
-          if (afterDividers.length > 0 && entries.length > 0) {
-            entries[entries.length - 1].afterDividers = [
-              ...entries[entries.length - 1].afterDividers,
-              ...afterDividers,
-            ];
-          }
-          continue;
-        }
-      }
-      carriedBeforeReceipts = [];
-
-      const hasBeforeBarrier = beforeReceipts.length > 0;
-      const canFoldSilent = isPA || a.turnPresenceMode === 'subscribed_wakeup';
-      const cachedRaw = canFoldSilent ? cachedRawForAttempt : undefined;
-      const rawComplete = canFoldSilent ? isAttemptRawComplete(a.attemptId) : false;
-      const isSilent = canFoldSilent && isSilentBackgroundWakeupTurn(a, tl, cachedRaw, rawComplete);
-
-      if (isSilent) {
-        if (hasBeforeBarrier) {
-          flushPatrol();
-        }
-        if (!currentPatrol) {
-          currentPatrol = {
-            kind: 'silentPatrol',
-            key: `patrol-${a.attemptId}`,
-            items: [{ attempt: a, index: i }],
-            beforeReceipts,
-            afterDividers: [],
-          };
-        } else {
-          currentPatrol.items.push({ attempt: a, index: i });
-        }
-        if (afterDividers.length > 0) {
-          currentPatrol.afterDividers = afterDividers;
-          flushPatrol();
-        }
-        continue;
-      }
-
-      flushPatrol();
-      entries.push({
-        kind: 'turn',
-        key: a.attemptId,
-        attempt: a,
-        index: i,
-        beforeReceipts,
-        afterDividers,
+      };
+      return projectTimelineWakeupEntries<FoldDividerInfo>({
+        tl,
+        isPA,
+        standaloneReceiptsBeforeAttemptId,
+        foldDividersByAttemptId,
+        getCachedRaw: (aid) => qc.getQueryData<EventRecord[]>(['attempt-raw', aid]) ?? tl.recentAttemptRaw?.[aid],
+        isAttemptRawComplete,
       });
-    }
-    flushPatrol();
-    return {
-      timelineEntries: entries,
-      patrolGroupByAttemptId: groupByAttempt,
-      hiddenAttemptIds: hiddenIds,
-      hiddenVoicePrewarmProbes: rawProbes,
-      extraTailReceipts: carriedBeforeReceipts,
-    };
-  }, [
-    isPA,
-    paRawCacheRev,
-    qc,
-    tl,
-    standaloneReceiptsBeforeAttemptId,
-    foldDividersByAttemptId,
-  ]);
+    }, [isPA, paRawCacheRev, qc, tl, standaloneReceiptsBeforeAttemptId, foldDividersByAttemptId]);
 
   const collapsedPatrolGroupByAttemptId = useMemo(() => {
     if (patrolGroupByAttemptId.size === 0 || expandedPatrolKeys.size === 0) {
@@ -995,6 +889,34 @@ export function SessionConversation({
     }
     return next;
   }, [patrolGroupByAttemptId, expandedPatrolKeys]);
+
+  const mountedRawAttempts = useMemo(() => {
+    if (hiddenAttemptIds.size === 0 && collapsedPatrolGroupByAttemptId.size === 0) {
+      return tl.attempts;
+    }
+    const probeIds = new Set(hiddenVoicePrewarmProbes.map((a) => a.attemptId));
+    return tl.attempts.filter(
+      (a) =>
+        probeIds.has(a.attemptId) ||
+        (!hiddenAttemptIds.has(a.attemptId) && !collapsedPatrolGroupByAttemptId.has(a.attemptId)),
+    );
+  }, [tl.attempts, hiddenAttemptIds, hiddenVoicePrewarmProbes, collapsedPatrolGroupByAttemptId]);
+
+  const resolvedRestoreAttemptId = useMemo(() => {
+    if (!restoreTurnId) return undefined;
+    if (mountedRawAttempts.some((a) => a.attemptId === restoreTurnId)) return restoreTurnId;
+    const cleanEvId = restoreTurnId.endsWith('~detail')
+      ? restoreTurnId.slice(0, -'~detail'.length)
+      : restoreTurnId;
+    if (tl.replyEventIds) {
+      for (const [aid, eid] of Object.entries(tl.replyEventIds)) {
+        if (eid === cleanEvId) return aid;
+      }
+    }
+    return undefined;
+  }, [restoreTurnId, mountedRawAttempts, tl.replyEventIds]);
+
+  const enabledRawIds = useEnabledAttemptRawSet(qc, taskId, mountedRawAttempts, stageRef, tlRef, resolvedRestoreAttemptId);
 
   const togglePatrolGroup = useCallback((groupKey: string) => {
     setExpandedPatrolKeys((prev) => {
@@ -1235,7 +1157,7 @@ export function SessionConversation({
             {hiddenVoicePrewarmProbes.map((a) => (
               <HiddenVoicePrewarmRawLoader key={`vp-raw-${a.attemptId}`} attemptId={a.attemptId} enabled={!enabledRawIds || enabledRawIds.has(a.attemptId)} live={isAttemptLive(a.state)} />
             ))}
-            <div className="tl" ref={tlRef}>
+            <div className={`tl${liveAnimReady ? ' is-live-ready' : ''}`} ref={tlRef}>
               {tl.attempts.length === 0 && (
                 emptySlot ? (
                   emptySlot

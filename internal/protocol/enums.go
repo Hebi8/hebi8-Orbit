@@ -1298,6 +1298,25 @@ func (v VoiceProviderMode) IsValid() bool {
 	return slices.Contains(AllVoiceProviderModes, v)
 }
 
+// AttemptReplyKind summarizes a terminal attempt's visible reply kind for Frame-1 timeline layout.
+type AttemptReplyKind string
+
+const (
+	AttemptReplyNone   AttemptReplyKind = "none"
+	AttemptReplyBusSay AttemptReplyKind = "bus_say"
+	AttemptReplyProse  AttemptReplyKind = "prose"
+)
+
+var AllAttemptReplyKinds = []AttemptReplyKind{
+	AttemptReplyNone,
+	AttemptReplyBusSay,
+	AttemptReplyProse,
+}
+
+func (v AttemptReplyKind) IsValid() bool {
+	return slices.Contains(AllAttemptReplyKinds, v)
+}
+
 const (
 	MaxTaskTagCount = 16
 	MaxTaskTagRunes = 48

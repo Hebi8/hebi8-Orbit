@@ -90,6 +90,7 @@ func ExportedEnums() []EnumDef {
 		{Name: "VoiceStreamStage", Values: toStrings(AllVoiceStreamStages)},
 		{Name: "MachineMCPTransport", Values: toStrings(AllMachineMCPTransports)},
 		{Name: "BgJobState", Values: toStrings(AllBgJobStates)},
+		{Name: "AttemptReplyKind", Values: toStrings(AllAttemptReplyKinds)},
 	}
 }
 

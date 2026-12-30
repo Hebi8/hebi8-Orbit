@@ -380,3 +380,117 @@ test('Hebi8 suppresses adjacent replyTo bars (smart_non_adjacent) and resolves n
     host.remove();
   }
 });
+
+test('Hebi8 folds Frame-1 replyKind="none" patrols without /raw deadlocks, keeps patrol DOM stable across reverse hydration, and suppresses pending child_result wakeup rails', async () => {
+  const { client, host, root } = streamView();
+  document.body.appendChild(host);
+
+  const childSayDeferred = Promise.withResolvers();
+  const tl = streamTimeline({
+    snapshotSeq: 120,
+    task: makeTask({ taskId: 'tsk-pa-hist', projectId: '_pa', title: 'Hebi8', state: 'succeeded', updatedAt: 9000 }),
+    attempts: [
+      streamAttempt({
+        attemptId: 'pa-old-1', taskId: 'tsk-pa-hist', projectId: '_pa', attemptNo: 1,
+        triggerKind: 'followup', initiatorActorKind: 'human', promptText: '历史提问 1',
+        replyKind: 'bus_say', state: 'succeeded', startedAt: 1000, finishedAt: 1200,
+      }),
+      streamAttempt({
+        attemptId: 'pa-old-2', taskId: 'tsk-pa-hist', projectId: '_pa', attemptNo: 2,
+        triggerKind: 'followup', initiatorActorKind: 'human', promptText: '历史提问 2',
+        replyKind: 'bus_say', state: 'succeeded', startedAt: 2000, finishedAt: 2200,
+      }),
+      streamAttempt({
+        attemptId: 'pa-old-3', taskId: 'tsk-pa-hist', projectId: '_pa', attemptNo: 3,
+        triggerKind: 'followup', initiatorActorKind: 'human', promptText: '历史提问 3',
+        replyKind: 'bus_say', state: 'succeeded', startedAt: 3000, finishedAt: 3200,
+      }),
+      streamAttempt({
+        attemptId: 'pa-patrol-1', taskId: 'tsk-pa-hist', projectId: '_pa', attemptNo: 4,
+        triggerKind: 'child_result', initiatorActorKind: 'system', promptText: '[Bus Wakeup · direct_message]\n巡检 1',
+        replyKind: 'none', state: 'succeeded', startedAt: 4000, finishedAt: 4100,
+      }),
+      streamAttempt({
+        attemptId: 'pa-patrol-2', taskId: 'tsk-pa-hist', projectId: '_pa', attemptNo: 5,
+        triggerKind: 'followup', initiatorActorKind: 'system', promptText: '[Bus Wakeup · schedule]\n巡检 2',
+        replyKind: 'none', state: 'succeeded', startedAt: 5000, finishedAt: 5100,
+      }),
+      streamAttempt({
+        attemptId: 'pa-patrol-3', taskId: 'tsk-pa-hist', projectId: '_pa', attemptNo: 6,
+        triggerKind: 'child_result', initiatorActorKind: 'system', promptText: '[Bus Wakeup · direct_message]\n巡检 3',
+        replyKind: 'none', state: 'succeeded', startedAt: 6000, finishedAt: 6100,
+      }),
+      streamAttempt({
+        attemptId: 'pa-empty-prewarm', taskId: 'tsk-pa-hist', projectId: '_pa', attemptNo: 7,
+        triggerKind: 'voice_prewarm', initiatorActorKind: 'system', promptText: '',
+        replyKind: 'none', state: 'succeeded', startedAt: 7000, finishedAt: 7050,
+      }),
+      streamAttempt({
+        attemptId: 'pa-child-say', taskId: 'tsk-pa-hist', projectId: '_pa', attemptNo: 8,
+        triggerKind: 'child_result', initiatorActorKind: 'system',
+        promptText: '[Bus Wakeup · direct_message]\n- [子会话回执] 探针完成',
+        childResult: { childTaskId: 'tsk-probe', childAttemptId: 'att-probe', msgId: 'msg_p', childTitle: '探针完成', childProjectId: 'orbit', childState: 'succeeded', summary: '正常' },
+        replyKind: 'bus_say', state: 'succeeded', startedAt: 8000, finishedAt: 8200,
+      }),
+    ],
+    recentAttemptRaw: {},
+    attemptRawComplete: {},
+  });
+
+  const rawByAttempt = {
+    'pa-old-1': [streamMessage({ seq: 10, eventId: 'ev-o1', taskId: 'tsk-pa-hist', attemptId: 'pa-old-1', projectId: '_pa', payload: { source: 'bus_say', phase: 'final_answer', text: '历史回复 1' }, createdAt: 1100 })],
+    'pa-old-2': [streamMessage({ seq: 20, eventId: 'ev-o2', taskId: 'tsk-pa-hist', attemptId: 'pa-old-2', projectId: '_pa', payload: { source: 'bus_say', phase: 'final_answer', text: '历史回复 2' }, createdAt: 2100 })],
+    'pa-old-3': [streamMessage({ seq: 30, eventId: 'ev-o3', taskId: 'tsk-pa-hist', attemptId: 'pa-old-3', projectId: '_pa', payload: { source: 'bus_say', phase: 'final_answer', text: '历史回复 3' }, createdAt: 3100 })],
+    'pa-child-say': [streamMessage({ seq: 80, eventId: 'ev-cs', taskId: 'tsk-pa-hist', attemptId: 'pa-child-say', projectId: '_pa', payload: { source: 'bus_say', phase: 'final_answer', text: '探针结论已汇总' }, createdAt: 8100 })],
+  };
+
+  const requestedRawIds = [];
+  vi.spyOn(api, 'getAttemptRaw').mockImplementation(async (aid) => {
+    requestedRawIds.push(aid);
+    if (aid === 'pa-child-say') {
+      return childSayDeferred.promise;
+    }
+    return { events: rawByAttempt[aid] ?? [] };
+  });
+
+  try {
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-pa-hist', tl, boot: hebi8Boot({ snapshotSeq: 120 }), displayOnly: true })));
+    });
+
+    // Frame 1: silent patrols fold immediately via replyKind="none", empty voice_prewarm is hidden,
+    // and pending pa-child-say never flashes a fake WakeupRail while its /raw is still in flight.
+    const patrolEl = host.querySelector('.silent-patrol-group');
+    expect(patrolEl).not.toBeNull();
+    expect(patrolEl.getAttribute('data-silent-patrol-count')).toBe('3');
+    expect(host.querySelector('#turn-pa-empty-prewarm')).toBeNull();
+    expect(host.querySelector('#turn-pa-child-say details.wakeup-rail')).toBeNull();
+    expect(host.querySelector('#turn-pa-old-1')?.classList.contains('is-live')).toBe(false);
+
+    // Resolve pending pa-child-say and confirm all 3 older historical turns above the folded patrol group hydrate cleanly.
+    childSayDeferred.resolve({ events: rawByAttempt['pa-child-say'] });
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain('探针结论已汇总');
+      expect(host.textContent).toContain('历史回复 3');
+      expect(host.textContent).toContain('历史回复 2');
+      expect(host.textContent).toContain('历史回复 1');
+    });
+
+    expect(requestedRawIds).not.toContain('pa-patrol-1');
+    expect(requestedRawIds).not.toContain('pa-patrol-2');
+    expect(requestedRawIds).not.toContain('pa-patrol-3');
+    expect(requestedRawIds).not.toContain('pa-empty-prewarm');
+
+    // Simulating reverse raw cache population on earlier patrol attempts must not remount SilentPatrolGroup.
+    await act(async () => {
+      client.setQueryData(['attempt-raw', 'pa-patrol-2'], []);
+      client.setQueryData(['attempt-raw', 'pa-patrol-1'], []);
+    });
+    expect(host.querySelector('.silent-patrol-group')).toBe(patrolEl);
+    expect(host.querySelector('#turn-pa-child-say details.wakeup-rail')).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    host.remove();
+  }
+});

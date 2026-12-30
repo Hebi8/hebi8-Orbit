@@ -203,7 +203,7 @@ select.field {
 .app-stage {
   --stage-w: calc(100vw - var(--sidebar-w, 248px));
   --tryment-size: clamp(360px, min(78vh, calc(var(--stage-w) * 0.49)), 980px);
-  --orbit-corridor-left: clamp(20px, calc(var(--stage-w) * 0.042), 68px);
+  --orbit-corridor-left: clamp(60px, calc(var(--stage-w) * 0.052), 72px);
   --orbit-drawer-w: 0px;
   position: relative; isolation: isolate; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; background: var(--bg);
 }
@@ -587,6 +587,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .sess-body { min-width: 0; min-height: 0; position: relative; display: flex; flex-direction: column; }
 .stage-shell { flex: 1; min-height: 0; min-width: 0; position: relative; display: flex; flex-direction: column; overflow: hidden; }
 .stage { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.stage[data-scroll-managed="true"] { overflow-anchor: none; }
 .stage-jump-anchor {
   position: sticky;
   bottom: 14px;
@@ -630,7 +631,9 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .sub-bell-btn.is-muted { color: var(--muted); }
 .sub-bell-btn:hover { color: var(--fg); }
 .tl { max-width: 760px; margin: 0 auto; padding: 24px 28px 36px; min-width: 0; }
-.it { margin: 0 0 16px; animation: rise 0.28s ease both; min-width: 0; }
+.it { margin: 0 0 16px; min-width: 0; }
+.tl.is-live-ready .turn.is-live .it,
+.tl.is-live-ready > .queue.it { animation: rise 0.2s ease both; }
 .turn { scroll-margin-top: 16px; }
 .u { display: flex; flex-direction: column; align-items: flex-end; min-width: 0; }
 .it.u { margin-bottom: 12px; }
@@ -3533,8 +3536,11 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   .say-msg-body { max-width: 92%; }
 }
 @media (min-width: 768px) and (max-width: 959px) {
-  .sess-body:not(.in-drawer):not(.compact) .tl {
+  .sess-body:not(.in-drawer):not(.compact) :is(.tl, .say-typing-corridor) {
     padding-left: 44px;
+  }
+  .sess-body:not(.in-drawer):not(.compact) .stage-shell:has(> .minimap) :is(.tl, .say-typing-corridor) {
+    padding-left: 88px;
   }
 }
 .say-msg-time {
@@ -5588,16 +5594,10 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   /* Asymmetric left reading corridor reserving right negative-space bay for TrymentClock */
   .sess:not(:is(.has-child-drawer, .has-surface-stage)):not(:has(> .dock))
     > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
-    .stage > :is(.tl, .drill-banner),
-  .sess:not(:is(.has-child-drawer, .has-surface-stage)):not(:has(> .dock))
-    > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
-    .stage > div > :is(.tl, .drill-banner),
+    :is(.stage > :is(.tl, .drill-banner), .stage > div > :is(.tl, .drill-banner), .stage-shell > .say-typing-slot > .say-typing-corridor),
   .sess:not(:is(.has-child-drawer, .has-surface-stage)):not(:has(> .dock))
     > .sess-body:not(.in-drawer):not(.compact)
-    .stage > :is(.tl, .drill-banner),
-  .sess:not(:is(.has-child-drawer, .has-surface-stage)):not(:has(> .dock))
-    > .sess-body:not(.in-drawer):not(.compact)
-    .stage > div > :is(.tl, .drill-banner) {
+    :is(.stage > :is(.tl, .drill-banner), .stage > div > :is(.tl, .drill-banner), .stage-shell > .say-typing-slot > .say-typing-corridor) {
     margin-left: var(--orbit-corridor-left);
     margin-right: 0;
     max-width: min(
@@ -5624,16 +5624,10 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   /* Pin identical left reading axis when a right dock or split drawer opens (0px horizontal jump) */
   .sess:has(> .dock)
     > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
-    .stage > :is(.tl, .drill-banner),
-  .sess:has(> .dock)
-    > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
-    .stage > div > :is(.tl, .drill-banner),
+    :is(.stage > :is(.tl, .drill-banner), .stage > div > :is(.tl, .drill-banner), .stage-shell > .say-typing-slot > .say-typing-corridor),
   .sess:has(> .dock)
     > .sess-body:not(.in-drawer):not(.compact)
-    .stage > :is(.tl, .drill-banner),
-  .sess:has(> .dock)
-    > .sess-body:not(.in-drawer):not(.compact)
-    .stage > div > :is(.tl, .drill-banner) {
+    :is(.stage > :is(.tl, .drill-banner), .stage > div > :is(.tl, .drill-banner), .stage-shell > .say-typing-slot > .say-typing-corridor) {
     margin-left: var(--orbit-corridor-left);
     margin-right: auto;
     max-width: 760px;
@@ -5653,13 +5647,20 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 
   .sess:is(.has-child-drawer, .has-surface-stage)
     > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
-    .stage > :is(.tl, .drill-banner),
-  .sess:is(.has-child-drawer, .has-surface-stage)
-    > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
-    .stage > div > :is(.tl, .drill-banner) {
+    :is(.stage > :is(.tl, .drill-banner), .stage > div > :is(.tl, .drill-banner), .stage-shell > .say-typing-slot > .say-typing-corridor) {
     margin-left: var(--orbit-split-corridor-left);
     margin-right: auto;
     max-width: 760px;
+  }
+  .sess:is(.has-child-drawer, .has-surface-stage)
+    > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
+    .stage-shell:has(> .minimap) :is(.tl, .say-typing-corridor) {
+    padding-left: max(28px, calc(88px - var(--orbit-split-corridor-left)));
+  }
+  .sess:is(.has-child-drawer, .has-surface-stage)
+    > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
+    .stage-shell:not(:has(> .minimap)) :is(.tl, .say-typing-corridor) {
+    padding-left: max(28px, calc(44px - var(--orbit-split-corridor-left)));
   }
   .sess:is(.has-child-drawer, .has-surface-stage)
     > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
@@ -5677,10 +5678,8 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 }
 
 @media (min-width: 960px) and (prefers-reduced-motion: no-preference) {
-  .sess > .session-main-col > .sess-body:not(.in-drawer):not(.compact) .stage > :is(.tl, .drill-banner),
-  .sess > .session-main-col > .sess-body:not(.in-drawer):not(.compact) .stage > div > :is(.tl, .drill-banner),
-  .sess > .sess-body:not(.in-drawer):not(.compact) .stage > :is(.tl, .drill-banner),
-  .sess > .sess-body:not(.in-drawer):not(.compact) .stage > div > :is(.tl, .drill-banner),
+  .sess > .session-main-col > .sess-body:not(.in-drawer):not(.compact) :is(.stage > :is(.tl, .drill-banner), .stage > div > :is(.tl, .drill-banner), .stage-shell > .say-typing-slot > .say-typing-corridor),
+  .sess > .sess-body:not(.in-drawer):not(.compact) :is(.stage > :is(.tl, .drill-banner), .stage > div > :is(.tl, .drill-banner), .stage-shell > .say-typing-slot > .say-typing-corridor),
   .sess > .session-main-col > .sess-body:not(.in-drawer):not(.compact) > .cwrap > .composer,
   .sess > .sess-body:not(.in-drawer):not(.compact) > .cwrap > .composer {
     transition: max-width .3s cubic-bezier(.22, 1, .36, 1);
@@ -7617,7 +7616,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .tryment-stage, .tryment-ring, .tryment-date, .tl, .drill-banner, .composer, .rest-rail, .is-anchor-flash, .voice-rec-dot, .voice-call-dot, .say-voice-play.is-speaking {
+  .tryment-stage, .tryment-ring, .tryment-date, .tl, .it, .say-typing-corridor, .drill-banner, .composer, .rest-rail, .is-anchor-flash, .voice-rec-dot, .voice-call-dot, .say-voice-play.is-speaking {
     transition: none;
     animation: none;
   }

@@ -508,6 +508,7 @@ type AttemptView struct {
 	FolderChanges        *FolderChangesSummary       `json:"folderChanges,omitempty"`
 	TokenUsage           *TokenUsage                 `json:"tokenUsage,omitempty"`
 	SessionResetReason   SessionResetReason          `json:"sessionResetReason,omitempty"`
+	ReplyKind            AttemptReplyKind            `json:"replyKind,omitempty"`
 	State                AttemptState                `json:"state"`
 	CompletionSource     *CompletionSource           `json:"completionSource,omitempty"`
 	ErrorCode            string                      `json:"errorCode,omitempty"`

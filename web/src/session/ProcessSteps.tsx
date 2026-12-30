@@ -672,6 +672,13 @@ export function ProcessGroup({
   tokenMeta?: TurnTokenMeta | null;
 }) {
   const [open, setOpen] = useState(false);
+  const [prevLive, setPrevLive] = useState(live);
+  if (prevLive !== live) {
+    setPrevLive(live);
+    if (prevLive && !live) {
+      setOpen(false);
+    }
+  }
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     if (!live) return;

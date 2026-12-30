@@ -521,24 +521,16 @@ func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, o
 			}
 		}
 
-		// Inline raw ACP events for the tail visible turns only when explicitly requested by
-		// conversation consumers on primary loads (beforeSeq == 0 && !includeRaw), keeping CLI
-		// polling, Deliveries tabs, and internal Hub metadata checks lightweight.
-		if opts.InlineRecentRaw && beforeSeq == 0 && !includeRaw && len(resp.Attempts) > 0 {
-			startIdx := 0
-			if len(resp.Attempts) > TimelineInlineRecentAttempts {
-				startIdx = len(resp.Attempts) - TimelineInlineRecentAttempts
+		if beforeSeq == 0 && !includeRaw && len(resp.Attempts) > 0 {
+			if err := populateTimelineAttemptReplyKindsTx(ctx, tx, &resp); err != nil {
+				return err
 			}
-			tailAttempts := resp.Attempts[startIdx:]
-			resp.RecentAttemptRaw = make(map[string][]protocol.EventRecord, len(tailAttempts))
-			resp.AttemptRawComplete = make(map[string]bool, len(tailAttempts))
-			for _, att := range tailAttempts {
-				rawEvs, complete, rawErr := listAttemptRawEventsPageTx(ctx, tx, att.AttemptID, nil, 0, TimelineInlineAttemptRawLimit, true)
-				if rawErr != nil {
-					return rawErr
+			// Inline raw ACP events for the tail visible turns only when explicitly requested by
+			// conversation consumers on primary loads (skipping folded silent patrols & empty voice_prewarm shells).
+			if opts.InlineRecentRaw {
+				if err := inlineRecentVisibleAttemptRawTx(ctx, tx, &resp); err != nil {
+					return err
 				}
-				resp.RecentAttemptRaw[att.AttemptID] = rawEvs
-				resp.AttemptRawComplete[att.AttemptID] = complete
 			}
 		}
 

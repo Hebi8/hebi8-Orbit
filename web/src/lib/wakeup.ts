@@ -99,6 +99,80 @@ export function cleanWakeupPrompt(raw?: string): { summary: string; bodyMd: stri
   return { summary, bodyMd: bodyMd || text };
 }
 
+function isSilentPrewarmReplyText(text: string): boolean {
+  const t = text.trim();
+  return t === '' || t === 'Done.' || t === 'Done';
+}
+
+function eventTextNonSilent(ev: EventRecord): boolean {
+  const p = ev.payload ?? {};
+  const source = typeof p.source === 'string' ? p.source : '';
+  if (source === 'bus_say') {
+    const body = typeof p.body === 'string' ? p.body : typeof p.text === 'string' ? p.text : '';
+    const detail = typeof p.detail === 'string' ? p.detail : '';
+    const spoken = typeof p.spoken === 'string' ? p.spoken : '';
+    return Boolean(body.trim() || detail.trim() || spoken.trim());
+  }
+  const messages = Array.isArray(p.messages) ? p.messages : [];
+  for (const m of messages) {
+    if (!m || typeof m !== 'object') continue;
+    const rec = m as Record<string, unknown>;
+    if (rec.kind === 'thought' || rec.kind === 'tool_call' || rec.kind === 'tool_result') continue;
+    const txt = typeof rec.text === 'string' ? rec.text : typeof rec.body === 'string' ? rec.body : '';
+    if (!isSilentPrewarmReplyText(txt)) return true;
+  }
+  const direct = typeof p.text === 'string' ? p.text : typeof p.body === 'string' ? p.body : '';
+  return !isSilentPrewarmReplyText(direct);
+}
+
+/**
+ * Reports whether a `voice_prewarm` attempt already has any user-visible evidence
+ * (prompt, injected human input, bus_say / non-"Done." prose, delivery, folder changes, or approval).
+ */
+export function hasVoicePrewarmVisibleEvidence(
+  attempt: AttemptView,
+  tl: TaskTimelineResponse,
+  rawEvents?: readonly EventRecord[],
+): boolean {
+  if ((attempt.promptText ?? '').trim() !== '') return true;
+  if (attempt.outputDeliveryId) return true;
+  if ((attempt.folderChanges?.files?.length ?? 0) > 0) return true;
+  if (tl.inTurnInputs?.some((inp) => inp.attemptId === attempt.attemptId)) return true;
+  if (tl.approvals.some((ap) => ap.attemptId === attempt.attemptId)) return true;
+  if (tl.deliveries.some((d) => d.attemptId === attempt.attemptId)) return true;
+  for (const ev of tl.events) {
+    if (ev.attemptId !== attempt.attemptId) continue;
+    if (ev.kind === 'attempt.input_injected' || ev.kind === 'delivery.published') return true;
+    if (ev.kind === 'acp.message_batch' && eventTextNonSilent(ev)) return true;
+  }
+  if (rawEvents) {
+    for (const ev of rawEvents) {
+      if (ev.attemptId && ev.attemptId !== attempt.attemptId) continue;
+      if (ev.kind === 'attempt.input_injected') return true;
+      if (ev.kind === 'acp.message_batch' && eventTextNonSilent(ev)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Reports whether a `voice_prewarm` attempt is a confirmed empty standby shell that must be hidden.
+ * Uses `attempt.replyKind` from Store when present for instant Frame-1 hiding; falls back to
+ * `rawComplete` when `replyKind` is absent so real historical `bus_say` replies are never masked.
+ */
+export function isEmptyVoicePrewarmAttempt(
+  attempt: AttemptView,
+  tl: TaskTimelineResponse,
+  rawEvents?: readonly EventRecord[],
+  rawComplete = true,
+): boolean {
+  if (attempt.triggerKind !== 'voice_prewarm') return false;
+  if (attempt.replyKind === 'bus_say' || attempt.replyKind === 'prose') return false;
+  if (hasVoicePrewarmVisibleEvidence(attempt, tl, rawEvents)) return false;
+  if (!isAttemptLive(attempt.state) && !rawComplete && attempt.replyKind !== 'none') return false;
+  return true;
+}
+
 /** Reports whether an event list contains any `bus_say` message batch for the target attempt. */
 export function hasBusSayEvent(events: readonly EventRecord[] | undefined, attemptId?: string): boolean {
   if (!events || events.length === 0) return false;
@@ -112,8 +186,8 @@ export function hasBusSayEvent(events: readonly EventRecord[] | undefined, attem
 
 /**
  * Reports whether a completed Hebi8 (_pa) or subscribed_wakeup background attempt is a silent
- * check eligible for consecutive quiet folding: non-human wakeup, fully loaded raw stream with
- * zero `bus_say`, no mid-turn human inputs, no delegations, and no approvals or deliveries.
+ * check eligible for consecutive quiet folding: non-human wakeup, confirmed zero `bus_say`,
+ * no mid-turn human inputs, no delegations, and no approvals or deliveries.
  */
 export function isSilentBackgroundWakeupTurn(
   attempt: AttemptView,
@@ -127,15 +201,16 @@ export function isSilentBackgroundWakeupTurn(
   if (attempt.state !== 'succeeded' || isAttemptLive(attempt.state)) return false;
   if (!isNonHumanWakeupAttempt(attempt)) return false;
 
-  const isComplete =
-    rawComplete !== undefined
-      ? rawComplete
-      : tl.attemptRawComplete?.[attempt.attemptId] === true;
-  if (!isComplete) return false;
-
+  if (attempt.replyKind === 'bus_say') return false;
   if (hasBusSayEvent(cachedRaw, attempt.attemptId) || hasBusSayEvent(tl.events, attempt.attemptId)) {
     return false;
   }
+
+  const isComplete =
+    rawComplete === true ||
+    attempt.replyKind !== undefined ||
+    (rawComplete === undefined && tl.attemptRawComplete?.[attempt.attemptId] === true);
+  if (!isComplete) return false;
   if ((tl.inTurnInputs ?? []).some((inp) => inp.attemptId === attempt.attemptId)) {
     return false;
   }
@@ -315,4 +390,177 @@ export function partitionStandaloneChildReceipts(
     }
   }
   return { standaloneReceiptsBeforeAttemptId: before, tailStandaloneReceipts: tail };
+}
+
+/**
+ * Returns up to `limit` tail attempts that are visible conversation turns (excluding folded silent
+ * background patrols and confirmed-empty `voice_prewarm` standby shells), matching Store `InlineRecentRaw`.
+ */
+export function selectVisibleTailAttempts(
+  tl: TaskTimelineResponse | undefined,
+  limit: number,
+  getCachedRaw?: (attemptId: string) => readonly EventRecord[] | undefined,
+): AttemptView[] {
+  const attempts = tl?.attempts;
+  if (!tl || !attempts || attempts.length === 0 || limit <= 0) return [];
+  const selected: AttemptView[] = [];
+  for (let i = attempts.length - 1; i >= 0 && selected.length < limit; i--) {
+    const a = attempts[i];
+    const cached = getCachedRaw ? getCachedRaw(a.attemptId) : tl.recentAttemptRaw?.[a.attemptId];
+    const rawComplete = tl.attemptRawComplete?.[a.attemptId];
+    if (isEmptyVoicePrewarmAttempt(a, tl, cached, rawComplete === true)) continue;
+    if (isSilentBackgroundWakeupTurn(a, tl, cached, rawComplete)) continue;
+    selected.push(a);
+  }
+  selected.reverse();
+  return selected;
+}
+
+export type ProjectedTimelineEntry<TDivider = unknown> =
+  | {
+      kind: 'turn';
+      key: string;
+      attempt: AttemptView;
+      index: number;
+      beforeReceipts: StandaloneChildReceiptItem[];
+      afterDividers: TDivider[];
+    }
+  | {
+      kind: 'silentPatrol';
+      key: string;
+      items: { attempt: AttemptView; index: number }[];
+      beforeReceipts: StandaloneChildReceiptItem[];
+      afterDividers: TDivider[];
+    };
+
+/**
+ * Groups consecutive silent background wakeups into stable `silentPatrol` entries (keyed by the
+ * tail/newest attemptId in each run so reverse historical hydration never remounts the group)
+ * and hides empty `voice_prewarm` standby shells.
+ */
+export function projectTimelineWakeupEntries<TDivider = unknown>(params: {
+  tl: TaskTimelineResponse;
+  isPA: boolean;
+  standaloneReceiptsBeforeAttemptId: ReadonlyMap<string, StandaloneChildReceiptItem[]>;
+  foldDividersByAttemptId: ReadonlyMap<string, TDivider[]>;
+  getCachedRaw: (attemptId: string) => readonly EventRecord[] | undefined;
+  isAttemptRawComplete: (attemptId: string) => boolean;
+}): {
+  timelineEntries: ProjectedTimelineEntry<TDivider>[];
+  patrolGroupByAttemptId: Map<string, string>;
+  hiddenAttemptIds: Set<string>;
+  hiddenVoicePrewarmProbes: AttemptView[];
+  extraTailReceipts: StandaloneChildReceiptItem[];
+} {
+  const {
+    tl,
+    isPA,
+    standaloneReceiptsBeforeAttemptId,
+    foldDividersByAttemptId,
+    getCachedRaw,
+    isAttemptRawComplete,
+  } = params;
+
+  const entries: ProjectedTimelineEntry<TDivider>[] = [];
+  const groupByAttempt = new Map<string, string>();
+  const hiddenIds = new Set<string>();
+  const rawProbes: AttemptView[] = [];
+  let carriedBeforeReceipts: StandaloneChildReceiptItem[] = [];
+  let currentPatrol: Extract<ProjectedTimelineEntry<TDivider>, { kind: 'silentPatrol' }> | null = null;
+
+  const flushPatrol = () => {
+    if (currentPatrol) {
+      const tailAttemptId = currentPatrol.items[currentPatrol.items.length - 1].attempt.attemptId;
+      currentPatrol.key = `patrol-${tailAttemptId}`;
+      for (const item of currentPatrol.items) {
+        groupByAttempt.set(item.attempt.attemptId, currentPatrol.key);
+      }
+      entries.push(currentPatrol);
+      currentPatrol = null;
+    }
+  };
+
+  for (let i = 0; i < tl.attempts.length; i++) {
+    const a = tl.attempts[i];
+    const ownBeforeReceipts = standaloneReceiptsBeforeAttemptId.get(a.attemptId) ?? [];
+    const beforeReceipts =
+      carriedBeforeReceipts.length > 0 ? [...carriedBeforeReceipts, ...ownBeforeReceipts] : ownBeforeReceipts;
+    const afterDividers = foldDividersByAttemptId.get(a.attemptId) ?? [];
+
+    const needsRawCheck =
+      a.triggerKind === 'voice_prewarm' || isPA || a.turnPresenceMode === 'subscribed_wakeup';
+    const cachedRawForAttempt = needsRawCheck ? getCachedRaw(a.attemptId) : undefined;
+
+    if (a.triggerKind === 'voice_prewarm') {
+      const prewarmLive = isAttemptLive(a.state);
+      const prewarmRawComplete = !prewarmLive && isAttemptRawComplete(a.attemptId);
+      const confirmedEmpty = isEmptyVoicePrewarmAttempt(a, tl, cachedRawForAttempt, prewarmRawComplete);
+      const pendingRawHydration =
+        !prewarmLive &&
+        !confirmedEmpty &&
+        !prewarmRawComplete &&
+        !hasVoicePrewarmVisibleEvidence(a, tl, cachedRawForAttempt);
+      if (confirmedEmpty || pendingRawHydration) {
+        hiddenIds.add(a.attemptId);
+        if (prewarmLive || pendingRawHydration) {
+          rawProbes.push(a);
+        }
+        carriedBeforeReceipts = beforeReceipts;
+        if (afterDividers.length > 0 && entries.length > 0) {
+          entries[entries.length - 1].afterDividers = [
+            ...entries[entries.length - 1].afterDividers,
+            ...afterDividers,
+          ];
+        }
+        continue;
+      }
+    }
+    carriedBeforeReceipts = [];
+
+    const hasBeforeBarrier = beforeReceipts.length > 0;
+    const canFoldSilent = isPA || a.turnPresenceMode === 'subscribed_wakeup';
+    const rawComplete = canFoldSilent ? isAttemptRawComplete(a.attemptId) : false;
+    const isSilent = canFoldSilent && isSilentBackgroundWakeupTurn(a, tl, cachedRawForAttempt, rawComplete);
+
+    if (isSilent) {
+      if (hasBeforeBarrier) {
+        flushPatrol();
+      }
+      if (!currentPatrol) {
+        currentPatrol = {
+          kind: 'silentPatrol',
+          key: `patrol-${a.attemptId}`,
+          items: [{ attempt: a, index: i }],
+          beforeReceipts,
+          afterDividers: [],
+        };
+      } else {
+        currentPatrol.items.push({ attempt: a, index: i });
+      }
+      if (afterDividers.length > 0) {
+        currentPatrol.afterDividers = afterDividers;
+        flushPatrol();
+      }
+      continue;
+    }
+
+    flushPatrol();
+    entries.push({
+      kind: 'turn',
+      key: a.attemptId,
+      attempt: a,
+      index: i,
+      beforeReceipts,
+      afterDividers,
+    });
+  }
+  flushPatrol();
+
+  return {
+    timelineEntries: entries,
+    patrolGroupByAttemptId: groupByAttempt,
+    hiddenAttemptIds: hiddenIds,
+    hiddenVoicePrewarmProbes: rawProbes,
+    extraTailReceipts: carriedBeforeReceipts,
+  };
 }

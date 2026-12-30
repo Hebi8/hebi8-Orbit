@@ -917,3 +917,133 @@ test('scroll memory avoids downward drift on repeated reopen, syncs same-turn ap
     vi.useRealTimers();
   }
 });
+
+test('scroll memory locks overflow-anchor while managed, ignores post-rAF programmatic scroll events, and restores unhydrated turnAnchorId first', async () => {
+  vi.useFakeTimers();
+  resetSessionScrollMemory(true);
+  const { client, host, root } = streamView();
+
+  const activeRoCallbacks = new Set();
+  const origRO = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class {
+    constructor(cb) {
+      this._cb = cb;
+    }
+    observe() {
+      activeRoCallbacks.add(this._cb);
+    }
+    disconnect() {
+      activeRoCallbacks.delete(this._cb);
+    }
+  };
+
+  try {
+    // 1. Sticking to bottom sets data-scroll-managed="true" and ignores delayed post-rAF non-user scroll events.
+    const tlStick = makeLongTimeline('tsk-managed', { turnCount: 5, humanNotifySeq: 50 });
+    for (const [aid, evs] of Object.entries(tlStick.recentAttemptRaw)) {
+      client.setQueryData(['attempt-raw', aid], evs);
+    }
+    vi.spyOn(api, 'getAttemptRaw').mockImplementation(async (aid) => ({
+      attemptId: aid,
+      events: tlStick.recentAttemptRaw[aid] ?? [],
+    }));
+
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-managed', tl: tlStick })));
+    });
+    const stageStick = host.querySelector('.stage');
+    const layoutStick = mockStageLayout(stageStick, { scrollHeight: 1500, clientHeight: 500, turnHeights: 300 });
+    await act(async () => {
+      for (const cb of activeRoCallbacks) cb();
+      await vi.advanceTimersByTimeAsync(32);
+    });
+    expect(stageStick.dataset.scrollManaged).toBe('true');
+    expect(stageStick.scrollTop).toBe(1500);
+
+    // Simulate streaming height growth (1500 -> 1900) accompanied by a delayed post-rAF scroll event
+    // BEFORE ResizeObserver runs (no user wheel/touch/key input): stickRef MUST NOT break!
+    layoutStick.updateHeights([300, 300, 300, 300, 700], 1900);
+    await act(async () => {
+      stageStick.dispatchEvent(new Event('scroll'));
+    });
+    expect(stageStick.dataset.scrollManaged).toBe('true');
+    await act(async () => {
+      for (const cb of activeRoCallbacks) cb();
+    });
+    expect(stageStick.scrollTop).toBe(1900);
+
+    // Real user wheel scroll upward unlocks data-scroll-managed and stops bottom sticking.
+    await act(async () => {
+      stageStick.dispatchEvent(new Event('wheel', { bubbles: true }));
+      stageStick.scrollTop = 300;
+      stageStick.dispatchEvent(new Event('scroll'));
+    });
+    expect(stageStick.dataset.scrollManaged).toBeUndefined();
+    layoutStick.updateHeights([300, 300, 300, 300, 900], 2100);
+    await act(async () => {
+      for (const cb of activeRoCallbacks) cb();
+    });
+    expect(stageStick.scrollTop).toBe(300);
+
+    // 2. Unhydrated historical read anchor restores to enclosing turnAnchorId on Frame 1 (never jumping to bottom lastSeenEventSeq)
+    // and prioritizes hydrating restoreTurnId ahead of newer unhydrated turns.
+    const fullHist = makeLongTimeline('tsk-unhyd', { turnCount: 8, humanNotifySeq: 80 });
+    const rawPayloads = { ...fullHist.recentAttemptRaw };
+    // Only inline tail 2 turns (a7, a8) so a1..a6 start cold/unhydrated.
+    const tlColdHist = {
+      ...fullHist,
+      recentAttemptRaw: {
+        'tsk-unhyd-a7': rawPayloads['tsk-unhyd-a7'],
+        'tsk-unhyd-a8': rawPayloads['tsk-unhyd-a8'],
+      },
+      attemptRawComplete: {
+        'tsk-unhyd-a7': true,
+        'tsk-unhyd-a8': true,
+      },
+    };
+    client.setQueryData(['attempt-raw', 'tsk-unhyd-a7'], rawPayloads['tsk-unhyd-a7']);
+    client.setQueryData(['attempt-raw', 'tsk-unhyd-a8'], rawPayloads['tsk-unhyd-a8']);
+
+    saveSessionScrollSnapshot('tsk-unhyd:', {
+      atBottom: false,
+      anchorId: 'ev-tsk-unhyd-a2',
+      anchorKind: 'read',
+      anchorOffset: -45,
+      turnAnchorId: 'tsk-unhyd-a2',
+      turnAnchorOffset: -45,
+      scrollTop: 345,
+      lastSeenSeq: 80,
+      lastSeenEventSeq: 80,
+    });
+
+    const requestedCold = [];
+    const coldDeferreds = new Map();
+    api.getAttemptRaw.mockImplementation((aid) => {
+      requestedCold.push(aid);
+      const d = Promise.withResolvers();
+      coldDeferreds.set(aid, d);
+      return d.promise;
+    });
+
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-unhyd', tl: tlColdHist })));
+    });
+    const stageHist = host.querySelector('.stage');
+    mockStageLayout(stageHist, { scrollHeight: 2400, clientHeight: 500, turnHeights: 300 });
+    await act(async () => {
+      for (const cb of activeRoCallbacks) cb();
+    });
+
+    // Frame 1 before a2's raw events arrive: turn a2 starts at offset 300, turnAnchorOffset=-45 -> scrollTop=345 (NOT jumped to a8 at 2100!).
+    expect(stageHist.scrollTop).toBe(345);
+    expect(stageHist.dataset.scrollManaged).toBe('true');
+    // restoreTurnId ('tsk-unhyd-a2') must be in the very first hydration batch (concurrency=2) ahead of older siblings.
+    expect(requestedCold.slice(0, 2)).toContain('tsk-unhyd-a2');
+  } finally {
+    globalThis.ResizeObserver = origRO;
+    await act(async () => root.unmount());
+    client.clear();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
+});
