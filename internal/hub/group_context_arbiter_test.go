@@ -320,6 +320,9 @@ func TestWorkerReviewDisputeTriggersThirdPartyHeterogeneousArbiter(t *testing.T)
 	if dfArbiter.Adapter != protocol.AdapterClaude {
 		t.Fatalf("expected auto-heterogeneous 3rd-party claude arbiter, got %s", dfArbiter.Adapter)
 	}
+	if dfArbiter.DesiredConfig["model"] != "opus" || dfArbiter.DesiredConfig["thought_level"] != "high" {
+		t.Fatalf("expected claude arbiter default model=opus thought_level=high, got %+v", dfArbiter.DesiredConfig)
+	}
 	arbTask, err := env.st.GetTask(ctx, dfArbiter.TaskID)
 	if err != nil || arbTask.ParentTaskID != parentID || arbTask.DelegatedRole != "arbiter" {
 		t.Fatalf("expected depth-1 sibling arbiter under parent %s, got %+v err=%v", parentID, arbTask, err)
@@ -381,10 +384,10 @@ func TestWorkerReviewDisputeTriggersThirdPartyHeterogeneousArbiter(t *testing.T)
 	}
 }
 
-func TestMaxRoundsStalemateArbiterFailOpenAndCrashRecovery(t *testing.T) {
+func TestMaxRoundsDirectEscalationArbiterFailOpenAndCrashRecovery(t *testing.T) {
 	t.Parallel()
 
-	t.Run("max_rounds_arbiter_and_crash_recovery", func(t *testing.T) {
+	t.Run("max_rounds_escalates_without_arbiter_and_crash_recovery", func(t *testing.T) {
 		t.Parallel()
 		env := setupMultiProjectBus(t)
 		col := newDispatchCollector(env)
@@ -416,25 +419,24 @@ func TestMaxRoundsStalemateArbiterFailOpenAndCrashRecovery(t *testing.T) {
 		dfRev2 := col.waitTask(t, dfRev1.TaskID, 5*time.Second)
 		finishAttemptWithReply(t, env, dfRev2, "prov_srev1", "<review_verdict status=\"changes_requested\">Still fails edge case B</review_verdict>", protocol.AttemptSucceeded)
 
-		dfArb := col.waitFor(t, 5*time.Second, func(df protocol.AttemptDispatchFrame) bool {
-			return df.TaskID != parentID && df.TaskID != workerID && df.TaskID != dfRev1.TaskID
-		}, "stalemate claude arbiter")
-		if dfArb.Adapter != protocol.AdapterClaude {
-			t.Fatalf("expected claude arbiter on stalemate, got %s", dfArb.Adapter)
-		}
-		col.assertNoTask(t, parentID, 250*time.Millisecond)
-
-		finishAttemptWithReply(t, env, dfArb, "prov_sarb1", "<arbiter_verdict ruling=\"split\">Both have valid points; trim edge case B handler.</arbiter_verdict>", protocol.AttemptSucceeded)
-
+		// Without <review_dispute>, reaching max_rounds MUST escalate directly to Parent with zero Arbiter tasks
+		// even though 3rd-party claude adapter is online.
 		dfPEsc := col.waitTask(t, parentID, 5*time.Second)
-		for _, want := range []string{"ESCALATED", dfArb.TaskID, "split"} {
-			if !strings.Contains(dfPEsc.Prompt, want) {
-				t.Fatalf("expected parent wake prompt to contain %q, got:\n%s", want, dfPEsc.Prompt)
-			}
+		if !strings.Contains(dfPEsc.Prompt, "[Review Gate: ESCALATED after 2 round(s)]") || strings.Contains(dfPEsc.Prompt, "ARBITRATED") {
+			t.Fatalf("expected direct ESCALATED parent wake prompt without arbiter, got:\n%s", dfPEsc.Prompt)
+		}
+		col.assertNoTask(t, workerID, 200*time.Millisecond)
+		gateEsc, found, err := env.st.GetReviewGateByWorker(ctx, workerID)
+		if err != nil || !found || gateEsc.State != "escalated" || gateEsc.ArbiterTaskID != "" || gateEsc.ArbiterRuling != "" {
+			t.Fatalf("expected direct escalated gate with empty arbiter fields, got %+v found=%v err=%v", gateEsc, found, err)
+		}
+		var arbCount int
+		if err := env.st.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE parent_task_id = ? AND delegated_role = 'arbiter'`, parentID).Scan(&arbCount); err != nil || arbCount != 0 {
+			t.Fatalf("expected 0 arbiter tasks spawned on non-disputed max_rounds, got %d err=%v", arbCount, err)
 		}
 		finishAttemptWithReply(t, env, dfPEsc, "prov_sp1", "parent resolved", protocol.AttemptSucceeded)
 
-		// Crash recovery when DB committed state='arbitrating', pending_step='spawn_arbiter'.
+		// Crash recovery when DB committed state='arbitrating', pending_step='spawn_arbiter' (defaults to opus/high).
 		env.maintCancel()
 		env.maintWG.Wait()
 
@@ -444,7 +446,7 @@ func TestMaxRoundsStalemateArbiterFailOpenAndCrashRecovery(t *testing.T) {
 			Adapter:      protocol.AdapterAgy,
 			Goal:         "Crash recovery test",
 			SettlePolicy: "immediate",
-			ReviewGate:   &protocol.ReviewGateSpec{Adapter: protocol.AdapterCodex, MaxRounds: 1},
+			ReviewGate:   &protocol.ReviewGateSpec{Adapter: protocol.AdapterCodex, MaxRounds: 2},
 		})
 		now := time.Now().UnixMilli()
 		mustExecSQL(t, env.st, `UPDATE attempts SET state = 'succeeded', finished_at = ?, wave2_settled = 1 WHERE attempt_id = ?`, now, dfWCrash.AttemptID)
@@ -462,8 +464,9 @@ func TestMaxRoundsStalemateArbiterFailOpenAndCrashRecovery(t *testing.T) {
 		if err != nil || !found || rgRec.State != "arbitrating" || rgRec.PendingStep != "" || rgRec.ArbiterTaskID == "" {
 			t.Fatalf("expected RecoverPendingOrchestration to spawn arbiter and clear pending_step, got %+v found=%v err=%v", rgRec, found, err)
 		}
-		if dfRecArb := col.waitTask(t, rgRec.ArbiterTaskID, 5*time.Second); dfRecArb.Adapter != protocol.AdapterClaude {
-			t.Fatalf("expected recovered arbiter adapter claude, got %s", dfRecArb.Adapter)
+		dfRecArb := col.waitTask(t, rgRec.ArbiterTaskID, 5*time.Second)
+		if dfRecArb.Adapter != protocol.AdapterClaude || dfRecArb.DesiredConfig["model"] != "opus" || dfRecArb.DesiredConfig["thought_level"] != "high" {
+			t.Fatalf("expected recovered claude arbiter with model=opus thought_level=high, got adapter=%s cfg=%+v", dfRecArb.Adapter, dfRecArb.DesiredConfig)
 		}
 	})
 
@@ -480,7 +483,7 @@ func TestMaxRoundsStalemateArbiterFailOpenAndCrashRecovery(t *testing.T) {
 			Adapter:      protocol.AdapterAgy,
 			Goal:         "Test fail-open",
 			SettlePolicy: "immediate",
-			ReviewGate:   &protocol.ReviewGateSpec{Adapter: protocol.AdapterAgy, MaxRounds: 1},
+			ReviewGate:   &protocol.ReviewGateSpec{Adapter: protocol.AdapterAgy, MaxRounds: 2},
 		})
 		finishAttemptWithReply(t, env, dfW1, "prov_fw1", "attempt 1", protocol.AttemptSucceeded)
 
@@ -488,6 +491,9 @@ func TestMaxRoundsStalemateArbiterFailOpenAndCrashRecovery(t *testing.T) {
 			return df.TaskID != parentID && df.TaskID != workerID
 		}, "agy reviewer")
 		finishAttemptWithReply(t, env, dfRev1, "prov_frev1", "<review_verdict status=\"changes_requested\">Still blocked</review_verdict>", protocol.AttemptSucceeded)
+
+		dfW2 := col.waitTask(t, workerID, 5*time.Second)
+		finishAttemptWithReply(t, env, dfW2, "prov_fw1", "<review_dispute>Reviewer demand contradicts Closed Decision</review_dispute>", protocol.AttemptSucceeded)
 
 		dfPEsc := col.waitTask(t, parentID, 5*time.Second)
 		if !strings.Contains(dfPEsc.Prompt, "ESCALATED") {
@@ -1052,6 +1058,7 @@ func TestReviewGateTerminalIdleClosesHelperSessions(t *testing.T) {
 				Adapter:         protocol.AdapterCodex,
 				MaxRounds:       2,
 				ClosedDecisions: []string{"Single-user workbench only"},
+				Arbiter:         &protocol.ReviewArbiterSpec{Adapter: protocol.AdapterClaude, Model: "sonnet", Effort: "medium"},
 			},
 		})
 		finishAttemptWithReply(t, env, dfW1, "prov_ice_w1", "round 1", protocol.AttemptSucceeded)
@@ -1067,6 +1074,9 @@ func TestReviewGateTerminalIdleClosesHelperSessions(t *testing.T) {
 		dfArb := col.waitFor(t, 5*time.Second, func(df protocol.AttemptDispatchFrame) bool {
 			return df.TaskID != parentID && df.TaskID != workerID && df.TaskID != dfRev.TaskID
 		}, "claude arbiter")
+		if dfArb.Adapter != protocol.AdapterClaude || dfArb.DesiredConfig["model"] != "sonnet" || dfArb.DesiredConfig["thought_level"] != "medium" {
+			t.Fatalf("expected explicit claude arbiter model=sonnet thought_level=medium, got adapter=%s cfg=%+v", dfArb.Adapter, dfArb.DesiredConfig)
+		}
 		finishAttemptWithReply(t, env, dfArb, "prov_ice_a1", "<arbiter_verdict ruling=\"uphold_worker\">Worker upheld</arbiter_verdict>", protocol.AttemptSucceeded)
 
 		waitReviewGateState(t, env.st, workerID, "escalated", 5*time.Second)
@@ -1099,7 +1109,7 @@ func TestReviewGateTerminalIdleClosesHelperSessions(t *testing.T) {
 
 	t.Run("fail_open_escalation_closes_reviewer", func(t *testing.T) {
 		t.Parallel()
-		env := setupLightHubEnv(t) // Single adapter (agy) forces arbiter fail-open escalation.
+		env := setupLightHubEnv(t) // Single adapter (agy) forces arbiter fail-open escalation on dispute.
 		col := newDispatchCollector(env)
 
 		parentID := createIdleGroupParent(t, env, col, "IdleClose FailOpen Parent", "Verify fail-open escalation closes reviewer warm session", "prov_icf_p1")
@@ -1109,7 +1119,7 @@ func TestReviewGateTerminalIdleClosesHelperSessions(t *testing.T) {
 			Adapter:      protocol.AdapterAgy,
 			Goal:         "Trigger fail-open",
 			SettlePolicy: "immediate",
-			ReviewGate:   &protocol.ReviewGateSpec{Adapter: protocol.AdapterAgy, MaxRounds: 1},
+			ReviewGate:   &protocol.ReviewGateSpec{Adapter: protocol.AdapterAgy, MaxRounds: 2},
 		})
 		finishAttemptWithReply(t, env, dfW1, "prov_icf_w1", "v1", protocol.AttemptSucceeded)
 
@@ -1117,6 +1127,9 @@ func TestReviewGateTerminalIdleClosesHelperSessions(t *testing.T) {
 			return df.TaskID != parentID && df.TaskID != workerID
 		}, "fail-open reviewer")
 		finishAttemptWithReply(t, env, dfRev, "prov_icf_r1", "<review_verdict status=\"changes_requested\">Still blocked</review_verdict>", protocol.AttemptSucceeded)
+
+		dfW2 := col.waitTask(t, workerID, 5*time.Second)
+		finishAttemptWithReply(t, env, dfW2, "prov_icf_w1", "<review_dispute>Contradicts Closed Decision</review_dispute>", protocol.AttemptSucceeded)
 
 		gate := waitReviewGateState(t, env.st, workerID, "escalated", 5*time.Second)
 		if gate.ArbiterRuling != "unavailable" || gate.ArbiterTaskID != "" {

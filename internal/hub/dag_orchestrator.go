@@ -397,7 +397,7 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 			return true
 		}
 
-		// Verdict is changes_requested: loop back to Worker if below max_rounds, else arbitrate (1-shot) or escalate.
+		// Verdict is changes_requested: loop back to Worker if below max_rounds, else escalate directly to Parent.
 		if gate.CurrentRound < gate.MaxRounds {
 			updatedGate, transitioned, mErr := s.store.MarkReviewGateRevisingForReviewerAttempt(ctx, gate.WorkerTaskID, ev.AttemptID, detail)
 			if mErr != nil {
@@ -411,20 +411,7 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 			return true
 		}
 
-		if !gate.ArbiterConfig.Disabled && strings.TrimSpace(gate.ArbiterTaskID) == "" {
-			updatedGate, transitioned, aErr := s.store.BeginReviewGateArbitration(ctx, gate.WorkerTaskID, "in_review", ev.AttemptID, "", detail)
-			if aErr != nil {
-				log.Printf("hub dag: BeginReviewGateArbitration(%s) failed: %v", gate.WorkerTaskID, aErr)
-				return false
-			}
-			if !transitioned {
-				return true
-			}
-			s.executeReviewGatePendingStep(ctx, updatedGate)
-			return true
-		}
-
-		// Circuit breaker: reached max_rounds with changes_requested -> escalate to Parent.
+		// Circuit breaker: reached max_rounds with changes_requested (without worker <review_dispute>) -> escalate to Parent.
 		updatedGate, transitioned, mErr := s.store.MarkReviewGateEscalatedForReviewerAttempt(ctx, gate.WorkerTaskID, ev.AttemptID, detail)
 		if mErr != nil {
 			log.Printf("hub dag: MarkReviewGateEscalated(%s) failed: %v", gate.WorkerTaskID, mErr)
@@ -494,8 +481,8 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 }
 
 // executeReviewGatePendingStep executes and clears a durable review_gate pending_step
-// ('spawn_or_wake_reviewer' or 'wake_worker_revise'). Called both immediately after state
-// transitions and by StartMaintenance crash recovery.
+// ('spawn_or_wake_reviewer', 'wake_worker_revise', or 'spawn_arbiter'). Called both immediately
+// after state transitions and by StartMaintenance crash recovery.
 func (s *Server) executeReviewGatePendingStep(ctx context.Context, initial store.TaskReviewGateRecord) {
 	s.dagMu.Lock()
 	defer s.dagMu.Unlock()
@@ -726,9 +713,13 @@ func (s *Server) executeReviewGatePendingStep(ctx context.Context, initial store
 		arbCfg := map[string]string{}
 		if m := strings.TrimSpace(gate.ArbiterConfig.Model); m != "" {
 			arbCfg["model"] = m
+		} else if arbiterAdapter == protocol.AdapterClaude {
+			arbCfg["model"] = "opus"
 		}
 		if ef := strings.TrimSpace(gate.ArbiterConfig.Effort); ef != "" {
 			arbCfg["thought_level"] = ef
+		} else if arbiterAdapter == protocol.AdapterClaude {
+			arbCfg["thought_level"] = "high"
 		}
 
 		delegatedByAttemptID := strings.TrimSpace(workerTask.DelegatedByAttemptID)
