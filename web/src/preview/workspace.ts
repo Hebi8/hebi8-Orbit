@@ -185,8 +185,8 @@ function agents(now: number): AgentProbe[] {
       commands: commonCommands,
       lastTest: { ok: true, at: now - 180_000, latencyMs: 320, live: true, model: 'ollama/qwen3-coder' },
       authProviders: [
-        { providerId: 'minimax-cn', name: 'MiniMax CN', kind: 'auth_store', label: '国内订阅站', removable: true },
-        { providerId: 'ollama', name: 'Ollama', kind: 'env', label: 'OLLAMA_HOST', removable: false },
+        { providerId: 'minimax-cn', name: 'MiniMax CN', kind: 'api_key', label: '国内订阅站', removable: true },
+        { providerId: 'ollama', name: 'Ollama', kind: 'environment', label: 'OLLAMA_HOST', removable: false },
       ],
     } as AgentProbeExt,
   ];

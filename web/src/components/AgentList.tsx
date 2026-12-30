@@ -206,7 +206,7 @@ function AgentRow({
           ) : probe.state === 'needs_login' ? (
             auth.authOpen ? (
               <button type="button" className="btn ghost sm" onClick={() => void auth.cancelAuthFlow()}>
-                收起
+                取消登录
               </button>
             ) : (
               <button
@@ -234,7 +234,7 @@ function AgentRow({
               {supportsInAppAuth && (
                 auth.authOpen ? (
                   <button type="button" className="btn ghost sm" onClick={() => void auth.cancelAuthFlow()}>
-                    收起
+                    取消登录
                   </button>
                 ) : (
                   <button

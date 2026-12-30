@@ -626,7 +626,14 @@ export function AgentAuthCard({
             className="btn pri sm"
             disabled={submitting || !isFormValid}
           >
-            {submitting ? '提交中…' : '提交'}
+            {isApiKeyMethod(session) ||
+            (!hasOAuthBlock && formFields.some((f) => f.type === 'secret' && /api[_-]?key/i.test(f.id)))
+              ? submitting
+                ? '保存中…'
+                : '保存凭据'
+              : submitting
+                ? '提交中…'
+                : '提交'}
           </button>
         </div>
       </form>

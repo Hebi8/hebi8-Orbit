@@ -89,16 +89,24 @@ export function SettingsAgentsSection({
     }
   }, [initialAdapter]);
 
-  // Cache non-secret form drafts per `scope::adapter` in a ref so typing triggers zero parent re-renders
-  // while tab/scope switches preserve and restore unsaved edits seamlessly.
-  const draftsRef = useRef<Record<string, AgentFormDraftCache>>({});
-  const handleDraftChange = useCallback((cacheKey: string, next: AgentFormDraftCache | null) => {
-    if (!next) {
-      delete draftsRef.current[cacheKey];
-    } else {
-      draftsRef.current[cacheKey] = next;
-    }
-  }, []);
+  // Cache non-secret form drafts per `scope::adapter` with monotonic revisions so typing triggers zero parent
+  // re-renders, tab/scope switches preserve drafts, and late saves never wipe newer edits.
+  const draftsRef = useRef<Record<string, { rev: number; draft: AgentFormDraftCache }>>({});
+  const draftRevSeqRef = useRef(0);
+  const handleDraftChange = useCallback(
+    (cacheKey: string, next: AgentFormDraftCache | null, expectedRev?: number): number => {
+      if (!next) {
+        const cur = draftsRef.current[cacheKey];
+        if (cur && expectedRev !== undefined && cur.rev !== expectedRev) return cur.rev;
+        delete draftsRef.current[cacheKey];
+        return 0;
+      }
+      const rev = ++draftRevSeqRef.current;
+      draftsRef.current[cacheKey] = { rev, draft: next };
+      return rev;
+    },
+    [],
+  );
 
   const handleSelectAdapter = (adp: SessionAdapter) => {
     setSelectedAdapter(adp);
@@ -188,7 +196,8 @@ export function SettingsAgentsSection({
           machine={activeMachine}
           machines={machines}
           globalDefaults={globalDefaults}
-          cachedDraft={draftsRef.current[`${activeScope}::${selectedAdapter}`]}
+          cachedDraft={draftsRef.current[`${activeScope}::${selectedAdapter}`]?.draft}
+          cachedDraftRev={draftsRef.current[`${activeScope}::${selectedAdapter}`]?.rev}
           onDraftChange={handleDraftChange}
           onRefreshAgents={onRefreshAgents}
         />

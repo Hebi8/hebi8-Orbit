@@ -70,12 +70,14 @@ export function useAgentAuthFlow(params: {
 
   const mountedRef = useRef(true);
   const opSeqRef = useRef(0);
-  const explicitCancelSeqRef = useRef(0);
+  const explicitSeqRef = useRef(0);
   const cancelledIdsRef = useRef<Set<string>>(new Set());
   const ownedSessionIdRef = useRef<string | null>(ownedSessionId);
   ownedSessionIdRef.current = ownedSessionId;
   const authSessionRef = useRef<AgentAuthSessionView | null>(authSession);
   authSessionRef.current = authSession;
+  const probeStateRef = useRef(probe?.state);
+  probeStateRef.current = probe?.state;
   const prevProbeStateRef = useRef(probe?.state);
   const prevTargetKeyRef = useRef(`${machineId ?? ''}::${adapter}`);
 
@@ -134,8 +136,8 @@ export function useAgentAuthFlow(params: {
     return () => window.clearTimeout(timer);
   }, [machineId, authOpen, ownedSessionId, authSession?.status, adapter, clearAgentAuthSession, onRefreshDone]);
 
-  // Auto-close auth card ONLY when probe transitions from needs_login -> ready (e.g. external CLI login),
-  // preserving ready-state re-login / credential switching.
+  // Auto-close auth card UI ONLY when probe transitions from needs_login -> ready (e.g. external CLI login),
+  // preserving ready-state re-login and NEVER cancelling any backend auth session without explicit user action.
   useEffect(() => {
     const prevState = prevProbeStateRef.current;
     prevProbeStateRef.current = probe?.state;
@@ -159,7 +161,8 @@ export function useAgentAuthFlow(params: {
     async (methodId?: string) => {
       if (!machineId || !mountedRef.current) return;
       const myOp = ++opSeqRef.current;
-      const myCancelSeq = explicitCancelSeqRef.current;
+      const myExplicitSeq = ++explicitSeqRef.current;
+      const startedFromNeedsLogin = probeStateRef.current === 'needs_login';
       const prevOwnedId = ownedSessionIdRef.current;
       const prevOwnedSess = authSessionRef.current;
       setOwnedSessionId(null);
@@ -184,17 +187,21 @@ export function useAgentAuthFlow(params: {
       setAuthStarting(true);
       try {
         const res = await api.startAgentAuth(machineId, adapter, methodId ? { methodId } : {});
-        const explicitlyCancelledOrSuperseded =
-          explicitCancelSeqRef.current !== myCancelSeq || opSeqRef.current !== myOp;
-        if (explicitlyCancelledOrSuperseded) {
+        // Cancel late backend sessions ONLY when the user explicitly cancelled or restarted the flow.
+        if (explicitSeqRef.current !== myExplicitSeq) {
           if (res.session?.sessionId && !isAgentAuthTerminal(res.session.status)) {
             void api.cancelAgentAuth(machineId, adapter, res.session.sessionId).catch(() => {});
           }
           return;
         }
-        // Always persist into global store even if component unmounted mid-request so switching back restores it.
+        // If an external CLI login already converged needs_login -> ready while start was in-flight,
+        // stay quietly closed without calling cancelAgentAuth.
+        if (startedFromNeedsLogin && probeStateRef.current === 'ready') {
+          return;
+        }
+        // Persist into global store even if component unmounted mid-request so switching back restores it.
         useWorkbenchStore.getState().applyAgentAuthSession(res.session);
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || opSeqRef.current !== myOp) return;
         setOwnedSessionId(res.session.sessionId);
         ownedSessionIdRef.current = res.session.sessionId;
       } catch (e) {
@@ -215,7 +222,7 @@ export function useAgentAuthFlow(params: {
   const cancelAuthFlow = useCallback(async () => {
     if (!machineId) return;
     opSeqRef.current += 1;
-    explicitCancelSeqRef.current += 1;
+    explicitSeqRef.current += 1;
     const ownedId = ownedSessionIdRef.current;
     const ownedSess = authSessionRef.current;
     setAuthOpen(false);

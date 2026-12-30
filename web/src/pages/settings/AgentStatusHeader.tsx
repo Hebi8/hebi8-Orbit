@@ -21,18 +21,13 @@ function headerStatusMark(probe: AgentProbeExt | undefined, isInstalling: boolea
 function formatProviderSource(p: AgentAuthProviderStatus): string {
   const k = (p.kind ?? '').trim().toLowerCase();
   let kindLabel = '';
-  if (
-    k === 'auth_store' ||
-    k === 'credential_store' ||
-    k === 'auth_json' ||
-    k === 'store' ||
-    k === 'oauth' ||
-    k === 'auth'
-  ) {
-    kindLabel = '凭据库';
-  } else if (k === 'env' || k === 'environment') {
+  if (k === 'api_key') {
+    kindLabel = '凭据库 (API Key)';
+  } else if (k === 'oauth') {
+    kindLabel = '凭据库 (OAuth)';
+  } else if (k === 'environment') {
     kindLabel = '环境变量';
-  } else if (k === 'config' || k === 'file' || k === 'models_json' || k === 'settings') {
+  } else if (k === 'config') {
     kindLabel = '配置文件';
   } else if (p.kind?.trim()) {
     kindLabel = p.kind.trim();
@@ -230,8 +225,15 @@ export function AgentStatusHeader({
       });
       const nextLast = (res.probe as AgentProbeExt | null | undefined)?.lastTest ?? null;
       if (nextLast && mountedRef.current) setLocalLastTest(nextLast);
-      if (nextLast?.ok) toast(`${name} 实测推理通过`);
-      else toast(nextLast?.error || res.probe?.detail || `${name} 实测推理未通过`, 'err');
+      if (nextLast?.ok && nextLast.live === true) {
+        toast(`${name} 实测推理通过`);
+      } else if (nextLast?.ok) {
+        toast(`${name} 握手连通通过（当前节点暂未返回实测推理结果）`);
+      } else if (nextLast && nextLast.live === true) {
+        toast(nextLast.error || res.probe?.detail || `${name} 实测推理未通过`, 'err');
+      } else {
+        toast(nextLast?.error || res.probe?.detail || `${name} 连通性检查未通过`, 'err');
+      }
       onRefreshAgents();
     } catch (e) {
       toast(errMsg(e), 'err');
@@ -427,7 +429,7 @@ export function AgentStatusHeader({
               ) : probe.state === 'needs_login' ? (
                 authOpen ? (
                   <button type="button" className="btn ghost sm" onClick={() => void onCancelAuth()}>
-                    收起登录
+                    取消登录
                   </button>
                 ) : (
                   <button
@@ -443,7 +445,7 @@ export function AgentStatusHeader({
               ) : canReauth ? (
                 authOpen ? (
                   <button type="button" className="btn ghost sm" onClick={() => void onCancelAuth()}>
-                    收起登录
+                    取消登录
                   </button>
                 ) : (
                   <button

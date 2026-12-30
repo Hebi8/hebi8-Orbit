@@ -1253,3 +1253,136 @@ test('iOS shell routes external Passkey links via orbitIos postMessage and expos
     vi.restoreAllMocks();
   }
 });
+
+test('AgentDetailPane cross-tab cache guards abandoned copy secrets, credentialed URLs, prefill undo, and late in-flight saves', async () => {
+  (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const origFetch = globalThis.fetch;
+  const fetchSpy = forbidLiveFetch();
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+
+  const hubNode = makeMachine({
+    machineId: 'hub-node',
+    displayName: 'Hub Node',
+    role: 'full',
+    os: 'linux',
+    transportMode: 'local_ws',
+    runnerCapabilities: ['agents.v1', 'agent_auth.v1'],
+    agents: [
+      {
+        adapter: 'pi',
+        state: 'ready',
+        enabled: true,
+        defaultModel: 'hub-model',
+        envKeys: ['MINIMAX_API_KEY', 'MINIMAX_BASE_URL'],
+        readableEnv: { MINIMAX_BASE_URL: 'https://api.minimaxi.com/v1' },
+      },
+      { adapter: 'claude', state: 'ready', enabled: true },
+    ],
+  });
+  const macNode = makeMachine({
+    machineId: 'mac-node',
+    displayName: 'Mac Node',
+    role: 'full',
+    os: 'darwin',
+    transportMode: 'remote_ws',
+    runnerCapabilities: ['agents.v1', 'agent_auth.v1'],
+    agents: [
+      {
+        adapter: 'pi',
+        state: 'ready',
+        enabled: true,
+        defaultModel: 'mac-server-model',
+        envKeys: ['MINIMAX_API_KEY', 'MINIMAX_BASE_URL'],
+        readableEnv: { MINIMAX_BASE_URL: 'https://api.minimaxi.com/v1' },
+      },
+      { adapter: 'claude', state: 'ready', enabled: true },
+    ],
+  });
+
+  try {
+    vi.spyOn(api, 'listMachines').mockResolvedValue([hubNode, macNode]);
+    vi.spyOn(api, 'getGlobalAgentDefaults').mockResolvedValue({ agentDefaults: {} });
+    let resolveFirstSave!: (v: Awaited<ReturnType<typeof api.updateMachineAgent>>) => void;
+    const updateSpy = vi
+      .spyOn(api, 'updateMachineAgent')
+      .mockResolvedValueOnce({ machineId: 'mac-node', adapter: 'pi', agents: macNode.agents!, probe: macNode.agents![0] })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirstSave = resolve; }));
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(SettingsAgentsSection, {
+            machines: [hubNode, macNode],
+            initialAgentDefaults: {},
+            scope: 'mac-node',
+            initialAdapter: 'pi',
+            onScopeChange: () => {},
+            onOpenPair: () => {},
+            onRefreshAgents: () => {},
+          }),
+        ),
+      );
+      await flush(15);
+    });
+
+    // 1. Edit model -> prefill from Hub Node -> manually replace MINIMAX_API_KEY + type credentialed URL -> switch tabs and return.
+    const modelIn = () => container.querySelector<HTMLInputElement>('input[aria-label="Pi 默认模型"]')!;
+    await setInputValue(modelIn(), 'mac-draft-before-prefill');
+    await clickEl(findButton(container, '从其他配置预填')!, 10);
+    await clickEl([...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) => el.textContent?.includes('Hub Node'))!, 10);
+    expect(modelIn().value).toBe('hub-model');
+
+    await clickEl(container.querySelector<HTMLButtonElement>('button[aria-label="更新环境变量 MINIMAX_API_KEY"]')!, 10);
+    await setInputValue(container.querySelector<HTMLInputElement>('input[aria-label="更新环境变量 MINIMAX_API_KEY 的值"]')!, 'my-manual-key');
+    await clickEl(container.querySelector<HTMLButtonElement>('button[aria-label="更新环境变量 MINIMAX_BASE_URL"]')!, 10);
+    await setInputValue(container.querySelector<HTMLInputElement>('input[aria-label="更新环境变量 MINIMAX_BASE_URL 的值"]')!, 'https://user:pass@example.com/v1');
+
+    // Switch tab away and back.
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="claude"]')!, 10);
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="pi"]')!, 10);
+
+    // Abandoned copy secret MUST remain 0 (never flip back to 1) & credentialed URL MUST NOT be cached.
+    expect(container.querySelector<HTMLInputElement>('.ag-prefill-chk input[type="checkbox"]')!.checked).toBe(false);
+    expect(container.textContent).toContain('已沿用 0 / 1');
+    expect(container.textContent).not.toContain('user:pass@');
+
+    // Undo prefill after tab switch MUST restore pre-prefill model draft ('mac-draft-before-prefill').
+    await clickEl(findButton(container, '撤销预填', true)!, 10);
+    expect(modelIn().value).toBe('mac-draft-before-prefill');
+
+    // Re-prefill, override secret, switch tab away & back, save -> payload MUST NOT include copyEnvKeys!
+    await clickEl(findButton(container, '从其他配置预填')!, 10);
+    await clickEl([...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) => el.textContent?.includes('Hub Node'))!, 10);
+    await clickEl(container.querySelector<HTMLButtonElement>('button[aria-label="更新环境变量 MINIMAX_API_KEY"]')!, 10);
+    await setInputValue(container.querySelector<HTMLInputElement>('input[aria-label="更新环境变量 MINIMAX_API_KEY 的值"]')!, 'manual-only');
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="claude"]')!, 10);
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="pi"]')!, 10);
+    await clickEl(findButton(container, '保存', true)!, 15);
+    expect(updateSpy.mock.calls[0]?.[2]?.copyEnvKeys).toBeUndefined();
+
+    // 2. Late in-flight save MUST NOT wipe newer edits made after switching away & back.
+    await setInputValue(modelIn(), 'draft-v1');
+    await clickEl(findButton(container, '保存', true)!, 10); // starts 2nd mock (pending)
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="claude"]')!, 10);
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="pi"]')!, 10);
+    await setInputValue(modelIn(), 'draft-v2-newer');
+    await act(async () => {
+      resolveFirstSave({ machineId: 'mac-node', adapter: 'pi', agents: macNode.agents!, probe: macNode.agents![0] });
+      await flush(15);
+    });
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="claude"]')!, 10);
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="pi"]')!, 10);
+    expect(modelIn().value).toBe('draft-v2-newer');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+    globalThis.fetch = origFetch;
+    vi.restoreAllMocks();
+  }
+});

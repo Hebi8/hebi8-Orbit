@@ -14,7 +14,7 @@ import {
   collectDiscoveredEfforts,
   collectDiscoveredModels,
   effortLabel,
-  isReadableAgentEnvKey,
+  isReadableAgentEnvValue,
   isSingleTrackAdapter,
   synthesizeFallbackProbe,
   validateAgentEnvKey,
@@ -48,6 +48,14 @@ const CLEAN_DIRTY: FieldDirty = { model: false, effort: false, prompt: false, wo
 const EMPTY_STRING_MAP: Record<string, string> = {};
 const EMPTY_STRING_LIST: readonly string[] = [];
 
+export interface NonSecretDraftSnapshot {
+  values: FieldValues;
+  dirty: FieldDirty;
+  resetFields: InheritableField[];
+  readableDraftEnv: Record<string, string>;
+  pendingUnsetEnv: string[];
+}
+
 /** Non-secret form draft cached per `scope::adapter` across tab/scope switches (secrets are NEVER cached). */
 export interface AgentFormDraftCache {
   values: FieldValues;
@@ -56,9 +64,42 @@ export interface AgentFormDraftCache {
   readableDraftEnv: Record<string, string>;
   pendingUnsetEnv: string[];
   prefillSource: PrefillSourceCandidate | null;
+  prefillUndo: NonSecretDraftSnapshot | null;
   copySecretsChecked: boolean;
   stagedCopyKeys: string[];
   manualPendingKeys: string[];
+}
+
+function sanitizeReadableDraftEnv(params: {
+  draftEnv: ReadonlyMap<string, string>;
+  readableEnv: Record<string, string>;
+  existingEnvKeys: readonly string[];
+  inheritedEnvKeys: readonly string[];
+  editingEnvKeys: ReadonlySet<string>;
+  isGlobal: boolean;
+}): Record<string, string> {
+  const { draftEnv, readableEnv, existingEnvKeys, inheritedEnvKeys, editingEnvKeys, isGlobal } = params;
+  const out: Record<string, string> = {};
+  for (const [k, v] of draftEnv.entries()) {
+    if (v.trim() === '') {
+      if (
+        Object.prototype.hasOwnProperty.call(readableEnv, k) &&
+        existingEnvKeys.includes(k) &&
+        (isGlobal || !inheritedEnvKeys.includes(k))
+      ) {
+        out[k] = '';
+      }
+      continue;
+    }
+    if (!isReadableAgentEnvValue(k, v)) continue;
+    const untouchedOwnReadable =
+      editingEnvKeys.has(k) &&
+      (isGlobal || !inheritedEnvKeys.includes(k)) &&
+      Object.prototype.hasOwnProperty.call(readableEnv, k) &&
+      readableEnv[k] === v;
+    if (!untouchedOwnReadable) out[k] = v;
+  }
+  return out;
 }
 
 interface DraftSnapshot {
@@ -79,7 +120,8 @@ export interface AgentDetailPaneProps {
   machines: readonly MachineView[];
   globalDefaults: Record<string, GlobalAgentDefaultView>;
   cachedDraft?: AgentFormDraftCache;
-  onDraftChange?: (cacheKey: string, draft: AgentFormDraftCache | null) => void;
+  cachedDraftRev?: number;
+  onDraftChange?: (cacheKey: string, draft: AgentFormDraftCache | null, expectedRev?: number) => number;
   onRefreshAgents: () => void;
 }
 
@@ -90,6 +132,7 @@ export function AgentDetailPane({
   machines,
   globalDefaults,
   cachedDraft,
+  cachedDraftRev,
   onDraftChange,
   onRefreshAgents,
 }: AgentDetailPaneProps) {
@@ -175,7 +218,21 @@ export function AgentDetailPane({
   const [copySecretsChecked, setCopySecretsChecked] = useState(() => cachedDraft?.copySecretsChecked ?? true);
   const [stagedCopyKeys, setStagedCopyKeys] = useState<string[]>(() => cachedDraft?.stagedCopyKeys ?? []);
   const [manualPendingKeys, setManualPendingKeys] = useState<string[]>(() => cachedDraft?.manualPendingKeys ?? []);
-  const prefillUndoRef = useRef<DraftSnapshot | null>(null);
+  const prefillUndoRef = useRef<DraftSnapshot | null>(
+    cachedDraft?.prefillUndo
+      ? {
+          values: { ...cachedDraft.prefillUndo.values },
+          dirty: { ...cachedDraft.prefillUndo.dirty },
+          resetFields: new Set(cachedDraft.prefillUndo.resetFields),
+          draftEnv: new Map(Object.entries(cachedDraft.prefillUndo.readableDraftEnv)),
+          editingEnvKeys: new Set(),
+          pendingUnsetEnv: new Set(cachedDraft.prefillUndo.pendingUnsetEnv),
+          newEnvKey: '',
+          newEnvVal: '',
+        }
+      : null,
+  );
+  const lastSyncedDraftRevRef = useRef<number>(cachedDraftRev ?? 0);
 
   const auth = useAgentAuthFlow({
     isGlobal,
@@ -185,6 +242,18 @@ export function AgentDetailPane({
     supportsInAppAuth,
     onRefreshDone: onRefreshAgents,
   });
+
+  const effectiveCopyKeys = useMemo(
+    () =>
+      prefillSource && copySecretsChecked
+        ? stagedCopyKeys.filter((k) => {
+            if (pendingUnsetEnv.has(k) || editingEnvKeys.has(k)) return false;
+            const manual = draftEnv.get(k);
+            return manual === undefined || manual === '';
+          })
+        : [],
+    [prefillSource, copySecretsChecked, stagedCopyKeys, pendingUnsetEnv, editingEnvKeys, draftEnv],
+  );
 
   // Synchronize untouched fields whenever server probe/defaults refresh.
   useEffect(() => {
@@ -211,20 +280,18 @@ export function AgentDetailPane({
     };
   }, [machine?.machineId, adapter]);
 
-  // Sync non-secret draft cache to parent SettingsAgentsSection so switching tabs never drops unsaved edits.
+  // Sync non-secret draft cache to parent SettingsAgentsSection so switching tabs never drops unsaved edits,
+  // never re-enables abandoned source secrets, and never caches sensitive URLs or secrets.
   useEffect(() => {
     if (!onDraftChange) return;
-    const readableDraftEnv: Record<string, string> = {};
-    for (const [k, v] of draftEnv.entries()) {
-      if (Object.prototype.hasOwnProperty.call(readableEnv, k) || isReadableAgentEnvKey(k)) {
-        const untouchedOwnReadable =
-          editingEnvKeys.has(k) &&
-          (isGlobal || !inheritedEnvKeys.includes(k)) &&
-          Object.prototype.hasOwnProperty.call(readableEnv, k) &&
-          readableEnv[k] === v;
-        if (!untouchedOwnReadable) readableDraftEnv[k] = v;
-      }
-    }
+    const readableDraftEnv = sanitizeReadableDraftEnv({
+      draftEnv,
+      readableEnv,
+      existingEnvKeys,
+      inheritedEnvKeys,
+      editingEnvKeys,
+      isGlobal,
+    });
     const anyFieldDirty = FIELD_KEYS.some((k) => form.dirty[k]);
     const hasAnyCacheable =
       anyFieldDirty ||
@@ -233,24 +300,56 @@ export function AgentDetailPane({
       pendingUnsetEnv.size > 0 ||
       prefillSource !== null;
     if (!hasAnyCacheable) {
-      onDraftChange(cacheKey, null);
+      lastSyncedDraftRevRef.current = onDraftChange(cacheKey, null, lastSyncedDraftRevRef.current);
       return;
     }
-    onDraftChange(cacheKey, {
+    const cachedCopyKeys = [...effectiveCopyKeys];
+    const cachedManualKeys = [...manualPendingKeys];
+    for (const k of prefillSource?.secretEnvKeys ?? []) {
+      if (
+        !cachedCopyKeys.includes(k) &&
+        !cachedManualKeys.includes(k) &&
+        !pendingUnsetEnv.has(k) &&
+        (editingEnvKeys.has(k) || draftEnv.has(k))
+      ) {
+        cachedManualKeys.push(k);
+      }
+    }
+    const undoSnap = prefillUndoRef.current;
+    const prefillUndo: NonSecretDraftSnapshot | null =
+      prefillSource && undoSnap
+        ? {
+            values: { ...undoSnap.values },
+            dirty: { ...undoSnap.dirty },
+            resetFields: [...undoSnap.resetFields],
+            readableDraftEnv: sanitizeReadableDraftEnv({
+              draftEnv: undoSnap.draftEnv,
+              readableEnv,
+              existingEnvKeys,
+              inheritedEnvKeys,
+              editingEnvKeys: undoSnap.editingEnvKeys,
+              isGlobal,
+            }),
+            pendingUnsetEnv: [...undoSnap.pendingUnsetEnv],
+          }
+        : null;
+    lastSyncedDraftRevRef.current = onDraftChange(cacheKey, {
       values: { ...form.values },
       dirty: { ...form.dirty },
       resetFields: [...resetFields],
       readableDraftEnv,
       pendingUnsetEnv: [...pendingUnsetEnv],
       prefillSource,
-      copySecretsChecked,
-      stagedCopyKeys,
-      manualPendingKeys,
+      prefillUndo,
+      copySecretsChecked: copySecretsChecked && cachedCopyKeys.length > 0,
+      stagedCopyKeys: cachedCopyKeys,
+      manualPendingKeys: cachedManualKeys,
     });
   }, [
     onDraftChange,
     cacheKey,
     isGlobal,
+    existingEnvKeys,
     inheritedEnvKeys,
     editingEnvKeys,
     form,
@@ -260,7 +359,7 @@ export function AgentDetailPane({
     pendingUnsetEnv,
     prefillSource,
     copySecretsChecked,
-    stagedCopyKeys,
+    effectiveCopyKeys,
     manualPendingKeys,
   ]);
 
@@ -296,7 +395,7 @@ export function AgentDetailPane({
     }
     setForm((prev) => ({
       values: { ...prev.values, [key]: val },
-      dirty: { ...prev.dirty, [key]: true },
+      dirty: { ...prev.dirty, [key]: val !== currentValues[key] },
     }));
   };
 
@@ -509,18 +608,6 @@ export function AgentDetailPane({
     setEnvError('');
   };
 
-  const effectiveCopyKeys = useMemo(
-    () =>
-      prefillSource && copySecretsChecked
-        ? stagedCopyKeys.filter((k) => {
-            if (pendingUnsetEnv.has(k) || editingEnvKeys.has(k)) return false;
-            const manual = draftEnv.get(k);
-            return manual === undefined || manual === '';
-          })
-        : [],
-    [prefillSource, copySecretsChecked, stagedCopyKeys, pendingUnsetEnv, editingEnvKeys, draftEnv],
-  );
-
   const clearedReadableEnvKeys = useMemo(() => {
     const out: string[] = [];
     for (const [k, v] of draftEnv.entries()) {
@@ -647,6 +734,7 @@ export function AgentDetailPane({
       return;
     }
 
+    const submittedDraftRev = lastSyncedDraftRevRef.current;
     setSaving(true);
     try {
       if (isGlobal || !machine) {
@@ -655,7 +743,7 @@ export function AgentDetailPane({
       } else {
         await api.updateMachineAgent(machine.machineId, adapter, req);
       }
-      onDraftChange?.(cacheKey, null);
+      lastSyncedDraftRevRef.current = onDraftChange?.(cacheKey, null, submittedDraftRev) ?? 0;
       if (auth.mountedRef.current) {
         prefillUndoRef.current = null;
         setForm((prev) => ({ values: { ...prev.values }, dirty: { ...CLEAN_DIRTY } }));
