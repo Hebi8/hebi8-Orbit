@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -219,6 +221,10 @@ func main() {
 
 	runnerLock, err := protocol.AcquireFileLock(filepath.Join(expDataDir, "runner-"+mid+".lock"))
 	if err != nil {
+		if errors.Is(err, protocol.ErrLockHeld) && isPeerRunnerSocketAlive(sock) {
+			log.Printf("h8o-runner: peer runner already active for machine=%s (sock=%s); exiting cleanly", mid, sock)
+			os.Exit(0)
+		}
 		log.Fatalf("h8o-runner single-instance lock: %v", err)
 	}
 	defer runnerLock.Release()
@@ -276,4 +282,16 @@ func main() {
 			os.Exit(code)
 		}
 	}
+}
+
+func isPeerRunnerSocketAlive(sockPath string) bool {
+	if strings.TrimSpace(sockPath) == "" {
+		return false
+	}
+	conn, err := net.DialTimeout("unix", sockPath, 300*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }

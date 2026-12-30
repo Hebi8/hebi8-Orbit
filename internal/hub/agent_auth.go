@@ -271,6 +271,11 @@ func (s *Server) handleStartAgentAuth(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if (adp == protocol.AdapterPi || adp == protocol.AdapterOpenCode) &&
+		!s.runners.HasCapability(machineID, protocol.RunnerCapAgentAuthV2) {
+		writeAPIError(w, http.StatusNotImplemented, "ERR_CAPABILITY_UNSUPPORTED", "runner version does not support multi-provider agent authentication")
+		return
+	}
 
 	var req protocol.StartAgentAuthRequest
 	if r.Body != nil {

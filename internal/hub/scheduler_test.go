@@ -684,3 +684,174 @@ func TestResolveOrbitMCPProfileAndDispatchFrame(t *testing.T) {
 		t.Fatalf("expected pa MCPProfile, got %q err=%v", dfPA.MCPProfile, err)
 	}
 }
+
+func TestResolveExecutionRouteAdapterAwareLocations(t *testing.T) {
+	t.Parallel()
+	srv, _, _ := newLocalHubForTest(t, nil)
+
+	srv.mu.Lock()
+	srv.machines.Machines = map[string]protocol.MachineConfig{
+		"hub-node": {DisplayName: "Hub", Transport: protocol.TransportLocalWS, Capabilities: []string{"primary-dev"}},
+		"mac-node": {DisplayName: "Mac", Transport: protocol.TransportRemoteWS, Capabilities: []string{"primary-dev", "macos-env"}},
+		"aux-node": {DisplayName: "Aux", Transport: protocol.TransportRemoteWS, Capabilities: []string{"primary-dev"}},
+	}
+	srv.mu.Unlock()
+
+	register := func(mid string, adapters ...protocol.Adapter) {
+		rc := newRunnerConn(mid, "inst_"+mid, adapters, []string{protocol.RunnerCapAgentsV1}, nil)
+		srv.runners.mu.Lock()
+		srv.runners.conns[mid] = rc
+		srv.runners.mu.Unlock()
+	}
+	t.Cleanup(func() {
+		srv.runners.mu.Lock()
+		clear(srv.runners.conns)
+		srv.runners.mu.Unlock()
+	})
+	register("hub-node", protocol.AdapterAgy)
+	register("mac-node", protocol.AdapterCodex, protocol.AdapterClaude)
+	// aux-node stays offline even though it has a bound location.
+
+	proj := protocol.ProjectView{
+		ProjectID:         "demo-app",
+		DefaultCapability: "primary-dev",
+		Anchors: map[string]protocol.ProjectAnchorConfig{
+			"primary-dev": {Machine: "hub-node", RepoPath: "/home/orbit/demo"},
+			"macos-env":   {Machine: "mac-node", RepoPath: "/Users/orbit/demo"},
+		},
+		Parts: []protocol.ProjectPartView{
+			{
+				PartID: "part_main",
+				Name:   "main",
+				Kind:   protocol.ProjectPartGit,
+				Locations: []protocol.ProjectLocationView{
+					{LocationID: "loc_hub", PartID: "part_main", MachineID: "hub-node", AbsPath: "/home/orbit/demo", IsDefault: true},
+					{LocationID: "loc_aux", PartID: "part_main", MachineID: "aux-node", AbsPath: "/home/orbit/demo-aux"},
+					{LocationID: "loc_mac", PartID: "part_main", MachineID: "mac-node", AbsPath: "/Users/orbit/demo"},
+				},
+			},
+		},
+	}
+
+	cases := []struct {
+		name        string
+		reqCap      string
+		reqAdapter  protocol.Adapter
+		reqMachine  string
+		reqPart     string
+		wantMachine string
+		wantLoc     string
+	}{
+		{name: "default_branch_routes_codex_to_connected_mac", reqCap: "", reqAdapter: protocol.AdapterCodex, wantMachine: "mac-node", wantLoc: "loc_mac"},
+		{name: "default_cap_routes_claude_to_connected_mac", reqCap: "primary-dev", reqAdapter: protocol.AdapterClaude, wantMachine: "mac-node", wantLoc: "loc_mac"},
+		{name: "explicit_part_routes_codex_to_connected_mac", reqCap: "", reqAdapter: protocol.AdapterCodex, reqPart: "part_main", wantMachine: "mac-node", wantLoc: "loc_mac"},
+		{name: "default_preferred_when_default_also_has_adapter", reqCap: "", reqAdapter: protocol.AdapterAgy, wantMachine: "hub-node", wantLoc: "loc_hub"},
+		{name: "explicit_machine_override_respected", reqCap: "", reqAdapter: protocol.AdapterCodex, reqMachine: "hub-node", wantMachine: "hub-node", wantLoc: "loc_hub"},
+		{name: "unmatched_adapter_falls_back_to_default", reqCap: "", reqAdapter: protocol.AdapterPi, wantMachine: "hub-node", wantLoc: "loc_hub"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			route, err := srv.resolveExecutionRouteWithLocation(proj, tc.reqCap, tc.reqAdapter, tc.reqMachine, tc.reqPart, "")
+			if err != nil {
+				t.Fatalf("resolveExecutionRouteWithLocation failed: %v", err)
+			}
+			if route.MachineID != tc.wantMachine || route.LocationID != tc.wantLoc {
+				t.Fatalf("got (machine=%q, loc=%q), want (%q, %q)", route.MachineID, route.LocationID, tc.wantMachine, tc.wantLoc)
+			}
+		})
+	}
+
+	// When both default and peer advertise codex, IsDefault wins.
+	register("hub-node", protocol.AdapterAgy, protocol.AdapterCodex)
+	route, err := srv.resolveExecutionRouteWithLocation(proj, "", protocol.AdapterCodex, "", "", "")
+	if err != nil || route.MachineID != "hub-node" || route.LocationID != "loc_hub" {
+		t.Fatalf("expected IsDefault hub-node when both advertise codex, got (%+v, err=%v)", route, err)
+	}
+}
+
+func TestBuildAttemptDispatchFrameRawVoicePromptIdempotent(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, st, _ := newLocalHubForTest(t, nil)
+
+	scratchProj, err := st.GetProject(ctx, protocol.ScratchProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	audioAtts := []protocol.PromptAttachment{{
+		SHA256:    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Name:      "voice.wav",
+		MimeType:  "audio/wav",
+		SizeBytes: 4096,
+	}}
+	created, err := st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:     protocol.ScratchProjectID,
+		Goal:          "check my pronunciation",
+		MachineID:     "hub-node",
+		Adapter:       protocol.AdapterAgy,
+		CreatedBy:     protocol.TaskCreatedByHuman,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+		TriggerPayload: map[string]any{
+			"prompt":    "check my pronunciation",
+			"voiceMode": true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	att := *created.Attempt
+	att.VoiceMode = true
+	att.Attachments = audioAtts
+
+	// 1. Queued followup / non-predecorated dispatch gets rawVoiceAudioPromptCue exactly once.
+	dfQueued, _, _, _, err := srv.buildAttemptDispatchFrameWithMeta(ctx, att, scratchProj, protocol.ProjectAnchorConfig{}, attemptDispatchMeta{}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count := strings.Count(dfQueued.Prompt, rawVoiceAudioPromptCue); count != 1 {
+		t.Fatalf("queued voice attempt expected 1 raw voice cue, got %d:\n%s", count, dfQueued.Prompt)
+	}
+
+	// 2. Initial createTask (promptPreDecorated=true without cue yet) gets cue once right before raw user prompt.
+	preDecorated := "<task_ref id=\"tsk_x\">ctx</task_ref>\n\ncheck my pronunciation"
+	dfCreate, _, _, _, err := srv.buildAttemptDispatchFrameWithMeta(ctx, att, scratchProj, protocol.ProjectAnchorConfig{}, attemptDispatchMeta{
+		promptOverride:     preDecorated,
+		rawPrompt:          "check my pronunciation",
+		promptPreDecorated: true,
+	}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count := strings.Count(dfCreate.Prompt, rawVoiceAudioPromptCue); count != 1 {
+		t.Fatalf("createTask voice attempt expected 1 raw voice cue, got %d:\n%s", count, dfCreate.Prompt)
+	}
+	if !strings.Contains(dfCreate.Prompt, "<task_ref id=\"tsk_x\">ctx</task_ref>\n\n"+rawVoiceAudioPromptCue+"\ncheck my pronunciation") {
+		t.Fatalf("expected raw voice cue immediately before user text, got:\n%s", dfCreate.Prompt)
+	}
+
+	// 3. Immediate followup (already pre-decorated with rawVoiceAudioPromptCue) must remain idempotent (still 1).
+	alreadyCue := decorateRawVoiceAudioPrompt("check my pronunciation", true, audioAtts)
+	dfImmediate, _, _, _, err := srv.buildAttemptDispatchFrameWithMeta(ctx, att, scratchProj, protocol.ProjectAnchorConfig{}, attemptDispatchMeta{
+		promptOverride:     alreadyCue,
+		rawPrompt:          "check my pronunciation",
+		promptPreDecorated: true,
+	}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count := strings.Count(dfImmediate.Prompt, rawVoiceAudioPromptCue); count != 1 {
+		t.Fatalf("already-decorated voice attempt must not duplicate cue, got %d:\n%s", count, dfImmediate.Prompt)
+	}
+
+	// 4. Non-voice attempt with audio attachment must not inject raw voice cue.
+	nonVoice := att
+	nonVoice.VoiceMode = false
+	dfNonVoice, _, _, _, err := srv.buildAttemptDispatchFrameWithMeta(ctx, nonVoice, scratchProj, protocol.ProjectAnchorConfig{}, attemptDispatchMeta{}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(dfNonVoice.Prompt, rawVoiceAudioPromptCue) {
+		t.Fatalf("non-voice attempt must not include raw voice cue:\n%s", dfNonVoice.Prompt)
+	}
+}

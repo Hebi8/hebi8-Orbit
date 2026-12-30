@@ -21,6 +21,7 @@ import (
 
 	"github.com/Hebi8/hebi8-Orbit/internal/discovery"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/updater"
 	"gopkg.in/yaml.v3"
 )
 
@@ -1332,18 +1333,29 @@ func isLocalRunnerRunning(dataDir, machineID string) bool {
 	return false
 }
 
-func locateSiblingOrPathBin(name string) (string, error) {
-	if exe, err := os.Executable(); err == nil {
-		cand := filepath.Join(filepath.Dir(exe), name)
-		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
-			return cand, nil
-		}
+func probeOrbitBinaryVersion(binPath string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath, "--version")
+	cmd.WaitDelay = 100 * time.Millisecond
+	out, err := cmd.Output()
+	fields := strings.Fields(string(out))
+	if err != nil || len(fields) < 2 || !strings.HasPrefix(fields[0], "h8o") {
+		return ""
 	}
-	if home, err := os.UserHomeDir(); err == nil {
-		cand := filepath.Join(home, ".local", "bin", name)
-		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
-			return cand, nil
-		}
+	return fields[1]
+}
+
+func locateSiblingOrPathBin(name string) (string, error) {
+	var cands []string
+	if exe, err := os.Executable(); err == nil {
+		cands = append(cands, filepath.Join(filepath.Dir(exe), name))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cands = append(cands, filepath.Join(home, ".local", "bin", name))
+	}
+	if best, ok := updater.SelectNewerBinary(cands, probeOrbitBinaryVersion); ok {
+		return best, nil
 	}
 	return exec.LookPath(name)
 }

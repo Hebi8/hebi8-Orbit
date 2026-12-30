@@ -129,6 +129,10 @@ type AgentAuthSessionResponse struct {
 	Session AgentAuthSessionView `json:"session"`
 }
 
+// RunnerCapAgentAuthV2 advertises multi-provider ACP form/meta authentication
+// (including Pi domestic API-key providers and structured elicitation).
+const RunnerCapAgentAuthV2 = "agent_auth.v2"
+
 // Runner RPC operation names for built-in Agent authentication.
 const (
 	RunnerRPCAgentAuthStart  = "agent_auth_start"

@@ -754,10 +754,22 @@ export function AgentAuthCard({
           </div>
           <div className="ag-auth-desc">
             可直接在下方「环境变量」配置对应 Provider API Key 或本地端点（如{' '}
-            <code className="mono">ANTHROPIC_API_KEY</code>、
-            <code className="mono">OPENAI_API_KEY</code>、
-            <code className="mono">GEMINI_API_KEY</code>、
-            <code className="mono">OLLAMA_HOST</code>
+            {probe.adapter === 'pi' ? (
+              <>
+                <code className="mono">MINIMAX_CN_API_KEY</code>、
+                <code className="mono">MINIMAX_API_KEY</code>、
+                <code className="mono">ANTHROPIC_API_KEY</code>、
+                <code className="mono">OPENAI_API_KEY</code>、
+                <code className="mono">GEMINI_API_KEY</code>
+              </>
+            ) : (
+              <>
+                <code className="mono">ANTHROPIC_API_KEY</code>、
+                <code className="mono">OPENAI_API_KEY</code>、
+                <code className="mono">GEMINI_API_KEY</code>、
+                <code className="mono">OLLAMA_HOST</code>
+              </>
+            )}
             ）后保存；也可复制终端命令在目标机器完成后点击「重新检测」。
           </div>
           <div className="ag-auth-oauth-row">

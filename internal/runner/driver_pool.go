@@ -466,6 +466,28 @@ func (r *Runner) syncDriversFromAgentManager(probes []protocol.AgentProbe) {
 	r.sweepRetiredDrivers()
 }
 
+// retireAdapterDriver moves any started driver for adp into retiredDrivers, clears the active slot,
+// and triggers an immediate sweep so the next sync/dispatch builds a fresh ACP process (e.g. picking up
+// updated credentials on disk) while any in-flight sessions drain gracefully.
+func (r *Runner) retireAdapterDriver(adp protocol.Adapter) {
+	if adp == "" {
+		return
+	}
+	r.driverMu.Lock()
+	if adp == protocol.AdapterAgy {
+		r.retireAgyYoloLocked()
+	}
+	if oldDrv := r.drivers[adp]; oldDrv != nil && r.driverStarted[adp] {
+		r.retiredDrivers = append(r.retiredDrivers, oldDrv)
+	}
+	delete(r.drivers, adp)
+	delete(r.driverBins, adp)
+	delete(r.driverStarted, adp)
+	r.driverMu.Unlock()
+
+	r.sweepRetiredDrivers()
+}
+
 func (r *Runner) retireAgyYoloLocked() bool {
 	retired := false
 	if r.agyYoloStarted && r.agyYoloDriver != nil {

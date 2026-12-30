@@ -249,6 +249,11 @@ func TestReadableAgentEnvAndAuthURLValidation(t *testing.T) {
 		t.Fatalf("unexpected ExtractReadableAgentEnv: %+v", extracted)
 	}
 
+	// Verify agent_auth capability flags remain distinct and stable.
+	if protocol.RunnerCapAgentAuthV1 != "agent_auth.v1" || protocol.RunnerCapAgentAuthV2 != "agent_auth.v2" {
+		t.Fatalf("unexpected agent_auth capabilities: v1=%q v2=%q", protocol.RunnerCapAgentAuthV1, protocol.RunnerCapAgentAuthV2)
+	}
+
 	// Structured ACP URL elicitation validation
 	for _, okURL := range []string{
 		"https://accounts.example.com/login",

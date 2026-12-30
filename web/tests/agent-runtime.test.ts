@@ -5,9 +5,9 @@ import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, expect, test, vi } from 'vitest';
 import type { AgentAuthSessionView, AgentProbe, MachineView } from '../src/generated/protocol';
-import { AgentAuthCard, agentDisplayName, loginCommandFor } from '../src/components/AgentAuthCard';
+import { AgentAuthCard, agentDisplayName, loginCommandFor, useAgentAuthFlow } from '../src/components/AgentAuthCard';
 import { SettingsAgentsSection } from '../src/pages/settings/SettingsAgentsSection';
-import { api } from '../src/lib/api';
+import { ApiError, api } from '../src/lib/api';
 import {
   ADAPTER_LABELS,
   classifyPermissionMode,
@@ -796,6 +796,73 @@ test('AgentAuthCard handles auth_terminal_required guidance, live-WS polling wit
     expect(codeInputD.value).toBe('');
     expect((findButton(container, '取消', true) as HTMLButtonElement).disabled).toBe(false);
     resolveSubmitC({ session: { ...sessC, status: 'authenticated', version: 3 } });
+
+    // 5. Pi auth_terminal_required env hint mentions MINIMAX_CN_API_KEY and MINIMAX_API_KEY.
+    const piProbe: AgentProbe = { adapter: 'pi', state: 'needs_login', enabled: true };
+    await act(async () => {
+      root.render(
+        createElement(AgentAuthCard, {
+          machine,
+          probe: piProbe,
+          session: {
+            sessionId: 'auth_pi_term_1',
+            machineId: 'hub-node',
+            adapter: 'pi',
+            status: 'error',
+            errorCode: 'auth_terminal_required',
+            error: 'Pi 交互式终端登录需在目标设备终端完成',
+            version: 2,
+            updatedAt: Date.now(),
+          },
+          legacyFallback: false,
+          starting: false,
+          onStart: onStartSpy,
+          onCancel: async () => {},
+          onRefreshDone,
+        }),
+      );
+      await flush(10);
+    });
+    expect(container.textContent).toContain('MINIMAX_CN_API_KEY');
+    expect(container.textContent).toContain('MINIMAX_API_KEY');
+
+    // 6. Legacy v1-only runner returning 501 ERR_CAPABILITY_UNSUPPORTED for Pi triggers legacy fallback card.
+    vi.spyOn(api, 'startAgentAuth').mockRejectedValueOnce(
+      new ApiError(501, 'ERR_CAPABILITY_UNSUPPORTED', 'runner version does not support multi-provider agent authentication'),
+    );
+    function PiLegacyHarness() {
+      const flow = useAgentAuthFlow({
+        isGlobal: false,
+        machine,
+        adapter: 'pi',
+        probe: piProbe,
+        supportsInAppAuth: true,
+        onRefreshDone,
+      });
+      return createElement(
+        'div',
+        null,
+        createElement('button', { type: 'button', onClick: () => void flow.startAuthFlow() }, '触发登录'),
+        flow.authOpen
+          ? createElement(AgentAuthCard, {
+              machine,
+              probe: piProbe,
+              session: flow.authSession,
+              legacyFallback: flow.authLegacyFallback,
+              starting: flow.authStarting,
+              onStart: flow.startAuthFlow,
+              onCancel: flow.cancelAuthFlow,
+              onRefreshDone,
+            })
+          : null,
+      );
+    }
+    await act(async () => {
+      root.render(createElement(PiLegacyHarness));
+      await flush(10);
+    });
+    await clickEl(findButton(container, '触发登录', true)!, 20);
+    expect(container.textContent).toContain('当前机器上的 Runner 版本较旧，暂不支持网页端直接登录');
     expect(fetchSpy).not.toHaveBeenCalled();
   } finally {
     vi.useRealTimers();

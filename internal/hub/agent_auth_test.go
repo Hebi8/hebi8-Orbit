@@ -270,13 +270,48 @@ func TestHubAgentAuthGuardsAndValidation(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	// 9. Connected runner with capability: reject empty or multiline input
+	// 9. Connected runner with v1-only capability: multi-provider Pi/OpenCode start returns 501 ERR_CAPABILITY_UNSUPPORTED.
 	connectMockRunnerWS(t, ts, "primary-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
+	for _, adp := range []string{"pi", "opencode"} {
+		resp = doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/primary-box/agents/"+adp+"/auth/start", map[string]any{}, devHdrs)
+		var v2Err protocol.APIError
+		_ = json.NewDecoder(resp.Body).Decode(&v2Err)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotImplemented || v2Err.Code != "ERR_CAPABILITY_UNSUPPORTED" {
+			t.Fatalf("expected 501 ERR_CAPABILITY_UNSUPPORTED for %s on v1-only runner, got %d %+v", adp, resp.StatusCode, v2Err)
+		}
+	}
+	// Reject empty input on v1-capable runner.
 	resp = doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/primary-box/agents/claude/auth/auth_123/input", map[string]any{}, devHdrs)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 empty input, got %d", resp.StatusCode)
 	}
 	resp.Body.Close()
+
+	// 10. Runner advertising agent_auth.v2 passes Pi start gate and forwards RunnerRPCAgentAuthStart.
+	v2Conn, _ := connectMockRunnerWS(t, ts, "legacy-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1, protocol.RunnerCapAgentAuthV2})
+	go func() {
+		_, raw, err := v2Conn.Read(context.Background())
+		if err != nil {
+			return
+		}
+		var rpc protocol.RunnerRPCFrame
+		if json.Unmarshal(raw, &rpc) == nil && rpc.Op == protocol.RunnerRPCAgentAuthStart {
+			resBytes, _ := json.Marshal(protocol.RunnerRPCResultFrame{
+				Type: protocol.RunnerMsgRPCResult, RequestID: rpc.RequestID, OK: true,
+				Data: map[string]any{"session": protocol.AgentAuthSessionView{
+					SessionID: "auth_pi_v2_01", MachineID: "legacy-box", Adapter: protocol.AdapterPi,
+					Status: protocol.AgentAuthStarting, Version: 1, UpdatedAt: time.Now().UnixMilli(),
+				}},
+			})
+			_ = v2Conn.Write(context.Background(), websocket.MessageText, resBytes)
+		}
+	}()
+	resp = doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/legacy-box/agents/pi/auth/start", map[string]any{}, devHdrs)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for Pi auth start on agent_auth.v2 runner, got %d", resp.StatusCode)
+	}
 }
 
 // Important #1: GET status MUST be strictly read-only (never advance Hub cache or swallow subsequent runner push),

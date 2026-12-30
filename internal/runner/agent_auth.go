@@ -1138,6 +1138,52 @@ func (m *AgentAuthManager) defaultResolveCLILogin(adp protocol.Adapter, methodID
 	}
 }
 
+func buildAPIKeyForm(title, desc, label string) *protocol.AgentAuthForm {
+	if label == "" {
+		label = "API Key"
+	}
+	return &protocol.AgentAuthForm{
+		Title:       title,
+		Description: desc,
+		Fields: []protocol.AgentAuthFormField{{
+			ID:       "apiKey",
+			Type:     protocol.AgentAuthFieldSecret,
+			Label:    label,
+			Required: true,
+		}},
+	}
+}
+
+func firstSubmittedValue(vals map[string]string, preferredKey string) string {
+	if v := strings.TrimSpace(vals[preferredKey]); v != "" {
+		return v
+	}
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func cloneAuthForm(f *protocol.AgentAuthForm) *protocol.AgentAuthForm {
+	if f == nil {
+		return nil
+	}
+	cp := &protocol.AgentAuthForm{Title: f.Title, Description: f.Description}
+	if len(f.Fields) > 0 {
+		cp.Fields = make([]protocol.AgentAuthFormField, len(f.Fields))
+		for i, field := range f.Fields {
+			fc := field
+			if len(field.Options) > 0 {
+				fc.Options = append([]protocol.AgentAuthSelectOption(nil), field.Options...)
+			}
+			cp.Fields[i] = fc
+		}
+	}
+	return cp
+}
+
 func agentAuthErrorCode(err error) string {
 	switch {
 	case errors.Is(err, ErrAgentAuthNotFound):

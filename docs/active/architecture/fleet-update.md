@@ -40,7 +40,7 @@ Settings shows the current result and a collapsed history. **仅重试失败节�
 
 Hub and Runner resolve their canonical executable path once at startup (`os.Executable()` + `filepath.EvalSymlinks`) so Linux `/proc/self/exe` renames to `.bak` never corrupt re-exec or binary paths. On restart, locks, listeners, and SQLite are closed first:
 - **Linux systemd (`INVOCATION_ID != ""`)**: exits with status `75` so `Restart=on-failure` units restart automatically on self-update while clean exits (such as primary handover demotion) stay stopped.
-- **macOS LaunchAgent (`XPC_SERVICE_NAME` prefixed with `io.github.hebi8.`)**: exits cleanly (`0`) so `launchd` (`KeepAlive=true`) restarts it without a dual-start race.
+- **macOS LaunchAgent (`XPC_SERVICE_NAME` prefixed with `io.github.hebi8.`)**: exits with status `75` so `launchd` (`KeepAlive.SuccessfulExit=false`) restarts it on self-update without respawning intentional exit-`0` peers when another local supervisor holds the single-instance lock.
 - **Interactive processes**: re-exec the startup-resolved executable with deduplicated `--update-restart-delay=2s` and inherited stdout/stderr.
 
 ## Desktop transport

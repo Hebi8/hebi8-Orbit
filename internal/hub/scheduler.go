@@ -32,6 +32,28 @@ type resolvedRoute struct {
 	IsPlainFolder bool
 }
 
+// pickLocationForAdapter selects a bound Location whose runner is connected and advertises reqAdapter
+// (preferring IsDefault when it matches, otherwise returning the first connected match).
+func (s *Server) pickLocationForAdapter(locs []protocol.ProjectLocationView, reqAdapter protocol.Adapter) *protocol.ProjectLocationView {
+	if reqAdapter == "" || s.runners == nil {
+		return nil
+	}
+	var firstMatch *protocol.ProjectLocationView
+	for j := range locs {
+		mid := locs[j].MachineID
+		if !s.runners.IsConnected(mid) || !slices.Contains(s.runners.ReportedAdapters(mid), reqAdapter) {
+			continue
+		}
+		if locs[j].IsDefault {
+			return &locs[j]
+		}
+		if firstMatch == nil {
+			firstMatch = &locs[j]
+		}
+	}
+	return firstMatch
+}
+
 // resolveExecutionRoute resolves capability, anchor, machine, and adapter from project & machine registries.
 func (s *Server) resolveExecutionRoute(
 	proj protocol.ProjectView,
@@ -79,6 +101,11 @@ func (s *Server) resolveExecutionRouteWithLocation(
 	if !protocol.IsVirtualProjectID(proj.ProjectID) && len(proj.Parts) > 0 && strings.TrimSpace(reqCap) != "deploy-node" {
 		var matchedPart *protocol.ProjectPartView
 		var matchedLoc *protocol.ProjectLocationView
+		trimmedReqCap := strings.TrimSpace(reqCap)
+		defaultCap := strings.TrimSpace(proj.DefaultCapability)
+		if defaultCap == "" {
+			defaultCap = "primary-dev"
+		}
 
 		if explicitLoc != "" {
 			for i := range proj.Parts {
@@ -106,23 +133,31 @@ func (s *Server) resolveExecutionRouteWithLocation(
 			if matchedPart == nil {
 				return resolvedRoute{}, fmt.Errorf("part %q not found in project %q", explicitPart, proj.ProjectID)
 			}
-			for j := range matchedPart.Locations {
-				if explicitMachine != "" && matchedPart.Locations[j].MachineID == explicitMachine {
-					matchedLoc = &matchedPart.Locations[j]
-					break
+			if explicitMachine != "" {
+				for j := range matchedPart.Locations {
+					if matchedPart.Locations[j].MachineID == explicitMachine {
+						matchedLoc = &matchedPart.Locations[j]
+						break
+					}
 				}
-				if explicitMachine == "" && matchedPart.Locations[j].IsDefault {
-					matchedLoc = &matchedPart.Locations[j]
-					break
+			} else {
+				matchedLoc = s.pickLocationForAdapter(matchedPart.Locations, reqAdapter)
+				if matchedLoc == nil {
+					for j := range matchedPart.Locations {
+						if matchedPart.Locations[j].IsDefault {
+							matchedLoc = &matchedPart.Locations[j]
+							break
+						}
+					}
 				}
-			}
-			if matchedLoc == nil && len(matchedPart.Locations) > 0 && explicitMachine == "" {
-				matchedLoc = &matchedPart.Locations[0]
+				if matchedLoc == nil && len(matchedPart.Locations) > 0 {
+					matchedLoc = &matchedPart.Locations[0]
+				}
 			}
 			if matchedLoc == nil {
 				return resolvedRoute{}, fmt.Errorf("part %q has no bound location for machine %q", matchedPart.Name, explicitMachine)
 			}
-		} else if strings.TrimSpace(reqCap) == "" {
+		} else if trimmedReqCap == "" || trimmedReqCap == defaultCap {
 			if explicitMachine != "" {
 				for i := range proj.Parts {
 					for j := range proj.Parts[i].Locations {
@@ -136,16 +171,27 @@ func (s *Server) resolveExecutionRouteWithLocation(
 						break
 					}
 				}
-			} else if len(proj.Parts[0].Locations) > 0 {
-				matchedPart = &proj.Parts[0]
-				for j := range matchedPart.Locations {
-					if matchedPart.Locations[j].IsDefault {
-						matchedLoc = &matchedPart.Locations[j]
-						break
+			} else {
+				if reqAdapter != "" && s.runners != nil {
+					for i := range proj.Parts {
+						if loc := s.pickLocationForAdapter(proj.Parts[i].Locations, reqAdapter); loc != nil {
+							matchedPart = &proj.Parts[i]
+							matchedLoc = loc
+							break
+						}
 					}
 				}
-				if matchedLoc == nil {
-					matchedLoc = &matchedPart.Locations[0]
+				if matchedLoc == nil && len(proj.Parts[0].Locations) > 0 {
+					matchedPart = &proj.Parts[0]
+					for j := range matchedPart.Locations {
+						if matchedPart.Locations[j].IsDefault {
+							matchedLoc = &matchedPart.Locations[j]
+							break
+						}
+					}
+					if matchedLoc == nil {
+						matchedLoc = &matchedPart.Locations[0]
+					}
 				}
 			}
 		}
@@ -1080,6 +1126,14 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 	}
 	isSlashPrompt := strings.HasPrefix(strings.TrimSpace(rawUserPrompt), "/")
+	if att.TriggerKind != protocol.TriggerVoicePrewarm && !isSlashPrompt && att.VoiceMode &&
+		hasAudioPromptAttachment(att.Attachments) && !strings.Contains(prompt, rawVoiceAudioPromptCue) {
+		if (meta.promptPreDecorated || usedOverride) && rawUserPrompt != "" && strings.HasSuffix(prompt, rawUserPrompt) {
+			prompt = strings.TrimSuffix(prompt, rawUserPrompt) + decorateRawVoiceAudioPrompt(rawUserPrompt, true, att.Attachments)
+		} else {
+			prompt = decorateRawVoiceAudioPrompt(prompt, true, att.Attachments)
+		}
+	}
 	if !meta.promptPreDecorated && !usedOverride && att.TriggerKind != protocol.TriggerVoicePrewarm {
 		dec, decErr := s.decorateAttemptPromptWithMeta(ctx, att, prompt, att.RefTasks)
 		if decErr != nil {

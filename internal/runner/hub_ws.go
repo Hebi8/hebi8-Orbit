@@ -499,7 +499,21 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 		case protocol.RunnerMsgHeartbeatAck:
 			var f protocol.HubHeartbeatAckFrame
 			if json.Unmarshal(data, &f) == nil {
+				var abortBgIDs []string
+				if len(f.AbortBgTaskIDs) > 0 && r.bgMgr != nil {
+					abortBgIDs = append([]string(nil), f.AbortBgTaskIDs...)
+					f.AbortBgTaskIDs = nil
+				}
 				r.handleHubHeartbeatAck(f)
+				if len(abortBgIDs) > 0 {
+					ioWG.Add(1)
+					go func(ids []string) {
+						defer ioWG.Done()
+						for _, id := range ids {
+							r.bgMgr.CancelTaskBgJobs(id, "hub_heartbeat_abort")
+						}
+					}(abortBgIDs)
+				}
 			}
 		case protocol.RunnerMsgOutboxAck:
 			var f protocol.HubOutboxAckFrame
@@ -687,7 +701,7 @@ func (r *Runner) buildRunnerHello(ctx context.Context) protocol.RunnerHelloFrame
 		agentQuotas = r.quotaCollector.Snapshot()
 	}
 	if r.agentAuth != nil {
-		caps = append(caps, protocol.RunnerCapAgentAuthV1)
+		caps = append(caps, protocol.RunnerCapAgentAuthV1, protocol.RunnerCapAgentAuthV2)
 	}
 
 	busPending, outboxPending := r.outbox.sampleSpool(ctx)
@@ -792,6 +806,7 @@ func (r *Runner) reprobeAdapterAfterAuth(ctx context.Context, adp protocol.Adapt
 			continue
 		}
 		probes := r.agentMgr.SnapshotProbes()
+		r.retireAdapterDriver(adp)
 		r.syncDriversFromAgentManager(probes)
 		_ = r.sendAgentsReport(probes, rev)
 		return probe, true

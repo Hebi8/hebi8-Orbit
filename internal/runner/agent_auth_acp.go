@@ -166,52 +166,6 @@ func formatAuthAuthorizationMessage(parsed ParsedAgentAuthorization) string {
 	return "请在浏览器打开链接完成登录"
 }
 
-func buildAPIKeyForm(title, desc, label string) *protocol.AgentAuthForm {
-	if label == "" {
-		label = "API Key"
-	}
-	return &protocol.AgentAuthForm{
-		Title:       title,
-		Description: desc,
-		Fields: []protocol.AgentAuthFormField{{
-			ID:       "apiKey",
-			Type:     protocol.AgentAuthFieldSecret,
-			Label:    label,
-			Required: true,
-		}},
-	}
-}
-
-func firstSubmittedValue(vals map[string]string, preferredKey string) string {
-	if v := strings.TrimSpace(vals[preferredKey]); v != "" {
-		return v
-	}
-	for _, v := range vals {
-		if t := strings.TrimSpace(v); t != "" {
-			return t
-		}
-	}
-	return ""
-}
-
-func cloneAuthForm(f *protocol.AgentAuthForm) *protocol.AgentAuthForm {
-	if f == nil {
-		return nil
-	}
-	cp := &protocol.AgentAuthForm{Title: f.Title, Description: f.Description}
-	if len(f.Fields) > 0 {
-		cp.Fields = make([]protocol.AgentAuthFormField, len(f.Fields))
-		for i, field := range f.Fields {
-			fc := field
-			if len(field.Options) > 0 {
-				fc.Options = append([]protocol.AgentAuthSelectOption(nil), field.Options...)
-			}
-			cp.Fields[i] = fc
-		}
-	}
-	return cp
-}
-
 func isCodexAPIKeyMethod(methodID string) bool {
 	low := strings.ToLower(strings.TrimSpace(methodID))
 	return low == "api-key" || low == "api_key" || low == "openai-api-key" || low == "openai_api_key" ||
@@ -310,6 +264,8 @@ func localizeACPAuthMethod(adp protocol.Adapter, opt protocol.AgentAuthMethod) p
 			opt.Name, opt.Description = "Anthropic Console 账号", "使用 Anthropic Console 账号授权登录（也可在下方环境变量配置 ANTHROPIC_API_KEY）"
 			return opt
 		}
+	case protocol.AdapterPi:
+		return localizePiAuthMethod(opt)
 	}
 	opt.Name = localizeGenericAuthMethodName(opt.Name)
 	return opt
@@ -1127,6 +1083,9 @@ func (m *AgentAuthManager) defaultProbeACP(ctx context.Context, adp protocol.Ada
 				Description: safeAuthMethodDesc(am.Terminal.Description, 160), Kind: "terminal",
 			})
 		}
+	}
+	if adp == protocol.AdapterPi {
+		methods = augmentPiDomesticAPIKeyMethods(methods, h.apiKeyMethods)
 	}
 	if len(methods) == 0 {
 		_ = h.Close()

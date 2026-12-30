@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -22,6 +23,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/updater"
 	"gopkg.in/yaml.v3"
 )
 
@@ -54,7 +57,7 @@ func probeBinaryVersion(binPath string) string {
 	cmd.WaitDelay = 100 * time.Millisecond
 	out, err := cmd.Output()
 	fields := strings.Fields(string(out))
-	if err != nil || len(fields) < 2 || (fields[0] != "h8o-hub" && fields[0] != "h8o-runner") {
+	if err != nil || len(fields) < 2 || !strings.HasPrefix(fields[0], "h8o") {
 		return ""
 	}
 	binaryVersions.Store(key, fields[1])
@@ -289,30 +292,32 @@ func (m *RuntimeManager) manageLocalCore(configDir, action string) error {
 }
 
 // LocateBinary searches bundled hebi8-Orbit.app/Contents/Resources/bin, sibling dir, ~/.local/bin, Homebrew, and PATH.
+// When both the bundle/sibling binary and ~/.local/bin exist, the newer version is selected.
 func LocateBinary(name string) (string, error) {
 	if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(name), ".exe") {
 		name += ".exe"
 	}
-	cands := []string{}
+	primary := []string{}
 	if exe, err := os.Executable(); err == nil {
 		exeDir := filepath.Dir(exe)
-		cands = append(cands,
+		primary = append(primary,
 			filepath.Join(exeDir, "..", "Resources", "bin", name),
 			filepath.Join(exeDir, name),
 		)
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		cands = append(cands, filepath.Join(home, ".local", "bin", name))
+		primary = append(primary, filepath.Join(home, ".local", "bin", name))
 	}
+	if best, ok := updater.SelectNewerBinary(primary, probeBinaryVersion); ok {
+		return best, nil
+	}
+	fallback := []string{}
 	if runtime.GOOS == "darwin" {
-		cands = append(cands, "/opt/homebrew/bin/"+name)
+		fallback = append(fallback, "/opt/homebrew/bin/"+name)
 	}
-	cands = append(cands, "/usr/local/bin/"+name)
-
-	for _, c := range cands {
-		if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
-			return c, nil
-		}
+	fallback = append(fallback, "/usr/local/bin/"+name)
+	if best, ok := updater.SelectNewerBinary(fallback, probeBinaryVersion); ok {
+		return best, nil
 	}
 	if found, err := exec.LookPath(name); err == nil {
 		return found, nil
@@ -321,7 +326,7 @@ func LocateBinary(name string) (string, error) {
 }
 
 func buildDesktopChildEnv(binDir string) []string {
-	env := os.Environ()
+	env := updater.SanitizeChildEnv(os.Environ())
 	parts := []string{}
 	add := func(d string) {
 		d = strings.TrimSpace(d)
@@ -473,6 +478,68 @@ func (m *RuntimeManager) startOrAttachLocalLocked(ctx context.Context, configDir
 	return hubURL, machineID, attached, nil
 }
 
+var (
+	isExternalLocalRunnerSupervisedFn = detectExternalLocalRunnerSupervised
+	externalSupervisorSocketWait      = 1500 * time.Millisecond
+)
+
+func detectExternalLocalRunnerSupervised() bool {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	if runtime.GOOS == "darwin" {
+		if _, err := os.Stat(filepath.Join(home, "Library", "LaunchAgents", "io.github.hebi8.h8o-runner.plist")); err != nil {
+			return false
+		}
+		out, err := exec.CommandContext(ctx, "launchctl", "print", "gui/"+strconv.Itoa(os.Getuid())+"/io.github.hebi8.h8o-runner").Output()
+		if err != nil {
+			return false
+		}
+		text := strings.ToLower(string(out))
+		return !strings.Contains(text, "state = not running") || strings.Contains(text, "pid = ")
+	}
+	if runtime.GOOS == "linux" {
+		if _, err := os.Stat(filepath.Join(home, ".config", "systemd", "user", "h8o-runner.service")); err != nil {
+			return false
+		}
+		out, _ := exec.CommandContext(ctx, "systemctl", "--user", "is-active", "h8o-runner.service").Output()
+		st := strings.TrimSpace(string(out))
+		return st == "active" || st == "activating" || st == "reloading"
+	}
+	return false
+}
+
+func waitForSocketAlive(sockPath string, timeout time.Duration) bool {
+	for deadline := time.Now().Add(timeout); sockPath != ""; time.Sleep(100 * time.Millisecond) {
+		if isSocketAlive(sockPath) {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+	}
+	return false
+}
+
+func isLocalRunnerLockHeld(dataDir, machineID string) bool {
+	lockPath := filepath.Join(dataDir, "runner-"+machineID+".lock")
+	if dataDir == "" || machineID == "" {
+		return false
+	}
+	if _, err := os.Stat(lockPath); err != nil {
+		return false
+	}
+	l, err := protocol.AcquireFileLock(lockPath)
+	if err != nil {
+		return errors.Is(err, protocol.ErrLockHeld)
+	}
+	l.Release()
+	return false
+}
+
 func (m *RuntimeManager) ensureLocalRunner(expCfgDir, dataDir, machineID string) error {
 	return m.ensureRunner("h8o-runner-local", dataDir, machineID, []string{"--machine-id", machineID, "--config-dir", expCfgDir})
 }
@@ -484,8 +551,24 @@ func (m *RuntimeManager) ensureRunner(name, dataDir, machineID string, args []st
 			return err
 		}
 		// stopDetachedPID waits for exit. A draining socket must not suppress its replacement.
-	} else if machineID != "" && isSocketAlive(filepath.Join(dataDir, "runner-"+machineID+".sock")) {
-		return nil
+	} else {
+		sockPath := ""
+		if machineID != "" {
+			sockPath = filepath.Join(dataDir, "runner-"+machineID+".sock")
+			if isSocketAlive(sockPath) {
+				return nil
+			}
+		}
+		if name == "h8o-runner-local" && isExternalLocalRunnerSupervisedFn() {
+			if sockPath != "" && waitForSocketAlive(sockPath, externalSupervisorSocketWait) {
+				return nil
+			}
+			log.Printf("h8o-client: external local runner supervisor active; skipping managed child spawn")
+			return nil
+		}
+		if machineID != "" && isLocalRunnerLockHeld(dataDir, machineID) {
+			return nil
+		}
 	}
 	runnerBin, bErr := LocateBinary("h8o-runner")
 	if bErr != nil {

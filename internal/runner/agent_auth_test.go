@@ -1225,11 +1225,28 @@ func TestAgentAuthWebClosureNormalizationAndRouting(t *testing.T) {
 		{ID: "pi-terminal-login", Name: "Terminal", Kind: "acp"},
 		{ID: "term-only", Name: "TUI", Kind: "terminal"},
 		{ID: "oauth:anthropic", Name: "Sign in with Anthropic", Kind: "acp"},
+		{ID: "api-key:minimax", Name: "MiniMax API key", Kind: "api_key"},
 		{ID: "api-key:openai", Name: "OpenAI API key", Kind: "api_key"},
 		{ID: "custom", Name: "OAuth Browser", Kind: "acp"},
 	}, nil)
-	if len(piNorm) != 3 || piNorm[0].Name != "Anthropic 账号登录" || piNorm[1].Name != "OpenAI API Key" || piNorm[2].Name != "OAuth Browser" {
+	if len(piNorm) != 4 || piNorm[0].Name != "Anthropic 账号登录" || piNorm[1].Name != "MiniMax 海外站 API Key (minimax.io)" || piNorm[2].Name != "OpenAI API Key" || piNorm[3].Name != "OAuth Browser" {
 		t.Fatalf("unexpected pi normalized methods: %+v", piNorm)
+	}
+	apiKeyMeta := map[string]acpAPIKeyMethodInfo{"api-key:minimax": {Name: piNorm[1].Name, Description: piNorm[1].Description}}
+	aug := augmentPiDomesticAPIKeyMethods(piNorm, apiKeyMeta)
+	if len(aug) != 8 || aug[2].ID != "api-key:minimax-cn" || aug[2].Name != "MiniMax 国内站 API Key (minimaxi.com)" || aug[3].ID != "api-key:zai-coding-cn" || aug[4].ID != "api-key:moonshotai-cn" || aug[5].ID != "api-key:qwen-token-plan-cn" || aug[6].ID != "api-key:openai" {
+		t.Fatalf("unexpected augmented pi methods: %+v", aug)
+	}
+	for _, id := range []string{"api-key:minimax-cn", "api-key:zai-coding-cn", "api-key:moonshotai-cn", "api-key:qwen-token-plan-cn"} {
+		if _, ok := apiKeyMeta[id]; !ok {
+			t.Fatalf("synthesized %s missing from apiKeyMethods", id)
+		}
+	}
+	if oauthOnly := augmentPiDomesticAPIKeyMethods([]protocol.AgentAuthMethod{{ID: "oauth:anthropic", Name: "Anthropic"}}, map[string]acpAPIKeyMethodInfo{}); len(oauthOnly) != 1 {
+		t.Fatalf("expected no domestic synthesis without api-key:* methods, got %+v", oauthOnly)
+	}
+	if noDup := augmentPiDomesticAPIKeyMethods(aug, apiKeyMeta); len(noDup) != len(aug) {
+		t.Fatalf("expected idempotent domestic synthesis without duplicates, got %d vs %d", len(noDup), len(aug))
 	}
 
 	// 2. Routing: Agy oauth-personal and Codex chat-gpt-device-code/chat-gpt never invoke ACP Authenticate.
