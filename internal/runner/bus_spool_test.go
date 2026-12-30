@@ -195,6 +195,29 @@ func TestRunner_BusSpoolOfflineReplay4xxDropAndHubUnreachable503(t *testing.T) {
 	}
 	evIDDet, _ := respDet["event_id"].(string)
 
+	// 1d. bus-say(to="user", body+items) falls back to local outbox as ordered independent bubbles with end=true only on final item.
+	stItems, respItems := postSock("bus-say", `{"to":"user","body":"Lead","items":["Beat 1","Beat 2"],"idempotency_key":"k-items-offline","end":true,"reply_to":"evt_in_items"}`)
+	if stItems != http.StatusOK || respItems["queued_local_outbox"] != true || respItems["count"] != float64(3) {
+		t.Fatalf("expected 200 queued_local_outbox count=3 for bus-say items, got %d %+v", stItems, respItems)
+	}
+	rawEvIDs, _ := respItems["event_ids"].([]any)
+	if len(rawEvIDs) != 3 {
+		t.Fatalf("expected 3 event_ids in offline items response, got %+v", respItems)
+	}
+	stSingleNoCollide, respSingleNoCollide := postSock("bus-say", `{"to":"user","body":"Distinct single","idempotency_key":"k-items-offline:1"}`)
+	if stSingleNoCollide != http.StatusOK {
+		t.Fatalf("expected 200 for k-items-offline:1 single bus-say, got %d", stSingleNoCollide)
+	}
+	for _, batchAny := range rawEvIDs {
+		if respSingleNoCollide["event_id"] == batchAny {
+			t.Fatalf("offline single idempotency_key k-items-offline:1 collided with batch event_id %v", batchAny)
+		}
+	}
+	stItemsBad, _ := postSock("bus-say", `{"to":"@parent","items":["Invalid"]}`)
+	if stItemsBad != http.StatusBadRequest {
+		t.Fatalf("expected 400 for items with non-user target, got %d", stItemsBad)
+	}
+
 	// Verify outbox persisted the acp.message_batch events with source="bus_say".
 	ob, err := runner.OpenLocalOutbox(ctx, outboxPath)
 	if err != nil {

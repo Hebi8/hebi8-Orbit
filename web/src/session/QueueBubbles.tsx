@@ -171,11 +171,15 @@ export function QueueBubbles({
         const dayBreakTs = dayBreakBefore.get(it.inputId);
         const cluster = clusterMap.get(it.inputId);
 
-        const footEl = (
-          <div className="qb-foot">
-            <div className="qb-foot-live">
-              <span className={`qb-note ${isInjectPending ? 'is-inject-pending' : ''}`}>{noteText}</span>
-              {isInjectPending && !sending && !displayOnly && !isSteeringInFlight && (
+        const actionsEl =
+          !sending && !displayOnly && !isSteeringInFlight ? (
+            <div
+              className="qb-float-acts qacts"
+              role="toolbar"
+              aria-label="待发送消息操作"
+              inert={resting}
+            >
+              {isInjectPending ? (
                 <button
                   type="button"
                   className="qa steer interrupt-now"
@@ -185,67 +189,61 @@ export function QueueBubbles({
                 >
                   <Zap size={11.5} strokeWidth={2} aria-hidden="true" /> 立即打断
                 </button>
+              ) : (
+                <button
+                  type="button"
+                  className="qa steer"
+                  disabled={act.isPending || !!pendingOp}
+                  onClick={() => act.mutate({ op: 'steer', item: it })}
+                  title="打断当前轮，优先执行"
+                >
+                  <SteerIcon size={12} /> {busy ? '打断并发送' : '立即发'}
+                </button>
               )}
-            </div>
-            {!sending && !displayOnly && !isSteeringInFlight && (
-              <div className="qacts" inert={resting}>
-                {!isInjectPending && (
-                  <button
-                    type="button"
-                    className="qa steer"
-                    disabled={act.isPending || !!pendingOp}
-                    onClick={() => act.mutate({ op: 'steer', item: it })}
-                    title="打断当前轮，优先执行"
-                  >
-                    <SteerIcon size={12} /> {busy ? '打断并发送' : '立即发'}
-                  </button>
-                )}
-                {it.kind === 'followup' && (
+              {it.kind === 'followup' && (
+                <button
+                  type="button"
+                  className="qa"
+                  disabled={act.isPending || editingId !== null}
+                  onClick={() => onEdit(it)}
+                  title="编辑"
+                >
+                  <Pencil size={12} strokeWidth={1.6} /> 编辑
+                </button>
+              )}
+              {multi && (
+                <>
                   <button
                     type="button"
                     className="qa"
-                    disabled={act.isPending || editingId !== null}
-                    onClick={() => onEdit(it)}
-                    title="编辑"
+                    disabled={act.isPending || itemIndex === 0}
+                    onClick={() => act.mutate({ op: 'up', item: it, itemIndex })}
+                    title="上移"
                   >
-                    <Pencil size={12} strokeWidth={1.6} /> 编辑
+                    <ArrowUp size={12} strokeWidth={1.6} />
                   </button>
-                )}
-                {multi && (
-                  <>
-                    <button
-                      type="button"
-                      className="qa"
-                      disabled={act.isPending || itemIndex === 0}
-                      onClick={() => act.mutate({ op: 'up', item: it, itemIndex })}
-                      title="上移"
-                    >
-                      <ArrowUp size={12} strokeWidth={1.6} />
-                    </button>
-                    <button
-                      type="button"
-                      className="qa"
-                      disabled={act.isPending || itemIndex === items.length - 1}
-                      onClick={() => act.mutate({ op: 'down', item: it, itemIndex })}
-                      title="下移"
-                    >
-                      <ArrowDown size={12} strokeWidth={1.6} />
-                    </button>
-                  </>
-                )}
-                <button
-                  type="button"
-                  className="qa danger"
-                  disabled={act.isPending || editingId === it.inputId}
-                  onClick={() => act.mutate({ op: 'delete', item: it })}
-                  title="撤回"
-                >
-                  <Undo2 size={12} strokeWidth={1.6} /> 撤回
-                </button>
-              </div>
-            )}
-          </div>
-        );
+                  <button
+                    type="button"
+                    className="qa"
+                    disabled={act.isPending || itemIndex === items.length - 1}
+                    onClick={() => act.mutate({ op: 'down', item: it, itemIndex })}
+                    title="下移"
+                  >
+                    <ArrowDown size={12} strokeWidth={1.6} />
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="qa danger"
+                disabled={act.isPending || editingId === it.inputId}
+                onClick={() => act.mutate({ op: 'delete', item: it })}
+                title="撤回"
+              >
+                <Undo2 size={12} strokeWidth={1.6} /> 撤回
+              </button>
+            </div>
+          ) : null;
 
         if (pureUi) {
           return (
@@ -255,9 +253,11 @@ export function QueueBubbles({
                 ui={pureUi}
                 timestamp={it.createdAt}
                 receiptState="sent"
+                receiptLabel={noteText}
                 pendingInputId={it.inputId}
                 pendingMode={isInjectPending ? 'inject' : 'queue'}
-                footer={footEl}
+                pendingStatus={noteText}
+                footer={actionsEl}
               />
             </Fragment>
           );
@@ -269,6 +269,7 @@ export function QueueBubbles({
             <div
               data-pending-input-id={it.inputId}
               data-pending-mode={isInjectPending ? 'inject' : 'queue'}
+              data-pending-status={noteText}
               data-voice-origin={isVoiceOrigin ? 'true' : undefined}
               data-cluster-pos={cluster?.pos ?? 'single'}
               className={`qb ${clusterPosClass(cluster?.pos)} ${isVoiceOrigin ? 'is-voice-qb' : ''} ${delegatedFromId ? 'is-delegated' : ''} ${isInjectPending ? 'is-inject-pending' : ''} ${editingId === it.inputId ? 'editing' : ''}`}
@@ -296,9 +297,18 @@ export function QueueBubbles({
                 <PromptAttachmentList attachments={pendingAttachments} align="end" />
               )}
               {editingId === it.inputId || it.body.trim() || pendingAttachments.length === 0 ? (
-                <div className={`bub${isVoiceOrigin ? ' is-voice-solid' : ''}`}>
+                <div className="bub">
                   {editingId === it.inputId ? (
-                    <span className="bub-prose">正在下方编辑…</span>
+                    <>
+                      <span className="bub-body-flow">
+                        <span className="bub-prose">正在下方编辑…</span>
+                        <span className="bub-meta-spacer" aria-hidden="true" />
+                      </span>
+                      <span className="bub-inline-meta" data-inline-meta="true">
+                        {hhmm(it.createdAt) && <span className="umeta-time mono">{hhmm(it.createdAt)}</span>}
+                        <MessageReadTick state="sent" label={noteText} />
+                      </span>
+                    </>
                   ) : (
                     <HumanBubbleInner
                       rawText={it.body}
@@ -306,6 +316,7 @@ export function QueueBubbles({
                       voiceOrigin={isVoiceOrigin}
                       timestamp={it.createdAt}
                       receiptState="sent"
+                      receiptLabel={noteText}
                       sourceId={it.inputId}
                       onJumpToAnchor={onJumpToAnchor}
                     />
@@ -314,10 +325,10 @@ export function QueueBubbles({
               ) : (
                 <div className="umeta is-media-only-meta">
                   <span className="umeta-time mono">{hhmm(it.createdAt)}</span>
-                  <MessageReadTick state="sent" />
+                  <MessageReadTick state="sent" label={noteText} />
                 </div>
               )}
-              {footEl}
+              {actionsEl}
             </div>
           </Fragment>
         );

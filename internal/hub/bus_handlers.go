@@ -637,6 +637,7 @@ type runnerDelegateBusSayRequest struct {
 	CallerAttemptID string          `json:"callerAttemptId"`
 	To              string          `json:"to"`
 	Body            string          `json:"body,omitempty"`
+	Items           []string        `json:"items,omitempty"`
 	Detail          *string         `json:"detail,omitempty"`
 	EditOf          string          `json:"edit_of,omitempty"`
 	Spoken          string          `json:"spoken,omitempty"`
@@ -672,6 +673,7 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 		optDetail = &d
 	}
 	req.EditOf = strings.TrimSpace(req.EditOf)
+	req.IdempotencyKey = strings.ReplaceAll(strings.TrimSpace(req.IdempotencyKey), "\x00", "")
 	if req.To == "" {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "to is required")
 		return
@@ -688,8 +690,13 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "detail requires to=user")
 		return
 	}
+	combinedItems, itemsErr := normalizeDelegateBusSayItems(req.To, req.Body, trimmedDetail, req.EditOf, req.Items)
+	if itemsErr != "" {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", itemsErr)
+		return
+	}
 	if req.To == "user" {
-		if req.Body == "" && trimmedDetail == "" {
+		if req.Body == "" && len(combinedItems) == 0 && trimmedDetail == "" {
 			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "body or detail is required")
 			return
 		}
@@ -699,7 +706,11 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 	}
 	// Speculative voice tail-gate check runs OUTSIDE writeGate so parked bus_say calls never block handover.
 	if req.To == "user" && !isSpoolReplay && req.EditOf == "" {
-		res := s.reconcileVoiceSpeculativeBusSay(r.Context(), req.CallerTaskID, req.CallerAttemptID, req.Body, trimmedDetail)
+		specBody := req.Body
+		if len(combinedItems) > 0 {
+			specBody = strings.Join(combinedItems, "\n")
+		}
+		res := s.reconcileVoiceSpeculativeBusSay(r.Context(), req.CallerTaskID, req.CallerAttemptID, specBody, trimmedDetail)
 		if res.action == "respond" {
 			writeJSON(w, http.StatusOK, res.payload)
 			return
@@ -764,6 +775,11 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 				"task_id":           req.CallerTaskID,
 				"attempt_id":        targetAttemptID,
 			})
+			return
+		}
+
+		if len(combinedItems) > 0 {
+			s.handleBusSayToUserItemsBatch(w, r, req, runnerMachineID, combinedItems, replyTo, trimmedSpoken)
 			return
 		}
 

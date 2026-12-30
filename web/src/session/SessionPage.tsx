@@ -172,6 +172,18 @@ export function SessionPage({
   const [actionBusy, setActionBusy] = useState(false);
   const [activeNativeMemberName, setActiveNativeMemberName] = useState<string | null>(null);
   const [inspectedAttemptId, setInspectedAttemptId] = useState<string | null>(null);
+  const [typingState, setTypingState] = useState<{ taskId: string; status: string | null }>({
+    taskId,
+    status: null,
+  });
+  const handleTypingStatusChange = useCallback(
+    (status: string | null) => {
+      setTypingState((prev) =>
+        prev.taskId === taskId && prev.status === status ? prev : { taskId, status },
+      );
+    },
+    [taskId],
+  );
   const [drawerWidth, setDrawerWidth] = useState<number>(readDrawerWidth);
   const [hasExplicitDrawerWidth, setHasExplicitDrawerWidth] = useState<boolean>(hasSavedDrawerWidth);
   const [stageWidth, setStageWidth] = useState<number>(0);
@@ -825,6 +837,7 @@ export function SessionPage({
         breadcrumb={headerBreadcrumb}
         titleTrail={titleTrail}
         subtitle={headerSubtitle}
+        typingStatus={!effectiveWorker && typingState.taskId === taskId ? typingState.status : null}
         hideMobileNav={!!effectiveWorker}
         mobileBack={
           effectiveWorker
@@ -1036,6 +1049,7 @@ export function SessionPage({
             onOpenNativeMember={isChildSession ? undefined : openNativeMemberDrawer}
             inspectedAttemptId={inspectedAttempt?.attemptId ?? null}
             onInspectRun={handleInspectRun}
+            onTypingStatusChange={handleTypingStatusChange}
             onOpenReview={() => {
               if (hasCodeReview) openReview('code', taskId, undefined, undefined, isChildSession ? 'total' : 'step');
               else if (sessionArtifacts[0]) openReview('art', taskId, sessionArtifacts[0].deliveryId, sessionArtifacts[0].artifactId);

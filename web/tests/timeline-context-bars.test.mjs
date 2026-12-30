@@ -3,6 +3,8 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 import { act, createElement } from 'react';
 import { QueryClient } from '@tanstack/react-query';
 import { expect, it, vi } from 'vitest';
+import indexCss from '../src/index.css?raw';
+import { PageHeader } from '../src/components/PageHeader';
 import { api } from '../src/lib/api';
 import { hhmm } from '../src/lib/format';
 import {
@@ -10,7 +12,11 @@ import {
   parseStructuredHumanPrompt,
   reviewPointsStore,
 } from '../src/lib/humanPromptBlocks';
+import { voiceCallController } from '../src/lib/voiceCall';
+import { LIVE_SAY_PACE_MS } from '../src/session/liveSayPacer';
 import { SessionConversation } from '../src/session/SessionConversation';
+import { SessionPage } from '../src/session/SessionPage';
+import { findHighestVisibleReadAnchor, findLatestReadAnchorInStage } from '../src/session/useSessionScrollMemory';
 import { mountWithQuery } from './support/queryView.mjs';
 
 function makeBaseTl(overrides = {}) {
@@ -562,5 +568,699 @@ it('shows cross-midnight date divider before next-day turn when previous turn on
     } finally {
       view.unmount();
     }
+  }
+});
+
+it('unifies .qb .bub solid styling with .ub (zero dashed border, zero .qb-foot height, floating micro-capsule) and transitions ✓ -> ✓✓ cleanly', async () => {
+  const seenSpy = vi.spyOn(api, 'markTasksSeen').mockResolvedValue({ updated: [] });
+  const styleEl = document.createElement('style');
+  styleEl.textContent = indexCss.replace(/^@import[^\n]*\n/gm, '');
+  document.head.appendChild(styleEl);
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const att1 = {
+    attemptId: 'att_solid_1',
+    taskId: 'tsk_solid',
+    projectId: 'orbit',
+    attemptNo: 1,
+    machineId: 'mac-node',
+    adapter: 'agy',
+    triggerKind: 'initial',
+    initiatorActorKind: 'human',
+    state: 'running',
+    promptText: '已上屏消费的首条消息',
+    startedAt: 1_700_000_001_000,
+  };
+  const pendingQueued = {
+    inputId: 'inp_solid_q1',
+    taskId: 'tsk_solid',
+    projectId: 'orbit',
+    kind: 'followup',
+    source: 'human',
+    body: '待注入的排队消息',
+    payload: { mode: 'inject' },
+    position: 1,
+    state: 'queued',
+    createdAt: 1_700_000_005_000,
+    updatedAt: 1_700_000_005_000,
+  };
+
+  const tlPending = makeBaseTl({
+    task: { taskId: 'tsk_solid', projectId: 'orbit', state: 'running', activeAttemptId: 'att_solid_1' },
+    attempts: [att1],
+    pendingInputs: [pendingQueued],
+    recentAttemptRaw: { att_solid_1: [] },
+  });
+  qc.setQueryData(['attempt-raw', 'att_solid_1'], []);
+
+  const view = mountWithQuery(
+    createElement(SessionConversation, { taskId: 'tsk_solid', tl: tlPending, displayOnly: false }),
+    qc,
+  );
+  document.body.appendChild(view.container);
+  try {
+    const ub = view.container.querySelector('.it.u .ub');
+    const qb = view.container.querySelector('.qb[data-pending-input-id="inp_solid_q1"]');
+    const qbBub = qb?.querySelector('.bub');
+    expect(ub).not.toBeNull();
+    expect(qbBub).not.toBeNull();
+
+    const ubCs = window.getComputedStyle(ub);
+    const qbCs = window.getComputedStyle(qbBub);
+    const rootStyle = window.getComputedStyle(document.documentElement);
+    expect(qbCs.borderTopStyle).toBe('none');
+    expect(qbCs.borderTopStyle).toBe(ubCs.borderTopStyle);
+    const qbBg = qbCs.backgroundColor || qbCs.getPropertyValue('background').trim();
+    const ubBg = ubCs.backgroundColor || ubCs.getPropertyValue('background').trim();
+    expect(qbBg).toBe(rootStyle.getPropertyValue('--user-bubble').trim());
+    expect(qbBg).toBe(ubBg);
+    expect(qbCs.color).toBe(rootStyle.getPropertyValue('--fg').trim());
+    expect(qbCs.color).toBe(ubCs.color);
+    expect(qbCs.borderRadius).toBe(ubCs.borderRadius);
+    expect(qbCs.padding).toBe(ubCs.padding);
+
+    // Zero .qb-foot / .qb-note flow row below the bubble; hover actions float with position: absolute.
+    expect(qb.querySelector('.qb-foot')).toBeNull();
+    expect(qb.querySelector('.qb-note')).toBeNull();
+    const floatActs = qb.querySelector('.qb-float-acts');
+    expect(floatActs).not.toBeNull();
+    expect(window.getComputedStyle(floatActs).position).toBe('absolute');
+    expect(floatActs.querySelector('.qa.interrupt-now')?.textContent).toContain('立即打断');
+    expect(floatActs.querySelector('button[title="编辑"]')).not.toBeNull();
+    expect(floatActs.querySelector('button[title="撤回"]')).not.toBeNull();
+
+    // Pending bubble displays single tick (`sent`) with soft `--faint` color; consumed `.ub` displays double tick (`read`).
+    const sentTick = qbBub.querySelector('[data-read-receipt="sent"]');
+    const readTick = ub.querySelector('[data-read-receipt="read"]');
+    expect(sentTick).not.toBeNull();
+    expect(readTick).not.toBeNull();
+    expect(sentTick.querySelectorAll('path')).toHaveLength(1);
+    expect(readTick.querySelectorAll('path')).toHaveLength(2);
+    const rootFaint = window.getComputedStyle(document.documentElement).getPropertyValue('--faint').trim();
+    const rootAccent = window.getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+    expect(window.getComputedStyle(sentTick).color).toBe(rootFaint);
+    expect(window.getComputedStyle(readTick).color).toBe(rootAccent);
+    expect(rootFaint).not.toBe(rootAccent);
+
+    // Consume pending input in-turn -> `.qb` disappears and `.it.u` renders with double tick `✓✓` (`read`).
+    const tlConsumed = makeBaseTl({
+      task: { taskId: 'tsk_solid', projectId: 'orbit', state: 'running', activeAttemptId: 'att_solid_1' },
+      attempts: [att1],
+      pendingInputs: [],
+      inTurnInputs: [
+        {
+          inputId: 'inp_solid_q1',
+          attemptId: 'att_solid_1',
+          seq: 5,
+          body: '待注入的排队消息',
+          createdAt: 1_700_000_005_000,
+          mechanism: 'bus_read',
+        },
+      ],
+      recentAttemptRaw: { att_solid_1: [] },
+    });
+    view.rerender(createElement(SessionConversation, { taskId: 'tsk_solid', tl: tlConsumed, displayOnly: false }));
+
+    expect(view.container.querySelector('.qb')).toBeNull();
+    const injectedBubble = view.container.querySelector('[data-input-id="inp_solid_q1"] .ub');
+    expect(injectedBubble).not.toBeNull();
+    expect(injectedBubble.querySelector('[data-read-receipt="read"]')?.querySelectorAll('path')).toHaveLength(2);
+  } finally {
+    seenSpy.mockRestore();
+    view.unmount();
+    view.container.remove();
+    qc.clear();
+    styleEl.remove();
+  }
+});
+
+it('renders Telegram-style zero-layout-shift typing micro-slot and PageHeader subtitle status with 0px bubble jump across live & tool transitions', async () => {
+  const styleEl = document.createElement('style');
+  styleEl.textContent = indexCss.replace(/^@import[^\n]*\n/gm, '');
+  document.head.appendChild(styleEl);
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const inspectSpy = vi.fn();
+  const typingChanges = [];
+  const baseAttempt = {
+    attemptId: 'att_zls_1',
+    taskId: 'tsk_zls',
+    projectId: '_pa',
+    attemptNo: 1,
+    machineId: 'mac-node',
+    adapter: 'agy',
+    triggerKind: 'followup',
+    initiatorActorKind: 'human',
+    state: 'succeeded',
+    promptText: '帮我查一下网关状态',
+    startedAt: 1_700_000_010_000,
+    finishedAt: 1_700_000_015_000,
+  };
+  const initialSay = {
+    seq: 1,
+    eventId: 'ev_zls_say1',
+    streamId: 'att_zls_1',
+    taskId: 'tsk_zls',
+    projectId: '_pa',
+    attemptId: 'att_zls_1',
+    actorKind: 'agent',
+    actorId: 'agy',
+    kind: 'acp.message_batch',
+    visibility: 'raw_acp',
+    createdAt: 1_700_000_011_000,
+    payload: { source: 'bus_say', text: '收到，马上核对网关日志。' },
+  };
+  qc.setQueryData(['attempt-raw', 'att_zls_1'], [initialSay]);
+
+  const makeZlsTl = (liveState, extraAttempts = []) =>
+    makeBaseTl({
+      task: {
+        taskId: 'tsk_zls',
+        projectId: '_pa',
+        title: 'Hebi8',
+        state: liveState ? 'running' : 'done',
+        activeAttemptId: liveState ? (extraAttempts[0]?.attemptId ?? 'att_zls_1') : undefined,
+      },
+      attempts: [
+        {
+          ...baseAttempt,
+          state: liveState && extraAttempts.length === 0 ? 'running' : 'succeeded',
+          finishedAt: liveState && extraAttempts.length === 0 ? undefined : 1_700_000_015_000,
+        },
+        ...extraAttempts,
+      ],
+      recentAttemptRaw: { att_zls_1: [initialSay] },
+    });
+
+  const renderPage = (tl, headerTyping) =>
+    createElement(
+      'div',
+      null,
+      createElement(PageHeader, {
+        breadcrumb: [{ label: 'Hebi8' }],
+        subtitle: createElement('span', null, 'Worktree'),
+        typingStatus: headerTyping,
+      }),
+      createElement(SessionConversation, {
+        taskId: 'tsk_zls',
+        tl,
+        displayOnly: true,
+        onInspectRun: inspectSpy,
+        onTypingStatusChange: (s) => typingChanges.push(s),
+      }),
+    );
+
+  const view = mountWithQuery(renderPage(makeZlsTl(false), null), qc);
+  document.body.appendChild(view.container);
+  try {
+    const slot = view.container.querySelector('.say-typing-slot');
+    expect(slot).not.toBeNull();
+    expect(window.getComputedStyle(slot).position).toBe('absolute');
+    expect(window.getComputedStyle(slot).height).toBe('0px');
+    expect(slot.getAttribute('data-typing-active')).toBe('false');
+
+    const turnEl = view.container.querySelector('#turn-att_zls_1');
+    const sayEl = view.container.querySelector('[data-event-id="ev_zls_say1"]');
+    const baselineChildCount = turnEl.children.length;
+    const baselineOffsetTop = sayEl.offsetTop;
+
+    // Switch attempt to live + active tool step -> zero `.say-msg.is-typing` or `.it.running` added to `.turn` flow!
+    const toolEv = {
+      seq: 2,
+      eventId: 'ev_zls_tc1',
+      streamId: 'att_zls_1',
+      taskId: 'tsk_zls',
+      projectId: '_pa',
+      attemptId: 'att_zls_1',
+      actorKind: 'agent',
+      actorId: 'agy',
+      kind: 'acp.tool_call',
+      visibility: 'raw_acp',
+      createdAt: 1_700_000_012_000,
+      payload: { toolCallId: 'tc_1', name: 'read_file', title: 'internal/hub/server.go', status: 'in_progress' },
+    };
+    await act(async () => {
+      qc.setQueryData(['attempt-raw', 'att_zls_1'], [initialSay, toolEv]);
+    });
+    view.rerender(renderPage(makeZlsTl(true), typingChanges.at(-1) ?? '正在输入…'));
+
+    expect(view.container.querySelector('.say-msg.is-typing')).toBeNull();
+    expect(view.container.querySelector('.it.running')).toBeNull();
+    expect(turnEl.children.length).toBe(baselineChildCount);
+    expect(sayEl.offsetTop).toBe(baselineOffsetTop);
+    expect(slot.getAttribute('data-typing-active')).toBe('true');
+    expect(slot.querySelector('[data-typing-indicator="true"]')?.textContent).toContain('正在输入…');
+    expect(view.container.querySelector('[data-topbar-typing="true"]')?.textContent).toContain('正在输入…');
+
+    // Bubble-less live PA turn exposes `查看运行` directly inside the zero-layout-shift typing pill.
+    const att2 = {
+      attemptId: 'att_zls_2',
+      taskId: 'tsk_zls',
+      projectId: '_pa',
+      attemptNo: 2,
+      machineId: 'mac-node',
+      adapter: 'agy',
+      triggerKind: 'followup',
+      initiatorActorKind: 'human',
+      state: 'running',
+      promptText: '再看一下 runner',
+      startedAt: 1_700_000_020_000,
+    };
+    await act(async () => {
+      qc.setQueryData(['attempt-raw', 'att_zls_2'], [{ ...toolEv, attemptId: 'att_zls_2', seq: 10, eventId: 'ev_zls_tc2' }]);
+    });
+    view.rerender(renderPage(makeZlsTl(true, [att2]), '正在输入…'));
+
+    const slotInspectBtn = view.container.querySelector('.say-typing-pill button.pa-run-btn');
+    expect(slotInspectBtn?.textContent).toBe('查看运行');
+    await act(async () => {
+      slotInspectBtn.click();
+    });
+    expect(inspectSpy).toHaveBeenCalledWith('att_zls_2');
+
+    // Entering `waiting_approval` on a bubble-less PA turn stops the typing animation while preserving `.pa-run-btn` in `.pa-run-meta`!
+    inspectSpy.mockClear();
+    view.rerender(renderPage(makeZlsTl(true, [{ ...att2, state: 'waiting_approval' }]), null));
+    expect(slot.getAttribute('data-typing-active')).toBe('false');
+    const pausedInspectBtn = view.container.querySelector('#turn-att_zls_2 .pa-run-meta button.pa-run-btn');
+    expect(pausedInspectBtn?.textContent).toBe('查看运行');
+    await act(async () => {
+      pausedInspectBtn.click();
+    });
+    expect(inspectSpy).toHaveBeenCalledWith('att_zls_2');
+
+    // Mounting full `SessionPage` directly onto a pre-cached running timeline preserves topbar `[data-topbar-typing="true"]` on mount!
+    const cachedTl = makeBaseTl({
+      task: {
+        taskId: 'tsk_cached_live',
+        projectId: 'orbit',
+        title: 'Cached Running Session',
+        state: 'running',
+        activeAttemptId: 'att_cached_1',
+      },
+      attempts: [
+        {
+          attemptId: 'att_cached_1',
+          taskId: 'tsk_cached_live',
+          projectId: 'orbit',
+          attemptNo: 1,
+          machineId: 'mac-node',
+          adapter: 'agy',
+          triggerKind: 'initial',
+          initiatorActorKind: 'human',
+          state: 'running',
+          promptText: '检查运行态顶栏',
+          startedAt: 1_700_000_030_000,
+        },
+      ],
+      recentAttemptRaw: { att_cached_1: [] },
+    });
+    const seenSpy = vi.spyOn(api, 'markTasksSeen').mockResolvedValue({ updated: [] });
+    const childrenSpy = vi.spyOn(api, 'listChildren').mockResolvedValue({ children: [] });
+    const tlSpy = vi.spyOn(api, 'getTaskTimeline').mockResolvedValue(cachedTl);
+    const sugSpy = vi.spyOn(api, 'getProjectSuggestions').mockResolvedValue({ files: [], skills: [], commands: [] });
+    qc.setQueryData(['task-timeline', 'tsk_cached_live'], cachedTl);
+    qc.setQueryData(['attempt-raw', 'att_cached_1'], []);
+    const boot = {
+      workspaceName: 'Orbit',
+      snapshotSeq: 10,
+      projects: [{ projectId: 'orbit', displayName: 'Orbit', defaultAdapter: 'agy', defaultCapability: 'code', anchors: {}, parts: [] }],
+      machines: [{ machineId: 'mac-node', hostname: 'mac-node', status: 'online', capabilities: ['code'], agents: [], resources: {}, updatedAt: 1000 }],
+      activeTasks: [cachedTl.task],
+      openInboxItems: [],
+      paThreads: [],
+      paState: {},
+      setup: { needsOnboarding: false, currentMachineId: 'mac-node' },
+    };
+    const pageView = mountWithQuery(createElement(SessionPage, { boot, taskId: 'tsk_cached_live' }), qc);
+    try {
+      expect(pageView.container.querySelector('.say-typing-slot')?.getAttribute('data-typing-active')).toBe('true');
+      expect(pageView.container.querySelector('[data-topbar-typing="true"]')?.textContent).toContain('正在输入…');
+    } finally {
+      pageView.unmount();
+      sugSpy.mockRestore();
+      tlSpy.mockRestore();
+      childrenSpy.mockRestore();
+      seenSpy.mockRestore();
+    }
+
+    // Transition back to idle -> typing slot clears cleanly with 0px shift on rendered bubbles.
+    view.rerender(renderPage(makeZlsTl(false), null));
+    expect(slot.getAttribute('data-typing-active')).toBe('false');
+    expect(sayEl.offsetTop).toBe(baselineOffsetTop);
+  } finally {
+    view.unmount();
+    view.container.remove();
+    qc.clear();
+    styleEl.remove();
+  }
+});
+
+it('paces live bus_say(items=[...]) and rapid consecutive bus_say bubbles at 1300ms while rendering historical snapshots in 0ms and flushing immediately on new input or Detail', async () => {
+  const seenSpy = vi.spyOn(api, 'markTasksSeen').mockResolvedValue({ updated: [] });
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(1_700_000_100_000));
+
+  const mkSay = (attemptId, seq, eventId, text, extraPayload = {}) => ({
+    seq,
+    eventId,
+    streamId: attemptId,
+    taskId: 'tsk_pace',
+    projectId: 'orbit',
+    attemptId,
+    actorKind: 'agent',
+    actorId: 'agy',
+    kind: 'acp.message_batch',
+    visibility: 'raw_acp',
+    createdAt: 1_700_000_100_000 + seq * 100,
+    payload: { source: 'bus_say', text, ...extraPayload },
+  });
+
+  // 1. Historical / initial snapshot bubbles present at mount render 100% immediately at 0ms.
+  const qcHist = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const histRaw = [
+    mkSay('att_hist', 1, 'ev_h1', '历史短句一'),
+    mkSay('att_hist', 2, 'ev_h2', '历史短句二'),
+    mkSay('att_hist', 3, 'ev_h3', '历史短句三', { phase: 'final_answer' }),
+  ];
+  qcHist.setQueryData(['attempt-raw', 'att_hist'], histRaw);
+  const histTl = makeBaseTl({
+    task: { taskId: 'tsk_pace', projectId: 'orbit', state: 'done' },
+    attempts: [
+      {
+        attemptId: 'att_hist',
+        taskId: 'tsk_pace',
+        projectId: 'orbit',
+        attemptNo: 1,
+        machineId: 'mac-node',
+        adapter: 'agy',
+        triggerKind: 'initial',
+        initiatorActorKind: 'human',
+        state: 'succeeded',
+        promptText: '汇报进度',
+        startedAt: 1_700_000_090_000,
+        finishedAt: 1_700_000_095_000,
+      },
+    ],
+    recentAttemptRaw: { att_hist: histRaw },
+  });
+  const histView = mountWithQuery(
+    createElement(SessionConversation, { taskId: 'tsk_pace', tl: histTl, displayOnly: true }),
+    qcHist,
+  );
+  expect([...histView.container.querySelectorAll('.bus-reply-seg')].map((n) => n.textContent)).toEqual([
+    expect.stringContaining('历史短句一'),
+    expect.stringContaining('历史短句二'),
+    expect.stringContaining('历史短句三'),
+  ]);
+  expect(histView.container.querySelector('.say-typing-slot')?.getAttribute('data-typing-active')).toBe('false');
+  histView.unmount();
+  qcHist.clear();
+
+  // 2. Live 3-item burst paces #1 at 0ms, #2 at +1300ms, #3 at +2600ms (even if turn closes at +100ms),
+  //    keeping TG typing indicator lit in gaps and aligning DOM `[data-read-seq]` & Voice TTS queue.
+  const qcLive = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const observeSpy = vi.spyOn(voiceCallController, 'observeBusReplies');
+  voiceCallController.setTestHooks({
+    previewMode: true,
+    hasMicSupport: () => true,
+    playEarcon: () => {},
+  });
+  const unregVoice = voiceCallController.registerTarget({
+    scopeKey: 'call:tsk_pace',
+    taskId: 'tsk_pace',
+    isBusy: () => true,
+    onSubmitUtterance: () => {},
+  });
+
+  const liveAtt = {
+    attemptId: 'att_live',
+    taskId: 'tsk_pace',
+    projectId: 'orbit',
+    attemptNo: 1,
+    machineId: 'mac-node',
+    adapter: 'agy',
+    triggerKind: 'initial',
+    initiatorActorKind: 'human',
+    state: 'running',
+    promptText: '开始检查',
+    startedAt: 1_700_000_100_000,
+  };
+  qcLive.setQueryData(['attempt-raw', 'att_live'], []);
+  const makeLiveTl = (attOverrides = {}, tlOverrides = {}) =>
+    makeBaseTl({
+      task: {
+        taskId: 'tsk_pace',
+        projectId: 'orbit',
+        state: attOverrides.state === 'succeeded' ? 'done' : 'running',
+        activeAttemptId: attOverrides.state === 'succeeded' ? undefined : 'att_live',
+      },
+      attempts: [{ ...liveAtt, ...attOverrides }],
+      recentAttemptRaw: { att_live: qcLive.getQueryData(['attempt-raw', 'att_live']) ?? [] },
+      ...tlOverrides,
+    });
+
+  const liveView = mountWithQuery(
+    createElement(SessionConversation, { taskId: 'tsk_pace', tl: makeLiveTl(), displayOnly: false }),
+    qcLive,
+  );
+  try {
+    await act(async () => {
+      await voiceCallController.start('call:tsk_pace', [], 0);
+    });
+    observeSpy.mockClear();
+
+    const burst = [
+      mkSay('att_live', 11, 'ev_p1', '第一条立即上屏'),
+      mkSay('att_live', 12, 'ev_p2', '第二条间隔一秒三'),
+      mkSay('att_live', 13, 'ev_p3', '第三条收尾完成', { phase: 'final_answer' }),
+    ];
+    await act(async () => {
+      qcLive.setQueryData(['attempt-raw', 'att_live'], burst);
+    });
+    // Attempt transitions to succeeded 100ms later while #2 and #3 are still playing out!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    liveView.rerender(
+      createElement(SessionConversation, {
+        taskId: 'tsk_pace',
+        tl: makeLiveTl({ state: 'succeeded', finishedAt: 1_700_000_100_100 }),
+        displayOnly: false,
+      }),
+    );
+
+    const stage = liveView.container.querySelector('.stage');
+    expect([...liveView.container.querySelectorAll('.bus-reply-seg')]).toHaveLength(1);
+    expect(liveView.container.textContent).toContain('第一条立即上屏');
+    expect(liveView.container.textContent).not.toContain('第二条间隔一秒三');
+    expect(liveView.container.querySelector('.say-typing-slot')?.getAttribute('data-typing-active')).toBe('true');
+    expect(findLatestReadAnchorInStage(stage)?.seq).toBe(11);
+    expect(observeSpy.mock.calls.length).toBeGreaterThan(0);
+    for (const [, candidates] of observeSpy.mock.calls) {
+      expect(candidates.map((c) => c.eventId)).toEqual(['ev_p1']);
+    }
+
+    // At +1250ms total (< 1300ms): still only #1 visible.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1150);
+    });
+    expect([...liveView.container.querySelectorAll('.bus-reply-seg')]).toHaveLength(1);
+
+    // At +1300ms total: #2 reveals; typing indicator stays lit for #3; read-seq & Voice TTS advance to 12.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60);
+    });
+    expect([...liveView.container.querySelectorAll('.bus-reply-seg')]).toHaveLength(2);
+    expect(liveView.container.textContent).toContain('第二条间隔一秒三');
+    expect(liveView.container.textContent).not.toContain('第三条收尾完成');
+    expect(liveView.container.querySelector('.say-typing-slot')?.getAttribute('data-typing-active')).toBe('true');
+    expect(findLatestReadAnchorInStage(stage)?.seq).toBe(12);
+    expect(observeSpy.mock.calls.at(-1)?.[1].map((c) => c.eventId)).toEqual(['ev_p1', 'ev_p2']);
+
+    // At +2600ms total: #3 reveals; typing indicator turns off; single avatar sits on final bubble #3.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(LIVE_SAY_PACE_MS);
+    });
+    const revealed3 = [...liveView.container.querySelectorAll('.bus-reply-seg')];
+    expect(revealed3).toHaveLength(3);
+    expect(liveView.container.textContent).toContain('第三条收尾完成');
+    expect(liveView.container.querySelector('.say-typing-slot')?.getAttribute('data-typing-active')).toBe('false');
+    expect(findLatestReadAnchorInStage(stage)?.seq).toBe(13);
+    expect(findHighestVisibleReadAnchor(stage)).toBeNull(); // happy-dom zero rect unless mocked; DOM seq is 13
+    expect(observeSpy.mock.calls.at(-1)?.[1].map((c) => c.eventId)).toEqual(['ev_p1', 'ev_p2', 'ev_p3']);
+    expect(liveView.container.querySelectorAll('.bus-reply-seg .say-gutter-avatar')).toHaveLength(1);
+
+    // 3. Immediate flush on new human input mid-pacing (zero out-of-order / zero swallowed bubbles).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    liveView.rerender(
+      createElement(SessionConversation, { taskId: 'tsk_pace', tl: makeLiveTl({ state: 'running' }), displayOnly: false }),
+    );
+    const burst2 = [
+      ...burst,
+      mkSay('att_live', 21, 'ev_f1', '追加第一句'),
+      mkSay('att_live', 22, 'ev_f2', '追加第二句待冲刷'),
+      mkSay('att_live', 23, 'ev_f3', '追加第三句待冲刷'),
+    ];
+    await act(async () => {
+      qcLive.setQueryData(['attempt-raw', 'att_live'], burst2);
+    });
+    expect(liveView.container.textContent).toContain('追加第一句');
+    expect(liveView.container.textContent).not.toContain('追加第二句待冲刷');
+
+    // User injects a new message 200ms later -> #2 and #3 flush IMMEDIATELY above the user's injected input!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    liveView.rerender(
+      createElement(SessionConversation, {
+        taskId: 'tsk_pace',
+        tl: makeLiveTl(
+          { state: 'running' },
+          {
+            inTurnInputs: [
+              { inputId: 'inp_flush_now', attemptId: 'att_live', seq: 24, body: '用户中途插话', createdAt: 1_700_000_110_000 },
+            ],
+          },
+        ),
+        displayOnly: false,
+      }),
+    );
+    expect(liveView.container.textContent).toContain('追加第二句待冲刷');
+    expect(liveView.container.textContent).toContain('追加第三句待冲刷');
+    const orderedItems = [...liveView.container.querySelectorAll('#turn-att_live .bus-reply-seg, #turn-att_live [data-input-id="inp_flush_now"]')];
+    expect(orderedItems.at(-1)?.getAttribute('data-input-id')).toBe('inp_flush_now');
+
+    // 4. Immediate flush when concluding streaming Detail (`msg`) begins mid-pacing.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    const burst3 = [
+      ...burst2,
+      mkSay('att_live', 31, 'ev_d1', '流式前短句一'),
+      mkSay('att_live', 32, 'ev_d2', '流式前短句二待冲刷'),
+    ];
+    await act(async () => {
+      qcLive.setQueryData(['attempt-raw', 'att_live'], burst3);
+    });
+    expect(liveView.container.textContent).toContain('流式前短句一');
+    expect(liveView.container.textContent).not.toContain('流式前短句二待冲刷');
+
+    const detailChunk = {
+      seq: 33,
+      eventId: 'ev_detail_stream',
+      streamId: 'att_live',
+      taskId: 'tsk_pace',
+      projectId: 'orbit',
+      attemptId: 'att_live',
+      actorKind: 'agent',
+      actorId: 'agy',
+      kind: 'acp.message_batch',
+      visibility: 'raw_acp',
+      createdAt: 1_700_000_115_000,
+      payload: { text: '### 终局流式详情报告\n\n完整统计表格已就绪。', phase: 'final_answer' },
+    };
+    await act(async () => {
+      qcLive.setQueryData(['attempt-raw', 'att_live'], [...burst3, detailChunk]);
+    });
+    expect(liveView.container.textContent).toContain('流式前短句二待冲刷');
+    expect(liveView.container.textContent).toContain('终局流式详情报告');
+    const detailAndSays = [...liveView.container.querySelectorAll('#turn-att_live .bus-reply-seg, #turn-att_live [data-detail-surface="true"]')];
+    expect(detailAndSays.at(-1)?.getAttribute('data-detail-surface')).toBe('true');
+
+    // 5. Same-snapshot `new Say #3 + new pendingInput` flushes BOTH previously queued #2 AND newly arrived #3 immediately,
+    //    and a subsequent new attempt resets `lastRevealAt` so its 1st Say reveals at 0ms even <1.3s later.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    const prePending = [
+      ...burst3,
+      detailChunk,
+      mkSay('att_live', 41, 'ev_sp1', '同批冲刷一'),
+      mkSay('att_live', 42, 'ev_sp2', '同批冲刷二排队中'),
+    ];
+    await act(async () => {
+      qcLive.setQueryData(['attempt-raw', 'att_live'], prePending);
+    });
+    expect(liveView.container.textContent).toContain('同批冲刷一');
+    expect(liveView.container.textContent).not.toContain('同批冲刷二排队中');
+
+    // 200ms later: `ev_sp3` AND a new pendingInput arrive in the exact same batched React render!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    act(() => {
+      qcLive.setQueryData(['attempt-raw', 'att_live'], [
+        ...prePending,
+        mkSay('att_live', 43, 'ev_sp3', '同批冲刷三与待发送同帧抵达'),
+      ]);
+      liveView.rerender(
+        createElement(SessionConversation, {
+          taskId: 'tsk_pace',
+          tl: makeLiveTl(
+            { state: 'succeeded', finishedAt: 1_700_000_120_100 },
+            {
+              pendingInputs: [
+                {
+                  inputId: 'inp_same_frame',
+                  taskId: 'tsk_pace',
+                  projectId: 'orbit',
+                  kind: 'followup',
+                  source: 'human',
+                  body: '同帧排队消息',
+                  payload: { mode: 'queue' },
+                  position: 1,
+                  state: 'queued',
+                  createdAt: 1_700_000_120_000,
+                  updatedAt: 1_700_000_120_000,
+                },
+              ],
+            },
+          ),
+          displayOnly: false,
+        }),
+      );
+    });
+    expect(liveView.container.textContent).toContain('同批冲刷二排队中');
+    expect(liveView.container.textContent).toContain('同批冲刷三与待发送同帧抵达');
+    expect(liveView.container.querySelector('.say-typing-slot')?.getAttribute('data-typing-active')).toBe('false');
+
+    // 400ms later (< 1300ms!): Attempt 2 starts and emits its 1st Say -> must reveal immediately at 0ms!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+      qcLive.setQueryData(['attempt-raw', 'att_live_2'], [mkSay('att_live_2', 51, 'ev_a2_first', '新一轮首句零延迟')]);
+    });
+    const att2New = {
+      ...liveAtt,
+      attemptId: 'att_live_2',
+      attemptNo: 2,
+      promptText: '开启第二轮',
+      startedAt: 1_700_000_121_000,
+    };
+    liveView.rerender(
+      createElement(SessionConversation, {
+        taskId: 'tsk_pace',
+        tl: makeBaseTl({
+          task: { taskId: 'tsk_pace', projectId: 'orbit', state: 'running', activeAttemptId: 'att_live_2' },
+          attempts: [{ ...liveAtt, state: 'succeeded', finishedAt: 1_700_000_120_500 }, att2New],
+          recentAttemptRaw: {
+            att_live: qcLive.getQueryData(['attempt-raw', 'att_live']) ?? [],
+            att_live_2: qcLive.getQueryData(['attempt-raw', 'att_live_2']) ?? [],
+          },
+        }),
+        displayOnly: false,
+      }),
+    );
+    expect(liveView.container.textContent).toContain('新一轮首句零延迟');
+  } finally {
+    voiceCallController.stop();
+    unregVoice();
+    observeSpy.mockRestore();
+    seenSpy.mockRestore();
+    liveView.unmount();
+    qcLive.clear();
+    vi.useRealTimers();
   }
 });

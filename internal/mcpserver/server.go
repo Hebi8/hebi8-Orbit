@@ -312,15 +312,16 @@ func allToolDefinitions(profile string) []mcpToolDef {
 	}
 	busSayDef := mcpToolDef{
 		Name:        "bus_say",
-		Description: "Send a live message without ending your turn: to=\"user\" (either a short 1-3 sentence Say bubble via body OR a mid-turn/Voice full-width Detail block via detail—never bundle body + long detail together; stream concluding Text Mode Detail as final Markdown instead), \"@parent\", \"@root\" (urgent leaf escalation), an authorized taskId, or fanout selector (@all/@alls/@proj:<id>/@tag:<tag>).",
+		Description: "Send a live message without ending your turn: to=\"user\" (short 1-3 sentence Say bubble via body, a burst of 2-5 short IM-style bubbles via items=[\"short point 1\", \"short point 2\", ...], OR a mid-turn/Voice full-width Detail block via detail—never bundle body/items + long detail together; stream concluding Text Mode Detail as final Markdown instead), \"@parent\", \"@root\" (urgent leaf escalation), an authorized taskId, or fanout selector (@all/@alls/@proj:<id>/@tag:<tag>).",
 		Annotations: coord(),
 		Meta:        alwaysLoadMeta(),
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"to":              map[string]any{"type": "string", "description": "Target: user, @parent, @root, taskId, or fanout selector"},
-				"end":             map[string]any{"type": "boolean", "description": "Mark a concluding to=\"user\" bus_say reply as the turn's final answer (folds trailing model epilogue and prevents Voice Mode TTS self-preemption); omit on upfront/mid-turn updates when concluding Detail will stream natively at turn end"},
-				"body":            map[string]any{"type": "string", "description": "Short conversational chat bubble (1-3 natural sentences for upfront framing in parallel with first tools, mid-turn pivots, short answers, or Voice Mode TTS). Never bundle with long detail or prepend as a redundant summary before Detail; omit when sending a detail-only block for to=\"user\"."},
+				"end":             map[string]any{"type": "boolean", "description": "Mark a concluding to=\"user\" bus_say reply as the turn's final answer (when items is set, marks only the final bubble; folds trailing model epilogue and prevents Voice Mode TTS self-preemption); omit on upfront/mid-turn updates when concluding Detail will stream natively at turn end"},
+				"body":            map[string]any{"type": "string", "description": "Short conversational chat bubble (1-3 natural sentences for upfront framing in parallel with first tools, mid-turn pivots, short answers, or Voice Mode TTS; if combined with items, sent as the leading bubble). When sharing 2-5 brief points/updates, prefer items=[\"...\", \"...\"] over one dense bubble. Never bundle with long detail or prepend as a redundant summary before Detail; omit when sending items or a detail-only block for to=\"user\"."},
+				"items":           map[string]any{"type": "array", "maxItems": MaxBusSayItems, "items": map[string]any{"type": "string"}, "description": "Optional list of short conversational Say bubbles (to=\"user\" only, max 8 non-empty items, not combined with edit_of or detail) delivered sequentially as independent chat bubbles; prefer items=[\"short point 1\", \"short point 2\", ...] when sharing 2-5 brief points or status beats naturally like IM."},
 				"detail":          map[string]any{"type": "string", "description": "Optional full-width Detail block (to=\"user\" only; omit body to send detail-only) for mid-turn visual blocks while work continues or Voice Mode visual companions sent separately AFTER spoken bus_say(body=...). In Text Mode, stream concluding tables, code, breakdowns, mermaid diagrams, orbit-ui controls (valid NDJSON types: seg|switch|checks|slider|input|metric|action; optional hover info supporting ~~old~~ → new; default multi-choice/commentable panels to mode=\"async\" + trailing {\"type\":\"action\",\"label\":\"...\",\"mode\":\"sync\"} instead of host blocking ask_question dialogs), or orbit-html surfaces directly as final Markdown at turn end instead of wrapping in bus_say."},
 				"edit_of":         map[string]any{"type": "string", "description": "Optional event_id (evt_...) of an earlier to=\"user\" bus_say message in this session, reserved strictly for factual corrections preserving ~~strikethrough~~ → verified fact (post a new bus_say for progress or replies after a new user message; omit detail to keep prior detail, pass \"\" to clear)"},
 				"spoken":          map[string]any{"type": "string", "description": "Optional TTS spoken script (to=user only; set in Voice Mode when spoken language differs from written body, e.g. Japanese spoken line with Chinese body)"},
@@ -945,8 +946,12 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		if detail != "" && to != "user" {
 			return "detail requires to=user", true
 		}
+		items, itemsErr := validateAndApplyBusSayItems(to, body, detail, editOf, args)
+		if itemsErr != "" {
+			return itemsErr, true
+		}
 		if to == "user" {
-			if body == "" && detail == "" {
+			if body == "" && len(items) == 0 && detail == "" {
 				return "body or detail is required", true
 			}
 		} else if body == "" {
@@ -958,6 +963,9 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		}
 		if body != "" {
 			payload["body"] = body
+		}
+		if len(items) > 0 {
+			payload["items"] = items
 		}
 		if detail != "" {
 			payload["detail"] = detail

@@ -294,9 +294,10 @@ test('Hebi8 keeps a pure C2C stream with explicit-link jump cards, hidden child_
     expect(host.querySelector('#turn-pa-att-3')).toBeNull();
     expect(host.querySelector('.silent-patrol-group')?.getAttribute('data-silent-patrol-count')).toBe('1');
 
-    // Turn 5 (live): left typing pill instead of .running.
-    const typingBubble = host.querySelector('#turn-pa-att-5 .it.say-msg.is-typing');
-    expect(typingBubble?.getAttribute('aria-label')).toBe('正在输入');
+    // Turn 5 (live): zero in-flow typing bubble; compact zero-layout-shift bottom typing slot instead.
+    expect(host.querySelector('#turn-pa-att-5 .say-msg.is-typing')).toBeNull();
+    const typingIndicator = host.querySelector('.say-typing-slot [data-typing-indicator="true"]');
+    expect(typingIndicator?.getAttribute('aria-label')).toBe('正在输入');
 
     // Run Inspector on Turn 1: shows steps, live bg child, and truthful async vs immediate cancel toast.
     await act(async () => t1.querySelector('button.pa-run-btn').click());

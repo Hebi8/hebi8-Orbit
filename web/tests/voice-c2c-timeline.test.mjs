@@ -343,11 +343,12 @@ test('keeps post-reply human voice messages and pending QueueBubbles independent
 
     const mixedQbs = [...host.querySelectorAll('.qb')];
     expect(mixedQbs).toHaveLength(3);
-    expect(mixedQbs[0].querySelector('.bub.is-voice-solid .bub-prose')?.textContent).toBe('语音一');
-    expect(mixedQbs[0].querySelector('.qa.interrupt-now')).not.toBeNull();
-    expect(mixedQbs[1].querySelector('.bub.is-voice-solid .bub-prose')?.textContent).toBe('语音二');
-    expect(mixedQbs[2].querySelector('.bub.is-voice-solid')).toBeNull();
-    expect(mixedQbs[2].textContent).toContain('下一轮发出');
+    expect(mixedQbs[0].querySelector('.bub .bub-prose')?.textContent).toBe('语音一');
+    expect(mixedQbs[0].querySelector('.qb-float-acts .qa.interrupt-now')).not.toBeNull();
+    expect(mixedQbs[1].querySelector('.bub .bub-prose')?.textContent).toBe('语音二');
+    expect(mixedQbs[2].querySelector('.bub .bub-prose')?.textContent).toBe('普通打字排队');
+    expect(mixedQbs[2].querySelector('.qb-foot')).toBeNull();
+    expect(mixedQbs[2].dataset.pendingStatus).toBe('下一轮发出');
     expect(mixedQbs.every((el) => el.querySelector('.bub [data-read-receipt="sent"]') !== null)).toBe(true);
 
     await act(async () => mixedQbs[1].querySelector('button[title="编辑"]').click());
@@ -461,7 +462,8 @@ test('hides inline ProcessGroup on voice turns and active voice calls while pres
     });
     expect(host.querySelector('#turn-att_typed_2 .proc-summary')).toBeNull();
     expect(host.querySelector('#turn-att_typed_2 .it.running')).toBeNull();
-    expect(host.querySelector('#turn-att_typed_2 .say-msg.is-typing .say-typing-dots')).not.toBeNull();
+    expect(host.querySelector('#turn-att_typed_2 .say-msg.is-typing')).toBeNull();
+    expect(host.querySelector('.say-typing-slot [data-typing-indicator="true"] .say-typing-dots')).not.toBeNull();
 
     // Hang up voice call -> Turn 1 stays clean, Turn 2 restores standard ProcessGroup.
     await act(async () => {
@@ -817,7 +819,8 @@ test('keeps per-item steer/edit/withdraw/reorder actions independent on pending 
 
     // Steering-in-flight item hides action bar; waiting items keep independent interrupt/edit/reorder/withdraw.
     expect(qbs[0].querySelector('.qacts')).toBeNull();
-    expect(qbs[0].textContent).toContain('并入中…');
+    expect(qbs[0].dataset.pendingStatus).toBe('并入中…');
+    expect(qbs[0].querySelector('[data-read-receipt="sent"]')?.getAttribute('title')).toBe('并入中…');
 
     await act(async () => qbs[1].querySelector('button.qa.interrupt-now').click());
     expect(steerSpy).toHaveBeenCalledWith('tsk_fused_acts', 'inp_fa_waiting');
