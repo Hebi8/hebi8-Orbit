@@ -49,7 +49,11 @@ import { resolveEffectiveLocalMachineId, resolveStoredOrServerLocalMachineId } f
 import { formatMCPNamesCSV, normalizeMCPNames, toggleMCPName } from '../lib/mcp';
 import { navigate, paths, type NewMode } from '../lib/router';
 import { Composer } from '../session/Composer';
-import { isModelUnavailable, resolveMachineAdapterScope } from '../session/composerMachineScope';
+import {
+  getModelUnavailableReason,
+  isModelUnavailable,
+  resolveMachineAdapterScope,
+} from '../session/composerMachineScope';
 import { voiceCallController } from '../lib/voiceCall';
 import { composerDrafts, restoreSourceFields } from '../lib/drafts';
 import { SourceCopy, TaskSourceForm } from '../components/TaskSources';
@@ -413,6 +417,11 @@ export function NewThreadPage({
   };
   const handleModelChange = (next: string) => {
     const trimmed = next.trim();
+    const unavailableReason = getModelUnavailableReason(activeProbe, trimmed);
+    if (unavailableReason) {
+      toast(`模型 ${trimmed} 不可用：${unavailableReason}`, 'err');
+      return;
+    }
     setExplicitModel(
       trimmed ? { machineId: selectedMachineKey, adapter: activeAdapterId, model: trimmed } : null,
     );

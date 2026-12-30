@@ -237,6 +237,7 @@ export function ComposerView({
   );
 
   const customModel = useCustomModelEditor({
+    activeProbe,
     effectiveModel,
     effectiveAdapter: effectiveAdapter || '',
     machineId,

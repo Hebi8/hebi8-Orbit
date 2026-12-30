@@ -66,6 +66,7 @@ import {
 import { ComposerView } from './ComposerView';
 import {
   buildSessionRuntimePayload,
+  getModelUnavailableReason,
   resolveMachineAdapterScope,
   resolveSessionModelSelection,
   resolveSessionRuntimeState,
@@ -1116,9 +1117,14 @@ function SessionComposer({
       commands={effectiveAdapter === (commandsAdapter || taskAdapter) ? commands : undefined}
       effectiveModel={effectiveModel}
       modelChoices={modelChoices}
-      onModelChange={(next) =>
-        setModelOverride(resolveSessionModelSelection(next, persistedModel, activeProbe))
-      }
+      onModelChange={(next) => {
+        const reason = getModelUnavailableReason(activeProbe, next);
+        if (reason) {
+          toast(`模型 ${next.trim()} 不可用：${reason}`, 'err');
+          return;
+        }
+        setModelOverride(resolveSessionModelSelection(next, persistedModel, activeProbe));
+      }}
       effectiveEffort={effectiveEffort}
       effortChoices={effortChoices}
       onEffortChange={setEffortOverride}

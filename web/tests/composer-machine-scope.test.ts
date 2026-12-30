@@ -23,7 +23,6 @@ import {
   getModelUnavailableReason,
   isModelUnavailable,
   isModelUnavailableError,
-  pickSafeFallbackModel,
   resolveMachineAdapterScope,
   resolveSessionModelSelection,
   settingsAgentDeepLink,
@@ -180,10 +179,8 @@ describe('composerMachineScope pure helpers', () => {
     expect(isModelUnavailableError(code, detail)).toBe(expected);
   });
 
-  test('pickSafeFallbackModel and resolveSessionModelSelection avoid failing and unavailable models', () => {
+  test('resolveSessionModelSelection resets out of persisted model and builds Settings deep links', () => {
     const probe = makeMachineA().agents![0];
-    expect(pickSafeFallbackModel(probe, 'claude-opus-5-6[1m]')).toBe('claude-sonnet-4-5');
-    expect(pickSafeFallbackModel(probe, 'claude-sonnet-4-5')).toBeUndefined();
     expect(resolveSessionModelSelection('', 'claude-opus-5-6[1m]', probe)).toBe('claude-sonnet-4-5');
     expect(resolveSessionModelSelection('MiniMax-M2.7', 'claude-opus-5-6[1m]', probe)).toBe('MiniMax-M2.7');
     expect(settingsAgentDeepLink('machine-a', 'codex')).toBe('#/settings?section=agents&machine=machine-a&adapter=codex');
@@ -195,10 +192,15 @@ describe('Composer, NewThreadPage, Turn, and Pipelines UI behaviors', () => {
   let host: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
   let qc: QueryClient;
+  let fetchSpy: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
     localStorage.clear();
     window.location.hash = '#/';
+    fetchSpy = vi.fn(async (url: unknown) => {
+      throw new Error(`unexpected live fetch: ${String(url)}`);
+    });
+    vi.stubGlobal('fetch', fetchSpy);
     host = document.createElement('div');
     document.body.appendChild(host);
     root = createRoot(host);
@@ -210,12 +212,15 @@ describe('Composer, NewThreadPage, Turn, and Pipelines UI behaviors', () => {
     await act(async () => root.unmount());
     qc.clear();
     host.remove();
+    expect(fetchSpy).not.toHaveBeenCalled();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     Object.assign(api, liveApi);
     delete (api as unknown as Record<string, unknown>).setBusPreset;
   });
 
-  test('Composer enforces machine scope, deep-links pending adapters, disables unavailable models, and supports desktop + mobile custom model entry', async () => {
+  test('Composer enforces machine scope, deep-links pending adapters, blocks unavailable custom entry, and supports desktop + mobile custom models', async () => {
+    vi.spyOn(api, 'listMachines').mockResolvedValue([makeMachineA(), makeMachineB()]);
     const followupSpy = vi.spyOn(api, 'followup').mockResolvedValue({
       task: { taskId: 'tsk_scope' } as TaskSummary,
       dispatched: true,
@@ -275,16 +280,28 @@ describe('Composer, NewThreadPage, Turn, and Pipelines UI behaviors', () => {
     expect(badOpt.disabled).toBe(true);
     expect(badOpt.textContent).toContain('当前账号无权使用');
 
-    // 3. Desktop custom model input: Escape cancels; Enter commits MiniMax-M2.7 and keeps it in select options.
-    await act(async () => setControlValue(modelSelect, CUSTOM_MODEL_OPTION_VALUE));
+    // Switch away to safe default model first, then verify typing the unavailable model via custom input is rejected.
+    await act(async () => setControlValue(modelSelect, 'claude-sonnet-4-5'));
+    expect(host.querySelector<HTMLSelectElement>('select[aria-label="模型"]')!.value).toBe('claude-sonnet-4-5');
+
+    await act(async () => setControlValue(host.querySelector<HTMLSelectElement>('select[aria-label="模型"]')!, CUSTOM_MODEL_OPTION_VALUE));
     let customInput = host.querySelector<HTMLInputElement>('input[aria-label="自定义模型 ID"]')!;
-    expect(customInput).not.toBeNull();
+    await act(async () => {
+      setControlValue(customInput, 'claude-opus-5-6[1m]');
+      customInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    expect(host.querySelector<HTMLSelectElement>('select[aria-label="模型"]')!.value).toBe('claude-sonnet-4-5');
+    expect(useWorkbenchStore.getState().toast?.tone).toBe('err');
+
+    // 3. Desktop custom model input: Escape cancels; Enter commits unlisted MiniMax-M2.7 and keeps it in select options.
+    await act(async () => setControlValue(host.querySelector<HTMLSelectElement>('select[aria-label="模型"]')!, CUSTOM_MODEL_OPTION_VALUE));
+    customInput = host.querySelector<HTMLInputElement>('input[aria-label="自定义模型 ID"]')!;
     await act(async () => {
       setControlValue(customInput, 'ShouldNotApply');
       customInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     });
     expect(host.querySelector('input[aria-label="自定义模型 ID"]')).toBeNull();
-    expect(host.querySelector<HTMLSelectElement>('select[aria-label="模型"]')!.value).toBe('claude-opus-5-6[1m]');
+    expect(host.querySelector<HTMLSelectElement>('select[aria-label="模型"]')!.value).toBe('claude-sonnet-4-5');
 
     await act(async () => setControlValue(host.querySelector<HTMLSelectElement>('select[aria-label="模型"]')!, CUSTOM_MODEL_OPTION_VALUE));
     customInput = host.querySelector<HTMLInputElement>('input[aria-label="自定义模型 ID"]')!;
@@ -318,16 +335,17 @@ describe('Composer, NewThreadPage, Turn, and Pipelines UI behaviors', () => {
     expect(document.body.querySelector<HTMLSelectElement>('.mobile-sheet select[aria-label="模型"]')!.value).toBe('MiniMax-M2.8');
   });
 
-  test('NewThreadPage links 去接入 Agent to Settings Agents and persists custom model submission', async () => {
-    const createSpy = vi.spyOn(api, 'createTask').mockResolvedValue({
-      task: { taskId: 'tsk_new_1', projectId: '_scratch' } as TaskSummary,
-      dispatched: true,
-    });
+  test('NewThreadPage links 去接入 Agent to Settings Agents, rejects unavailable custom models, and persists valid custom models without live network calls', async () => {
     const noReadyMachine: MachineView = {
       ...makeMachineA(),
       agents: [{ adapter: 'codex', state: 'needs_login', enabled: true }],
       adapters: [],
     };
+    const listMachinesSpy = vi.spyOn(api, 'listMachines').mockResolvedValue([noReadyMachine]);
+    const createSpy = vi.spyOn(api, 'createTask').mockResolvedValue({
+      task: { taskId: 'tsk_new_1', projectId: '_scratch' } as TaskSummary,
+      dispatched: true,
+    });
     const emptyBoot: BootstrapResponse = {
       setup: { currentMachineId: 'machine-a' },
       projects: [],
@@ -350,10 +368,12 @@ describe('Composer, NewThreadPage, Turn, and Pipelines UI behaviors', () => {
     await act(async () => goBtn.click());
     expect(window.location.hash).toBe('#/settings?section=agents&machine=machine-a');
 
-    // Ready machine: entering a custom model on /new sticks and submits in config.model.
+    // Ready machine: typing an unavailable model in custom input is rejected; unlisted MiniMax-M2.7 sticks and submits.
+    const readyMachine = makeMachineA();
+    listMachinesSpy.mockResolvedValue([readyMachine]);
     const readyBoot: BootstrapResponse = {
       ...emptyBoot,
-      machines: [makeMachineA()],
+      machines: [readyMachine],
     };
     await act(async () => {
       root.render(
@@ -364,9 +384,18 @@ describe('Composer, NewThreadPage, Turn, and Pipelines UI behaviors', () => {
         ),
       );
     });
-    const modelSelect = host.querySelector<HTMLSelectElement>('select[aria-label="模型"]')!;
-    await act(async () => setControlValue(modelSelect, CUSTOM_MODEL_OPTION_VALUE));
-    const customInput = host.querySelector<HTMLInputElement>('input[aria-label="自定义模型 ID"]')!;
+
+    await act(async () => setControlValue(host.querySelector<HTMLSelectElement>('select[aria-label="模型"]')!, CUSTOM_MODEL_OPTION_VALUE));
+    let customInput = host.querySelector<HTMLInputElement>('input[aria-label="自定义模型 ID"]')!;
+    await act(async () => {
+      setControlValue(customInput, 'claude-opus-5-6[1m]');
+      customInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    expect(host.querySelector<HTMLSelectElement>('select[aria-label="模型"]')!.value).toBe('');
+    expect(useWorkbenchStore.getState().toast?.tone).toBe('err');
+
+    await act(async () => setControlValue(host.querySelector<HTMLSelectElement>('select[aria-label="模型"]')!, CUSTOM_MODEL_OPTION_VALUE));
+    customInput = host.querySelector<HTMLInputElement>('input[aria-label="自定义模型 ID"]')!;
     await act(async () => {
       setControlValue(customInput, 'MiniMax-M2.7');
       customInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
@@ -383,11 +412,7 @@ describe('Composer, NewThreadPage, Turn, and Pipelines UI behaviors', () => {
     );
   });
 
-  test('Turn RetryNotice offers model switch escape hatch on unavailable model and dedupes adjacent done-line state', async () => {
-    const followupSpy = vi.spyOn(api, 'followup').mockResolvedValue({
-      task: { taskId: 'tsk_fail' } as TaskSummary,
-      dispatched: true,
-    });
+  test('Turn RetryNotice replaces same-model retry loop with 换模型 escape hatch on model error and dedupes adjacent done-line state', async () => {
     const failedAttempt: AttemptView = {
       attemptId: 'att_fail_1',
       taskId: 'tsk_fail',
@@ -465,13 +490,10 @@ describe('Composer, NewThreadPage, Turn, and Pipelines UI behaviors', () => {
       );
     });
 
-    // RetryNotice explains unavailable model & provides switch-to-default and 换模型 actions.
+    // RetryNotice explains unavailable model and exposes ONLY 换模型 (no same-model retryTask loop or truncated resend).
     expect(host.querySelector('.nt-b')!.textContent).toContain('当前账号或端点不支持该模型');
     const buttons = [...host.querySelectorAll<HTMLButtonElement>('.nt-a button')];
-    const switchBtn = buttons.find((b) => b.textContent?.trim() === '切回默认模型重试')!;
-    const pickBtn = buttons.find((b) => b.textContent?.trim() === '换模型')!;
-    expect(switchBtn).toBeTruthy();
-    expect(pickBtn).toBeTruthy();
+    expect(buttons.map((b) => b.textContent?.trim())).toEqual(['换模型']);
 
     // Adjacent done-line omits duplicated failed state label while keeping finished time & token usage.
     const failedLabel = attemptStateLabel('failed');
@@ -480,22 +502,11 @@ describe('Composer, NewThreadPage, Turn, and Pipelines UI behaviors', () => {
     expect(doneLine.textContent).not.toContain(failedLabel);
     expect(doneLine.querySelector('[data-token-usage]')?.textContent).toContain('in 1.2k');
 
-    // Clicking 换模型 focuses Composer model select.
-    await act(async () => pickBtn.click());
+    // Clicking 换模型 focuses Composer model select so the user can pick another model and resend from Composer.
+    await act(async () => buttons[0].click());
     expect(document.activeElement).toBe(host.querySelector('select[aria-label="模型"]'));
 
-    // Clicking 切回默认模型重试 dispatches followup with safe fallback default model.
-    await act(async () => switchBtn.click());
-    expect(followupSpy).toHaveBeenCalledWith(
-      'tsk_fail',
-      expect.objectContaining({
-        message: 'Run tests with model',
-        mode: 'queue',
-        config: { model: 'claude-sonnet-4-5' },
-      }),
-    );
-
-    // Historical non-last failed turn without RetryNotice retains "已失败" in done-line.
+    // Historical non-last failed turn without RetryNotice retains failed state label in done-line.
     await act(async () => {
       root.render(
         h(

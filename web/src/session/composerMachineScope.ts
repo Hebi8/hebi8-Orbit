@@ -98,8 +98,43 @@ function shortenUnavailableReason(reason: string): string {
   return `${clean.slice(0, 23)}…`;
 }
 
+function collectMachineAdapterEntries(
+  mach: MachineView,
+  includePending: boolean,
+): { ready: ComposerAdapterOption[]; pending: ComposerAdapterOption[] } {
+  const probeByAdapter = new Map<SessionAdapter, AgentProbe>();
+  for (const ag of mach.agents ?? []) {
+    if (isSessionAdapter(ag.adapter)) probeByAdapter.set(ag.adapter, ag);
+  }
+  const legacySet = new Set<SessionAdapter>((mach.adapters ?? []).filter(isSessionAdapter));
+  const ready: ComposerAdapterOption[] = [];
+  const pending: ComposerAdapterOption[] = [];
+
+  for (const adapter of SessionAdapterValues) {
+    const probe = probeByAdapter.get(adapter);
+    if (probe) {
+      if (probe.enabled === false || probe.state === 'disabled') continue;
+      if (probe.state === 'ready') {
+        ready.push({ adapter, ready: true, state: 'ready', probe });
+      } else if (includePending && ATTENTION_STATES.has(probe.state)) {
+        pending.push({
+          adapter,
+          ready: false,
+          state: probe.state,
+          statusHint: pendingAdapterStatusHint(probe.state),
+          settingsUrl: settingsAgentDeepLink(mach.machineId, adapter),
+          probe,
+        });
+      }
+    } else if (legacySet.has(adapter)) {
+      ready.push({ adapter, ready: true, state: 'ready' });
+    }
+  }
+  return { ready, pending };
+}
+
 /**
- * Resolves the machine-scoped adapter candidates for Composer and NewThreadPage.
+ * Resolves machine-scoped adapter candidates for Composer and NewThreadPage.
  *
  * When `machineId` is bound:
  * - Strictly inspects ONLY that machine (never leaks adapters from other machines).
@@ -126,47 +161,14 @@ export function resolveMachineAdapterScope(
       }
       return { readyAdapters: [], options: [] };
     }
-
     const bound = list.find((m) => m.machineId === boundId);
     if (!bound || bound.transportMode === 'ssh_outbound') {
       return { readyAdapters: [], options: [] };
     }
-
-    const probeByAdapter = new Map<SessionAdapter, AgentProbe>();
-    for (const ag of bound.agents ?? []) {
-      if (isSessionAdapter(ag.adapter)) {
-        probeByAdapter.set(ag.adapter, ag);
-      }
-    }
-    const legacySet = new Set<SessionAdapter>((bound.adapters ?? []).filter(isSessionAdapter));
-
-    const readyOptions: ComposerAdapterOption[] = [];
-    const pendingOptions: ComposerAdapterOption[] = [];
-
-    for (const adapter of SessionAdapterValues) {
-      const probe = probeByAdapter.get(adapter);
-      if (probe) {
-        if (probe.enabled === false || probe.state === 'disabled') continue;
-        if (probe.state === 'ready') {
-          readyOptions.push({ adapter, ready: true, state: 'ready', probe });
-        } else if (ATTENTION_STATES.has(probe.state)) {
-          pendingOptions.push({
-            adapter,
-            ready: false,
-            state: probe.state,
-            statusHint: pendingAdapterStatusHint(probe.state),
-            settingsUrl: settingsAgentDeepLink(bound.machineId, adapter),
-            probe,
-          });
-        }
-      } else if (legacySet.has(adapter)) {
-        readyOptions.push({ adapter, ready: true, state: 'ready' });
-      }
-    }
-
+    const { ready, pending } = collectMachineAdapterEntries(bound, true);
     return {
-      readyAdapters: readyOptions.map((o) => o.adapter),
-      options: [...readyOptions, ...pendingOptions],
+      readyAdapters: ready.map((o) => o.adapter),
+      options: [...ready, ...pending],
     };
   }
 
@@ -175,30 +177,14 @@ export function resolveMachineAdapterScope(
   const readyOptions: ComposerAdapterOption[] = [];
   for (const mach of list) {
     if (mach.transportMode === 'ssh_outbound') continue;
-    const probeByAdapter = new Map<SessionAdapter, AgentProbe>();
-    for (const ag of mach.agents ?? []) {
-      if (isSessionAdapter(ag.adapter)) {
-        probeByAdapter.set(ag.adapter, ag);
-      }
-    }
-    const legacySet = new Set<SessionAdapter>((mach.adapters ?? []).filter(isSessionAdapter));
-    for (const adapter of SessionAdapterValues) {
-      if (seen.has(adapter)) continue;
-      const probe = probeByAdapter.get(adapter);
-      if (probe) {
-        if (probe.enabled !== false && probe.state === 'ready') {
-          seen.add(adapter);
-          readyOptions.push({ adapter, ready: true, state: 'ready', probe });
-        }
-      } else if (legacySet.has(adapter)) {
-        seen.add(adapter);
-        readyOptions.push({ adapter, ready: true, state: 'ready' });
-      }
+    for (const opt of collectMachineAdapterEntries(mach, false).ready) {
+      if (seen.has(opt.adapter)) continue;
+      seen.add(opt.adapter);
+      readyOptions.push(opt);
     }
   }
 
   if (isSessionAdapter(currentAdapter) && !seen.has(currentAdapter)) {
-    seen.add(currentAdapter);
     readyOptions.unshift({ adapter: currentAdapter, ready: true, state: 'ready' });
   }
   if (readyOptions.length === 0 && opts?.fallbackToDefault) {
@@ -223,23 +209,16 @@ export function buildMachineModelOptions(
   fallbackChoices?: readonly string[],
 ): ComposerModelOption[] {
   const probeList = probe?.models && probe.models.length > 0 ? probe.models : [];
-  const baseList =
-    probeList.length > 0
-      ? probeModels(probe, adapter, effectiveModel)
-      : fallbackChoices && fallbackChoices.length > 0
-        ? [
-            ...(effectiveModel.trim() && !fallbackChoices.includes(effectiveModel.trim())
-              ? [effectiveModel.trim()]
-              : []),
-            ...fallbackChoices,
-          ]
-        : probeModels(probe, adapter, effectiveModel);
+  const rawModels = probeModels(probe, adapter, effectiveModel);
+  const candidates = probeList.length > 0 || !fallbackChoices?.length
+    ? rawModels
+    : [...rawModels, ...fallbackChoices];
 
   const probeSet = new Set(probeList.map((m) => m.trim()).filter(Boolean));
   const seen = new Set<string>();
   const out: ComposerModelOption[] = [];
 
-  for (const raw of baseList) {
+  for (const raw of candidates) {
     const id = raw.trim();
     if (!id || seen.has(id)) continue;
     seen.add(id);
@@ -383,31 +362,6 @@ export function isModelUnavailableError(
   const isConfigApplyFailed =
     code.toUpperCase() === 'CONFIG_APPLY_FAILED' || combined.includes('config_apply_failed');
   return isConfigApplyFailed && (/\bmodel\b/.test(combined) || combined.includes('模型'));
-}
-
-/**
- * Picks a safe available fallback model on the current machine probe that differs from the failing model.
- * Prefers `probe.defaultModel` first, then the first available model in `probe.models`.
- */
-export function pickSafeFallbackModel(
-  probe: AgentProbe | undefined,
-  currentModel?: string | null,
-): string | undefined {
-  if (!probe) return undefined;
-  const probeDef = probe.defaultModel?.trim() ?? '';
-  const failing = (currentModel ?? '').trim() || probeDef;
-  const candidates: string[] = [];
-  if (probeDef) candidates.push(probeDef);
-  for (const raw of probe.models ?? []) {
-    const id = raw.trim();
-    if (id && !candidates.includes(id)) candidates.push(id);
-  }
-  for (const cand of candidates) {
-    if (cand === failing) continue;
-    if (isModelUnavailable(probe, cand)) continue;
-    return cand;
-  }
-  return undefined;
 }
 
 /**

@@ -35,7 +35,6 @@ import { CrossDirSessionCards, type CrossDirSessionItem } from '../components/PA
 import { StatusMark } from '../components/StatusMark';
 import { scheduleAttemptRawCatchup, useAttemptRaw, useMdLinkRecommendedSshHost } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
-import { findAgentProbe } from '../lib/agentCaps';
 import { deliveryInlineImages, deliveryReusableArtifacts } from '../lib/artifacts';
 import {
   PA_PROJECT_ID,
@@ -78,7 +77,6 @@ import { Segments } from './Segments';
 import {
   focusComposerModelSelector,
   isModelUnavailableError,
-  pickSafeFallbackModel,
 } from './composerMachineScope';
 import {
   ContextInjectionRail,
@@ -215,37 +213,17 @@ function usePromptFor(attempt: AttemptView, tl: TaskTimelineResponse): { text: s
 
 function RetryNotice({
   attempt,
-  tl,
-  machines,
+  taskId,
   needsVerify,
 }: {
   attempt: AttemptView;
-  tl: TaskTimelineResponse;
-  machines?: readonly MachineView[];
+  taskId: string;
   needsVerify: boolean;
 }) {
   const qc = useQueryClient();
   const resting = useResting();
   const noticeRef = useRef<HTMLDivElement | null>(null);
-  const taskId = tl.task.taskId;
   const modelUnavailable = !needsVerify && isModelUnavailableError(attempt.errorCode, attempt.errorDetail);
-  const activeProbe = useMemo(
-    () => (modelUnavailable ? findAgentProbe(machines, attempt.machineId, attempt.adapter) : undefined),
-    [modelUnavailable, machines, attempt.machineId, attempt.adapter],
-  );
-  const safeFallbackModel = useMemo(
-    () => (modelUnavailable ? pickSafeFallbackModel(activeProbe, tl.runtimeConfig?.model) : undefined),
-    [modelUnavailable, activeProbe, tl.runtimeConfig?.model],
-  );
-  const retryPrompt = attempt.promptText?.trim() || (attempt.triggerKind === 'initial' ? tl.task.goal.trim() : '');
-  const hasRetryPayload = Boolean(retryPrompt || attempt.attachments?.length);
-  const canSwitchAndRetry = Boolean(
-    modelUnavailable && safeFallbackModel && hasRetryPayload && attempt.triggerKind !== 'annotation_batch',
-  );
-  const invalidateAfterRetry = () => {
-    void qc.invalidateQueries({ queryKey: ['task-timeline', taskId] });
-    void qc.invalidateQueries({ queryKey: ['bootstrap'] });
-  };
   const retry = useMutation({
     mutationFn: () =>
       api.retryTask(taskId, {
@@ -254,28 +232,11 @@ function RetryNotice({
       }),
     onSuccess: (res) => {
       toast(res.dispatched === false ? 'Hub 已入账 · 等待送达 Runner…' : '已发起重试');
-      invalidateAfterRetry();
+      void qc.invalidateQueries({ queryKey: ['task-timeline', taskId] });
+      void qc.invalidateQueries({ queryKey: ['bootstrap'] });
     },
     onError: (e) => toast(errMsg(e), 'err'),
   });
-  const retryWithFallback = useMutation({
-    mutationFn: () =>
-      api.followup(taskId, {
-        message: retryPrompt,
-        mode: 'queue',
-        config: { model: safeFallbackModel! },
-        attachments: attempt.attachments?.length ? attempt.attachments : undefined,
-        referencedTaskIds: attempt.refTasks?.length ? attempt.refTasks.map((r) => r.taskId) : undefined,
-      }),
-    onSuccess: (res) => {
-      toast(res.dispatched === false ? `已切换为 ${safeFallbackModel} · 等待送达 Runner…` : `已切换为 ${safeFallbackModel} 并重试`);
-      invalidateAfterRetry();
-    },
-    onError: (e) => toast(errMsg(e), 'err'),
-  });
-  const fallbackLabel =
-    safeFallbackModel === activeProbe?.defaultModel?.trim() ? '切回默认模型重试' : `改用 ${safeFallbackModel ?? ''} 重试`;
-  const busy = retry.isPending || retryWithFallback.isPending;
   return (
     <div ref={noticeRef} className={`it nt ${needsVerify ? '' : 'bad'}`}>
       <div className="nt-h">
@@ -288,7 +249,7 @@ function RetryNotice({
           '工作区可能有没提交的改动，看一眼再继续。'
         ) : modelUnavailable ? (
           <>
-            <div>当前账号或端点不支持该模型，请切换其他模型后重试。</div>
+            <div>当前账号或端点不支持该模型，请切换其他模型后从下方输入框重新发送。</div>
             {attempt.errorDetail && <div className="faint" style={{ fontSize: 11.5, marginTop: 2 }}>{attempt.errorDetail}</div>}
           </>
         ) : (
@@ -297,19 +258,14 @@ function RetryNotice({
       </div>
       <div className="nt-a">
         {modelUnavailable ? (
-          <>
-            {canSwitchAndRetry && safeFallbackModel && (
-              <button type="button" className="btn pri" disabled={resting || busy} title={`切换为 ${safeFallbackModel} 并重新发送`} onClick={() => retryWithFallback.mutate()}>
-                {fallbackLabel}
-              </button>
-            )}
-            <button type="button" className={canSwitchAndRetry ? 'btn' : 'btn pri'} disabled={resting || busy} onClick={() => focusComposerModelSelector(noticeRef.current, taskId)}>
-              换模型
-            </button>
-            <button type="button" className="btn ghost" disabled={resting || busy} onClick={() => retry.mutate()}>
-              重试
-            </button>
-          </>
+          <button
+            type="button"
+            className="btn pri"
+            disabled={resting}
+            onClick={() => focusComposerModelSelector(noticeRef.current, taskId)}
+          >
+            换模型
+          </button>
         ) : (
           <button type="button" className="btn pri" disabled={resting || retry.isPending} onClick={() => retry.mutate()}>
             重试
@@ -1113,8 +1069,7 @@ export const Turn = memo(function Turn({
             {showRetryNotice && (
               <RetryNotice
                 attempt={attempt}
-                tl={tl}
-                machines={machines ?? parentLinkCtx.machines}
+                taskId={tl.task.taskId}
                 needsVerify={attempt.state === 'needs_verification'}
               />
             )}

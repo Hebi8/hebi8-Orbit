@@ -37,6 +37,7 @@ import {
 import { useAnchoredPopover } from '../lib/popover';
 import { formatQuotaResetTime, resolveAgentQuota } from '../lib/quota';
 import { toast } from '../store/useWorkbenchStore';
+import { getModelUnavailableReason } from './composerMachineScope';
 
 export type ComposerIndicatorMode = 'context' | 'quota';
 
@@ -183,12 +184,14 @@ export function usePromptAttachmentUploader({
 
 /** Shared IME-safe inline custom model ID editor used by desktop pill and mobile sheet. */
 export function useCustomModelEditor({
+  activeProbe,
   effectiveModel,
   effectiveAdapter,
   machineId,
   isCurrentCustom,
   onModelChange,
 }: {
+  activeProbe?: AgentProbe;
   effectiveModel: string;
   effectiveAdapter: string;
   machineId?: string;
@@ -228,11 +231,15 @@ export function useCustomModelEditor({
       handledRef.current = true;
       const trimmed = (rawValue ?? inputRef.current?.value ?? draft).trim();
       setEditing(false);
-      if (trimmed) {
-        onModelChange(trimmed);
+      if (!trimmed) return;
+      const unavailableReason = getModelUnavailableReason(activeProbe, trimmed);
+      if (unavailableReason) {
+        toast(`模型 ${trimmed} 不可用：${unavailableReason}`, 'err');
+        return;
       }
+      onModelChange(trimmed);
     },
-    [draft, onModelChange],
+    [activeProbe, draft, onModelChange],
   );
 
   const cancel = useCallback(() => {
