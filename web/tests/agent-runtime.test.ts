@@ -5,12 +5,13 @@ import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, expect, test, vi } from 'vitest';
 import type { AgentAuthSessionView, AgentProbe, MachineView } from '../src/generated/protocol';
-import { AgentAuthCard, agentDisplayName, loginCommandFor, useAgentAuthFlow } from '../src/components/AgentAuthCard';
+import { AgentAuthCard, agentDisplayName, isApiKeyMethod, loginCommandFor, useAgentAuthFlow } from '../src/components/AgentAuthCard';
 import { SettingsAgentsSection } from '../src/pages/settings/SettingsAgentsSection';
-import { ApiError, api } from '../src/lib/api';
+import { ApiError, api, type AgentAuthSessionExt, type AgentProbeExt } from '../src/lib/api';
 import {
   ADAPTER_LABELS,
   classifyPermissionMode,
+  collectDiscoveredModels,
   defaultModeFor,
   effortLabel,
   isReadableAgentEnvKey,
@@ -19,6 +20,7 @@ import {
   probeEfforts,
   validateAgentEnvKey,
 } from '../src/lib/agentCaps';
+import { summarizeAgentAttention } from '../src/pages/settings/settingsHelpers';
 import { useWorkbenchStore } from '../src/store/useWorkbenchStore';
 import { clickEl, findButton, flush, forbidLiveFetch, setInputValue } from './support/machinesSection.mjs';
 import {
@@ -866,6 +868,524 @@ test('AgentAuthCard handles auth_terminal_required guidance, live-WS polling wit
     expect(fetchSpy).not.toHaveBeenCalled();
   } finally {
     vi.useRealTimers();
+    act(() => root.unmount());
+    container.remove();
+    globalThis.fetch = origFetch;
+    window.localStorage.clear();
+    vi.restoreAllMocks();
+  }
+});
+
+test('Batch A: auth session survives unmount & restores on return, renders CLI outputTail fallbacks, fixes API key heuristics & callback hints', async () => {
+  (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const origFetch = globalThis.fetch;
+  const fetchSpy = forbidLiveFetch();
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  useWorkbenchStore.setState({ agentAuthSessionsById: {}, wsStatus: 'live' });
+
+  const codexProbe: AgentProbeExt = { adapter: 'codex', state: 'needs_login', enabled: true };
+  const claudeProbe: AgentProbeExt = { adapter: 'claude', state: 'needs_login', enabled: true };
+  const agyProbe: AgentProbeExt = { adapter: 'agy', state: 'needs_login', enabled: true };
+  const machine: MachineView = {
+    machineId: 'hub-node',
+    displayName: 'Hub Node',
+    role: 'full',
+    os: 'linux',
+    transportMode: 'local_ws',
+    status: 'online',
+    capabilities: ['code'],
+    runnerCapabilities: ['agents.v1', 'agent_auth.v1'],
+    adapters: ['codex', 'claude', 'agy'],
+    agents: [codexProbe, claudeProbe, agyProbe],
+    resources: {},
+    updatedAt: Date.now(),
+  };
+
+  try {
+    // 1. isApiKeyMethod only returns true for explicit API key methods; unknown input_required defaults to code/URL.
+    expect(
+      isApiKeyMethod({
+        sessionId: 's1',
+        machineId: 'hub-node',
+        adapter: 'codex',
+        status: 'input_required',
+        version: 1,
+        updatedAt: Date.now(),
+      }),
+    ).toBe(false);
+    expect(
+      isApiKeyMethod({
+        sessionId: 's2',
+        machineId: 'hub-node',
+        adapter: 'codex',
+        status: 'input_required',
+        selectedMethodId: 'custom_oauth',
+        authMethods: [{ id: 'custom_oauth', name: 'OAuth Flow', kind: 'oauth' }],
+        version: 1,
+        updatedAt: Date.now(),
+      }),
+    ).toBe(false);
+    expect(
+      isApiKeyMethod({
+        sessionId: 's3',
+        machineId: 'hub-node',
+        adapter: 'codex',
+        status: 'input_required',
+        selectedMethodId: 'openai_api_key',
+        authMethods: [{ id: 'openai_api_key', name: 'OpenAI API Key', kind: 'api_key' }],
+        version: 1,
+        updatedAt: Date.now(),
+      }),
+    ).toBe(true);
+
+    // 2. Unmounting SettingsAgentsSection (switching tabs or closing Settings) MUST NOT call cancelAgentAuth,
+    // and remounting automatically restores the active session from store; switching method or clicking 取消 cancels it.
+    const activeCodexSess: AgentAuthSessionExt = {
+      sessionId: 'auth_codex_persist',
+      machineId: 'hub-node',
+      adapter: 'codex',
+      status: 'authorization',
+      selectedMethodId: 'codex_device_auth',
+      authorizationUrl: 'https://auth.openai.com/codex/device',
+      outputTail: 'Open https://auth.openai.com/codex/device\nEnter code: WXYZ-9876',
+      version: 2,
+      updatedAt: Date.now(),
+    };
+    const methodListSess: AgentAuthSessionView = {
+      sessionId: 'auth_codex_methods_2',
+      machineId: 'hub-node',
+      adapter: 'codex',
+      status: 'auth_methods',
+      authMethods: [
+        { id: 'codex_device_auth', name: 'Device Auth', kind: 'oauth' },
+        { id: 'api_key', name: 'API Key', kind: 'api_key' },
+      ],
+      version: 1,
+      updatedAt: Date.now() + 10,
+    };
+
+    const startSpy = vi
+      .spyOn(api, 'startAgentAuth')
+      .mockResolvedValueOnce({ session: activeCodexSess })
+      .mockResolvedValueOnce({ session: methodListSess });
+    const cancelSpy = vi.spyOn(api, 'cancelAgentAuth').mockResolvedValue({
+      session: { ...activeCodexSess, status: 'cancelled', version: 3 },
+    });
+    vi.spyOn(api, 'listMachines').mockResolvedValue([machine]);
+    vi.spyOn(api, 'getGlobalAgentDefaults').mockResolvedValue({ agentDefaults: {} });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const renderSection = (initialAdapter: 'codex' | 'claude' = 'codex') =>
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(SettingsAgentsSection, {
+          machines: [machine],
+          initialAgentDefaults: {},
+          scope: 'hub-node',
+          initialAdapter,
+          onScopeChange: () => {},
+          onOpenPair: () => {},
+          onRefreshAgents: () => {},
+        }),
+      );
+
+    await act(async () => {
+      root.render(renderSection('codex'));
+      await flush(20);
+    });
+    await clickEl(findButton(container, '登录', true)!, 20);
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    // Missing userCode in authorization renders CLI outputTail fallback block!
+    const tailEl = container.querySelector('[data-auth-output-tail="true"]');
+    expect(tailEl?.textContent).toContain('WXYZ-9876');
+
+    // Switch adapter tab to claude (unmounts codex AgentDetailPane) -> MUST NOT cancel backend session!
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="claude"]')!, 15);
+    expect(cancelSpy).not.toHaveBeenCalled();
+
+    // Unmount entire SettingsAgentsSection (simulating closing Settings modal) -> STILL MUST NOT cancel!
+    await act(async () => {
+      root.render(createElement('div'));
+      await flush(15);
+    });
+    expect(cancelSpy).not.toHaveBeenCalled();
+
+    // Re-mount on codex -> automatically restores the active auth card from store without calling startAgentAuth again!
+    await act(async () => {
+      root.render(renderSection('codex'));
+      await flush(20);
+    });
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('.ag-auth-card')).not.toBeNull();
+    expect(container.querySelector('[data-auth-output-tail="true"]')?.textContent).toContain('WXYZ-9876');
+
+    // Clicking 「切换其他登录方式」 cancels previous session and re-fetches method list.
+    await clickEl(findButton(container, '切换其他登录方式', true)!, 20);
+    expect(cancelSpy).toHaveBeenCalledWith('hub-node', 'codex', 'auth_codex_persist');
+    expect(startSpy).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain('Device Auth');
+
+    // Explicit 「取消」 cancels active session and clears store so remount stays closed.
+    await clickEl(findButton(container, '取消', true)!, 20);
+    expect(cancelSpy).toHaveBeenCalledWith('hub-node', 'codex', 'auth_codex_methods_2');
+    await act(async () => {
+      root.render(createElement('div'));
+      await flush(10);
+    });
+    await act(async () => {
+      root.render(renderSection('codex'));
+      await flush(15);
+    });
+    expect(container.querySelector('.ag-auth-card')).toBeNull();
+
+    // 3. Honest API Key button copy ('保存凭据'), agy & claude OAuth callback hints, and error outputTail fallback.
+    await act(async () => {
+      root.render(
+        createElement(AgentAuthCard, {
+          machine,
+          probe: codexProbe,
+          session: {
+            sessionId: 'auth_apikey_1',
+            machineId: 'hub-node',
+            adapter: 'codex',
+            status: 'input_required',
+            selectedMethodId: 'api_key',
+            authMethods: [{ id: 'api_key', name: 'API Key', kind: 'api_key' }],
+            version: 2,
+            updatedAt: Date.now(),
+          },
+          legacyFallback: false,
+          starting: false,
+          onStart: async () => {},
+          onCancel: async () => {},
+          onRefreshDone: () => {},
+        }),
+      );
+      await flush(10);
+    });
+    expect(findButton(container, '保存凭据', true)).toBeDefined();
+    expect(findButton(container, '验证并登录', true)).toBeUndefined();
+
+    // agy & claude callback hints + error outputTail.
+    await act(async () => {
+      root.render(
+        createElement(AgentAuthCard, {
+          machine,
+          probe: agyProbe,
+          session: {
+            sessionId: 'auth_agy_cb',
+            machineId: 'hub-node',
+            adapter: 'agy',
+            status: 'input_required',
+            version: 2,
+            updatedAt: Date.now(),
+          },
+          legacyFallback: false,
+          starting: false,
+          onStart: async () => {},
+          onCancel: async () => {},
+          onRefreshDone: () => {},
+        }),
+      );
+      await flush(10);
+    });
+    expect(container.textContent).toContain('Google 授权');
+    expect(container.querySelector<HTMLInputElement>('input.ag-auth-input')?.type).toBe('text');
+
+    const errWithTail: AgentAuthSessionExt = {
+      sessionId: 'auth_claude_err',
+      machineId: 'hub-node',
+      adapter: 'claude',
+      status: 'error',
+      error: 'OAuth handshake failed',
+      outputTail: 'Error: ECONNREFUSED 127.0.0.1:54321 callback listener',
+      version: 3,
+      updatedAt: Date.now(),
+    };
+    await act(async () => {
+      root.render(
+        createElement(AgentAuthCard, {
+          machine,
+          probe: claudeProbe,
+          session: errWithTail,
+          legacyFallback: false,
+          starting: false,
+          onStart: async () => {},
+          onCancel: async () => {},
+          onRefreshDone: () => {},
+        }),
+      );
+      await flush(10);
+    });
+    expect(container.querySelector('[data-auth-output-tail="true"]')?.textContent).toContain('ECONNREFUSED');
+
+    await act(async () => {
+      root.render(
+        createElement(AgentAuthCard, {
+          machine,
+          probe: claudeProbe,
+          session: {
+            sessionId: 'auth_claude_cb',
+            machineId: 'hub-node',
+            adapter: 'claude',
+            status: 'authorization',
+            authorizationUrl: 'https://claude.ai/oauth/authorize?code=true',
+            acceptsCode: true,
+            version: 2,
+            updatedAt: Date.now(),
+          },
+          legacyFallback: false,
+          starting: false,
+          onStart: async () => {},
+          onCancel: async () => {},
+          onRefreshDone: () => {},
+        }),
+      );
+      await flush(10);
+    });
+    expect(container.textContent).toContain('localhost');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+    globalThis.fetch = origFetch;
+    window.localStorage.clear();
+    vi.restoreAllMocks();
+  }
+});
+
+test('Batch B & C: Pi authProviders removal, 1-token livePrompt + persistent lastTest, model isolation, diagnostics, draft cache, and readable URL unset', async () => {
+  (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const origFetch = globalThis.fetch;
+  const fetchSpy = forbidLiveFetch();
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  window.localStorage.clear();
+
+  try {
+    const longError = `${'MiniMax overseas endpoint rejected key (HTTP 401): '.repeat(5)}\nSwitch to minimax-cn.`;
+    const piProbe: AgentProbeExt = {
+      adapter: 'pi',
+      state: 'ready',
+      enabled: true,
+      mainCli: '/usr/local/bin/pi',
+      mainCliVersion: '1.12.0',
+      bridgeBin: '/opt/pi-acp',
+      bridgeVersion: '0.3.6',
+      defaultModel: 'minimax-cn/MiniMax-M1',
+      models: ['minimax-cn/MiniMax-M1', 'minimax/MiniMax-M1-Intl'],
+      unavailableModels: { 'minimax/MiniMax-M1-Intl': '海外站凭据已失效' },
+      envKeys: ['MINIMAX_BASE_URL'],
+      readableEnv: { MINIMAX_BASE_URL: 'https://api.minimaxi.com/v1' },
+      authProviders: [
+        { providerId: 'minimax', name: 'MiniMax Overseas', kind: 'auth_store', removable: true },
+        { providerId: 'minimax-cn', name: 'MiniMax CN', kind: 'env', label: 'MINIMAX_CN_API_KEY', removable: false },
+      ],
+      lastTest: { ok: false, at: Date.now() - 60_000, live: true, model: 'minimax/MiniMax-M1-Intl', error: longError },
+    };
+    const codexMissingNpm: AgentProbeExt = {
+      adapter: 'codex',
+      state: 'missing_bridge',
+      hintCode: 'missing_npm',
+      canInstall: true,
+      enabled: true,
+    };
+    const claudeErrorProbe: AgentProbeExt = {
+      adapter: 'claude',
+      state: 'error',
+      detail: 'API key rejected by upstream',
+      enabled: true,
+    };
+    const opencodeNoPrefill: AgentProbeExt = {
+      adapter: 'opencode',
+      state: 'not_installed',
+      hintCode: 'missing_main_cli',
+      canInstall: true,
+      enabled: true,
+    };
+
+    const hubNode: MachineView = {
+      machineId: 'hub-node',
+      displayName: 'Hub Node',
+      role: 'full',
+      os: 'linux',
+      transportMode: 'local_ws',
+      status: 'online',
+      capabilities: ['code'],
+      runnerCapabilities: ['agents.v1', 'agent_auth.v1'],
+      adapters: ['pi'],
+      agents: [piProbe, codexMissingNpm, claudeErrorProbe, opencodeNoPrefill],
+      resources: {},
+      updatedAt: Date.now(),
+    };
+    const workerNode: MachineView = {
+      machineId: 'worker-node',
+      displayName: 'Worker Node',
+      role: 'worker',
+      os: 'linux',
+      transportMode: 'remote_ws',
+      status: 'online',
+      capabilities: ['code'],
+      runnerCapabilities: ['agents.v1'],
+      adapters: ['pi'],
+      agents: [
+        {
+          adapter: 'pi',
+          state: 'ready',
+          enabled: true,
+          models: ['remote-only/model-x'],
+          defaultModel: 'remote-only/model-x',
+        },
+      ],
+      resources: {},
+      updatedAt: Date.now(),
+    };
+
+    // 1. Per-machine model isolation excludes other machines & unavailableModels; _global aggregates.
+    expect(collectDiscoveredModels([hubNode, workerNode], 'pi', '', hubNode)).toEqual(['minimax-cn/MiniMax-M1']);
+    expect(collectDiscoveredModels([hubNode, workerNode], 'pi', '')).toEqual([
+      'minimax-cn/MiniMax-M1',
+      'remote-only/model-x',
+    ]);
+
+    // 2. Attention summary counts enabled needs_login / error on online exec machines only.
+    expect(summarizeAgentAttention([hubNode, workerNode])).toEqual({ count: 1, needsLoginCount: 0, errorCount: 1 });
+
+    vi.spyOn(api, 'listMachines').mockResolvedValue([hubNode, workerNode]);
+    vi.spyOn(api, 'getGlobalAgentDefaults').mockResolvedValue({ agentDefaults: {} });
+    const logoutSpy = vi.spyOn(api, 'logoutMachineAgent').mockResolvedValue({ cleared: ['minimax'], probe: piProbe });
+    const liveTestSpy = vi.spyOn(api, 'testMachineAgent').mockResolvedValue({
+      machineId: 'hub-node',
+      adapter: 'pi',
+      agents: hubNode.agents!,
+      probe: {
+        ...piProbe,
+        lastTest: { ok: true, at: Date.now(), latencyMs: 512, live: true, model: 'minimax-cn/MiniMax-M1' },
+      } as AgentProbeExt,
+    });
+    const installFailSpy = vi.spyOn(api, 'installMachineAgent').mockRejectedValueOnce(new Error('network timeout'));
+    const updateSpy = vi.spyOn(api, 'updateMachineAgent').mockResolvedValue({
+      machineId: 'hub-node',
+      adapter: 'pi',
+      agents: hubNode.agents!,
+      probe: piProbe,
+    });
+    const onRefreshAgents = vi.fn();
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(SettingsAgentsSection, {
+            machines: [hubNode, workerNode],
+            initialAgentDefaults: {},
+            scope: 'hub-node',
+            initialAdapter: 'pi',
+            onScopeChange: () => {},
+            onOpenPair: () => {},
+            onRefreshAgents,
+          }),
+        ),
+      );
+      await flush(20);
+    });
+
+    // 3. authProviders displays both providers & removes removable provider via logoutMachineAgent.
+    expect(container.querySelector('[data-auth-provider="minimax"]')?.textContent).toContain('凭据库');
+    expect(container.querySelector('[data-auth-provider="minimax-cn"]')?.textContent).toContain('环境变量');
+    expect(container.querySelector('button[aria-label="移除凭据 minimax-cn"]')).toBeNull();
+    await clickEl(container.querySelector<HTMLButtonElement>('button[aria-label="移除凭据 minimax"]')!, 15);
+    expect(logoutSpy).toHaveBeenCalledWith('hub-node', 'pi', 'minimax');
+    expect(onRefreshAgents).toHaveBeenCalled();
+
+    // 4. Persistent lastTest expands long error & 1-token livePrompt updates verdict immediately.
+    expect(container.querySelector('[data-agent-last-test="true"]')?.textContent).toContain('实测推理未通过');
+    await clickEl(findButton(container, '展开完整错误', true)!, 10);
+    expect(container.querySelector('[data-last-test-error="true"]')?.textContent).toContain('Switch to minimax-cn.');
+
+    await clickEl(findButton(container, '实测可用性', true)!, 15);
+    expect(liveTestSpy).toHaveBeenCalledWith('hub-node', 'pi', {
+      livePrompt: true,
+      model: 'minimax-cn/MiniMax-M1',
+    });
+    expect(container.querySelector('[data-agent-last-test="true"]')?.textContent).toContain('实测推理通过');
+
+    // 5. Dirty-aware Save + cross-tab draft cache + clearing readable URL puts key into unsetEnv.
+    const saveBtnClean = findButton(container, '保存', true) as HTMLButtonElement;
+    expect(saveBtnClean.classList.contains('pri')).toBe(false);
+    expect(saveBtnClean.disabled).toBe(true);
+
+    const modelInput = container.querySelector<HTMLInputElement>('input[aria-label="Pi 默认模型"]')!;
+    const datalistOpts = [...container.querySelectorAll('datalist option')].map((o) => o.getAttribute('value'));
+    expect(datalistOpts).toEqual(['minimax-cn/MiniMax-M1']);
+    expect(datalistOpts).not.toContain('remote-only/model-x');
+    expect(datalistOpts).not.toContain('minimax/MiniMax-M1-Intl');
+
+    await setInputValue(modelInput, 'minimax-cn/MiniMax-M2');
+    expect((findButton(container, '保存', true) as HTMLButtonElement).classList.contains('pri')).toBe(true);
+    expect(container.querySelector('[data-unsaved-hint="true"]')?.textContent).toContain('默认模型');
+
+    // Switch to claude (error state retains 重新登录 / 切换凭据) & codex (missing_npm disables 一键安装) & opencode (install fail refreshes + empty AgentPrefillMenu hidden).
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="claude"]')!, 15);
+    expect(findButton(container, '重新登录 / 切换凭据', true)).toBeDefined();
+
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="codex"]')!, 15);
+    const missingNpmBtn = findButton(container, '一键安装', true) as HTMLButtonElement;
+    expect(missingNpmBtn.disabled).toBe(true);
+    expect(container.textContent).toContain('Node.js / npm');
+
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="opencode"]')!, 15);
+    expect(findButton(container, '从其他配置预填')).toBeUndefined();
+    const refreshBeforeFail = onRefreshAgents.mock.calls.length;
+    await clickEl(findButton(container, '一键安装', true)!, 15);
+    expect(installFailSpy).toHaveBeenCalledWith('hub-node', 'opencode');
+    expect(onRefreshAgents.mock.calls.length).toBeGreaterThan(refreshBeforeFail);
+
+    // Switch back to pi -> cached unsaved model draft is preserved!
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="pi"]')!, 15);
+    expect(container.querySelector<HTMLInputElement>('input[aria-label="Pi 默认模型"]')!.value).toBe('minimax-cn/MiniMax-M2');
+
+    // Clearing readable URL env var puts it into unsetEnv on Save.
+    await clickEl(container.querySelector<HTMLButtonElement>('button[aria-label="更新环境变量 MINIMAX_BASE_URL"]')!, 10);
+    const baseUrlIn = container.querySelector<HTMLInputElement>('input[aria-label="更新环境变量 MINIMAX_BASE_URL 的值"]')!;
+    await setInputValue(baseUrlIn, '');
+    await clickEl(findButton(container, '保存', true)!, 15);
+    expect(updateSpy).toHaveBeenLastCalledWith('hub-node', 'pi', {
+      defaultModel: 'minimax-cn/MiniMax-M2',
+      unsetEnv: ['MINIMAX_BASE_URL'],
+    });
+
+    // 6. Worker scope tucks env inheritance note into <OrbitUiInfo> (?) trigger (no inline .ag-field-note prose).
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(SettingsAgentsSection, {
+            machines: [hubNode, workerNode],
+            initialAgentDefaults: {
+              pi: { adapter: 'pi', envKeys: ['SECRET_KEY'] },
+            },
+            scope: 'worker-node',
+            initialAdapter: 'pi',
+            onScopeChange: () => {},
+            onOpenPair: () => {},
+            onRefreshAgents,
+          }),
+        ),
+      );
+      await flush(15);
+    });
+    expect(container.querySelector('button[aria-label="查看「仅执行机器环境变量规则」详情"]')).not.toBeNull();
+    expect(container.querySelector('.ag-field-note')).toBeNull();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  } finally {
     act(() => root.unmount());
     container.remove();
     globalThis.fetch = origFetch;

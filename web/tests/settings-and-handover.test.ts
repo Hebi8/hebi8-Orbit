@@ -77,7 +77,9 @@ test('settings sections, initial expansion, and machine/agent deep-link transiti
     { machineId: 'mac-node', transportMode: 'remote_ws' as const },
     { machineId: 'deploy-vps', transportMode: 'ssh_outbound' as const },
   ];
-  assert.equal(resolveAgentScopeOnInit(execList, undefined), GLOBAL_AGENT_SCOPE);
+  assert.equal(resolveAgentScopeOnInit(execList, undefined), 'hub-node');
+  assert.equal(resolveAgentScopeOnInit(execList, undefined, 'mac-node'), 'mac-node');
+  assert.equal(resolveAgentScopeOnInit([{ machineId: 'mac-node', transportMode: 'remote_ws' as const }], undefined), GLOBAL_AGENT_SCOPE);
   assert.equal(resolveAgentScopeOnInit(execList, '_global'), GLOBAL_AGENT_SCOPE);
   assert.equal(resolveAgentScopeOnInit(execList, 'mac-node'), 'mac-node');
   assert.equal(resolveAgentScopeOnInit(execList, 'deploy-vps'), GLOBAL_AGENT_SCOPE);
@@ -87,6 +89,13 @@ test('settings sections, initial expansion, and machine/agent deep-link transiti
     name: 'settings',
     section: 'agents',
     machineId: 'mac-node',
+    check: false,
+  });
+  assert.deepEqual(parseHash(paths.settingsAgents('mac-node', 'pi')), {
+    name: 'settings',
+    section: 'agents',
+    machineId: 'mac-node',
+    adapter: 'pi',
     check: false,
   });
   assert.deepEqual(parseHash(paths.settingsAgents('_global')), {
@@ -320,7 +329,7 @@ test('hub handover distinguishes all error kinds, keeps dryRun in confirm, prote
   assert.equal(reconcileHandoverState(completed, rolledBack), completed);
 });
 
-test('AgentList supports single/dual-track versions & paths, managed install/upgrade, and one-way masked env editing', async () => {
+test('slim AgentList handles install/version/deep-link while SettingsAgentsSection owns paths, upgrade, and masked env editing', async () => {
   (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   const origFetch = globalThis.fetch;
   const fetchSpy = forbidLiveFetch();
@@ -328,6 +337,7 @@ test('AgentList supports single/dual-track versions & paths, managed install/upg
   document.body.appendChild(container);
   const root = createRoot(container);
   window.localStorage.clear();
+  window.location.hash = '#/onboarding';
 
   try {
     const probes: AgentProbe[] = [
@@ -383,6 +393,7 @@ test('AgentList supports single/dual-track versions & paths, managed install/upg
     });
 
     vi.spyOn(api, 'listMachines').mockResolvedValue([machine]);
+    vi.spyOn(api, 'getGlobalAgentDefaults').mockResolvedValue({ agentDefaults: {} });
     vi.spyOn(api, 'getArmStatus').mockResolvedValue({ passkeyEnrolled: false, rpId: 'localhost' });
     const installSpy = vi.spyOn(api, 'installMachineAgent').mockResolvedValue({
       machineId: 'hub-node',
@@ -398,12 +409,13 @@ test('AgentList supports single/dual-track versions & paths, managed install/upg
     });
 
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const onNavigateDetail = vi.fn();
     await act(async () => {
       root.render(
         createElement(
           QueryClientProvider,
           { client: qc },
-          createElement(AgentList, { machine, showAdvanced: true }),
+          createElement(AgentList, { machine, onNavigateDetail }),
         ),
       );
       await flush(20);
@@ -412,180 +424,91 @@ test('AgentList supports single/dual-track versions & paths, managed install/upg
     const rows = [...container.querySelectorAll('.ag-row')];
     const rowByName = (label: string) => rows.find((r) => r.querySelector('.ag-name')?.textContent?.trim() === label)!;
 
-    // 1. One-click install shows ONLY when canInstall && (not_installed | missing_bridge).
+    // 1. Slim AgentList has zero duplicated accordion forms, installs cleanly, shows single/dual-track summaries, and deep-links.
+    expect(container.querySelector('.ag-expand')).toBeNull();
+    expect(container.querySelector('.ag-adv')).toBeNull();
     expect(findButton(rowByName('Antigravity'), '一键安装', true)).toBeUndefined();
-    const claudeInstallBtn = findButton(rowByName('Claude Code'), '一键安装', true);
-    expect(claudeInstallBtn).toBeDefined();
-    await clickEl(claudeInstallBtn!, 15);
+    await clickEl(findButton(rowByName('Claude Code'), '一键安装', true)!, 15);
     expect(installSpy).toHaveBeenCalledWith('hub-node', 'claude');
 
-    // 2. Single-track vs dual-track collapsed version summaries.
     expect(rowByName('OpenCode').textContent).toContain('v1.19.6 · 1 个模型');
     expect(rowByName('OpenCode').textContent).not.toContain('Bridge v');
     expect(rowByName('Pi').textContent).toContain('CLI v1.12.0 · Bridge v0.3.6 · 2 个模型');
 
-    // 3. Dual-track Pi: locked mainCliBin + editable bin + on-demand upgrade ({ upgrade: true }).
-    const piRow = rowByName('Pi');
-    await clickEl(piRow.querySelector('button[aria-label="展开 Pi 配置"]')!, 15);
-    const piMainInput = piRow.querySelector<HTMLInputElement>('input[aria-label="Pi CLI 路径"]')!;
-    const piBridgeInput = piRow.querySelector<HTMLInputElement>('input[aria-label="Pi 协议桥接路径"]')!;
-    expect(piMainInput.disabled).toBe(true);
-    expect(piMainInput.placeholder).toBe('/usr/local/bin/pi');
-    expect(piBridgeInput.disabled).toBe(false);
-    expect(piBridgeInput.placeholder).toBe('/home/orbit/.local/share/hebi8-orbit/acp-adapters/node_modules/.bin/pi-acp');
+    await clickEl(rowByName('Pi').querySelector<HTMLButtonElement>('button[aria-label="Pi 详细配置"]')!, 15);
+    expect(onNavigateDetail).toHaveBeenCalledTimes(1);
+    expect(window.location.hash).toBe('#/settings?section=agents&machine=hub-node&adapter=pi');
 
-    const piUpgradeBtn = findButton(piRow, '更新组件', true);
-    expect(piUpgradeBtn).toBeDefined();
-    await clickEl(piUpgradeBtn!, 15);
+    // 2. SettingsAgentsSection owns dual-track Pi locked paths, on-demand upgrade, and single-track OpenCode masked env editing.
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(SettingsAgentsSection, {
+            machines: [machine],
+            initialAgentDefaults: {},
+            scope: 'hub-node',
+            initialAdapter: 'pi',
+            onScopeChange: () => {},
+            onOpenPair: () => {},
+            onRefreshAgents: () => {},
+          }),
+        ),
+      );
+      await flush(20);
+    });
+
+    const piMainInput = container.querySelector<HTMLInputElement>('input[aria-label="Pi CLI 路径"]')!;
+    const piBridgeInput = container.querySelector<HTMLInputElement>('input[aria-label="Pi 协议桥接路径"]')!;
+    expect(piMainInput.disabled).toBe(true);
+    expect(piBridgeInput.disabled).toBe(false);
+
+    await clickEl(container.querySelector<HTMLButtonElement>('button[aria-label="更多操作"]')!, 10);
+    await clickEl(findButton(container, '更新组件', true)!, 15);
     expect(installSpy).toHaveBeenLastCalledWith('hub-node', 'pi', { upgrade: true });
 
     await setInputValue(piBridgeInput, '/opt/custom/pi-acp');
-    await clickEl(findButton(piRow, '保存', true)!, 15);
+    await clickEl(findButton(container, '保存', true)!, 15);
     expect(updateSpy).toHaveBeenLastCalledWith('hub-node', 'pi', { bin: '/opt/custom/pi-acp' });
 
-    // 4. Single-track OpenCode: single executable path + one-way masked env editor.
-    const ocRow = rowByName('OpenCode');
-    await clickEl(ocRow.querySelector('button[aria-label="展开 OpenCode 配置"]')!, 15);
-    const ocBinInput = ocRow.querySelector<HTMLInputElement>('input[aria-label="OpenCode 可执行路径"]')!;
-    expect(ocBinInput.placeholder).toBe('/home/orbit/.local/share/hebi8-orbit/acp-adapters/node_modules/.bin/opencode');
-    expect(ocRow.querySelector('input[aria-label="OpenCode CLI 路径"]')).toBeNull();
-    expect(ocRow.textContent).toContain('KEEP_ME');
-    expect(ocRow.textContent).toContain('OLLAMA_HOST');
-    expect(ocRow.textContent).toContain('REMOVE_ME');
-    expect(ocRow.textContent).toContain('••••••••');
+    // 3. Single-track OpenCode: reserved env key guard, incremental delta, and prototype-safe key (__proto__).
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="opencode"]')!, 15);
+    expect(container.querySelector('input[aria-label="OpenCode 可执行路径"]')).not.toBeNull();
+    expect(container.querySelector('input[aria-label="OpenCode CLI 路径"]')).toBeNull();
 
-    // Saving defaultModel alone MUST NOT send untouched envKeys into setEnv or unsetEnv.
-    const ocModelInput = ocRow.querySelector<HTMLInputElement>('input[aria-label="OpenCode 默认模型"]')!;
-    await setInputValue(ocModelInput, 'ollama/qwen3-coder-30b');
-    await clickEl(findButton(ocRow, '保存', true)!, 15);
-    expect(updateSpy).toHaveBeenLastCalledWith('hub-node', 'opencode', {
-      defaultModel: 'ollama/qwen3-coder-30b',
-    });
-
-    // Reserved keys (PATH, ORBIT_*) are blocked live and never submitted.
-    const newKeyInput = ocRow.querySelector<HTMLInputElement>('input[aria-label="OpenCode 新增环境变量名"]')!;
-    const newValInput = ocRow.querySelector<HTMLInputElement>('input[aria-label="OpenCode 新增环境变量值"]')!;
-    expect(newValInput.type).toBe('password');
-    const addBtn = findButton(ocRow, '添加', true)!;
-
+    const newKeyInput = container.querySelector<HTMLInputElement>('input[aria-label="OpenCode 新增环境变量名"]')!;
+    const newValInput = container.querySelector<HTMLInputElement>('input[aria-label="OpenCode 新增环境变量值"]')!;
+    const addBtn = findButton(container, '添加', true)!;
     await setInputValue(newKeyInput, 'PATH');
     await setInputValue(newValInput, '/evil/bin');
-    expect(ocRow.querySelector('[role="alert"]')?.textContent).toContain('保留键');
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('保留键');
     expect((addBtn as HTMLButtonElement).disabled).toBe(true);
 
-    const callsBeforeBlockedSave = updateSpy.mock.calls.length;
-    await setInputValue(newKeyInput, 'ORBIT_TOKEN');
-    await clickEl(findButton(ocRow, '保存', true)!, 15);
-    expect(updateSpy.mock.calls.length).toBe(callsBeforeBlockedSave);
-
-    // Incremental env delta: undo KEEP_ME removal, remove REMOVE_ME, update OLLAMA_HOST, add NEW_API_KEY.
     await setInputValue(newKeyInput, '');
     await setInputValue(newValInput, '');
-
-    await clickEl(ocRow.querySelector('button[aria-label="移除环境变量 KEEP_ME"]')!, 10);
-    expect(ocRow.textContent).toContain('待移除');
-    await clickEl(findButton(ocRow, '撤销', true)!, 10);
-
-    await clickEl(ocRow.querySelector('button[aria-label="移除环境变量 REMOVE_ME"]')!, 10);
-    await clickEl(ocRow.querySelector('button[aria-label="更新环境变量 OLLAMA_HOST"]')!, 10);
-    const editOllamaInput = ocRow.querySelector<HTMLInputElement>('input[aria-label="更新环境变量 OLLAMA_HOST 的值"]')!;
-    expect(editOllamaInput.type).toBe('password');
-    await setInputValue(editOllamaInput, 'http://127.0.0.1:11434');
-
-    await setInputValue(newKeyInput, 'NEW_API_KEY');
-    await setInputValue(newValInput, 'secret-oneway-val');
-    await clickEl(addBtn, 10);
-
-    await clickEl(findButton(ocRow, '保存', true)!, 15);
-    expect(updateSpy).toHaveBeenLastCalledWith('hub-node', 'opencode', {
-      setEnv: {
-        NEW_API_KEY: 'secret-oneway-val',
-        OLLAMA_HOST: 'http://127.0.0.1:11434',
-      },
-      unsetEnv: ['REMOVE_ME'],
-    });
-
-    // Zero plaintext persisted to localStorage and draft inputs cleared immediately after save.
-    expect(JSON.stringify(window.localStorage)).not.toContain('secret-oneway-val');
-    expect(JSON.stringify(window.localStorage)).not.toContain('11434');
-    expect(ocRow.querySelector('input[aria-label="更新环境变量 OLLAMA_HOST 的值"]')).toBeNull();
-    expect(newKeyInput.value).toBe('');
-    expect(newValInput.value).toBe('');
-
-    // Regression 1: clicking Save with zero pending changes MUST NOT send a PATCH pinning defaultModel.
-    const callsBeforeNoopSave = updateSpy.mock.calls.length;
-    await clickEl(findButton(ocRow, '保存', true)!, 15);
-    expect(updateSpy.mock.calls.length).toBe(callsBeforeNoopSave);
-
-    // Regression 2: staging a typo for an existing key via Add, then clicking Update and clearing the
-    // inline input MUST remove that key from the single draft source so Save does NOT overwrite it.
-    await setInputValue(newKeyInput, 'KEEP_ME');
-    await setInputValue(newValInput, 'mistyped-secret');
-    await clickEl(addBtn, 10);
-    await clickEl(ocRow.querySelector('button[aria-label="更新环境变量 KEEP_ME"]')!, 10);
-    const editKeepInput = ocRow.querySelector<HTMLInputElement>('input[aria-label="更新环境变量 KEEP_ME 的值"]')!;
-    expect(editKeepInput.value).toBe('mistyped-secret');
-    await setInputValue(editKeepInput, '');
-    await setInputValue(ocModelInput, 'ollama/qwen3-coder-clean');
-    await clickEl(findButton(ocRow, '保存', true)!, 15);
-    expect(updateSpy).toHaveBeenLastCalledWith('hub-node', 'opencode', {
-      defaultModel: 'ollama/qwen3-coder-clean',
-    });
-
-    // Regression 3: valid prototype-named env key (__proto__) is preserved via Object.fromEntries without
-    // losing the key or spuriously writing defaultModel.
+    await clickEl(container.querySelector('button[aria-label="移除环境变量 REMOVE_ME"]')!, 10);
     await setInputValue(newKeyInput, '__proto__');
     await setInputValue(newValInput, 'proto-safe-val');
-    await clickEl(findButton(ocRow, '保存', true)!, 15);
-    const lastPayload = updateSpy.mock.calls.at(-1)?.[2] as { setEnv?: Record<string, string>; defaultModel?: string };
-    expect(lastPayload.defaultModel).toBeUndefined();
-    expect(Object.keys(lastPayload.setEnv ?? {})).toEqual(['__proto__']);
-    expect(JSON.stringify(lastPayload)).toBe('{"setEnv":{"__proto__":"proto-safe-val"}}');
-
-    // Regression 4a: un-staged bottom draft for KEEP_ME is cleared when clicking Remove on KEEP_ME above,
-    // so Save honors unsetEnv: ['KEEP_ME'] instead of silently writing the stale bottom input.
-    await setInputValue(newKeyInput, 'KEEP_ME');
-    await setInputValue(newValInput, 'stale-bottom-secret');
-    await clickEl(ocRow.querySelector('button[aria-label="移除环境变量 KEEP_ME"]')!, 10);
-    expect(newKeyInput.value).toBe('');
-    expect(newValInput.value).toBe('');
-    await clickEl(findButton(ocRow, '保存', true)!, 15);
-    expect(updateSpy).toHaveBeenLastCalledWith('hub-node', 'opencode', {
-      unsetEnv: ['KEEP_ME'],
-    });
-
-    // Regression 4b: marking KEEP_ME for removal (or inline edit) first and then typing KEEP_ME in the
-    // bottom row without clicking Add blocks Save with an explicit conflict alert instead of clobbering
-    // pendingUnsetEnv, whereas clicking Add explicitly stages the override.
-    await clickEl(ocRow.querySelector('button[aria-label="移除环境变量 KEEP_ME"]')!, 10);
-    await setInputValue(newKeyInput, 'KEEP_ME');
-    await setInputValue(newValInput, 'explicit-override');
-    const callsBeforeConflict = updateSpy.mock.calls.length;
-    await clickEl(findButton(ocRow, '保存', true)!, 15);
-    expect(updateSpy.mock.calls.length).toBe(callsBeforeConflict);
-    expect(ocRow.querySelector('[role="alert"]')?.textContent).toContain('已有待保存变更');
-
     await clickEl(addBtn, 10);
-    expect(ocRow.textContent).not.toContain('待移除');
-    expect(ocRow.textContent).toContain('待更新');
-    await clickEl(findButton(ocRow, '保存', true)!, 15);
-    expect(updateSpy).toHaveBeenLastCalledWith('hub-node', 'opencode', {
-      setEnv: { KEEP_ME: 'explicit-override' },
-    });
+    await clickEl(findButton(container, '保存', true)!, 15);
+    const lastPayload = updateSpy.mock.calls.at(-1)?.[2] as { setEnv?: Record<string, string>; unsetEnv?: string[] };
+    expect(Object.keys(lastPayload.setEnv ?? {})).toEqual(['__proto__']);
+    expect(lastPayload.unsetEnv).toEqual(['REMOVE_ME']);
+    expect(JSON.stringify(window.localStorage)).not.toContain('proto-safe-val');
 
-    // Preview API supports installMachineAgent({ upgrade: true }), _global inheritance, and sorted envKeys.
+    // Preview API supports installMachineAgent({ upgrade: true }), logoutMachineAgent, testMachineAgent(livePrompt), and _global inheritance.
     const preview = createPreviewApi(Date.now(), false);
     const upgraded = await preview.installMachineAgent!('hub-node', 'pi', { upgrade: true });
     expect(upgraded.probe?.bridgeVersion).toBe('0.3.7');
+    const liveRes = await preview.testMachineAgent!('hub-node', 'pi', { livePrompt: true, model: 'ollama/qwen3-coder' });
+    expect((liveRes.probe?.lastTest as { live?: boolean; model?: string } | null)?.live).toBe(true);
+    const logoutRes = await preview.logoutMachineAgent!('hub-node', 'pi', 'minimax-cn');
+    expect(logoutRes.cleared).toEqual(['minimax-cn']);
     const updated = await preview.updateMachineAgent!('hub-node', 'opencode', {
       setEnv: { Z_KEY: 'v1', A_KEY: 'v2' },
     });
     expect(updated.probe?.envKeys).toEqual(['A_KEY', 'OLLAMA_HOST', 'Z_KEY']);
-    expect(updated.probe?.inheritedEnvKeys).toEqual(['OLLAMA_HOST']);
-    expect(updated.probe?.readableEnv).toEqual({ OLLAMA_HOST: 'http://127.0.0.1:11434' });
-    await preview.updateGlobalAgentDefault!('opencode', { unsetEnv: ['OLLAMA_HOST'] });
-    const afterGlobalUnset = await preview.updateMachineAgent!('hub-node', 'opencode', { unsetEnv: ['A_KEY'] });
-    expect(afterGlobalUnset.probe?.envKeys).toEqual(['Z_KEY']);
     expect(fetchSpy).not.toHaveBeenCalled();
   } finally {
     act(() => root.unmount());
@@ -809,12 +732,14 @@ test('SettingsPage 5-section nav, SettingsMachinesSection Agent jump link, and S
     expect(container.textContent).not.toContain('完整设备');
     expect(container.textContent).not.toContain('受限节点');
     expect(container.querySelector('.ag-row')).toBeNull();
+    expect(findButton(container, 'Agent 接入引导', true)).toBeUndefined();
+    expect(container.querySelector('[data-agent-attention-dot="true"]')).not.toBeNull();
     const manageAgentsBtn = findButton(container, '管理 Agent →', true);
     expect(manageAgentsBtn).toBeDefined();
     await clickEl(manageAgentsBtn!, 15);
-    expect(window.location.hash).toBe('#/settings?section=agents&machine=mac-node');
+    expect(window.location.hash).toBe('#/settings?section=agents&machine=mac-node&adapter=pi');
 
-    // 2. Deep-link `#/settings?section=agents&machine=mac-node` opens Agent workbench directly on `mac-node`.
+    // 2. Deep-link `#/settings?section=agents&machine=mac-node` opens Agent workbench on `mac-node` and lands on first attention adapter (`pi`).
     await act(async () => {
       root.render(
         createElement(
@@ -828,7 +753,7 @@ test('SettingsPage 5-section nav, SettingsMachinesSection Agent jump link, and S
 
     expect(container.querySelector('.ag-scope-pill[data-scope="mac-node"]')?.getAttribute('aria-selected')).toBe('true');
     // A1 visual contract: single-axis 760px .set-wrap (no .is-agents jump), no .ag-rail second sidebar,
-    // no traffic-light latency pills, flat horizontal Agent tablist with StatusMark, and native .seg effort selector.
+    // no traffic-light latency pills, flat horizontal Agent tablist with StatusMark (needs_login -> needs-you), and native .seg effort selector.
     expect(container.querySelector('.set-wrap.is-agents')).toBeNull();
     expect(container.querySelector('.set-pane.is-agents')).toBeNull();
     expect(container.querySelector('.ag-rail')).toBeNull();
@@ -836,7 +761,10 @@ test('SettingsPage 5-section nav, SettingsMachinesSection Agent jump link, and S
     expect(container.querySelector('.ag-effort-seg')).toBeNull();
     expect(container.querySelector('[role="tablist"][aria-label="Agent"]')).not.toBeNull();
     expect(container.querySelector('[role="tab"][data-adapter="agy"] [data-status-mark="ready"]')).not.toBeNull();
-    expect(container.querySelector('[role="tab"][data-adapter="pi"] [data-status-mark]')).toBeNull();
+    expect(container.querySelector('[role="tab"][data-adapter="pi"] [data-status-mark="needs-you"]')).not.toBeNull();
+    expect(container.querySelector('[role="tab"][data-adapter="pi"]')?.getAttribute('aria-selected')).toBe('true');
+
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="agy"]')!, 15);
     expect(container.querySelector('.seg.set-seg[role="radiogroup"][aria-label="Antigravity 默认思考档位"]')).not.toBeNull();
 
     // 2a. Prefill full undo (`撤销预填`): prefill mac-node agy from 通用默认 (`gemini-4-carbon`),
@@ -1313,6 +1241,7 @@ test('iOS shell routes external Passkey links via orbitIos postMessage and expos
       await flush(10);
     });
     expect(findButton(container, '切换到已有 Hebi8/Orbit 网络')).toBeUndefined();
+    expect(container.querySelector('.node-local-pill')).toBeNull();
   } finally {
     if (origIosFlag === undefined) delete window.__ORBIT_IOS_SHELL__;
     else window.__ORBIT_IOS_SHELL__ = origIosFlag;

@@ -23,7 +23,7 @@ import {
 } from '../hooks/queries';
 import { api, canOpenHostSetup, errMsg, hasDesktopBridge, isDesktopShell } from '../lib/api';
 import { resolveEffectiveLocalMachineId, resolveStoredOrServerLocalMachineId } from '../lib/ide';
-import { parseHash, paths, replaceHash } from '../lib/router';
+import { parseHash, paths, replaceHash, useRoute } from '../lib/router';
 import {
   applyHubMigrationToHandover,
   resolveHubControllerId,
@@ -38,13 +38,13 @@ import { SettingsMachinesSection } from './settings/SettingsMachinesSection';
 import { SettingsNetworkSection } from './settings/SettingsNetworkSection';
 import { SettingsUpdatesSection } from './settings/SettingsUpdatesSection';
 import {
-  GLOBAL_AGENT_SCOPE,
   SETTINGS_SECTIONS,
   resolveAgentScopeOnInit,
   resolveExpandedMachineOnInit,
   resolveInitialSettingsSection,
   resolveMachineDeepLinkTransition,
   formatVersionTag,
+  summarizeAgentAttention,
   summarizeFleetUpdates,
   type SettingsSectionId,
 } from './settings/settingsHelpers';
@@ -71,12 +71,14 @@ function sectionIcon(id: SettingsSectionId) {
 export function SettingsPage({
   boot,
   initialMachineId,
+  initialAdapter,
   section,
   check,
   onClose,
 }: {
   boot: BootstrapResponse;
   initialMachineId?: string;
+  initialAdapter?: string;
   section?: SettingsSectionId;
   check?: boolean;
   onClose?: () => void;
@@ -119,13 +121,18 @@ export function SettingsPage({
     boot.setup?.currentMachineId,
   );
 
+  const hashRoute = useRoute();
+  const urlAdapter = hashRoute.name === 'settings' ? hashRoute.adapter : undefined;
+  const effectiveInitialAdapter = initialAdapter ?? urlAdapter;
+
   const [activeSection, setActiveSection] = useState<SettingsSectionId>(() =>
     resolveInitialSettingsSection(initialMachineId, boot.machines, section),
   );
 
   const [agentScope, setAgentScope] = useState<string>(() =>
-    resolveAgentScopeOnInit(boot.machines, section === 'agents' ? initialMachineId : undefined),
+    resolveAgentScopeOnInit(boot.machines, section === 'agents' ? initialMachineId : undefined, effectiveLocalId),
   );
+  const [agentAdapter, setAgentAdapter] = useState<string | undefined>(effectiveInitialAdapter);
 
   const consumedInitialRef = useRef<string | null>(
     section !== 'agents' && initialMachineId && boot.machines.some((m) => m.machineId === initialMachineId)
@@ -137,14 +144,17 @@ export function SettingsPage({
     resolveExpandedMachineOnInit(boot.machines, section === 'agents' ? undefined : initialMachineId),
   );
 
-  // Sync Agent Workbench scope when navigating to `#/settings?section=agents&machine=<id|_global>`.
+  // Sync Agent Workbench scope & adapter when navigating to `#/settings?section=agents&machine=<id|_global>&adapter=<adp>`.
   useEffect(() => {
     if (section !== 'agents') return;
     setActiveSection('agents');
     if (initialMachineId) {
-      setAgentScope(resolveAgentScopeOnInit(boot.machines, initialMachineId));
+      setAgentScope(resolveAgentScopeOnInit(boot.machines, initialMachineId, effectiveLocalId));
     }
-  }, [section, initialMachineId, boot.machines]);
+    if (effectiveInitialAdapter) {
+      setAgentAdapter(effectiveInitialAdapter);
+    }
+  }, [section, initialMachineId, effectiveInitialAdapter, boot.machines, effectiveLocalId]);
 
   // Preserve deep-link behavior: navigating to `#/settings?machine=<id>` (without `section=agents`)
   // switches to `machines` and expands the target machine card only when the target exists; clears
@@ -255,6 +265,8 @@ export function SettingsPage({
     return () => window.removeEventListener('keydown', onKey, true);
   }, [pairOpen]);
 
+  const agentAttention = useMemo(() => summarizeAgentAttention(boot.machines), [boot.machines]);
+
   const updateSummary = useMemo(
     () =>
       summarizeFleetUpdates(fleetUpdatesQ.data, desktopUpdateQ.data, {
@@ -332,11 +344,7 @@ export function SettingsPage({
     );
     if (parseHash(window.location.hash).name === 'settings') {
       if (nextSection === 'agents') {
-        replaceHash(
-          agentScope && agentScope !== GLOBAL_AGENT_SCOPE
-            ? paths.settingsAgents(agentScope)
-            : paths.settingsAgents(),
-        );
+        replaceHash(paths.settingsAgents(agentScope || undefined, agentAdapter));
         return;
       }
       replaceHash(paths.settingsSection(nextSection));
@@ -345,7 +353,16 @@ export function SettingsPage({
 
   const handleAgentScopeChange = (nextScope: string) => {
     setAgentScope(nextScope);
-    replaceHash(paths.settingsAgents(nextScope));
+    if (parseHash(window.location.hash).name === 'settings') {
+      replaceHash(paths.settingsAgents(nextScope, agentAdapter));
+    }
+  };
+
+  const handleAgentAdapterChange = (nextAdapter: string) => {
+    setAgentAdapter(nextAdapter);
+    if (parseHash(window.location.hash).name === 'settings') {
+      replaceHash(paths.settingsAgents(agentScope || undefined, nextAdapter));
+    }
   };
 
   const handleToggleMachine = (machineId: string) => {
@@ -397,6 +414,13 @@ export function SettingsPage({
               {SETTINGS_SECTIONS.map((sec) => {
                 const active = activeSection === sec.id;
                 const showUpdateDot = sec.id === 'updates' && updateSummary.hasAnyUpdate;
+                const showAgentDot = sec.id === 'agents' && agentAttention.count > 0;
+                const agentDotHint =
+                  agentAttention.needsLoginCount > 0 && agentAttention.errorCount > 0
+                    ? `有 ${agentAttention.needsLoginCount} 个 Agent 待登录、${agentAttention.errorCount} 个异常`
+                    : agentAttention.needsLoginCount > 0
+                      ? `有 ${agentAttention.needsLoginCount} 个 Agent 待登录`
+                      : `有 ${agentAttention.errorCount} 个 Agent 异常`;
                 return (
                   <button
                     key={sec.id}
@@ -409,6 +433,14 @@ export function SettingsPage({
                       {sectionIcon(sec.id)}
                     </span>
                     <span className="set-nav-lbl ell">{sec.label}</span>
+                    {showAgentDot && (
+                      <span
+                        className="set-nav-dot"
+                        data-agent-attention-dot="true"
+                        title={agentDotHint}
+                        aria-label={agentDotHint}
+                      />
+                    )}
                     {showUpdateDot && (
                       <span
                         className="set-nav-dot"
@@ -485,7 +517,9 @@ export function SettingsPage({
                   effectiveLocalId={effectiveLocalId}
                   initialAgentDefaults={boot.agentDefaults}
                   scope={agentScope}
+                  initialAdapter={agentAdapter}
                   onScopeChange={handleAgentScopeChange}
+                  onAdapterChange={handleAgentAdapterChange}
                   onOpenPair={() => {
                     setPairBindMachine(undefined);
                     setPairOpen(true);

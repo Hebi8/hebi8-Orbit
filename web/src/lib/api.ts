@@ -15,6 +15,7 @@ import type {
   VoiceInterruptRequest, VoiceInterruptResponse, VoicePrewarmRequest, VoicePrewarmResponse,
   VoiceProviderMode, VoiceSettingsView, BusBackplaneResponse, BusMessagePeekResponse,
   WorkspacePresence, UpdateWorkspacePresenceRequest, AgentAuthSessionResponse,
+  AgentAuthSessionView, AgentProbe, AgentTestResult,
   FleetUpdateStatusResponse, TriggerUpdateRequest, TriggerUpdateResponse, UpdateConfig,
   DesktopUpdateStatus, ApprovalState, ApprovalView, ArchiveTaskResponse, AttemptRawEventsResponse,
   BootstrapResponse, CancelTaskResponse, ClaimAuthHandoffResponse, ClientDeviceView,
@@ -360,6 +361,39 @@ function busQuery(path: string, params: Record<string, string | number | undefin
 export function webhookURL(boot: BootstrapResponse, sourceId: string): string {
   const hub = boot.setup?.hubOrigin || boot.setup?.hubHost?.hubOrigin || (!isDesktopShell() && location.origin);
   return hub ? `${new URL(hub).origin}/api/hooks/${enc(sourceId)}` : '';
+}
+
+export interface AgentAuthProviderStatus {
+  providerId: string;
+  name?: string;
+  kind?: string;
+  label?: string;
+  removable?: boolean;
+}
+
+export type AgentAuthSessionExt = AgentAuthSessionView & {
+  outputTail?: string;
+};
+
+export type AgentTestResultExt = AgentTestResult & {
+  live?: boolean;
+  model?: string;
+};
+
+export type AgentProbeExt = AgentProbe & {
+  authProviders?: AgentAuthProviderStatus[];
+  unavailableModels?: Record<string, string>;
+  lastTest?: AgentTestResultExt | null;
+};
+
+export interface LogoutMachineAgentResponse {
+  cleared?: string[];
+  probe?: AgentProbeExt | null;
+}
+
+export interface TestMachineAgentOptions {
+  livePrompt?: boolean;
+  model?: string;
 }
 
 export interface DesktopNotificationSupport {
@@ -1086,10 +1120,29 @@ export const api = {
     });
   },
 
-  testMachineAgent(machineId: string, adapter: string): Promise<MachineAgentActionResponse> {
+  testMachineAgent(
+    machineId: string,
+    adapter: string,
+    opts?: TestMachineAgentOptions,
+  ): Promise<MachineAgentActionResponse> {
+    const payload: Record<string, unknown> = {};
+    if (opts?.livePrompt !== undefined) payload.livePrompt = opts.livePrompt;
+    if (opts?.model?.trim()) payload.model = opts.model.trim();
     return apiFetch<MachineAgentActionResponse>(
       `/api/machines/${enc(machineId)}/agents/${enc(adapter)}/test`,
-      { method: 'POST', json: {} },
+      { method: 'POST', json: payload },
+    );
+  },
+
+  logoutMachineAgent(
+    machineId: string,
+    adapter: string,
+    providerId?: string,
+  ): Promise<LogoutMachineAgentResponse> {
+    const trimmed = providerId?.trim();
+    return apiFetch<LogoutMachineAgentResponse>(
+      `/api/machines/${enc(machineId)}/agents/${enc(adapter)}/auth/logout`,
+      { method: 'POST', json: trimmed ? { providerId: trimmed } : {} },
     );
   },
 

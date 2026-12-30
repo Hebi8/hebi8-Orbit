@@ -23,7 +23,14 @@ import {
   type UpdateMachineAgentRequest,
 } from '../generated/protocol';
 
-import { ApiError, assertWorkWrite } from '../lib/api';
+import {
+  ApiError,
+  assertWorkWrite,
+  type AgentAuthProviderStatus,
+  type AgentProbeExt,
+  type LogoutMachineAgentResponse,
+  type TestMachineAgentOptions,
+} from '../lib/api';
 import { isReadableAgentEnvValue, isSingleTrackAdapter, validateAgentEnvKey } from '../lib/agentCaps';
 import { GLOBAL_AGENT_SCOPE } from '../pages/settings/settingsHelpers';
 import { absoluteBrowsePath, activeBrowseRoot, browseRoots } from '../lib/browseRoots';
@@ -176,7 +183,12 @@ function agents(now: number): AgentProbe[] {
       defaultMode: 'policy',
       modes: [{ id: 'policy', name: 'Policy' }, { id: 'readonly', name: 'Read-only' }, { id: 'yolo', name: 'YOLO' }],
       commands: commonCommands,
-    },
+      lastTest: { ok: true, at: now - 180_000, latencyMs: 320, live: true, model: 'ollama/qwen3-coder' },
+      authProviders: [
+        { providerId: 'minimax-cn', name: 'MiniMax CN', kind: 'auth_store', label: '国内订阅站', removable: true },
+        { providerId: 'ollama', name: 'Ollama', kind: 'env', label: 'OLLAMA_HOST', removable: false },
+      ],
+    } as AgentProbeExt,
   ];
 }
 
@@ -759,6 +771,54 @@ export function createPreviewAgentState(boot: BootstrapResponse, now: number) {
       };
       authSessions.set(key, next);
       return structuredClone({ session: next });
+    },
+
+    async testMachineAgent(
+      machineId: string,
+      adapter: string,
+      opts?: TestMachineAgentOptions,
+    ): Promise<MachineAgentActionResponse> {
+      const machine = boot.machines.find((m) => m.machineId === machineId);
+      if (!machine) throw new ApiError(404, 'ERR_MACHINE_NOT_FOUND', 'machine not found');
+      const agents = machine.agents ?? [];
+      const probe = agents.find((a) => a.adapter === adapter) as AgentProbeExt | undefined;
+      if (probe) {
+        const ok = probe.state === 'ready';
+        probe.lastTest = {
+          ok,
+          at: Date.now(),
+          latencyMs: opts?.livePrompt ? 640 : 120,
+          ...(opts?.livePrompt ? { live: true } : {}),
+          ...(opts?.model?.trim() ? { model: opts.model.trim() } : probe.defaultModel ? { model: probe.defaultModel } : {}),
+          ...(!ok ? { error: probe.detail || '尚未完成登录认证' } : {}),
+        };
+      }
+      return structuredClone({ machineId, adapter: probe?.adapter, agents, probe: probe ?? null });
+    },
+
+    async logoutMachineAgent(
+      machineId: string,
+      adapter: string,
+      providerId?: string,
+    ): Promise<LogoutMachineAgentResponse> {
+      assertWorkWrite();
+      if (!isValidSessionAdapter(adapter)) throw new ApiError(400, 'ERR_INVALID_ADAPTER', 'unsupported adapter');
+      const machine = boot.machines.find((m) => m.machineId === machineId);
+      if (!machine) throw new ApiError(404, 'ERR_MACHINE_NOT_FOUND', 'machine not found');
+      const probe = machine.agents?.find((a) => a.adapter === adapter) as AgentProbeExt | undefined;
+      if (!probe) return { cleared: [], probe: null };
+      const target = (providerId ?? '').trim();
+      const prev: AgentAuthProviderStatus[] = probe.authProviders ?? [];
+      const cleared: string[] = [];
+      probe.authProviders = prev.filter((p) => {
+        const match = target ? p.providerId === target : Boolean(p.removable);
+        if (match && p.removable !== false) {
+          cleared.push(p.providerId);
+          return false;
+        }
+        return true;
+      });
+      return structuredClone({ cleared, probe });
     },
   };
 }

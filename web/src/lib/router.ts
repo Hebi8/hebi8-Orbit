@@ -20,7 +20,7 @@ export type Route =
   | { name: 'surface'; taskId: string; surfaceRef: string }
   | { name: 'projects' }
   | { name: 'onboarding' }
-  | { name: 'settings'; machineId?: string; section?: SettingsSectionId; check?: boolean }
+  | { name: 'settings'; machineId?: string; section?: SettingsSectionId; adapter?: string; check?: boolean }
   | { name: 'auth'; code: string }
   | { name: 'join'; code: string; scope?: string };
 
@@ -49,7 +49,14 @@ export function parseHash(hash: string): Route {
       return { name: 'onboarding' };
     case 'settings': {
       const section = SETTINGS_SECTIONS.find((s) => s.id === q.get('section'))?.id;
-      return { name: 'settings', machineId: q.get('machine') ?? undefined, section, check: section === 'updates' && q.get('check') === '1' };
+      const adapter = q.get('adapter') ?? undefined;
+      return {
+        name: 'settings',
+        machineId: q.get('machine') ?? undefined,
+        section,
+        ...(adapter ? { adapter } : {}),
+        check: section === 'updates' && q.get('check') === '1',
+      };
     }
     case 'pa':
     case 'hebi8':
@@ -110,8 +117,12 @@ export const paths = {
   home: () => '#/',
   onboarding: () => '#/onboarding',
   settings: (machineId?: string) => (machineId ? `#/settings?machine=${e(machineId)}` : '#/settings'),
-  settingsAgents: (machineId?: string) =>
-    machineId ? `#/settings?section=agents&machine=${e(machineId)}` : '#/settings?section=agents',
+  settingsAgents: (machineId?: string, adapter?: string) => {
+    const q = new URLSearchParams({ section: 'agents' });
+    if (machineId) q.set('machine', machineId);
+    if (adapter) q.set('adapter', adapter);
+    return `#/settings?${q.toString()}`;
+  },
   settingsSection: (section: SettingsSectionId, opts?: { check?: boolean }) =>
     `#/settings?section=${section}${opts?.check ? '&check=1' : ''}`,
   hebi8: (childId?: string) => (childId ? `#/hebi8?child=${e(childId)}` : '#/hebi8'),

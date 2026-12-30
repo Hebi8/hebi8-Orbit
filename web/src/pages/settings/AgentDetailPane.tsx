@@ -1,45 +1,69 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { Check, Lock, RefreshCw, XCircle } from 'lucide-react';
+import { Lock } from 'lucide-react';
 import type {
-  AgentProbe,
   GlobalAgentDefaultView,
   MachineView,
   SessionAdapter,
   UpdateMachineAgentRequest,
 } from '../../generated/protocol';
-import { AgentAuthCard, agentDisplayName, useAgentAuthFlow } from '../../components/AgentAuthCard';
+import { AgentAuthCard, agentDisplayName } from '../../components/AgentAuthCard';
+import { OrbitUiInfo } from '../../components/OrbitUiInfo';
+import { useAgentAuthFlow } from '../../components/useAgentAuthFlow';
 import {
   collectDiscoveredEfforts,
   collectDiscoveredModels,
   effortLabel,
-  formatAgentVersionLine,
+  isReadableAgentEnvKey,
   isSingleTrackAdapter,
   synthesizeFallbackProbe,
   validateAgentEnvKey,
 } from '../../lib/agentCaps';
-import { api, errMsg } from '../../lib/api';
-import { shouldAutoStartAuthAfterInstall } from '../../lib/v41';
+import { api, errMsg, type AgentProbeExt } from '../../lib/api';
 import { toast, useResting } from '../../store/useWorkbenchStore';
 import { AgentPrefillMenu, buildPrefillSources, type PrefillSourceCandidate } from './AgentPrefillMenu';
+import { AgentStatusHeader } from './AgentStatusHeader';
 import { AgentEnvSection } from './SettingsAgentsSection';
 import { GLOBAL_AGENT_SCOPE } from './settingsHelpers';
 
-type InheritableField = 'defaultModel' | 'defaultEffort' | 'systemPrompt' | 'maxLiveWorkers';
+export type InheritableField = 'defaultModel' | 'defaultEffort' | 'systemPrompt' | 'maxLiveWorkers';
+type FormFieldKey = 'model' | 'effort' | 'prompt' | 'workers' | 'bin' | 'mainCli';
+type FieldValues = Record<FormFieldKey, string>;
+type FieldDirty = Record<FormFieldKey, boolean>;
+
+const FIELD_KEYS: readonly FormFieldKey[] = ['model', 'effort', 'prompt', 'workers', 'bin', 'mainCli'];
+const INHERITABLE_TO_FORM: Record<InheritableField, FormFieldKey> = {
+  defaultModel: 'model',
+  defaultEffort: 'effort',
+  systemPrompt: 'prompt',
+  maxLiveWorkers: 'workers',
+};
+const INHERITABLE_LABELS: Record<InheritableField, string> = {
+  defaultModel: '默认模型',
+  defaultEffort: '默认思考档位',
+  systemPrompt: '附加提示词',
+  maxLiveWorkers: '并发上限',
+};
+const CLEAN_DIRTY: FieldDirty = { model: false, effort: false, prompt: false, workers: false, bin: false, mainCli: false };
+const EMPTY_STRING_MAP: Record<string, string> = {};
+const EMPTY_STRING_LIST: readonly string[] = [];
+
+/** Non-secret form draft cached per `scope::adapter` across tab/scope switches (secrets are NEVER cached). */
+export interface AgentFormDraftCache {
+  values: FieldValues;
+  dirty: FieldDirty;
+  resetFields: InheritableField[];
+  readableDraftEnv: Record<string, string>;
+  pendingUnsetEnv: string[];
+  prefillSource: PrefillSourceCandidate | null;
+  copySecretsChecked: boolean;
+  stagedCopyKeys: string[];
+  manualPendingKeys: string[];
+}
 
 interface DraftSnapshot {
-  modelDraft: string;
-  modelDirty: boolean;
-  effortDraft: string;
-  effortDirty: boolean;
-  promptDraft: string;
-  promptDirty: boolean;
-  workersDraft: string;
-  workersDirty: boolean;
-  binDraft: string;
-  binDirty: boolean;
-  mainCliDraft: string;
-  mainCliDirty: boolean;
+  values: FieldValues;
+  dirty: FieldDirty;
   resetFields: Set<InheritableField>;
   draftEnv: Map<string, string>;
   editingEnvKeys: Set<string>;
@@ -54,6 +78,8 @@ export interface AgentDetailPaneProps {
   machine?: MachineView;
   machines: readonly MachineView[];
   globalDefaults: Record<string, GlobalAgentDefaultView>;
+  cachedDraft?: AgentFormDraftCache;
+  onDraftChange?: (cacheKey: string, draft: AgentFormDraftCache | null) => void;
   onRefreshAgents: () => void;
 }
 
@@ -63,80 +89,93 @@ export function AgentDetailPane({
   machine,
   machines,
   globalDefaults,
+  cachedDraft,
+  onDraftChange,
   onRefreshAgents,
 }: AgentDetailPaneProps) {
   const qc = useQueryClient();
   const resting = useResting();
   const modelListId = useId();
+  const cacheKey = `${scope}::${adapter}`;
   const isGlobal = scope === GLOBAL_AGENT_SCOPE || !machine;
   const globalDef = globalDefaults[adapter];
   const isWorker = !isGlobal && machine.role === 'worker';
-  const probe: AgentProbe | undefined = isGlobal
+  const probe: AgentProbeExt | undefined = isGlobal
     ? undefined
-    : machine.agents?.find((a) => a.adapter === adapter) ?? synthesizeFallbackProbe(adapter, globalDef, isWorker);
+    : ((machine.agents?.find((a) => a.adapter === adapter) ??
+        synthesizeFallbackProbe(adapter, globalDef, isWorker)) as AgentProbeExt);
 
   const name = agentDisplayName(adapter);
   const singleTrack = isSingleTrackAdapter(adapter);
-  const online = !isGlobal && machine.status === 'online';
-  const caps = machine?.runnerCapabilities ?? [];
-  const canControl = !isGlobal && caps.includes('agents.v1');
-  const supportsInAppAuth = !isGlobal && caps.includes('agent_auth.v1');
+  const supportsInAppAuth = !isGlobal && (machine?.runnerCapabilities ?? []).includes('agent_auth.v1');
   const locked = new Set(probe?.lockedFields ?? []);
   const singleTrackLocked = locked.has('bin') || locked.has('mainCliBin');
 
   const inheritedSet = new Set(probe?.inheritedFields ?? []);
   const overriddenSet = new Set(probe?.overriddenFields ?? []);
-  const existingEnvKeys = isGlobal ? (globalDef?.envKeys ?? []) : (probe?.envKeys ?? []);
-  const readableEnv = (isGlobal ? globalDef?.readableEnv : probe?.readableEnv) ?? {};
-  const inheritedEnvKeys = isGlobal ? [] : (probe?.inheritedEnvKeys ?? []);
-  const globalEnvKeys = globalDef?.envKeys ?? [];
+  const existingEnvKeys = (isGlobal ? globalDef?.envKeys : probe?.envKeys) ?? EMPTY_STRING_LIST;
+  const readableEnv = (isGlobal ? globalDef?.readableEnv : probe?.readableEnv) ?? EMPTY_STRING_MAP;
+  const inheritedEnvKeys = (!isGlobal ? probe?.inheritedEnvKeys : undefined) ?? EMPTY_STRING_LIST;
+  const globalEnvKeys = globalDef?.envKeys ?? EMPTY_STRING_LIST;
   const globalSecretCount = globalEnvKeys.filter(
     (k) => !Object.prototype.hasOwnProperty.call(globalDef?.readableEnv ?? {}, k),
   ).length;
 
-  const currentModel = isGlobal ? (globalDef?.defaultModel ?? '') : (probe?.defaultModel ?? '');
-  const currentEffort = isGlobal ? (globalDef?.defaultEffort ?? '') : (probe?.defaultEffort ?? '');
-  const currentPrompt = isGlobal ? (globalDef?.systemPrompt ?? '') : (probe?.systemPrompt ?? '');
-  const currentWorkers = isGlobal
-    ? (globalDef?.maxLiveWorkers ? String(globalDef.maxLiveWorkers) : '')
-    : (probe?.maxLiveWorkers ? String(probe.maxLiveWorkers) : '');
-  const currentBin = probe ? (singleTrack ? (probe.mainCli || probe.bridgeBin || '') : (probe.bridgeBin ?? '')) : '';
-  const currentMainCli = probe?.mainCli ?? '';
+  const currentValues: FieldValues = useMemo(
+    () => ({
+      model: isGlobal ? (globalDef?.defaultModel ?? '') : (probe?.defaultModel ?? ''),
+      effort: isGlobal ? (globalDef?.defaultEffort ?? '') : (probe?.defaultEffort ?? ''),
+      prompt: isGlobal ? (globalDef?.systemPrompt ?? '') : (probe?.systemPrompt ?? ''),
+      workers: isGlobal
+        ? (globalDef?.maxLiveWorkers ? String(globalDef.maxLiveWorkers) : '')
+        : (probe?.maxLiveWorkers ? String(probe.maxLiveWorkers) : ''),
+      bin: probe ? (singleTrack ? (probe.mainCli || probe.bridgeBin || '') : (probe.bridgeBin ?? '')) : '',
+      mainCli: probe?.mainCli ?? '',
+    }),
+    [
+      isGlobal,
+      globalDef?.defaultModel,
+      globalDef?.defaultEffort,
+      globalDef?.systemPrompt,
+      globalDef?.maxLiveWorkers,
+      probe?.defaultModel,
+      probe?.defaultEffort,
+      probe?.systemPrompt,
+      probe?.maxLiveWorkers,
+      probe?.mainCli,
+      probe?.bridgeBin,
+      singleTrack,
+    ],
+  );
 
-  const [actionBusy, setActionBusy] = useState<'test' | 'install' | 'upgrade' | 'probe' | 'toggle' | 'save' | null>(null);
-  const [modelDraft, setModelDraft] = useState(currentModel);
-  const [modelDirty, setModelDirty] = useState(false);
-  const [effortDraft, setEffortDraft] = useState(currentEffort);
-  const [effortDirty, setEffortDirty] = useState(false);
-  const [promptDraft, setPromptDraft] = useState(currentPrompt);
-  const [promptDirty, setPromptDirty] = useState(false);
-  const [workersDraft, setWorkersDraft] = useState(currentWorkers);
-  const [workersDirty, setWorkersDirty] = useState(false);
-  const [binDraft, setBinDraft] = useState(currentBin);
-  const [binDirty, setBinDirty] = useState(false);
-  const [mainCliDraft, setMainCliDraft] = useState(currentMainCli);
-  const [mainCliDirty, setMainCliDirty] = useState(false);
-  const [resetFields, setResetFields] = useState<Set<InheritableField>>(() => new Set());
+  const [saving, setSaving] = useState(false);
 
-  // Ephemeral in-memory env state — NEVER persisted to localStorage or URL params.
-  const [draftEnv, setDraftEnv] = useState<Map<string, string>>(() => new Map());
+  const [form, setForm] = useState<{ values: FieldValues; dirty: FieldDirty }>(() => {
+    if (!cachedDraft) return { values: { ...currentValues }, dirty: { ...CLEAN_DIRTY } };
+    const values = { ...currentValues };
+    for (const k of FIELD_KEYS) {
+      if (cachedDraft.dirty[k]) values[k] = cachedDraft.values[k];
+    }
+    return { values, dirty: { ...cachedDraft.dirty } };
+  });
+  const [resetFields, setResetFields] = useState<Set<InheritableField>>(() => new Set(cachedDraft?.resetFields ?? []));
+
+  // Ephemeral in-memory env state — secrets NEVER persisted to localStorage or cached across switches.
+  const [draftEnv, setDraftEnv] = useState<Map<string, string>>(
+    () => new Map(Object.entries(cachedDraft?.readableDraftEnv ?? {})),
+  );
   const [editingEnvKeys, setEditingEnvKeys] = useState<Set<string>>(() => new Set());
-  const [pendingUnsetEnv, setPendingUnsetEnv] = useState<Set<string>>(() => new Set());
+  const [pendingUnsetEnv, setPendingUnsetEnv] = useState<Set<string>>(() => new Set(cachedDraft?.pendingUnsetEnv ?? []));
   const [newEnvKey, setNewEnvKey] = useState('');
   const [newEnvVal, setNewEnvVal] = useState('');
   const [envError, setEnvError] = useState('');
 
   // Cross-machine / global prefill state with full pre-prefill undo snapshot.
-  const [prefillSource, setPrefillSource] = useState<PrefillSourceCandidate | null>(null);
-  const [copySecretsChecked, setCopySecretsChecked] = useState(true);
-  const [stagedCopyKeys, setStagedCopyKeys] = useState<string[]>([]);
-  const [manualPendingKeys, setManualPendingKeys] = useState<string[]>([]);
+  const [prefillSource, setPrefillSource] = useState<PrefillSourceCandidate | null>(() => cachedDraft?.prefillSource ?? null);
+  const [copySecretsChecked, setCopySecretsChecked] = useState(() => cachedDraft?.copySecretsChecked ?? true);
+  const [stagedCopyKeys, setStagedCopyKeys] = useState<string[]>(() => cachedDraft?.stagedCopyKeys ?? []);
+  const [manualPendingKeys, setManualPendingKeys] = useState<string[]>(() => cachedDraft?.manualPendingKeys ?? []);
   const prefillUndoRef = useRef<DraftSnapshot | null>(null);
-
-  const machineIdRef = useRef(machine?.machineId ?? '');
-  machineIdRef.current = machine?.machineId ?? '';
-  const adapterRef = useRef(adapter);
-  adapterRef.current = adapter;
 
   const auth = useAgentAuthFlow({
     isGlobal,
@@ -147,198 +186,154 @@ export function AgentDetailPane({
     onRefreshDone: onRefreshAgents,
   });
 
+  // Synchronize untouched fields whenever server probe/defaults refresh.
   useEffect(() => {
-    if (!modelDirty) setModelDraft(currentModel);
-  }, [currentModel, modelDirty]);
-  useEffect(() => {
-    if (!effortDirty) setEffortDraft(currentEffort);
-  }, [currentEffort, effortDirty]);
-  useEffect(() => {
-    if (!promptDirty) setPromptDraft(currentPrompt);
-  }, [currentPrompt, promptDirty]);
-  useEffect(() => {
-    if (!workersDirty) setWorkersDraft(currentWorkers);
-  }, [currentWorkers, workersDirty]);
-  useEffect(() => {
-    if (!binDirty) setBinDraft(currentBin);
-  }, [currentBin, binDirty]);
-  useEffect(() => {
-    if (!mainCliDirty) setMainCliDraft(currentMainCli);
-  }, [currentMainCli, mainCliDirty]);
+    setForm((prev) => {
+      let changed = false;
+      const nextValues = { ...prev.values };
+      for (const k of FIELD_KEYS) {
+        if (!prev.dirty[k] && nextValues[k] !== currentValues[k]) {
+          nextValues[k] = currentValues[k];
+          changed = true;
+        }
+      }
+      return changed ? { values: nextValues, dirty: prev.dirty } : prev;
+    });
+  }, [currentValues]);
 
   // Wipe ephemeral secret inputs on unmount / scope switch.
   useEffect(() => {
     return () => {
       prefillUndoRef.current = null;
-      setDraftEnv(new Map());
-      setEditingEnvKeys(new Set());
-      setPendingUnsetEnv(new Set());
       setNewEnvKey('');
       setNewEnvVal('');
       setEnvError('');
-      setStagedCopyKeys([]);
-      setManualPendingKeys([]);
     };
   }, [machine?.machineId, adapter]);
 
+  // Sync non-secret draft cache to parent SettingsAgentsSection so switching tabs never drops unsaved edits.
+  useEffect(() => {
+    if (!onDraftChange) return;
+    const readableDraftEnv: Record<string, string> = {};
+    for (const [k, v] of draftEnv.entries()) {
+      if (Object.prototype.hasOwnProperty.call(readableEnv, k) || isReadableAgentEnvKey(k)) {
+        const untouchedOwnReadable =
+          editingEnvKeys.has(k) &&
+          (isGlobal || !inheritedEnvKeys.includes(k)) &&
+          Object.prototype.hasOwnProperty.call(readableEnv, k) &&
+          readableEnv[k] === v;
+        if (!untouchedOwnReadable) readableDraftEnv[k] = v;
+      }
+    }
+    const anyFieldDirty = FIELD_KEYS.some((k) => form.dirty[k]);
+    const hasAnyCacheable =
+      anyFieldDirty ||
+      resetFields.size > 0 ||
+      Object.keys(readableDraftEnv).length > 0 ||
+      pendingUnsetEnv.size > 0 ||
+      prefillSource !== null;
+    if (!hasAnyCacheable) {
+      onDraftChange(cacheKey, null);
+      return;
+    }
+    onDraftChange(cacheKey, {
+      values: { ...form.values },
+      dirty: { ...form.dirty },
+      resetFields: [...resetFields],
+      readableDraftEnv,
+      pendingUnsetEnv: [...pendingUnsetEnv],
+      prefillSource,
+      copySecretsChecked,
+      stagedCopyKeys,
+      manualPendingKeys,
+    });
+  }, [
+    onDraftChange,
+    cacheKey,
+    isGlobal,
+    inheritedEnvKeys,
+    editingEnvKeys,
+    form,
+    resetFields,
+    draftEnv,
+    readableEnv,
+    pendingUnsetEnv,
+    prefillSource,
+    copySecretsChecked,
+    stagedCopyKeys,
+    manualPendingKeys,
+  ]);
+
   const discoveredModels = useMemo(
-    () => collectDiscoveredModels(machines, adapter, modelDraft),
-    [machines, adapter, modelDraft],
+    () => collectDiscoveredModels(machines, adapter, form.values.model, isGlobal ? undefined : machine),
+    [machines, adapter, form.values.model, isGlobal, machine],
   );
   const discoveredEfforts = useMemo(
-    () => collectDiscoveredEfforts(machines, adapter, machine, effortDraft),
-    [machines, adapter, machine, effortDraft],
+    () => collectDiscoveredEfforts(machines, adapter, machine, form.values.effort),
+    [machines, adapter, machine, form.values.effort],
   );
   const prefillSources = useMemo(
     () => buildPrefillSources({ targetScope: scope, targetOs: machine?.os, adapter, globalDefaults, machines }),
     [scope, machine?.os, adapter, globalDefaults, machines],
   );
 
-  const runProbe = async () => {
-    if (isGlobal || !machine) return;
-    setActionBusy('probe');
-    try {
-      await api.probeMachineAgents(machine.machineId);
-      onRefreshAgents();
-      toast('已刷新 Agent 状态');
-    } catch (e) {
-      toast(errMsg(e), 'err');
-    } finally {
-      if (auth.mountedRef.current) setActionBusy(null);
-    }
-  };
+  const unavailableModels = (!isGlobal ? probe?.unavailableModels : undefined) ?? EMPTY_STRING_MAP;
+  const unavailableEntries = Object.entries(unavailableModels);
+  const activeModelKey = (resetFields.has('defaultModel') ? (globalDef?.defaultModel ?? '') : form.values.model).trim();
+  const activeModelUnavailableReason =
+    activeModelKey && Object.prototype.hasOwnProperty.call(unavailableModels, activeModelKey)
+      ? unavailableModels[activeModelKey]
+      : '';
 
-  const runTest = async () => {
-    if (isGlobal || !machine) return;
-    setActionBusy('test');
-    try {
-      const res = await api.testMachineAgent(machine.machineId, adapter);
-      if (res.probe?.lastTest?.ok) toast(`${name} 连通正常`);
-      else toast(res.probe?.detail || `${name} 连通性检查未通过`, 'err');
-      onRefreshAgents();
-    } catch (e) {
-      toast(errMsg(e), 'err');
-    } finally {
-      if (auth.mountedRef.current) setActionBusy(null);
+  const updateField = (key: FormFieldKey, val: string, inheritable?: InheritableField) => {
+    if (inheritable) {
+      setResetFields((prev) => {
+        if (!prev.has(inheritable)) return prev;
+        const next = new Set(prev);
+        next.delete(inheritable);
+        return next;
+      });
     }
-  };
-
-  const runInstall = async (upgrade = false) => {
-    if (isGlobal || !machine) return;
-    const installOpSeq = auth.opSeqRef.current;
-    const installMachineId = machine.machineId;
-    const installAdapter = adapter;
-    setActionBusy(upgrade ? 'upgrade' : 'install');
-    try {
-      const res = upgrade
-        ? await api.installMachineAgent(installMachineId, installAdapter, { upgrade: true })
-        : await api.installMachineAgent(installMachineId, installAdapter);
-      onRefreshAgents();
-      if (
-        !upgrade &&
-        shouldAutoStartAuthAfterInstall({
-          mounted: auth.mountedRef.current,
-          installOpSeq,
-          currentOpSeq: auth.opSeqRef.current,
-          installMachineId,
-          currentMachineId: machineIdRef.current,
-          installAdapter,
-          currentAdapter: adapterRef.current,
-          probeState: res.probe?.state,
-        })
-      ) {
-        toast(`${name} 已安装，请完成登录`);
-        await auth.startAuthFlow();
-      } else if (!auth.mountedRef.current || machineIdRef.current !== installMachineId) {
-        return;
-      } else if (upgrade) {
-        toast(res.probe?.state === 'needs_login' ? `${name} 已更新，请完成登录` : `${name} 已更新`);
-      } else if (res.probe?.state === 'ready') {
-        toast(`${name} 已安装并就绪`);
-      } else {
-        toast(`${name} 安装已完成`);
-      }
-    } catch (e) {
-      if (auth.mountedRef.current) toast(errMsg(e), 'err');
-    } finally {
-      if (auth.mountedRef.current) setActionBusy(null);
-    }
-  };
-
-  const toggleEnabled = async (next: boolean) => {
-    if (isGlobal || !machine) return;
-    setActionBusy('toggle');
-    try {
-      await api.updateMachineAgent(machine.machineId, adapter, { enabled: next });
-      toast(`${name} 已${next ? '启用' : '停用'}`);
-      onRefreshAgents();
-    } catch (e) {
-      toast(errMsg(e), 'err');
-    } finally {
-      if (auth.mountedRef.current) setActionBusy(null);
-    }
-  };
-
-  const clearResetField = (field: InheritableField) => {
-    setResetFields((prev) => {
-      if (!prev.has(field)) return prev;
-      const next = new Set(prev);
-      next.delete(field);
-      return next;
-    });
+    setForm((prev) => ({
+      values: { ...prev.values, [key]: val },
+      dirty: { ...prev.dirty, [key]: true },
+    }));
   };
 
   const markResetToDefault = (field: InheritableField) => {
+    const key = INHERITABLE_TO_FORM[field];
     if (!overriddenSet.has(field)) {
-      clearResetField(field);
-      if (field === 'defaultModel') { setModelDraft(currentModel); setModelDirty(false); }
-      else if (field === 'defaultEffort') { setEffortDraft(currentEffort); setEffortDirty(false); }
-      else if (field === 'systemPrompt') { setPromptDraft(currentPrompt); setPromptDirty(false); }
-      else if (field === 'maxLiveWorkers') { setWorkersDraft(currentWorkers); setWorkersDirty(false); }
+      setResetFields((prev) => {
+        if (!prev.has(field)) return prev;
+        const next = new Set(prev);
+        next.delete(field);
+        return next;
+      });
+      setForm((prev) => ({
+        values: { ...prev.values, [key]: currentValues[key] },
+        dirty: { ...prev.dirty, [key]: false },
+      }));
       return;
     }
+    const globalFallback =
+      field === 'defaultModel'
+        ? (globalDef?.defaultModel ?? '')
+        : field === 'defaultEffort'
+          ? (globalDef?.defaultEffort ?? '')
+          : field === 'systemPrompt'
+            ? (globalDef?.systemPrompt ?? '')
+            : (globalDef?.maxLiveWorkers ? String(globalDef.maxLiveWorkers) : '');
     setResetFields((prev) => new Set(prev).add(field));
-    if (field === 'defaultModel') { setModelDraft(globalDef?.defaultModel ?? ''); setModelDirty(true); }
-    else if (field === 'defaultEffort') { setEffortDraft(globalDef?.defaultEffort ?? ''); setEffortDirty(true); }
-    else if (field === 'systemPrompt') { setPromptDraft(globalDef?.systemPrompt ?? ''); setPromptDirty(true); }
-    else if (field === 'maxLiveWorkers') { setWorkersDraft(globalDef?.maxLiveWorkers ? String(globalDef.maxLiveWorkers) : ''); setWorkersDirty(true); }
-  };
-
-  const applySnapshot = (snap: DraftSnapshot) => {
-    setModelDraft(snap.modelDraft);
-    setModelDirty(snap.modelDirty);
-    setEffortDraft(snap.effortDraft);
-    setEffortDirty(snap.effortDirty);
-    setPromptDraft(snap.promptDraft);
-    setPromptDirty(snap.promptDirty);
-    setWorkersDraft(snap.workersDraft);
-    setWorkersDirty(snap.workersDirty);
-    setBinDraft(snap.binDraft);
-    setBinDirty(snap.binDirty);
-    setMainCliDraft(snap.mainCliDraft);
-    setMainCliDirty(snap.mainCliDirty);
-    setResetFields(new Set(snap.resetFields));
-    setDraftEnv(new Map(snap.draftEnv));
-    setEditingEnvKeys(new Set(snap.editingEnvKeys));
-    setPendingUnsetEnv(new Set(snap.pendingUnsetEnv));
-    setNewEnvKey(snap.newEnvKey);
-    setNewEnvVal(snap.newEnvVal);
+    setForm((prev) => ({
+      values: { ...prev.values, [key]: globalFallback },
+      dirty: { ...prev.dirty, [key]: true },
+    }));
   };
 
   const selectPrefillSource = (src: PrefillSourceCandidate) => {
     const base: DraftSnapshot = prefillUndoRef.current ?? {
-      modelDraft,
-      modelDirty,
-      effortDraft,
-      effortDirty,
-      promptDraft,
-      promptDirty,
-      workersDraft,
-      workersDirty,
-      binDraft,
-      binDirty,
-      mainCliDraft,
-      mainCliDirty,
+      values: { ...form.values },
+      dirty: { ...form.dirty },
       resetFields: new Set(resetFields),
       draftEnv: new Map(draftEnv),
       editingEnvKeys: new Set(editingEnvKeys),
@@ -348,81 +343,47 @@ export function AgentDetailPane({
     };
     prefillUndoRef.current = base;
 
-    // Reset to pre-prefill baseline first so switching between two prefill sources never leaks stale fields.
+    const nextValues = { ...base.values };
+    const nextDirty = { ...base.dirty };
     const nextReset = new Set(base.resetFields);
     const nextDraftEnv = new Map(base.draftEnv);
     const nextEditing = new Set(base.editingEnvKeys);
     const nextUnset = new Set(base.pendingUnsetEnv);
 
-    if (src.defaultModel !== undefined) {
-      nextReset.delete('defaultModel');
-      setModelDraft(src.defaultModel);
-      setModelDirty(true);
-    } else {
-      setModelDraft(base.modelDraft);
-      setModelDirty(base.modelDirty);
-    }
-    if (src.defaultEffort !== undefined) {
-      nextReset.delete('defaultEffort');
-      setEffortDraft(src.defaultEffort);
-      setEffortDirty(true);
-    } else {
-      setEffortDraft(base.effortDraft);
-      setEffortDirty(base.effortDirty);
-    }
-    if (src.systemPrompt !== undefined) {
-      nextReset.delete('systemPrompt');
-      setPromptDraft(src.systemPrompt);
-      setPromptDirty(true);
-    } else {
-      setPromptDraft(base.promptDraft);
-      setPromptDirty(base.promptDirty);
-    }
-    if (src.maxLiveWorkers !== undefined && !locked.has('maxLiveWorkers')) {
-      nextReset.delete('maxLiveWorkers');
-      setWorkersDraft(String(src.maxLiveWorkers));
-      setWorkersDirty(true);
-    } else {
-      setWorkersDraft(base.workersDraft);
-      setWorkersDirty(base.workersDirty);
-    }
+    const applyField = (k: FormFieldKey, val: string | undefined, inheritable?: InheritableField, isLocked = false) => {
+      if (val !== undefined && !isLocked) {
+        if (inheritable) nextReset.delete(inheritable);
+        nextValues[k] = val;
+        nextDirty[k] = true;
+      }
+    };
+    applyField('model', src.defaultModel, 'defaultModel');
+    applyField('effort', src.defaultEffort, 'defaultEffort');
+    applyField('prompt', src.systemPrompt, 'systemPrompt');
+    applyField(
+      'workers',
+      src.maxLiveWorkers !== undefined ? String(src.maxLiveWorkers) : undefined,
+      'maxLiveWorkers',
+      locked.has('maxLiveWorkers'),
+    );
     if (!isGlobal) {
       if (singleTrack) {
-        const nextBin = src.mainCliBin || src.bin;
-        if (nextBin && !singleTrackLocked) {
-          setBinDraft(nextBin);
-          setBinDirty(true);
-        } else {
-          setBinDraft(base.binDraft);
-          setBinDirty(base.binDirty);
-        }
+        applyField('bin', src.mainCliBin || src.bin || undefined, undefined, singleTrackLocked);
       } else {
-        if (src.mainCliBin && !locked.has('mainCliBin')) {
-          setMainCliDraft(src.mainCliBin);
-          setMainCliDirty(true);
-        } else {
-          setMainCliDraft(base.mainCliDraft);
-          setMainCliDirty(base.mainCliDirty);
-        }
-        if (src.bin && !locked.has('bin')) {
-          setBinDraft(src.bin);
-          setBinDirty(true);
-        } else {
-          setBinDraft(base.binDraft);
-          setBinDirty(base.binDirty);
-        }
+        applyField('mainCli', src.mainCliBin || undefined, undefined, locked.has('mainCliBin'));
+        applyField('bin', src.bin || undefined, undefined, locked.has('bin'));
       }
     }
     for (const [k, v] of Object.entries(src.readableEnv)) {
       nextDraftEnv.set(k, v);
       nextUnset.delete(k);
     }
-    // Enforce mutual exclusion: default checked copy clears any prior manual values for those secret keys.
     for (const k of src.secretEnvKeys) {
       nextDraftEnv.delete(k);
       nextEditing.delete(k);
       nextUnset.delete(k);
     }
+    setForm({ values: nextValues, dirty: nextDirty });
     setResetFields(nextReset);
     setDraftEnv(nextDraftEnv);
     setEditingEnvKeys(nextEditing);
@@ -441,40 +402,32 @@ export function AgentDetailPane({
     setCopySecretsChecked(checked);
     if (!prefillSource) return;
     const secretSet = new Set(prefillSource.secretEnvKeys);
-    // Strict mutual exclusion: toggling copy vs manual always clears ephemeral manual values for those keys.
-    setDraftEnv((prev) => {
-      const next = new Map(prev);
-      for (const k of secretSet) next.delete(k);
-      return next;
-    });
-    setEditingEnvKeys((prev) => {
-      const next = new Set(prev);
-      for (const k of secretSet) next.delete(k);
-      return next;
-    });
-    setPendingUnsetEnv((prev) => {
-      const next = new Set(prev);
-      for (const k of secretSet) next.delete(k);
-      return next;
-    });
-    if (secretSet.has(newEnvKey.trim())) {
-      setNewEnvKey('');
-      setNewEnvVal('');
-    }
-    if (checked) {
-      setStagedCopyKeys([...prefillSource.secretEnvKeys]);
-      setManualPendingKeys([]);
-    } else {
-      setStagedCopyKeys([]);
-      setManualPendingKeys([...prefillSource.secretEnvKeys]);
-    }
+    setDraftEnv((prev) => { const next = new Map(prev); for (const k of secretSet) next.delete(k); return next; });
+    setEditingEnvKeys((prev) => { const next = new Set(prev); for (const k of secretSet) next.delete(k); return next; });
+    setPendingUnsetEnv((prev) => { const next = new Set(prev); for (const k of secretSet) next.delete(k); return next; });
+    if (secretSet.has(newEnvKey.trim())) { setNewEnvKey(''); setNewEnvVal(''); }
+    setStagedCopyKeys(checked ? [...prefillSource.secretEnvKeys] : []);
+    setManualPendingKeys(checked ? [] : [...prefillSource.secretEnvKeys]);
     setEnvError('');
   };
 
   const undoPrefill = () => {
-    if (prefillUndoRef.current) {
-      applySnapshot(prefillUndoRef.current);
+    const snap = prefillUndoRef.current;
+    if (snap) {
+      setForm({ values: { ...snap.values }, dirty: { ...snap.dirty } });
+      setResetFields(new Set(snap.resetFields));
+      setDraftEnv(new Map(snap.draftEnv));
+      setEditingEnvKeys(new Set(snap.editingEnvKeys));
+      setPendingUnsetEnv(new Set(snap.pendingUnsetEnv));
+      setNewEnvKey(snap.newEnvKey);
+      setNewEnvVal(snap.newEnvVal);
       prefillUndoRef.current = null;
+    } else {
+      setForm({ values: { ...currentValues }, dirty: { ...CLEAN_DIRTY } });
+      setResetFields(new Set());
+      setDraftEnv(new Map());
+      setEditingEnvKeys(new Set());
+      setPendingUnsetEnv(new Set());
     }
     setPrefillSource(null);
     setStagedCopyKeys([]);
@@ -484,20 +437,12 @@ export function AgentDetailPane({
   };
 
   const clearMatchingPendingInput = (key: string) => {
-    if (newEnvKey.trim() === key) {
-      setNewEnvKey('');
-      setNewEnvVal('');
-    }
+    if (newEnvKey.trim() === key) { setNewEnvKey(''); setNewEnvVal(''); }
   };
 
   const startEditEnv = (key: string, initialValue?: string) => {
     clearMatchingPendingInput(key);
-    setPendingUnsetEnv((prev) => {
-      if (!prev.has(key)) return prev;
-      const next = new Set(prev);
-      next.delete(key);
-      return next;
-    });
+    setPendingUnsetEnv((prev) => { if (!prev.has(key)) return prev; const next = new Set(prev); next.delete(key); return next; });
     setEditingEnvKeys((prev) => new Set(prev).add(key));
     if (initialValue !== undefined && !draftEnv.has(key)) {
       setDraftEnv((prev) => new Map(prev).set(key, initialValue));
@@ -507,59 +452,45 @@ export function AgentDetailPane({
 
   const updateEditEnvValue = (key: string, val: string) => {
     clearMatchingPendingInput(key);
+    const canClearReadableToUnset =
+      Object.prototype.hasOwnProperty.call(readableEnv, key) &&
+      existingEnvKeys.includes(key) &&
+      (isGlobal || !inheritedEnvKeys.includes(key));
     setDraftEnv((prev) => {
       const next = new Map(prev);
-      if (val === '') next.delete(key);
-      else next.set(key, val);
+      if (val === '') {
+        if (canClearReadableToUnset) next.set(key, '');
+        else next.delete(key);
+      } else {
+        next.set(key, val);
+      }
       return next;
     });
   };
 
   const cancelEditEnv = (key: string) => {
     clearMatchingPendingInput(key);
-    setEditingEnvKeys((prev) => {
-      if (!prev.has(key)) return prev;
-      const next = new Set(prev);
-      next.delete(key);
-      return next;
-    });
-    setDraftEnv((prev) => {
-      if (!prev.has(key)) return prev;
-      const next = new Map(prev);
-      next.delete(key);
-      return next;
-    });
+    setEditingEnvKeys((prev) => { if (!prev.has(key)) return prev; const next = new Set(prev); next.delete(key); return next; });
+    setDraftEnv((prev) => { if (!prev.has(key)) return prev; const next = new Map(prev); next.delete(key); return next; });
   };
 
   const markRemoveEnv = (key: string) => {
     cancelEditEnv(key);
     setStagedCopyKeys((prev) => prev.filter((k) => k !== key));
     setManualPendingKeys((prev) => prev.filter((k) => k !== key));
-    if (existingEnvKeys.includes(key)) {
-      setPendingUnsetEnv((prev) => new Set(prev).add(key));
-    }
+    if (existingEnvKeys.includes(key)) setPendingUnsetEnv((prev) => new Set(prev).add(key));
     setEnvError('');
   };
 
   const undoRemoveEnv = (key: string) => {
     clearMatchingPendingInput(key);
-    setPendingUnsetEnv((prev) => {
-      if (!prev.has(key)) return prev;
-      const next = new Set(prev);
-      next.delete(key);
-      return next;
-    });
+    setPendingUnsetEnv((prev) => { if (!prev.has(key)) return prev; const next = new Set(prev); next.delete(key); return next; });
     setEnvError('');
   };
 
   const clearStagedEnv = (key: string) => {
     clearMatchingPendingInput(key);
-    setDraftEnv((prev) => {
-      if (!prev.has(key)) return prev;
-      const next = new Map(prev);
-      next.delete(key);
-      return next;
-    });
+    setDraftEnv((prev) => { if (!prev.has(key)) return prev; const next = new Map(prev); next.delete(key); return next; });
     setEnvError('');
   };
 
@@ -578,6 +509,74 @@ export function AgentDetailPane({
     setEnvError('');
   };
 
+  const effectiveCopyKeys = useMemo(
+    () =>
+      prefillSource && copySecretsChecked
+        ? stagedCopyKeys.filter((k) => {
+            if (pendingUnsetEnv.has(k) || editingEnvKeys.has(k)) return false;
+            const manual = draftEnv.get(k);
+            return manual === undefined || manual === '';
+          })
+        : [],
+    [prefillSource, copySecretsChecked, stagedCopyKeys, pendingUnsetEnv, editingEnvKeys, draftEnv],
+  );
+
+  const clearedReadableEnvKeys = useMemo(() => {
+    const out: string[] = [];
+    for (const [k, v] of draftEnv.entries()) {
+      if (
+        v.trim() === '' &&
+        Object.prototype.hasOwnProperty.call(readableEnv, k) &&
+        existingEnvKeys.includes(k) &&
+        (isGlobal || !inheritedEnvKeys.includes(k))
+      ) {
+        out.push(k);
+      }
+    }
+    return out;
+  }, [draftEnv, readableEnv, existingEnvKeys, isGlobal, inheritedEnvKeys]);
+
+  const dirtyLabels = useMemo(() => {
+    const labels: string[] = [];
+    if (form.dirty.model) labels.push('默认模型');
+    if (form.dirty.effort) labels.push('思考档位');
+    if (form.dirty.prompt) labels.push('附加提示词');
+    if (form.dirty.workers) labels.push('并发上限');
+    if (!isGlobal && (form.dirty.bin || form.dirty.mainCli)) labels.push('可执行路径');
+    const hasEnvEdit =
+      [...draftEnv.entries()].some(([k, v]) => {
+        if (v.trim() === '') return clearedReadableEnvKeys.includes(k);
+        if (
+          editingEnvKeys.has(k) &&
+          (isGlobal || !inheritedEnvKeys.includes(k)) &&
+          Object.prototype.hasOwnProperty.call(readableEnv, k) &&
+          readableEnv[k] === v
+        ) {
+          return false;
+        }
+        return true;
+      }) ||
+      pendingUnsetEnv.size > 0 ||
+      effectiveCopyKeys.length > 0 ||
+      (newEnvKey.trim().length > 0 && newEnvVal.length > 0);
+    if (hasEnvEdit) labels.push('环境变量');
+    return labels;
+  }, [
+    form.dirty,
+    isGlobal,
+    draftEnv,
+    clearedReadableEnvKeys,
+    editingEnvKeys,
+    inheritedEnvKeys,
+    readableEnv,
+    pendingUnsetEnv,
+    effectiveCopyKeys,
+    newEnvKey,
+    newEnvVal,
+  ]);
+  const hasDirty = dirtyLabels.length > 0;
+  const hasPendingInput = hasDirty || newEnvKey.trim().length > 0 || newEnvVal.length > 0;
+
   const handleSave = async () => {
     setEnvError('');
     const pendingKey = newEnvKey.trim();
@@ -593,11 +592,15 @@ export function AgentDetailPane({
 
     const activeCopySet = new Set(effectiveCopyKeys);
     const setEnvMap = new Map<string, string>();
+    const unsetSet = new Set<string>(pendingUnsetEnv);
+    for (const k of clearedReadableEnvKeys) unsetSet.add(k);
+
     for (const [k, v] of draftEnv.entries()) {
-      if (!pendingUnsetEnv.has(k) && !activeCopySet.has(k) && v !== '') setEnvMap.set(k, v);
+      if (!unsetSet.has(k) && !activeCopySet.has(k) && v !== '') setEnvMap.set(k, v);
     }
     if (pendingKey && newEnvVal !== '') {
       activeCopySet.delete(pendingKey);
+      unsetSet.delete(pendingKey);
       setEnvMap.set(pendingKey, newEnvVal);
     }
     for (const k of setEnvMap.keys()) {
@@ -605,30 +608,30 @@ export function AgentDetailPane({
       if (keyErr) { setEnvError(keyErr); return; }
     }
 
-    const unsetEnv = [...pendingUnsetEnv].filter((k) => existingEnvKeys.includes(k) && !setEnvMap.has(k));
-    const finalCopyKeys = [...activeCopySet].filter((k) => !setEnvMap.has(k) && !pendingUnsetEnv.has(k));
+    const unsetEnv = [...unsetSet].filter((k) => existingEnvKeys.includes(k) && !setEnvMap.has(k));
+    const finalCopyKeys = [...activeCopySet].filter((k) => !setEnvMap.has(k) && !unsetSet.has(k));
 
     const req: UpdateMachineAgentRequest = {};
-    if (modelDirty) req.defaultModel = resetFields.has('defaultModel') ? '' : modelDraft.trim();
-    if (effortDirty) req.defaultEffort = resetFields.has('defaultEffort') ? '' : effortDraft.trim();
-    if (promptDirty) req.systemPrompt = resetFields.has('systemPrompt') ? '' : promptDraft.trim();
-    if (workersDirty && !locked.has('maxLiveWorkers')) {
+    if (form.dirty.model) req.defaultModel = resetFields.has('defaultModel') ? '' : form.values.model.trim();
+    if (form.dirty.effort) req.defaultEffort = resetFields.has('defaultEffort') ? '' : form.values.effort.trim();
+    if (form.dirty.prompt) req.systemPrompt = resetFields.has('systemPrompt') ? '' : form.values.prompt.trim();
+    if (form.dirty.workers && !locked.has('maxLiveWorkers')) {
       if (resetFields.has('maxLiveWorkers')) req.maxLiveWorkers = 0;
       else {
-        const w = Number(workersDraft.trim());
+        const w = Number(form.values.workers.trim());
         req.maxLiveWorkers = Number.isFinite(w) && w > 0 ? Math.round(w) : 0;
       }
     }
     if (!isGlobal) {
       if (singleTrack) {
-        if (binDirty && !singleTrackLocked) {
-          const trimmed = binDraft.trim();
+        if (form.dirty.bin && !singleTrackLocked) {
+          const trimmed = form.values.bin.trim();
           req.bin = trimmed;
           req.mainCliBin = trimmed;
         }
       } else {
-        if (mainCliDirty && !locked.has('mainCliBin')) req.mainCliBin = mainCliDraft.trim();
-        if (binDirty && !locked.has('bin')) req.bin = binDraft.trim();
+        if (form.dirty.mainCli && !locked.has('mainCliBin')) req.mainCliBin = form.values.mainCli.trim();
+        if (form.dirty.bin && !locked.has('bin')) req.bin = form.values.bin.trim();
       }
     }
     if (prefillSource && finalCopyKeys.length > 0) {
@@ -644,7 +647,7 @@ export function AgentDetailPane({
       return;
     }
 
-    setActionBusy('save');
+    setSaving(true);
     try {
       if (isGlobal || !machine) {
         const nextDefaults = await api.updateGlobalAgentDefault(adapter, req);
@@ -652,20 +655,16 @@ export function AgentDetailPane({
       } else {
         await api.updateMachineAgent(machine.machineId, adapter, req);
       }
+      onDraftChange?.(cacheKey, null);
       if (auth.mountedRef.current) {
         prefillUndoRef.current = null;
+        setForm((prev) => ({ values: { ...prev.values }, dirty: { ...CLEAN_DIRTY } }));
         setDraftEnv(new Map());
         setEditingEnvKeys(new Set());
         setPendingUnsetEnv(new Set());
         setNewEnvKey('');
         setNewEnvVal('');
         setEnvError('');
-        setModelDirty(false);
-        setEffortDirty(false);
-        setPromptDirty(false);
-        setWorkersDirty(false);
-        setBinDirty(false);
-        setMainCliDirty(false);
         setResetFields(new Set());
         setPrefillSource(null);
         setStagedCopyKeys([]);
@@ -677,53 +676,23 @@ export function AgentDetailPane({
     } catch (e) {
       toast(errMsg(e), 'err');
     } finally {
-      if (auth.mountedRef.current) setActionBusy(null);
+      if (auth.mountedRef.current) setSaving(false);
     }
   };
 
-  const isInstalling = actionBusy === 'install' || actionBusy === 'upgrade' || probe?.state === 'installing';
-  const canSingleStepInstall =
-    !isGlobal && Boolean(probe?.canInstall) && (probe?.state === 'not_installed' || probe?.state === 'missing_bridge');
-  const canUpgradeManaged =
-    !isGlobal && Boolean(probe?.canInstall) && Boolean(probe?.managedInstalled) && !isInstalling;
-  const canReauth = !isGlobal && probe?.state === 'ready' && supportsInAppAuth;
-  const versionLine = probe ? formatAgentVersionLine(probe) : '';
-  const pathSummary = probe
-    ? singleTrack
-      ? (probe.mainCli || probe.bridgeBin || '')
-      : [probe.mainCli, probe.bridgeBin].filter(Boolean).join(' · ')
-    : '';
-  const isDisabled = resting || actionBusy !== null;
-  const effectiveCopyKeys = useMemo(
-    () =>
-      prefillSource && copySecretsChecked
-        ? stagedCopyKeys.filter((k) => {
-            if (pendingUnsetEnv.has(k) || editingEnvKeys.has(k)) return false;
-            const manual = draftEnv.get(k);
-            return manual === undefined || manual === '';
-          })
-        : [],
-    [prefillSource, copySecretsChecked, stagedCopyKeys, pendingUnsetEnv, editingEnvKeys, draftEnv],
-  );
-  const activeCopyKeys = effectiveCopyKeys;
+  const isDisabled = resting || saving;
 
   const renderFieldOrigin = (field: InheritableField, dirty: boolean, hasResetTarget: boolean) => {
     if (isGlobal) return null;
     if (resetFields.has(field)) return <span className="ag-origin-note">待恢复为通用默认</span>;
     if (!dirty && inheritedSet.has(field)) return <span className="ag-origin-note">继承自通用默认</span>;
     if (hasResetTarget && (overriddenSet.has(field) || (dirty && inheritedSet.has(field)))) {
-      const labels: Record<InheritableField, string> = {
-        defaultModel: '默认模型',
-        defaultEffort: '默认思考档位',
-        systemPrompt: '附加提示词',
-        maxLiveWorkers: '并发上限',
-      };
       return (
         <button
           type="button"
           className="lk ag-reset-btn"
           disabled={isDisabled}
-          aria-label={`恢复${labels[field]}为通用默认`}
+          aria-label={`恢复${INHERITABLE_LABELS[field]}为通用默认`}
           onClick={() => markResetToDefault(field)}
         >
           恢复默认
@@ -735,144 +704,26 @@ export function AgentDetailPane({
 
   return (
     <div className="ag-detail">
-      <div className="ag-detail-hd">
-        <div className="ag-detail-head-main">
-          <div className="ag-detail-title-row">
-            <h3 className="ag-detail-title">{name}</h3>
-            {!isGlobal && probe && (
-              <span className="ag-detail-state-mark" aria-hidden="true">
-                {probe.state === 'ready' ? (
-                  <Check size={14} strokeWidth={2.2} className="ok-t" />
-                ) : probe.state === 'error' ? (
-                  <XCircle size={13.5} strokeWidth={2} className="bad-t" />
-                ) : null}
-              </span>
-            )}
-            {!isGlobal && versionLine && <span className="mono faint ag-detail-ver">{versionLine}</span>}
-          </div>
-          {isGlobal ? (
-            <p className="ag-detail-sub">常规机器自动继承以下通用配置；仅执行机器仅继承非密钥项与公开端点地址。</p>
-          ) : (
-            <p className="ag-detail-sub ell" title={probe?.detail || pathSummary}>
-              {probe?.state === 'error' && probe.detail
-                ? probe.detail
-                : pathSummary || (probe?.state === 'not_installed' ? '尚未在本机检测到可执行文件' : '自动探测路径')}
-            </p>
-          )}
-        </div>
-
-        <div className="ag-detail-acts">
-          <AgentPrefillMenu
-            targetScope={scope}
-            sources={prefillSources}
-            disabled={isDisabled}
-            onSelectSource={selectPrefillSource}
-          />
-          {!isGlobal && probe && (
-            <>
-              {isInstalling ? (
-                <button type="button" className="btn ghost sm" disabled>
-                  {actionBusy === 'upgrade' ? '更新中…' : '安装中…'}
-                </button>
-              ) : canSingleStepInstall ? (
-                <button
-                  type="button"
-                  className="btn pri sm"
-                  disabled={!online || !canControl || isDisabled}
-                  title={!online ? '设备离线' : '由 Orbit 独立安装（不改动系统原有 CLI）'}
-                  onClick={() => void runInstall(false)}
-                >
-                  一键安装
-                </button>
-              ) : probe.state === 'needs_login' ? (
-                auth.authOpen ? (
-                  <button type="button" className="btn ghost sm" onClick={() => void auth.cancelAuthFlow()}>
-                    收起登录
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn pri sm"
-                    disabled={!online || isDisabled}
-                    title={!online ? '设备离线' : '在 Orbit 内直接完成登录授权'}
-                    onClick={() => void auth.startAuthFlow()}
-                  >
-                    登录
-                  </button>
-                )
-              ) : canReauth ? (
-                auth.authOpen ? (
-                  <button type="button" className="btn ghost sm" onClick={() => void auth.cancelAuthFlow()}>
-                    收起登录
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn ghost sm"
-                    disabled={!online || isDisabled}
-                    title={!online ? '设备离线' : '切换账号、更换 API Key 或新增 Provider 凭据'}
-                    onClick={() => void auth.startAuthFlow()}
-                  >
-                    重新登录 / 切换凭据
-                  </button>
-                )
-              ) : null}
-
-              {canUpgradeManaged && (online ? canControl : true) && (
-                <button
-                  type="button"
-                  className="btn ghost sm"
-                  disabled={!online || !canControl || isDisabled}
-                  title={!online ? '设备离线' : '更新 Orbit 独立安装的连接组件'}
-                  onClick={() => void runInstall(true)}
-                >
-                  更新组件
-                </button>
-              )}
-
-              {(online ? canControl : true) && (
-                <button
-                  type="button"
-                  className="btn ghost sm"
-                  disabled={!online || !canControl || isDisabled}
-                  title={!online ? '设备离线' : '验证连通性'}
-                  onClick={() => void runTest()}
-                >
-                  {actionBusy === 'test' ? '验证中…' : '验证连通性'}
-                </button>
-              )}
-
-              {(online ? canControl : true) && (
-                <button
-                  type="button"
-                  className="ib"
-                  aria-label="刷新探测"
-                  title={!online ? '设备离线' : '刷新 Agent 探测状态'}
-                  disabled={!online || !canControl || isDisabled}
-                  onClick={() => void runProbe()}
-                >
-                  <RefreshCw size={12.5} strokeWidth={1.7} className={actionBusy === 'probe' ? 'spin-ico' : ''} />
-                </button>
-              )}
-            </>
-          )}
-        </div>
-      </div>
-
-      {!isGlobal && probe && (
-        <div className="ag-detail-enable">
-          <label className="chk">
-            <input
-              type="checkbox"
-              checked={probe.enabled}
-              disabled={isDisabled}
-              onChange={(e) => void toggleEnabled(e.target.checked)}
-            />
-            <span>允许调度到这台设备</span>
-          </label>
-          {!online && <span className="faint" style={{ fontSize: 11.5 }}>设备离线 · 保存后上线自动下发</span>}
-        </div>
-      )}
+      <AgentStatusHeader
+        scope={scope}
+        isGlobal={isGlobal}
+        machine={machine}
+        adapter={adapter}
+        name={name}
+        probe={probe}
+        activeModelKey={activeModelKey}
+        disabled={isDisabled}
+        authOpen={auth.authOpen}
+        mountedRef={auth.mountedRef}
+        opSeqRef={auth.opSeqRef}
+        existingEnvKeys={existingEnvKeys}
+        readableEnv={readableEnv}
+        prefillSources={prefillSources}
+        onSelectPrefillSource={selectPrefillSource}
+        onStartAuth={auth.startAuthFlow}
+        onCancelAuth={auth.cancelAuthFlow}
+        onRefreshAgents={onRefreshAgents}
+      />
 
       {!isGlobal && probe && auth.authOpen && (
         <AgentAuthCard
@@ -885,6 +736,20 @@ export function AgentDetailPane({
           onCancel={auth.cancelAuthFlow}
           onRefreshDone={onRefreshAgents}
         />
+      )}
+
+      {!isGlobal && prefillSources.length > 0 && (
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <span className="faint" style={{ fontSize: 11 }}>
+            配置表单（修改后点击底部保存生效）
+          </span>
+          <AgentPrefillMenu
+            targetScope={scope}
+            sources={prefillSources}
+            disabled={isDisabled}
+            onSelectSource={selectPrefillSource}
+          />
+        </div>
       )}
 
       {prefillSource && (
@@ -907,7 +772,9 @@ export function AgentDetailPane({
                 onChange={(e) => toggleCopySecrets(e.target.checked)}
               />
               <span>
-                同时沿用源配置的 {effectiveCopyKeys.length || prefillSource.secretEnvKeys.length} 项已存密钥（服务端内部复制，零明文回显）
+                {copySecretsChecked && effectiveCopyKeys.length > 0
+                  ? `同时沿用源配置的 ${effectiveCopyKeys.length} 项已存密钥（服务端内部复制，零明文回显）`
+                  : `已沿用 0 / ${prefillSource.secretEnvKeys.length} 项源密钥（勾选可重新沿用，服务端内部复制）`}
               </span>
             </label>
           )}
@@ -917,8 +784,18 @@ export function AgentDetailPane({
       <div className="ag-form">
         <div className="set-row ag-form-row">
           <div className="set-k ag-form-k">
-            <label htmlFor={`${modelListId}-in`}>默认模型</label>
-            {renderFieldOrigin('defaultModel', modelDirty, true)}
+            <span className="ag-form-k-inline">
+              <label htmlFor={`${modelListId}-in`}>默认模型</label>
+              {unavailableEntries.length > 0 && (
+                <OrbitUiInfo
+                  label="已排除的不可用模型"
+                  info={`以下模型在当前机器上不可用，已从候选列表排除：\n${unavailableEntries
+                    .map(([m, reason]) => `\`${m}\`：${reason}`)
+                    .join('\n')}`}
+                />
+              )}
+            </span>
+            {renderFieldOrigin('defaultModel', form.dirty.model, true)}
           </div>
           <div className="set-v ag-form-v">
             <input
@@ -926,19 +803,24 @@ export function AgentDetailPane({
               list={discoveredModels.length > 0 ? modelListId : undefined}
               className="field"
               aria-label={`${name} 默认模型`}
-              value={resetFields.has('defaultModel') ? '' : modelDraft}
+              value={resetFields.has('defaultModel') ? '' : form.values.model}
               disabled={isDisabled}
               placeholder={
                 !isGlobal && globalDef?.defaultModel
                   ? `通用默认（${globalDef.defaultModel}）`
                   : '跟随系统默认（支持手输或下拉选择）'
               }
-              onChange={(e) => { clearResetField('defaultModel'); setModelDraft(e.target.value); setModelDirty(true); }}
+              onChange={(e) => updateField('model', e.target.value, 'defaultModel')}
             />
             {discoveredModels.length > 0 && (
               <datalist id={modelListId}>
                 {discoveredModels.map((m) => <option key={m} value={m} />)}
               </datalist>
+            )}
+            {activeModelUnavailableReason && (
+              <div className="ag-field-note" style={{ color: 'var(--warn)', marginTop: 4 }}>
+                当前模型在目标机器不可用：{activeModelUnavailableReason}
+              </div>
             )}
           </div>
         </div>
@@ -946,22 +828,22 @@ export function AgentDetailPane({
         <div className="set-row ag-form-row">
           <div className="set-k ag-form-k">
             <span>默认思考档位</span>
-            {renderFieldOrigin('defaultEffort', effortDirty, true)}
+            {renderFieldOrigin('defaultEffort', form.dirty.effort, true)}
           </div>
           <div className="set-v ag-form-v">
             <div className="seg set-seg" role="radiogroup" aria-label={`${name} 默认思考档位`}>
               <button
                 type="button"
                 role="radio"
-                aria-checked={!resetFields.has('defaultEffort') && effortDraft === ''}
-                className={!resetFields.has('defaultEffort') && effortDraft === '' ? 'on' : ''}
+                aria-checked={!resetFields.has('defaultEffort') && form.values.effort === ''}
+                className={!resetFields.has('defaultEffort') && form.values.effort === '' ? 'on' : ''}
                 disabled={isDisabled}
-                onClick={() => { clearResetField('defaultEffort'); setEffortDraft(''); setEffortDirty(true); }}
+                onClick={() => updateField('effort', '', 'defaultEffort')}
               >
                 不指定
               </button>
               {discoveredEfforts.map((eff) => {
-                const active = !resetFields.has('defaultEffort') && effortDraft === eff;
+                const active = !resetFields.has('defaultEffort') && form.values.effort === eff;
                 return (
                   <button
                     key={eff}
@@ -970,7 +852,7 @@ export function AgentDetailPane({
                     aria-checked={active}
                     className={active ? 'on' : ''}
                     disabled={isDisabled}
-                    onClick={() => { clearResetField('defaultEffort'); setEffortDraft(eff); setEffortDirty(true); }}
+                    onClick={() => updateField('effort', eff, 'defaultEffort')}
                   >
                     {effortLabel(eff)}
                   </button>
@@ -983,7 +865,7 @@ export function AgentDetailPane({
         <div className="set-row ag-form-row is-top">
           <div className="set-k ag-form-k">
             <label htmlFor={`${modelListId}-prompt`}>Agent 附加提示词</label>
-            {renderFieldOrigin('systemPrompt', promptDirty, true)}
+            {renderFieldOrigin('systemPrompt', form.dirty.prompt, true)}
           </div>
           <div className="set-v ag-form-v">
             <textarea
@@ -991,10 +873,10 @@ export function AgentDetailPane({
               className="field ag-prompt-area"
               rows={4}
               aria-label={`${name} Agent 附加提示词`}
-              value={resetFields.has('systemPrompt') ? '' : promptDraft}
+              value={resetFields.has('systemPrompt') ? '' : form.values.prompt}
               disabled={isDisabled}
               placeholder="为该 Agent 追加通用指令（与项目提示词叠加生效）"
-              onChange={(e) => { clearResetField('systemPrompt'); setPromptDraft(e.target.value); setPromptDirty(true); }}
+              onChange={(e) => updateField('prompt', e.target.value, 'systemPrompt')}
             />
           </div>
         </div>
@@ -1007,7 +889,7 @@ export function AgentDetailPane({
                 <span className="ag-lock" title="在配置文件中设定"><Lock size={11} /></span>
               )}
             </span>
-            {renderFieldOrigin('maxLiveWorkers', workersDirty, !locked.has('maxLiveWorkers'))}
+            {renderFieldOrigin('maxLiveWorkers', form.dirty.workers, !locked.has('maxLiveWorkers'))}
           </div>
           <div className="set-v ag-form-v">
             <input
@@ -1017,34 +899,44 @@ export function AgentDetailPane({
               className="field mono"
               style={{ maxWidth: 108 }}
               aria-label={`${name} 并发上限`}
-              value={resetFields.has('maxLiveWorkers') ? '' : workersDraft}
+              value={resetFields.has('maxLiveWorkers') ? '' : form.values.workers}
               disabled={isDisabled || (!isGlobal && locked.has('maxLiveWorkers'))}
               placeholder={!isGlobal && globalDef?.maxLiveWorkers ? String(globalDef.maxLiveWorkers) : '4'}
-              onChange={(e) => { clearResetField('maxLiveWorkers'); setWorkersDraft(e.target.value); setWorkersDirty(true); }}
+              onChange={(e) => updateField('workers', e.target.value, 'maxLiveWorkers')}
             />
           </div>
         </div>
 
         <div className="set-row ag-form-row is-top">
           <div className="set-k ag-form-k">
-            <span>{isGlobal ? '通用环境变量' : '环境变量'}</span>
+            <span className="ag-form-k-inline">
+              <span>{isGlobal ? '通用环境变量' : '环境变量'}</span>
+              {!isGlobal && isWorker && (
+                <OrbitUiInfo
+                  label="仅执行机器环境变量规则"
+                  info={
+                    globalSecretCount > 0
+                      ? `仅执行机器不自动继承通用密钥（通用默认含 ${globalSecretCount} 项密钥）；如需复用，可通过上方「从其他配置预填」显式导入。`
+                      : '仅执行机器不自动继承通用密钥；如需复用，可通过上方「从其他配置预填」显式导入。'
+                  }
+                />
+              )}
+            </span>
           </div>
           <div className="set-v ag-form-v">
             <AgentEnvSection
               adapterLabel={name}
               isGlobal={isGlobal}
-              isWorker={isWorker}
               disabled={isDisabled}
               existingEnvKeys={existingEnvKeys}
               readableEnv={readableEnv}
               inheritedEnvKeys={inheritedEnvKeys}
               globalEnvKeys={globalEnvKeys}
-              globalSecretCount={globalSecretCount}
               draftEnv={draftEnv}
               editingEnvKeys={editingEnvKeys}
               pendingUnsetEnv={pendingUnsetEnv}
               prefillSourceLabel={prefillSource?.label}
-              activeCopyKeys={activeCopyKeys}
+              activeCopyKeys={effectiveCopyKeys}
               manualPendingKeys={manualPendingKeys}
               newEnvKey={newEnvKey}
               newEnvVal={newEnvVal}
@@ -1080,10 +972,10 @@ export function AgentDetailPane({
                 <input
                   className="field mono"
                   aria-label={`${name} 可执行路径`}
-                  value={binDraft}
+                  value={form.values.bin}
                   disabled={singleTrackLocked || isDisabled}
                   placeholder={probe.mainCli || probe.bridgeBin || '自动探测'}
-                  onChange={(e) => { setBinDraft(e.target.value); setBinDirty(true); }}
+                  onChange={(e) => updateField('bin', e.target.value)}
                 />
               </div>
             </div>
@@ -1100,10 +992,10 @@ export function AgentDetailPane({
                   <input
                     className="field mono"
                     aria-label={`${name} CLI 路径`}
-                    value={mainCliDraft}
+                    value={form.values.mainCli}
                     disabled={locked.has('mainCliBin') || isDisabled}
                     placeholder={probe.mainCli || '自动探测'}
-                    onChange={(e) => { setMainCliDraft(e.target.value); setMainCliDirty(true); }}
+                    onChange={(e) => updateField('mainCli', e.target.value)}
                   />
                 </div>
               </div>
@@ -1118,10 +1010,10 @@ export function AgentDetailPane({
                   <input
                     className="field mono"
                     aria-label={`${name} 协议桥接路径`}
-                    value={binDraft}
+                    value={form.values.bin}
                     disabled={locked.has('bin') || isDisabled}
                     placeholder={probe.bridgeBin || '自动探测'}
-                    onChange={(e) => { setBinDraft(e.target.value); setBinDirty(true); }}
+                    onChange={(e) => updateField('bin', e.target.value)}
                   />
                 </div>
               </div>
@@ -1129,9 +1021,19 @@ export function AgentDetailPane({
           )
         )}
 
-        <div className="ag-form-foot">
-          <button type="button" className="btn pri sm" disabled={isDisabled} onClick={() => void handleSave()}>
-            {actionBusy === 'save' ? '保存中…' : '保存'}
+        <div className="ag-form-foot" style={{ alignItems: 'center', justifyContent: hasDirty ? 'space-between' : 'flex-end' }}>
+          {hasDirty && (
+            <span className="muted" data-unsaved-hint="true" style={{ fontSize: 11.5 }}>
+              未保存更改：{dirtyLabels.join('、')}
+            </span>
+          )}
+          <button
+            type="button"
+            className={hasDirty ? 'btn pri sm' : 'btn ghost sm'}
+            disabled={isDisabled || !hasPendingInput}
+            onClick={() => void handleSave()}
+          >
+            {saving ? '保存中…' : '保存'}
           </button>
         </div>
       </div>

@@ -247,7 +247,6 @@ export function OnboardingPage({ boot }: { boot: BootstrapResponse }) {
                           size={13.5}
                         />
                         <b>{m.displayAlias || cleanMachineName(m)}</b>
-                        {isLocal && <span className="node-local-pill">本机</span>}
                         <span
                           className={`node-right mono ${lat.hasLatency ? lat.tone : lat.tone === 'off' ? 'off' : 'faint'}`}
                         >

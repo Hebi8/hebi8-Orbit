@@ -216,6 +216,8 @@ export function AgentPrefillMenu({
     triggerRef.current?.focus();
   };
 
+  if (sources.length === 0) return null;
+
   return (
     <div
       ref={wrapRef}

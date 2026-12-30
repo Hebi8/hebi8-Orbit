@@ -11,16 +11,15 @@ import type {
   AgentAuthSessionView,
   AgentProbe,
   MachineView,
-  SessionAdapter,
 } from '../generated/protocol';
-import { ApiError, api, errMsg } from '../lib/api';
+import { ApiError, api, errMsg, type AgentAuthSessionExt } from '../lib/api';
 import {
-  agentAuthSessionKey,
   isAgentAuthTerminal,
   isSafeAuthAuthorizationUrl,
 } from '../lib/v41';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { StatusMark } from './StatusMark';
+export { useAgentAuthFlow } from './useAgentAuthFlow';
 
 export function agentDisplayName(adapter: string): string {
   switch (adapter) {
@@ -98,22 +97,34 @@ function formatSecondsLeft(sec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-function isApiKeyMethod(session: AgentAuthSessionView): boolean {
-  const selected = (session.selectedMethodId || '').toLowerCase();
+export function isApiKeyMethod(session: AgentAuthSessionView): boolean {
+  if (session.acceptsCode) return false;
+  const selected = (session.selectedMethodId || '').trim().toLowerCase();
   const matchedMethod = (session.authMethods ?? []).find((m) => m.id === session.selectedMethodId);
-  const kind = (matchedMethod?.kind || '').toLowerCase();
-  const name = (matchedMethod?.name || '').toLowerCase();
+  const kind = (matchedMethod?.kind || '').trim().toLowerCase();
+  const name = (matchedMethod?.name || '').trim().toLowerCase();
+  if (kind === 'api_key' || kind === 'apikey') return true;
   if (
-    kind.includes('api') ||
-    kind.includes('key') ||
-    selected.includes('api') ||
-    selected.includes('key') ||
-    name.includes('api key')
+    selected === 'apikey' ||
+    selected === 'api_key' ||
+    selected === 'api-key' ||
+    /(^|[_-])api[_-]?key($|[_-])/.test(selected)
   ) {
     return true;
   }
-  if (session.acceptsCode) return false;
-  return true;
+  if (name.includes('api key')) return true;
+  return false;
+}
+
+function adapterCallbackGuidance(adapter: string): string {
+  switch (adapter) {
+    case 'agy':
+      return '完成 Google 授权后，请将页面返回的授权码或浏览器完整落地 URL 粘贴到下方提交。';
+    case 'claude':
+      return '若目标机器为远端节点无法接收本机 localhost 回调，请复制授权页显示的授权码粘贴到下方完成登录。';
+    default:
+      return '';
+  }
 }
 
 function isAuthSessionNotFoundError(err: unknown): boolean {
@@ -178,6 +189,33 @@ export function AgentAuthCard({
     session && isSafeAuthAuthorizationUrl(session.authorizationUrl) ? session.authorizationUrl!.trim() : '';
   const hasOAuthBlock = Boolean(session && !isTerminal && (safeAuthUrl || session.userCode));
   const hasForm = Boolean(session && !isTerminal && formFields.length > 0);
+  const outputTail = ((session as AgentAuthSessionExt | null)?.outputTail ?? '').trim();
+  const missingDeviceCode = Boolean(session && session.status === 'authorization' && !session.userCode);
+  const showOutputTail = Boolean(
+    !legacyFallback &&
+      !sessionExpiredError &&
+      outputTail &&
+      (missingDeviceCode || startingSlow || session?.status === 'error'),
+  );
+  const canSwitchMethod = Boolean(
+    !legacyFallback &&
+      !sessionExpiredError &&
+      !starting &&
+      session &&
+      (session.status === 'authorization' ||
+        session.status === 'input_required' ||
+        (session.status === 'error' && !isTerminalRequired)) &&
+      (session.authMethods === undefined || session.authMethods.length > 1),
+  );
+  const callbackHint =
+    !legacyFallback &&
+    !sessionExpiredError &&
+    session &&
+    !isTerminal &&
+    (session.status === 'authorization' || session.status === 'input_required') &&
+    !isApiKeyMethod(session)
+      ? adapterCallbackGuidance(probe.adapter)
+      : '';
   const isStartingWithoutUI =
     !legacyFallback &&
     !sessionExpiredError &&
@@ -705,11 +743,21 @@ export function AgentAuthCard({
             <StatusMark mark="running" />
             <span>{session.message || '等待浏览器完成授权…'}</span>
           </span>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             {remainingSec !== null && (
               <span className="mono faint" style={{ fontSize: 11 }}>
                 剩余 {formatSecondsLeft(remainingSec)}
               </span>
+            )}
+            {canSwitchMethod && (
+              <button
+                type="button"
+                className="btn ghost sm"
+                disabled={submitting || machine.status !== 'online'}
+                onClick={() => void onStart()}
+              >
+                切换其他登录方式
+              </button>
             )}
             <button type="button" className="btn ghost sm" disabled={submitting} onClick={() => void onCancel()}>
               取消
@@ -721,11 +769,21 @@ export function AgentAuthCard({
           <span className="ag-auth-title">
             {session.message || session.form?.title || (isApiKeyMethod(session) ? '输入 API Key' : '输入授权码')}
           </span>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             {remainingSec !== null && (
               <span className="mono faint" style={{ fontSize: 11 }}>
                 剩余 {formatSecondsLeft(remainingSec)}
               </span>
+            )}
+            {canSwitchMethod && (
+              <button
+                type="button"
+                className="btn ghost sm"
+                disabled={submitting || machine.status !== 'online'}
+                onClick={() => void onStart()}
+              >
+                切换其他登录方式
+              </button>
             )}
             <button type="button" className="btn ghost sm" disabled={submitting} onClick={() => void onCancel()}>
               取消
@@ -795,7 +853,17 @@ export function AgentAuthCard({
           <span className={session.status === 'error' ? 'bad-t' : 'muted'} style={{ fontSize: 12 }}>
             {session.error || session.message || (session.status === 'cancelled' ? '已取消登录' : '登录未完成')}
           </span>
-          <div style={{ display: 'inline-flex', gap: 6 }}>
+          <div style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
+            {canSwitchMethod && (
+              <button
+                type="button"
+                className="btn ghost sm"
+                disabled={machine.status !== 'online' || starting}
+                onClick={() => void onStart()}
+              >
+                切换其他登录方式
+              </button>
+            )}
             <button type="button" className="btn ghost sm" onClick={() => void onCancel()}>
               关闭
             </button>
@@ -811,7 +879,41 @@ export function AgentAuthCard({
         </div>
       )}
 
+      {callbackHint && <div className="ag-auth-desc">{callbackHint}</div>}
+
       {!legacyFallback && !sessionExpiredError && renderOAuthBlock()}
+
+      {showOutputTail && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <div className="faint" style={{ fontSize: 11 }}>
+            {missingDeviceCode
+              ? 'CLI 输出（未自动识别设备码时可直接查看或复制）'
+              : session?.status === 'error'
+                ? 'CLI 原始输出'
+                : 'CLI 启动输出'}
+          </div>
+          <pre
+            className="mono"
+            data-auth-output-tail="true"
+            style={{
+              margin: 0,
+              padding: '7px 9px',
+              maxHeight: 140,
+              overflow: 'auto',
+              borderRadius: 6,
+              background: 'var(--panel)',
+              border: '1px solid var(--line)',
+              color: 'var(--fg2)',
+              fontSize: 11,
+              lineHeight: 1.45,
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-word',
+            }}
+          >
+            {outputTail}
+          </pre>
+        </div>
+      )}
 
       {!legacyFallback && !sessionExpiredError && !starting && session && !isTerminal && (
         <>
@@ -888,7 +990,7 @@ export function AgentAuthCard({
                   disabled={submitting || !apiKeyInput.trim()}
                   onClick={() => void submitApiKey()}
                 >
-                  {submitting ? '验证中…' : '验证并登录'}
+                  {submitting ? '保存中…' : '保存凭据'}
                 </button>
               </div>
             ) : (
@@ -970,171 +1072,4 @@ export function AgentAuthCard({
       )}
     </div>
   );
-}
-
-/** Shared inline ACP auth lifecycle hook with `ready`-state re-login preservation and unmount cancellation. */
-export function useAgentAuthFlow(params: {
-  isGlobal: boolean;
-  machine?: MachineView;
-  adapter: SessionAdapter;
-  probe?: AgentProbe;
-  supportsInAppAuth: boolean;
-  onRefreshDone: () => void;
-}) {
-  const { isGlobal, machine, adapter, probe, supportsInAppAuth, onRefreshDone } = params;
-  const [authOpen, setAuthOpen] = useState(false);
-  const [authStarting, setAuthStarting] = useState(false);
-  const [authLegacyFallback, setAuthLegacyFallback] = useState(false);
-  const [ownedSessionId, setOwnedSessionId] = useState<string | null>(null);
-
-  const authStoreKey =
-    !isGlobal && machine && ownedSessionId
-      ? agentAuthSessionKey(machine.machineId, adapter, ownedSessionId)
-      : '';
-  const authSession = useWorkbenchStore((s) =>
-    authStoreKey ? (s.agentAuthSessionsById[authStoreKey] ?? null) : null,
-  );
-  const applyAgentAuthSession = useWorkbenchStore((s) => s.applyAgentAuthSession);
-  const clearAgentAuthSession = useWorkbenchStore((s) => s.clearAgentAuthSession);
-
-  const mountedRef = useRef(true);
-  const opSeqRef = useRef(0);
-  const ownedSessionIdRef = useRef<string | null>(null);
-  ownedSessionIdRef.current = ownedSessionId;
-  const authSessionRef = useRef<AgentAuthSessionView | null>(null);
-  authSessionRef.current = authSession;
-  const prevProbeStateRef = useRef(probe?.state);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    const mid = machine?.machineId ?? '';
-    const adp = adapter;
-    return () => {
-      mountedRef.current = false;
-      opSeqRef.current += 1;
-      const ownedId = ownedSessionIdRef.current;
-      const ownedSess = authSessionRef.current;
-      if (mid && ownedId) {
-        if (!ownedSess || !isAgentAuthTerminal(ownedSess.status)) {
-          void api.cancelAgentAuth(mid, adp, ownedId).catch(() => {});
-        }
-        useWorkbenchStore.getState().clearAgentAuthSession(mid, adp, ownedId);
-      }
-    };
-  }, [machine?.machineId, adapter]);
-
-  useEffect(() => {
-    if (isGlobal || !machine || !authOpen || !ownedSessionId || authSession?.status !== 'authenticated') return;
-    onRefreshDone();
-    const targetId = ownedSessionId;
-    const mid = machine.machineId;
-    const timer = window.setTimeout(() => {
-      if (!mountedRef.current || ownedSessionIdRef.current !== targetId) return;
-      setAuthOpen(false);
-      setOwnedSessionId(null);
-      clearAgentAuthSession(mid, adapter, targetId);
-    }, 1400);
-    return () => window.clearTimeout(timer);
-  }, [isGlobal, machine, authOpen, ownedSessionId, authSession?.status, adapter, clearAgentAuthSession, onRefreshDone]);
-
-  useEffect(() => {
-    const prevState = prevProbeStateRef.current;
-    prevProbeStateRef.current = probe?.state;
-    if (
-      !isGlobal &&
-      machine &&
-      prevState === 'needs_login' &&
-      probe?.state === 'ready' &&
-      authOpen &&
-      authSession?.status !== 'authenticated'
-    ) {
-      const targetId = ownedSessionIdRef.current;
-      opSeqRef.current += 1;
-      setAuthOpen(false);
-      setAuthStarting(false);
-      setOwnedSessionId(null);
-      if (targetId) clearAgentAuthSession(machine.machineId, adapter, targetId);
-    }
-  }, [isGlobal, machine, probe?.state, authOpen, authSession?.status, adapter, clearAgentAuthSession]);
-
-  const startAuthFlow = useCallback(
-    async (methodId?: string) => {
-      if (isGlobal || !machine || !mountedRef.current) return;
-      const myOp = ++opSeqRef.current;
-      const prevOwnedId = ownedSessionIdRef.current;
-      const prevOwnedSess = authSessionRef.current;
-      setOwnedSessionId(null);
-      ownedSessionIdRef.current = null;
-      if (prevOwnedId) {
-        if (!prevOwnedSess || !isAgentAuthTerminal(prevOwnedSess.status)) {
-          void api.cancelAgentAuth(machine.machineId, adapter, prevOwnedId).catch(() => {});
-        }
-        clearAgentAuthSession(machine.machineId, adapter, prevOwnedId);
-      }
-      setAuthOpen(true);
-      setAuthLegacyFallback(false);
-      if (!supportsInAppAuth) {
-        setAuthStarting(false);
-        setAuthLegacyFallback(true);
-        return;
-      }
-      setAuthStarting(true);
-      try {
-        const res = await api.startAgentAuth(machine.machineId, adapter, methodId ? { methodId } : {});
-        if (!mountedRef.current || opSeqRef.current !== myOp) {
-          if (res.session?.sessionId && !isAgentAuthTerminal(res.session.status)) {
-            void api.cancelAgentAuth(machine.machineId, adapter, res.session.sessionId).catch(() => {});
-          }
-          return;
-        }
-        setOwnedSessionId(res.session.sessionId);
-        ownedSessionIdRef.current = res.session.sessionId;
-        applyAgentAuthSession(res.session);
-      } catch (e) {
-        if (!mountedRef.current || opSeqRef.current !== myOp) return;
-        if (e instanceof ApiError && (e.status === 501 || e.code === 'ERR_CAPABILITY_UNSUPPORTED')) {
-          setAuthLegacyFallback(true);
-        } else {
-          toast(errMsg(e), 'err');
-          setAuthOpen(false);
-        }
-      } finally {
-        if (mountedRef.current && opSeqRef.current === myOp) setAuthStarting(false);
-      }
-    },
-    [isGlobal, machine, adapter, supportsInAppAuth, applyAgentAuthSession, clearAgentAuthSession],
-  );
-
-  const cancelAuthFlow = useCallback(async () => {
-    if (isGlobal || !machine) return;
-    opSeqRef.current += 1;
-    const ownedId = ownedSessionIdRef.current;
-    const ownedSess = authSessionRef.current;
-    setAuthOpen(false);
-    setAuthStarting(false);
-    setAuthLegacyFallback(false);
-    setOwnedSessionId(null);
-    ownedSessionIdRef.current = null;
-    if (ownedId) {
-      if (!ownedSess || !isAgentAuthTerminal(ownedSess.status)) {
-        try {
-          await api.cancelAgentAuth(machine.machineId, adapter, ownedId);
-        } catch {
-          // ignore cancel failure
-        }
-      }
-      clearAgentAuthSession(machine.machineId, adapter, ownedId);
-    }
-  }, [isGlobal, machine, adapter, clearAgentAuthSession]);
-
-  return {
-    authOpen,
-    authStarting,
-    authLegacyFallback,
-    authSession,
-    mountedRef,
-    opSeqRef,
-    startAuthFlow,
-    cancelAuthFlow,
-  };
 }

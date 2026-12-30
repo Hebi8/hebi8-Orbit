@@ -5,7 +5,6 @@ import {
   ChevronRight,
   KeyRound,
   Plus,
-  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { RunnerSpool } from '../../components/RunnerSpool';
@@ -22,6 +21,7 @@ import { resolveMachineLatency } from '../../lib/v41';
 import { toast, useResting } from '../../store/useWorkbenchStore';
 import { HubHostRow } from './HubHostRow';
 import { MachineMcpBlock } from './MachineMcpBlock';
+import { findFirstAttentionAdapter, findFirstNeedsLoginAdapter } from './settingsHelpers';
 
 function isBareIPv4OrIPv6Host(hostname: string): boolean {
   const h = hostname.trim().replace(/^\[|\]$/g, '');
@@ -414,13 +414,6 @@ export function SettingsMachinesSection({
             )}
             <button
               type="button"
-              className="btn ghost sm"
-              onClick={() => navigate(paths.onboarding())}
-            >
-              <Sparkles size={12} strokeWidth={1.7} /> Agent 接入引导
-            </button>
-            <button
-              type="button"
               className="btn pri sm"
               onClick={() => onOpenPair(undefined)}
             >
@@ -655,6 +648,8 @@ export function SettingsMachinesSection({
                       const allProbes = m.agents ?? [];
                       const needsLoginCount = allProbes.filter((a) => a.state === 'needs_login' && a.enabled).length;
                       const configuredCount = allProbes.filter((a) => a.enabled && a.state !== 'not_installed').length;
+                      const firstAttentionAdapter = findFirstAttentionAdapter(m);
+                      const firstLoginAdapter = findFirstNeedsLoginAdapter(m) ?? firstAttentionAdapter;
                       return (
                         <div className="set-mach-agent-row">
                           <span className="ag-block-lbl">Agent</span>
@@ -674,15 +669,20 @@ export function SettingsMachinesSection({
                               </span>
                             )}
                             {needsLoginCount > 0 && (
-                              <span className="muted" style={{ fontSize: 11.5 }}>
+                              <button
+                                type="button"
+                                className="lk muted"
+                                style={{ fontSize: 11.5 }}
+                                onClick={() => navigate(paths.settingsAgents(m.machineId, firstLoginAdapter))}
+                              >
                                 · {needsLoginCount} 项待登录
-                              </span>
+                              </button>
                             )}
                           </div>
                           <button
                             type="button"
                             className="btn ghost sm"
-                            onClick={() => navigate(paths.settingsAgents(m.machineId))}
+                            onClick={() => navigate(paths.settingsAgents(m.machineId, firstAttentionAdapter))}
                           >
                             管理 Agent →
                           </button>

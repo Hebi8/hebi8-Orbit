@@ -1073,10 +1073,8 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       return { machineId, agentQuotas: getMachine(machineId).agentQuotas! };
     },
     async probeMachineAgents(machineId) { return { machineId, agents: getMachine(machineId).agents! }; },
-    async testMachineAgent(machineId, adapter) {
-      const agents = getMachine(machineId).agents!;
-      return { machineId, agents, probe: agents.find((a) => a.adapter === adapter) };
-    },
+    testMachineAgent: previewAgents.testMachineAgent,
+    logoutMachineAgent: previewAgents.logoutMachineAgent,
     async installMachineAgent(machineId, adapter, req = {}) {
       assertWorkWrite();
       return applyPreviewAgentInstall(getMachine(machineId), adapter, req);

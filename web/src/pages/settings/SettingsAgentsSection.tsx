@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Plus, SlidersHorizontal } from 'lucide-react';
 import {
   SessionAdapterValues,
@@ -14,12 +14,13 @@ import { StatusMark } from '../../components/StatusMark';
 import { useGlobalAgentDefaults, useVisibleMachines } from '../../hooks/queries';
 import { isReadableAgentEnvKey, isReadableAgentEnvValue, validateAgentEnvKey } from '../../lib/agentCaps';
 import { cleanMachineName, type SessionMark } from '../../lib/format';
-import { AgentDetailPane } from './AgentDetailPane';
-import { GLOBAL_AGENT_SCOPE } from './settingsHelpers';
+import { AgentDetailPane, type AgentFormDraftCache } from './AgentDetailPane';
+import { GLOBAL_AGENT_SCOPE, resolveDefaultAgentAdapter } from './settingsHelpers';
 
 function agentTabMark(scope: string, probe: AgentProbe | undefined): SessionMark {
   if (scope === GLOBAL_AGENT_SCOPE || !probe) return null;
   if (probe.state === 'ready') return 'ready';
+  if (probe.state === 'needs_login') return 'needs-you';
   if (probe.state === 'error') return 'failed';
   if (probe.state === 'installing' || probe.state === 'checking') return 'running';
   return null;
@@ -32,7 +33,9 @@ export interface SettingsAgentsSectionProps {
   effectiveLocalId?: string;
   initialAgentDefaults?: Record<string, GlobalAgentDefaultView>;
   scope: string;
+  initialAdapter?: string;
   onScopeChange: (nextScope: string) => void;
+  onAdapterChange?: (nextAdapter: SessionAdapter) => void;
   onOpenPair: () => void;
   onRefreshAgents: () => void;
 }
@@ -44,7 +47,9 @@ export function SettingsAgentsSection({
   effectiveLocalId,
   initialAgentDefaults,
   scope,
+  initialAdapter,
   onScopeChange,
+  onAdapterChange,
   onOpenPair,
   onRefreshAgents,
 }: SettingsAgentsSectionProps) {
@@ -71,7 +76,34 @@ export function SettingsAgentsSection({
   );
 
   // Switching between 通用默认 (_global) and machine pills strictly preserves selectedAdapter.
-  const [selectedAdapter, setSelectedAdapter] = useState<SessionAdapter>('agy');
+  // Initial mount prefers explicit deep-link adapter -> first attention adapter -> first ready adapter.
+  const [selectedAdapter, setSelectedAdapter] = useState<SessionAdapter>(() =>
+    resolveDefaultAgentAdapter(activeMachine, initialAdapter),
+  );
+
+  // Sync explicit deep-link adapter changes (e.g. clicking a machine's `管理 Agent →` or `详细配置 →`).
+  useEffect(() => {
+    const raw = (initialAdapter ?? '').trim();
+    if (raw && (SessionAdapterValues as readonly string[]).includes(raw)) {
+      setSelectedAdapter(raw as SessionAdapter);
+    }
+  }, [initialAdapter]);
+
+  // Cache non-secret form drafts per `scope::adapter` in a ref so typing triggers zero parent re-renders
+  // while tab/scope switches preserve and restore unsaved edits seamlessly.
+  const draftsRef = useRef<Record<string, AgentFormDraftCache>>({});
+  const handleDraftChange = useCallback((cacheKey: string, next: AgentFormDraftCache | null) => {
+    if (!next) {
+      delete draftsRef.current[cacheKey];
+    } else {
+      draftsRef.current[cacheKey] = next;
+    }
+  }, []);
+
+  const handleSelectAdapter = (adp: SessionAdapter) => {
+    setSelectedAdapter(adp);
+    onAdapterChange?.(adp);
+  };
 
   return (
     <div className="set-stack">
@@ -140,7 +172,7 @@ export function SettingsAgentsSection({
                 data-adapter={adp}
                 aria-selected={active}
                 className={`ag-tab ${active ? 'on' : ''}`}
-                onClick={() => setSelectedAdapter(adp)}
+                onClick={() => handleSelectAdapter(adp)}
               >
                 <span>{agentDisplayName(adp)}</span>
                 {mark && <StatusMark mark={mark} />}
@@ -156,6 +188,8 @@ export function SettingsAgentsSection({
           machine={activeMachine}
           machines={machines}
           globalDefaults={globalDefaults}
+          cachedDraft={draftsRef.current[`${activeScope}::${selectedAdapter}`]}
+          onDraftChange={handleDraftChange}
           onRefreshAgents={onRefreshAgents}
         />
       </section>
@@ -166,13 +200,11 @@ export function SettingsAgentsSection({
 export interface AgentEnvSectionProps {
   adapterLabel: string;
   isGlobal: boolean;
-  isWorker: boolean;
   disabled: boolean;
   existingEnvKeys: readonly string[];
   readableEnv: Record<string, string>;
   inheritedEnvKeys: readonly string[];
   globalEnvKeys: readonly string[];
-  globalSecretCount: number;
   draftEnv: ReadonlyMap<string, string>;
   editingEnvKeys: ReadonlySet<string>;
   pendingUnsetEnv: ReadonlySet<string>;
@@ -198,13 +230,11 @@ export interface AgentEnvSectionProps {
 export function AgentEnvSection({
   adapterLabel,
   isGlobal,
-  isWorker,
   disabled,
   existingEnvKeys,
   readableEnv,
   inheritedEnvKeys,
   globalEnvKeys,
-  globalSecretCount,
   draftEnv,
   editingEnvKeys,
   pendingUnsetEnv,
@@ -406,10 +436,6 @@ export function AgentEnvSection({
             );
           })}
         </div>
-      )}
-
-      {!isGlobal && isWorker && globalSecretCount > 0 && (
-        <div className="ag-field-note">仅执行机器不自动继承通用密钥；如需复用，可通过上方「从其他配置预填」显式导入。</div>
       )}
 
       <div className="ag-env-add">

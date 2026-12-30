@@ -1,11 +1,14 @@
-import type {
-  DesktopUpdateStatus,
-  FleetUpdateJobStatus,
-  FleetUpdateStatusResponse,
-  MachineView,
-  NodeUpdateState,
-  NodeUpdateStatus,
-  ReleaseInfo,
+import {
+  SessionAdapterValues,
+  type AgentProbe,
+  type DesktopUpdateStatus,
+  type FleetUpdateJobStatus,
+  type FleetUpdateStatusResponse,
+  type MachineView,
+  type NodeUpdateState,
+  type NodeUpdateStatus,
+  type ReleaseInfo,
+  type SessionAdapter,
 } from '../../generated/protocol';
 
 export const GLOBAL_AGENT_SCOPE = '_global';
@@ -46,13 +49,88 @@ export function resolveInitialSettingsSection(
 export function resolveAgentScopeOnInit(
   machines: readonly Pick<MachineView, 'machineId' | 'transportMode'>[],
   initialMachineId?: string,
+  effectiveLocalId?: string,
 ): string {
   const id = initialMachineId?.trim() || '';
-  if (!id || id === GLOBAL_AGENT_SCOPE) return GLOBAL_AGENT_SCOPE;
-  if (machines.some((m) => m.machineId === id && m.transportMode !== 'ssh_outbound')) {
-    return id;
+  if (id === GLOBAL_AGENT_SCOPE) return GLOBAL_AGENT_SCOPE;
+  if (id) {
+    if (machines.some((m) => m.machineId === id && m.transportMode !== 'ssh_outbound')) {
+      return id;
+    }
+    return GLOBAL_AGENT_SCOPE;
   }
+  const localId = effectiveLocalId?.trim() || '';
+  if (localId && machines.some((m) => m.machineId === localId && m.transportMode !== 'ssh_outbound')) {
+    return localId;
+  }
+  const localWs = machines.find((m) => m.transportMode === 'local_ws');
+  if (localWs) return localWs.machineId;
   return GLOBAL_AGENT_SCOPE;
+}
+
+export function isAttentionAgentState(state?: AgentProbe['state']): boolean {
+  return state === 'needs_login' || state === 'error' || state === 'missing_bridge';
+}
+
+export function findFirstNeedsLoginAdapter(machine?: Pick<MachineView, 'agents'> | null): SessionAdapter | undefined {
+  const probes = machine?.agents ?? [];
+  for (const adp of SessionAdapterValues) {
+    const p = probes.find((a) => a.adapter === adp);
+    if (p && p.enabled && p.state === 'needs_login') return adp;
+  }
+  return undefined;
+}
+
+export function findFirstAttentionAdapter(machine?: Pick<MachineView, 'agents'> | null): SessionAdapter | undefined {
+  const probes = machine?.agents ?? [];
+  for (const adp of SessionAdapterValues) {
+    const p = probes.find((a) => a.adapter === adp);
+    if (p && p.enabled && isAttentionAgentState(p.state)) return adp;
+  }
+  return undefined;
+}
+
+export function resolveDefaultAgentAdapter(
+  machine?: Pick<MachineView, 'agents'> | null,
+  explicitAdapter?: string,
+): SessionAdapter {
+  const raw = (explicitAdapter ?? '').trim();
+  if (raw && (SessionAdapterValues as readonly string[]).includes(raw)) {
+    return raw as SessionAdapter;
+  }
+  if (machine) {
+    const attention = findFirstAttentionAdapter(machine);
+    if (attention) return attention;
+    const probes = machine.agents ?? [];
+    for (const adp of SessionAdapterValues) {
+      const p = probes.find((a) => a.adapter === adp);
+      if (p && p.enabled && p.state === 'ready') return adp;
+    }
+  }
+  return SessionAdapterValues[0];
+}
+
+export interface AgentAttentionSummary {
+  count: number;
+  needsLoginCount: number;
+  errorCount: number;
+}
+
+/** Summarizes enabled `needs_login` and `error` agents across online execution machines for Settings left-nav dot. */
+export function summarizeAgentAttention(
+  machines: readonly Pick<MachineView, 'status' | 'transportMode' | 'agents'>[],
+): AgentAttentionSummary {
+  let needsLoginCount = 0;
+  let errorCount = 0;
+  for (const m of machines) {
+    if (m.status !== 'online' || m.transportMode === 'ssh_outbound') continue;
+    for (const a of m.agents ?? []) {
+      if (!a.enabled) continue;
+      if (a.state === 'needs_login') needsLoginCount += 1;
+      else if (a.state === 'error') errorCount += 1;
+    }
+  }
+  return { count: needsLoginCount + errorCount, needsLoginCount, errorCount };
 }
 
 export function resolveExpandedMachineOnInit(

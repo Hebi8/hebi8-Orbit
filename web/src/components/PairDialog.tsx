@@ -275,7 +275,7 @@ export function PairDialog({
               </div>
               {pairedMachine && (
                 <div className="pair-agents-box">
-                  <AgentList machine={pairedMachine} />
+                  <AgentList machine={pairedMachine} onNavigateDetail={onClose} />
                 </div>
               )}
               <div className="modal-foot">

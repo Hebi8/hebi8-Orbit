@@ -286,10 +286,15 @@ export function formatAgentVersionLine(probe: Pick<AgentProbe, 'adapter' | 'main
   return ver ? `v${ver}` : '';
 }
 
+type AgentProbeWithUnavailable = AgentProbe & {
+  unavailableModels?: Record<string, string>;
+};
+
 export function collectDiscoveredModels(
   machines: readonly MachineView[],
   adapter: SessionAdapter,
   current?: string,
+  machine?: MachineView,
 ): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
@@ -299,11 +304,26 @@ export function collectDiscoveredModels(
     seen.add(trimmed);
     out.push(trimmed);
   };
+  const addFromProbe = (probe?: AgentProbeWithUnavailable) => {
+    if (!probe) return;
+    const unavailable = probe.unavailableModels ?? {};
+    for (const model of probe.models ?? []) {
+      const trimmed = model.trim();
+      if (!trimmed || Object.prototype.hasOwnProperty.call(unavailable, trimmed)) continue;
+      add(trimmed);
+    }
+    const def = (probe.defaultModel ?? '').trim();
+    if (def && !Object.prototype.hasOwnProperty.call(unavailable, def)) {
+      add(def);
+    }
+  };
   add(current);
+  if (machine) {
+    addFromProbe(machine.agents?.find((a) => a.adapter === adapter) as AgentProbeWithUnavailable | undefined);
+    return out;
+  }
   for (const mach of machines) {
-    const probe = mach.agents?.find((a) => a.adapter === adapter);
-    for (const model of probe?.models ?? []) add(model);
-    add(probe?.defaultModel);
+    addFromProbe(mach.agents?.find((a) => a.adapter === adapter) as AgentProbeWithUnavailable | undefined);
   }
   return out;
 }
