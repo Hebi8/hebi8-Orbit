@@ -264,12 +264,6 @@ func (s *Server) handleUpdateGlobalAgentDefault(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	clearModel := req.DefaultModel != nil && strings.TrimSpace(*req.DefaultModel) == ""
-	clearEffort := req.DefaultEffort != nil && strings.TrimSpace(*req.DefaultEffort) == ""
-	if clearModel || clearEffort {
-		s.clearStaleCachedProbeDefaults(r.Context(), adp, clearModel, clearEffort)
-	}
-
 	s.pushEffectiveConfigToAllConnectedRunners(r.Context())
 	s.broker.Notify()
 
@@ -281,50 +275,6 @@ func (s *Server) handleUpdateGlobalAgentDefault(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, protocol.GlobalAgentDefaultsResponse{
 		AgentDefaults: defaults,
 	})
-}
-
-func (s *Server) clearStaleCachedProbeDefaults(ctx context.Context, adp protocol.Adapter, clearModel, clearEffort bool) {
-	if s == nil || s.store == nil || (!clearModel && !clearEffort) {
-		return
-	}
-	machineSet := map[string]struct{}{}
-	if reg, err := s.store.ListRegistryMachines(ctx); err == nil {
-		for id := range reg {
-			machineSet[id] = struct{}{}
-		}
-	}
-	if s.runners != nil {
-		for _, id := range s.runners.ConnectedMachineIDs() {
-			machineSet[id] = struct{}{}
-		}
-	}
-	for mid := range machineSet {
-		localSettings, _, _ := s.store.GetMachineAgentSettings(ctx, mid)
-		lc := localSettings[string(adp)]
-		probes, err := s.store.GetMachineAgentProbes(ctx, mid)
-		if err != nil || len(probes) == 0 {
-			continue
-		}
-		changed := false
-		for i := range probes {
-			if probes[i].Adapter != adp {
-				continue
-			}
-			if clearModel && lc.DefaultModel == "" && probes[i].DefaultModel != "" {
-				probes[i].DefaultModel = ""
-				changed = true
-			}
-			if clearEffort && lc.DefaultEffort == "" && probes[i].DefaultEffort != "" {
-				probes[i].DefaultEffort = ""
-				changed = true
-			}
-		}
-		if changed {
-			if ev, err := s.store.SaveMachineAgentProbes(ctx, mid, probes, nil); err == nil && ev != nil {
-				s.broker.Broadcast(*ev)
-			}
-		}
-	}
 }
 
 func (s *Server) effectiveAdapterModelEffortDefaults(ctx context.Context, projectID, machineID string, adapter protocol.Adapter) (defaultModel, defaultEffort string) {

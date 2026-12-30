@@ -550,24 +550,15 @@ func (s *Server) handleUpdateMachineAgent(w http.ResponseWriter, r *http.Request
 		})
 	}
 
-	// Update cached probes immediately so enabled=false and cleared defaults never wait on async runner re-probe.
+	// Update cached probes enabled state immediately if runner is offline; cleared DefaultModel/DefaultEffort
+	// are projected directly from effective settings in mergeMachineAgents without overwriting fresh probes.
 	probes, _ := s.store.GetMachineAgentProbes(r.Context(), machineID)
-	clearModel := req.DefaultModel != nil && strings.TrimSpace(*req.DefaultModel) == ""
-	clearEffort := req.DefaultEffort != nil && strings.TrimSpace(*req.DefaultEffort) == ""
-	if (req.Enabled != nil || clearModel || clearEffort) && len(probes) > 0 {
+	if req.Enabled != nil && len(probes) > 0 {
 		for i := range probes {
 			if probes[i].Adapter == adp {
-				if req.Enabled != nil {
-					probes[i].Enabled = *req.Enabled
-					if !*req.Enabled {
-						probes[i].State = protocol.AgentStateDisabled
-					}
-				}
-				if clearModel {
-					probes[i].DefaultModel = ""
-				}
-				if clearEffort {
-					probes[i].DefaultEffort = ""
+				probes[i].Enabled = *req.Enabled
+				if !*req.Enabled {
+					probes[i].State = protocol.AgentStateDisabled
 				}
 			}
 		}

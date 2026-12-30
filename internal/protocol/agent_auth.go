@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // AgentAuthStatus represents the lifecycle state of a built-in interactive Agent login session.
@@ -505,4 +507,179 @@ func isAllowedLoopbackCallbackPath(lowerPath string) bool {
 		lowerPath == "/oauth-callback" ||
 		lowerPath == "/auth/callback" ||
 		lowerPath == "/oauth2callback"
+}
+
+const (
+	// MaxAuthOutputTailLines bounds the number of non-empty trailing lines retained in OutputTail.
+	MaxAuthOutputTailLines = 6
+	// MaxAuthOutputTailRunes bounds the total rune length retained in OutputTail.
+	MaxAuthOutputTailRunes = 600
+)
+
+var (
+	reAuthTailANSIOSC  = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	reAuthTailANSICSI  = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+	reAuthTailANSIEsc  = regexp.MustCompile(`\x1b[@-Z\\-_]`)
+	reAuthTailStrictUC = regexp.MustCompile(`^[A-Za-z0-9]{3,8}(?:-[A-Za-z0-9]{3,8})+$`)
+
+	// Matches both http(s):// and custom-scheme OAuth callback URIs (scheme://host/path?... and RFC 8252 scheme:/path?...).
+	reAuthTailAnyURL = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]{1,63}:(?://[^\s"'<>]+|/[^\s"'<>]*[?#][^\s"'<>]*)`)
+
+	reAuthTailHeaderSecret = regexp.MustCompile(`(?im)^([ \t]*(?:set-)?cookie|authorization|proxy-authorization|x-api-key|x-auth-token)\s*:\s*.*$`)
+	reAuthTailBearerToken  = regexp.MustCompile(`(?i)\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{6,}`)
+	reAuthTailSecretPrefix = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|sk_[A-Za-z0-9_-]{8,}|pk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|ort_[A-Za-z0-9_-]{8,}|ock_[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*)?)`)
+
+	// Strict sensitive key/value patterns covering JSON-quoted & JSON-escaped keys
+	// ({"apiKey":"..."}, {\"apiKey\":\"...\"}), vendor-prefixed env vars (MINIMAX_API_KEY=...),
+	// and plain key=val / key:val forms.
+	reAuthTailSensitiveDoubleQ = regexp.MustCompile(`(?i)(\\*["']?)([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?key|access[_-]?key|private[_-]?key|session[_-]?token|session[_-]?id|password|passwd|credential|authorization|cookie))(\\*["']?)(\s*[=:]\s*)(\\*")([^"\\\r\n]+)(\\*")`)
+	reAuthTailSensitiveSingleQ = regexp.MustCompile(`(?i)(\\*["']?)([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?key|access[_-]?key|private[_-]?key|session[_-]?token|session[_-]?id|password|passwd|credential|authorization|cookie))(\\*["']?)(\s*[=:]\s*)(\\*')([^'\\\r\n]+)(\\*')`)
+	reAuthTailSensitiveBare    = regexp.MustCompile(`(?i)(\\*["']?)([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?key|access[_-]?key|private[_-]?key|session[_-]?token|session[_-]?id|password|passwd|credential|authorization|cookie))(\\*["']?)(\s*[=:]\s*)()([^\s"'\\,;}{]+)()`)
+
+	// Generic token/secret/auth_code keys (including JSON-quoted, JSON-escaped, and vendor-prefixed env vars like FOO_TOKEN=...).
+	reAuthTailGenericDoubleQ = regexp.MustCompile(`(?i)(\\*["']?)([A-Za-z0-9_.-]*?(?:^|[_.-])?(?:token|secret|auth[_-]?code|authorization[_-]?code))(\\*["']?)(\s*[=:]\s*)(\\*")([^"\\\r\n]{4,})(\\*")`)
+	reAuthTailGenericSingleQ = regexp.MustCompile(`(?i)(\\*["']?)([A-Za-z0-9_.-]*?(?:^|[_.-])?(?:token|secret|auth[_-]?code|authorization[_-]?code))(\\*["']?)(\s*[=:]\s*)(\\*')([^'\\\r\n]{4,})(\\*')`)
+	reAuthTailGenericBare    = regexp.MustCompile(`(?i)(\\*["']?)([A-Za-z0-9_.-]*?(?:^|[_.-])?(?:token|secret|auth[_-]?code|authorization[_-]?code))(\\*["']?)(\s*[=:]\s*)()([^\s"'\\,;}{]{4,})()`)
+
+	// Standalone/suffixed key=... assignments with >= 8-char values (excluding short device codes).
+	reAuthTailKeyDoubleQ = regexp.MustCompile(`(?i)(^|[\s,{(&"'\\])((?:[A-Za-z0-9_.-]+[_.-])?key)(\\*["']?)(\s*[=:]\s*)(\\*")([^"\\\r\n]{8,})(\\*")`)
+	reAuthTailKeySingleQ = regexp.MustCompile(`(?i)(^|[\s,{(&"'\\])((?:[A-Za-z0-9_.-]+[_.-])?key)(\\*["']?)(\s*[=:]\s*)(\\*')([^'\\\r\n]{8,})(\\*')`)
+	reAuthTailKeyBare    = regexp.MustCompile(`(?i)(^|[\s,{(&"'\\])((?:[A-Za-z0-9_.-]+[_.-])?key)(\\*["']?)(\s*[=:]\s*)()([^\s"'\\,;}{]{8,})()`)
+
+	// Long OAuth callback code=... values (preserving short device codes like ABCD-12345).
+	reAuthTailLongCodeKV = regexp.MustCompile(`(?i)(^|[\s,{(&"'])(code)(\\*["']?)(\s*[=:]\s*)(\\*["']?)([^\s"'\\,;}{]{12,})(\\*["']?)`)
+)
+
+// SanitizeAuthOutputTail is the single shared sanitizer for CLI/ACP authentication output tails
+// and live-test diagnostics across Runner and Hub. It strips ANSI sequences, removes URL
+// userinfo/query/fragment from both HTTP(S) and custom-scheme URIs, redacts HTTP auth headers,
+// Bearer/API-key/JWT tokens, JSON-quoted sensitive fields, and vendor-prefixed secret env vars,
+// keeps short device codes (e.g. ABCD-12345) readable, and retains at most 6 non-empty lines
+// within 600 runes.
+func SanitizeAuthOutputTail(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	clean := reAuthTailANSIOSC.ReplaceAllString(raw, "")
+	clean = reAuthTailANSICSI.ReplaceAllString(clean, "")
+	clean = reAuthTailANSIEsc.ReplaceAllString(clean, "")
+	clean = strings.ReplaceAll(clean, "\r", "")
+	clean = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if r < 0x20 || r == 0x7f || !unicode.IsPrint(r) {
+			return ' '
+		}
+		return r
+	}, clean)
+
+	clean = reAuthTailAnyURL.ReplaceAllStringFunc(clean, sanitizeAuthURIForTail)
+	clean = reAuthTailHeaderSecret.ReplaceAllString(clean, "$1: [REDACTED]")
+	clean = reAuthTailBearerToken.ReplaceAllString(clean, "$1 [REDACTED]")
+	clean = reAuthTailSecretPrefix.ReplaceAllString(clean, "[REDACTED]")
+	clean = redactAuthKVPattern(clean, reAuthTailSensitiveDoubleQ, false)
+	clean = redactAuthKVPattern(clean, reAuthTailSensitiveSingleQ, false)
+	clean = redactAuthKVPattern(clean, reAuthTailSensitiveBare, false)
+	clean = redactAuthKVPattern(clean, reAuthTailGenericDoubleQ, true)
+	clean = redactAuthKVPattern(clean, reAuthTailGenericSingleQ, true)
+	clean = redactAuthKVPattern(clean, reAuthTailGenericBare, true)
+	clean = redactAuthKVPattern(clean, reAuthTailKeyDoubleQ, true)
+	clean = redactAuthKVPattern(clean, reAuthTailKeySingleQ, true)
+	clean = redactAuthKVPattern(clean, reAuthTailKeyBare, true)
+	clean = reAuthTailLongCodeKV.ReplaceAllStringFunc(clean, func(match string) string {
+		sub := reAuthTailLongCodeKV.FindStringSubmatch(match)
+		if len(sub) != 8 {
+			return match
+		}
+		if reAuthTailStrictUC.MatchString(sub[6]) {
+			return match
+		}
+		return sub[1] + sub[2] + sub[3] + sub[4] + sub[5] + "[REDACTED]" + sub[7]
+	})
+
+	rawLines := strings.Split(clean, "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			lines = append(lines, trimmed)
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	if len(lines) > MaxAuthOutputTailLines {
+		lines = lines[len(lines)-MaxAuthOutputTailLines:]
+	}
+	for len(lines) > 1 && utf8.RuneCountInString(strings.Join(lines, "\n")) > MaxAuthOutputTailRunes {
+		lines = lines[1:]
+	}
+	out := strings.Join(lines, "\n")
+	if runes := []rune(out); len(runes) > MaxAuthOutputTailRunes {
+		return "..." + string(runes[len(runes)-(MaxAuthOutputTailRunes-3):])
+	}
+	return out
+}
+
+func redactAuthKVPattern(text string, re *regexp.Regexp, skipBenignLiterals bool) string {
+	return re.ReplaceAllStringFunc(text, func(match string) string {
+		sub := re.FindStringSubmatch(match)
+		if len(sub) != 8 {
+			return match
+		}
+		val := strings.TrimSpace(sub[6])
+		if val == "[REDACTED]" {
+			return match
+		}
+		if skipBenignLiterals {
+			low := strings.ToLower(val)
+			if low == "null" || low == "true" || low == "false" || low == "none" || low == "undefined" || isSmallDigits(val) || reAuthTailStrictUC.MatchString(val) {
+				return match
+			}
+		}
+		return sub[1] + sub[2] + sub[3] + sub[4] + sub[5] + "[REDACTED]" + sub[7]
+	})
+}
+
+func isSmallDigits(s string) bool {
+	if len(s) == 0 || len(s) > 5 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeAuthURIForTail(raw string) string {
+	trimmed := strings.TrimRight(raw, "),.;]\"'")
+	suffix := raw[len(trimmed):]
+	if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" {
+		if u.Host != "" {
+			return u.Scheme + "://" + u.Host + u.Path + suffix
+		}
+		if strings.HasPrefix(trimmed, u.Scheme+":/") {
+			return u.Scheme + ":" + u.Path + suffix
+		}
+	}
+	if idx := strings.IndexAny(trimmed, "?#"); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	if schemeIdx := strings.Index(trimmed, "://"); schemeIdx >= 0 {
+		rest := trimmed[schemeIdx+3:]
+		slash := strings.IndexByte(rest, '/')
+		authority := rest
+		pathPart := ""
+		if slash >= 0 {
+			authority = rest[:slash]
+			pathPart = rest[slash:]
+		}
+		if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+			authority = authority[at+1:]
+		}
+		trimmed = trimmed[:schemeIdx+3] + authority + pathPart
+	}
+	return trimmed + suffix
 }

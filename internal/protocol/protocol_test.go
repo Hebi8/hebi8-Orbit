@@ -362,4 +362,47 @@ func TestAgentAuthLogoutAndLiveTestDTOsRegisteredAndOmitEmpty(t *testing.T) {
 			t.Fatalf("expected %s in marshaled AgentProbe: %s", needle, s)
 		}
 	}
+
+	// Unified OutputTail & live-test error sanitizer coverage (JSON keys, vendor env vars, custom-scheme URIs).
+	rawDiag := strings.Join([]string{
+		`{"apiKey":"dummy12345678","x-api-key":"xkey999999","accessToken":"atoken88888","cookie":"a=1; sid=cookieSecret77"}`,
+		`nested {\"apiKey\":\"escapedJsonKey777\",\"token\":\"escapedTok666\"}`,
+		`env MINIMAX_API_KEY=dummy12345678 ANTHROPIC_AUTH_TOKEN="tok_vendor_5555" MY_SECRET=sec_val_4444`,
+		`redirect antigravity://oauth-callback?code=SECRET_CB_111&state=s1 and com.example.app:/oauth2redirect?code=SECRET_CB_222`,
+		`401 invalid api key for https://example.com/v1/chat?key=SECRET_Q_333 {"tokens":42,"token":null}`,
+		`Enter device code: ABCD-12345 at https://auth.openai.com/codex/device`,
+	}, "\n")
+	cleanDiag := protocol.SanitizeAuthOutputTail(rawDiag)
+	for _, secret := range []string{
+		"dummy12345678",
+		"escapedJsonKey777",
+		"escapedTok666",
+		"xkey999999",
+		"atoken88888",
+		"cookieSecret77",
+		"tok_vendor_5555",
+		"sec_val_4444",
+		"SECRET_CB_111",
+		"SECRET_CB_222",
+		"SECRET_Q_333",
+		"state=s1",
+	} {
+		if strings.Contains(cleanDiag, secret) {
+			t.Fatalf("expected %q redacted by protocol.SanitizeAuthOutputTail, got:\n%s", secret, cleanDiag)
+		}
+	}
+	for _, keep := range []string{
+		"antigravity://oauth-callback",
+		"com.example.app:/oauth2redirect",
+		"https://example.com/v1/chat",
+		"401 invalid api key",
+		`"tokens":42`,
+		`"token":null`,
+		"ABCD-12345",
+		"https://auth.openai.com/codex/device",
+	} {
+		if !strings.Contains(cleanDiag, keep) {
+			t.Fatalf("expected %q preserved by protocol.SanitizeAuthOutputTail, got:\n%s", keep, cleanDiag)
+		}
+	}
 }

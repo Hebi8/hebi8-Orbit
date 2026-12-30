@@ -828,6 +828,12 @@ func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Ad
 	pctx, cancel := context.WithTimeout(ctx, 22*time.Second)
 	defer cancel()
 
+	tmpDir, err := os.MkdirTemp("", "orbit-acp-probe-*")
+	if err != nil {
+		return "", nil, errACPInitFailed
+	}
+	defer os.RemoveAll(tmpDir)
+
 	drvArgs := effectiveAdapterArgs(adp, args)
 	cmd := exec.Command(binPath, drvArgs...)
 	prepareManagedProcessTree(cmd)
@@ -837,6 +843,9 @@ func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Ad
 		if idx := strings.IndexByte(kv, '='); idx > 0 {
 			env = setEnvVar(env, kv[:idx], kv[idx+1:])
 		}
+	}
+	if adp == protocol.AdapterPi {
+		env = setEnvVar(env, "PI_ACP_SESSION_DIR", filepath.Join(tmpDir, "pi-sessions"))
 	}
 	if bk, bv := m.adapterBindingEnv(adp, hubCfg, mainCLI, mainSrc, binPath, agentPairs); bk != "" {
 		env = setEnvVar(env, bk, bv)
@@ -904,12 +913,6 @@ func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Ad
 		ver = strings.TrimSpace(initResp.AgentInfo.Version)
 	}
 	expectAuthStatus := adp == protocol.AdapterPi || hasPiAuthStatusCap(initResp.AgentCapabilities.Meta)
-
-	tmpDir, err := os.MkdirTemp("", "orbit-acp-probe-*")
-	if err != nil {
-		return ver, nil, errACPSessionNewFailed
-	}
-	defer os.RemoveAll(tmpDir)
 
 	sessResp, sErr := conn.NewSession(pctx, acp.NewSessionRequest{
 		Cwd:        tmpDir,

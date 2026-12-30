@@ -37,11 +37,11 @@ func TestSanitizeAuthOutputTailAndDeviceCodeFlow(t *testing.T) {
 
 	tail := SanitizeAuthOutputTail(raw)
 	lines := strings.Split(tail, "\n")
-	if len(lines) > maxAuthOutputTailLines {
-		t.Fatalf("expected <= %d lines, got %d: %q", maxAuthOutputTailLines, len(lines), tail)
+	if len(lines) > protocol.MaxAuthOutputTailLines {
+		t.Fatalf("expected <= %d lines, got %d: %q", protocol.MaxAuthOutputTailLines, len(lines), tail)
 	}
-	if utf8.RuneCountInString(tail) > maxAuthOutputTailRunes {
-		t.Fatalf("expected <= %d runes, got %d", maxAuthOutputTailRunes, utf8.RuneCountInString(tail))
+	if utf8.RuneCountInString(tail) > protocol.MaxAuthOutputTailRunes {
+		t.Fatalf("expected <= %d runes, got %d", protocol.MaxAuthOutputTailRunes, utf8.RuneCountInString(tail))
 	}
 	for _, secret := range []string{
 		"COOKIE_SECRET_999",
@@ -75,7 +75,8 @@ func TestSanitizeAuthOutputTailAndDeviceCodeFlow(t *testing.T) {
 		t.Fatalf("expected 3-char segment device code parsed, got ok=%v parsed=%+v", ok, parsed)
 	}
 
-	// Verify CLI auth flow preserves UserCode across later code-less output chunks and exposes sanitized OutputTail on exit 1.
+	// Verify CLI auth flow preserves UserCode across later code-less output chunks,
+	// does not leak chunk-split secrets mid-line, and exposes sanitized OutputTail on exit 1.
 	if runtime.GOOS == "windows" {
 		return
 	}
@@ -83,7 +84,11 @@ func TestSanitizeAuthOutputTailAndDeviceCodeFlow(t *testing.T) {
 	script := `#!/bin/sh
 printf 'Visit https://auth.openai.com/codex/device\n'
 printf 'Enter one-time code: XYZ-9876\n'
-sleep 0.1
+printf 'MINIMAX_API_' >&2
+sleep 0.05
+printf 'KEY=dummy_split_secret_9999\n' >&2
+printf '{"apiKey":"dummy_json_secret_8888"}\n' >&2
+printf 'Callback antigravity://oauth-callback?code=split_cb_secret_7777\n' >&2
 printf 'Authorization: Bearer leaked_bearer_token_11111\n' >&2
 printf 'Still waiting... remote error 403 at https://auth.openai.com/codex/device?token=secret999\n' >&2
 exit 1
@@ -119,11 +124,18 @@ exit 1
 	if errView.ErrorCode != AuthErrProcessFailed {
 		t.Fatalf("expected process failed error, got %+v", errView)
 	}
-	if !strings.Contains(errView.OutputTail, "XYZ-9876") || !strings.Contains(errView.OutputTail, "https://auth.openai.com/codex/device") {
+	if !strings.Contains(errView.OutputTail, "https://auth.openai.com/codex/device") || !strings.Contains(errView.OutputTail, "antigravity://oauth-callback") {
 		t.Fatalf("expected sanitized OutputTail on failure, got %q", errView.OutputTail)
 	}
-	if strings.Contains(errView.OutputTail, "leaked_bearer_token_11111") || strings.Contains(errView.OutputTail, "secret999") {
-		t.Fatalf("secret leaked into OutputTail: %q", errView.OutputTail)
+	mu.Lock()
+	allViews := append([]protocol.AgentAuthSessionView{errView}, authViews...)
+	mu.Unlock()
+	for _, v := range allViews {
+		for _, secret := range []string{"dummy_split_secret_9999", "dummy_json_secret_8888", "split_cb_secret_7777", "leaked_bearer_token_11111", "secret999"} {
+			if strings.Contains(v.OutputTail, secret) {
+				t.Fatalf("secret %q leaked into OutputTail view %+v", secret, v)
+			}
+		}
 	}
 	mu.Lock()
 	sawCode := false
@@ -376,12 +388,15 @@ func TestLiveInferenceProbeAndUnavailableModelWriteback(t *testing.T) {
 		return
 	}
 
-	makeFakeBridge := func(t *testing.T, mode string) *AgentManager {
+	makeFakePiBridge := func(t *testing.T, mode string) (*AgentManager, string, string) {
 		t.Helper()
 		dir := testutil.TempDir(t)
+		envLog := filepath.Join(dir, "pi-env.log")
+		setCfgLog := filepath.Join(dir, "pi-setcfg.log")
 		bridgePath := filepath.Join(dir, "pi-acp")
 		script := fmt.Sprintf(`#!/bin/sh
 MODE=%q
+printf 'PI_ACP_MODEL=%%s\nPI_ACP_SESSION_DIR=%%s\n' "${PI_ACP_MODEL:-}" "${PI_ACP_SESSION_DIR:-}" >> %q
 while IFS= read -r line; do
   id=$(printf '%%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
@@ -389,14 +404,20 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}},"agentInfo":{"name":"pi-acp","version":"0.3.6"}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"live-s1","configOptions":[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"minimax/MiniMax-M2","options":[{"value":"minimax/MiniMax-M2","name":"MiniMax M2"},{"value":"claude-opus-5-6[1m]","name":"Opus 1M"}]}]}}\n' "$id"
+      if [ "$MODE" = "unusable_model" ] && [ -n "${PI_ACP_MODEL:-}" ]; then
+        printf '{"jsonrpc":"2.0","id":%%s,"error":{"code":-32000,"message":"UNUSABLE_MODEL: model is not available for your account"}}\n' "$id"
+      elif [ "$MODE" = "wrong_model_selected" ]; then
+        printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"live-s1","configOptions":[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"openai/gpt-5","options":[{"value":"openai/gpt-5","name":"GPT-5"}]}]}}\n' "$id"
+      elif [ "$MODE" = "missing_model_opt" ]; then
+        printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"live-s1","configOptions":[]}}\n' "$id"
+      else
+        CUR="${PI_ACP_MODEL:-minimax/MiniMax-M2}"
+        printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"live-s1","configOptions":[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"%%s","options":[{"value":"minimax/MiniMax-M2","name":"MiniMax M2"},{"value":"minimax-cn/MiniMax-M2","name":"MiniMax CN M2"},{"value":"claude-opus-5-6[1m]","name":"Opus 1M"}]}]}}\n' "$id" "$CUR"
+      fi
       ;;
     *'"method":"session/set_config_option"'*)
-      if [ "$MODE" = "unusable_model" ]; then
-        printf '{"jsonrpc":"2.0","id":%%s,"error":{"code":-32000,"message":"UNUSABLE_MODEL: model is not available for your account"}}\n' "$id"
-      else
-        printf '{"jsonrpc":"2.0","id":%%s,"result":{"configOptions":[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"minimax/MiniMax-M2","options":[{"value":"minimax/MiniMax-M2","name":"MiniMax M2"}]}]}}\n' "$id"
-      fi
+      printf '%%s\n' "$line" >> %q
+      printf '{"jsonrpc":"2.0","id":%%s,"error":{"code":-32000,"message":"pi live test must not call persistent set_config_option"}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
       if [ "$MODE" = "ok" ]; then
@@ -404,7 +425,7 @@ while IFS= read -r line; do
         printf '{"jsonrpc":"2.0","id":%%s,"result":{"stopReason":"end_turn"}}\n' "$id"
       elif [ "$MODE" = "retry_then_401" ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"live-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"_Retrying (attempt 1/3, waiting 1s): 401 invalid api key_"},"_meta":{"pi":{"notice":"auto_retry"}}}}}\n'
-        printf '{"jsonrpc":"2.0","id":%%s,"error":{"code":-32000,"message":"401 unauthorized: invalid api key sk-secret-should-redact-12345 for api.minimax.io"}}\n' "$id"
+        printf '{"jsonrpc":"2.0","id":%%s,"error":{"code":-32000,"message":"401 unauthorized {\\"apiKey\\":\\"dummy12345678\\"} MINIMAX_API_KEY=dummy888888 for api.minimax.io"}}\n' "$id"
       fi
       ;;
     *'"method":"session/close"'*)
@@ -412,7 +433,7 @@ while IFS= read -r line; do
       ;;
   esac
 done
-`, mode)
+`, mode, envLog, setCfgLog)
 		if err := os.WriteFile(bridgePath, []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -423,25 +444,49 @@ done
 			probes:            map[protocol.Adapter]protocol.AgentProbe{},
 			capCache:          map[string]cachedAgentCaps{},
 			unavailableModels: map[protocol.Adapter]map[string]string{},
-		}
+		}, envLog, setCfgLog
 	}
 
-	// 1. Live prompt succeeds on first valid chunk.
-	amOK := makeFakeBridge(t, "ok")
+	// 1. Pi live prompt uses PI_ACP_MODEL + temp PI_ACP_SESSION_DIR, NEVER calls persistent set_config_option,
+	//    and does not overwrite neutral DefaultModel with a one-off explicit test model.
+	amOK, envLogOK, setCfgLogOK := makeFakePiBridge(t, "ok")
 	probeOK, _, err := amOK.TestAgentWithOptions(context.Background(), protocol.AdapterPi, TestAgentOptions{
 		LivePrompt: true,
-		Model:      "minimax/MiniMax-M2",
+		Model:      "minimax-cn/MiniMax-M2",
 	})
 	if err != nil {
 		t.Fatalf("expected live prompt ok, got err=%v probe=%+v", err, probeOK)
 	}
-	if probeOK.LastTest == nil || !probeOK.LastTest.OK || !probeOK.LastTest.Live || probeOK.LastTest.Model != "minimax/MiniMax-M2" {
+	if probeOK.LastTest == nil || !probeOK.LastTest.OK || !probeOK.LastTest.Live || probeOK.LastTest.Model != "minimax-cn/MiniMax-M2" {
 		t.Fatalf("unexpected live LastTest: %+v", probeOK.LastTest)
 	}
+	if probeOK.DefaultModel != "minimax/MiniMax-M2" {
+		t.Fatalf("explicit one-off Pi live test must not overwrite neutral DefaultModel, got %q", probeOK.DefaultModel)
+	}
+	if _, err := os.Stat(setCfgLogOK); err == nil {
+		t.Fatalf("Pi live test must NOT call session/set_config_option (which persists default model globally)")
+	}
+	rawEnvLog, _ := os.ReadFile(envLogOK)
+	if !strings.Contains(string(rawEnvLog), "PI_ACP_MODEL=minimax-cn/MiniMax-M2") || !strings.Contains(string(rawEnvLog), "pi-sessions") {
+		t.Fatalf("expected PI_ACP_MODEL and isolated PI_ACP_SESSION_DIR in pi env, got:\n%s", string(rawEnvLog))
+	}
 
-	// 2. Auto-retry notice chunk MUST NOT be mistaken for success; 401 error is sanitized and persisted on LastTest.
-	am401 := makeFakeBridge(t, "retry_then_401")
-	probe401, _, err := am401.TestAgentWithOptions(context.Background(), protocol.AdapterPi, TestAgentOptions{
+	// 1b. Pi live test MUST fail when actual session model mismatches requested model or omits model option.
+	for _, badMode := range []string{"wrong_model_selected", "missing_model_opt"} {
+		amBad, _, _ := makeFakePiBridge(t, badMode)
+		pBad, _, badErr := amBad.TestAgentWithOptions(context.Background(), protocol.AdapterPi, TestAgentOptions{
+			LivePrompt: true,
+			Model:      "minimax-cn/MiniMax-M2",
+		})
+		if badErr == nil || pBad.LastTest == nil || pBad.LastTest.OK {
+			t.Fatalf("mode=%s: expected live test failure when requested model was not selected, got err=%v probe=%+v", badMode, badErr, pBad)
+		}
+	}
+
+	// 2. Auto-retry notice chunk MUST NOT pass; 401 error redacts JSON/env secrets, marks needs_login,
+	//    AND updates capCache so subsequent non-forced probeOneForRev does NOT revert back to ready!
+	am401, _, _ := makeFakePiBridge(t, "retry_then_401")
+	probe401, rev401, err := am401.TestAgentWithOptions(context.Background(), protocol.AdapterPi, TestAgentOptions{
 		LivePrompt: true,
 	})
 	if err == nil {
@@ -450,15 +495,42 @@ done
 	if probe401.LastTest == nil || probe401.LastTest.OK || !probe401.LastTest.Live {
 		t.Fatalf("expected failed live LastTest, got %+v", probe401.LastTest)
 	}
-	if !strings.Contains(probe401.LastTest.Error, "401") || strings.Contains(probe401.LastTest.Error, "sk-secret-should-redact-12345") {
-		t.Fatalf("expected sanitized 401 reason without secret, got %q", probe401.LastTest.Error)
+	if !strings.Contains(probe401.LastTest.Error, "401") ||
+		strings.Contains(probe401.LastTest.Error, "dummy12345678") ||
+		strings.Contains(probe401.LastTest.Error, "dummy888888") {
+		t.Fatalf("expected sanitized 401 reason without JSON/env secrets, got %q", probe401.LastTest.Error)
 	}
 	if probe401.State != protocol.AgentStateNeedsLogin {
 		t.Fatalf("expected default-model 401 live test to mark needs_login, got %s", probe401.State)
 	}
+	// Periodic non-forced probe must NOT restore stale Ready from the handshake capCache.
+	rechecked := am401.probeOneForRev(context.Background(), protocol.AdapterPi, rev401)
+	if rechecked.State != protocol.AgentStateNeedsLogin {
+		t.Fatalf("expected capCache invalidated/updated to needs_login after 401 live test, got %s", rechecked.State)
+	}
 
-	// 3. Unusable model marks probe.UnavailableModels, survives probe snapshots, and clears on env change or re-login.
-	amModel := makeFakeBridge(t, "unusable_model")
+	// 2b. Pre-check failure MUST emit a fresh failed LastTest instead of reusing a prior OK LastTest!
+	amPreFail, _, _ := makeFakePiBridge(t, "ok")
+	amPreFail.mu.Lock()
+	amPreFail.probes[protocol.AdapterPi] = protocol.AgentProbe{
+		Adapter:  protocol.AdapterPi,
+		State:    protocol.AgentStateReady,
+		Enabled:  true,
+		LastTest: &protocol.AgentTestResult{OK: true, At: 1, Live: true, Model: "minimax/MiniMax-M2"},
+	}
+	disabled := false
+	amPreFail.hubConfigs[string(protocol.AdapterPi)] = protocol.RunnerAgentConfig{Enabled: &disabled}
+	amPreFail.mu.Unlock()
+	preFailProbe, _, preFailErr := amPreFail.TestAgentWithOptions(context.Background(), protocol.AdapterPi, TestAgentOptions{
+		LivePrompt: true,
+		Model:      "minimax/MiniMax-M2",
+	})
+	if preFailErr == nil || preFailProbe.LastTest == nil || preFailProbe.LastTest.OK {
+		t.Fatalf("expected pre-check failure to replace prior OK LastTest with failed result, got err=%v lastTest=%+v", preFailErr, preFailProbe.LastTest)
+	}
+
+	// 3. Unusable model marks probe.UnavailableModels, clears on env change, and transient SetConfigOption errors do NOT mark unavailable.
+	amModel, _, _ := makeFakePiBridge(t, "unusable_model")
 	probeUnavail, _, err := amModel.TestAgentWithOptions(context.Background(), protocol.AdapterPi, TestAgentOptions{
 		LivePrompt: true,
 		Model:      "claude-opus-5-6[1m]",
@@ -490,10 +562,46 @@ done
 		t.Fatalf("expected env change to clear unavailableModels, got %+v", remainingUnavail)
 	}
 
-	// Session config failure write-back via Runner.applyAndVerifyConfigForAdapter.
-	amModel.RecordUnavailableModel(protocol.AdapterPi, "x", "old")
-	amModel.ClearUnavailableModels(protocol.AdapterPi)
+	// 4. Non-Pi live test: missing model configOption or transient SetConfigOption timeout MUST fail without marking unavailable;
+	//    stale revision/epoch MUST NOT pollute unavailableModels after an env change!
 	r := &Runner{agentMgr: amModel, cfg: Config{ConfigApplyTimeout: 5 * time.Second}}
+	fakeTimeoutDrv := &errSetConfigDriver{err: context.DeadlineExceeded}
+	_, _, timeoutErr := r.applyAndVerifyConfigForAdapter(
+		context.Background(),
+		protocol.AdapterPi,
+		fakeTimeoutDrv,
+		"sid-timeout",
+		map[string]string{"model": "transient-model"},
+		nil,
+		nil,
+	)
+	if timeoutErr == nil {
+		t.Fatalf("expected timeout SetConfigOption error")
+	}
+	amModel.mu.RLock()
+	if len(amModel.snapshotUnavailableModelsLocked(protocol.AdapterPi)) != 0 {
+		amModel.mu.RUnlock()
+		t.Fatalf("transient SetConfigOption timeout must NOT record unavailableModels")
+	}
+	amModel.mu.RUnlock()
+
+	// Stale rev/epoch guard: advance configRev before calling recordModelConfigOutcomeForRev.
+	oldRev, oldEpoch := amModel.adapterRevAndEpoch(protocol.AdapterPi)
+	amModel.ApplyHubConfig(protocol.RunnerConfigPayload{
+		ConfigRev: oldRev + 1,
+		Agents: map[string]protocol.RunnerAgentConfig{
+			string(protocol.AdapterPi): {Env: map[string]string{"MINIMAX_API_KEY": "newer-key"}},
+		},
+	})
+	r.recordModelConfigOutcomeForRev(protocol.AdapterPi, "stale-model", errors.New("UNUSABLE_MODEL"), oldRev, oldEpoch)
+	amModel.mu.RLock()
+	if len(amModel.snapshotUnavailableModelsLocked(protocol.AdapterPi)) != 0 {
+		amModel.mu.RUnlock()
+		t.Fatalf("stale rev/epoch must NOT record unavailableModels after env change")
+	}
+	amModel.mu.RUnlock()
+
+	// Live current rev/epoch DOES record unavailable model via Runner.applyAndVerifyConfigForAdapter.
 	fakeDrv := &errSetConfigDriver{err: errors.New("not available for your account")}
 	_, _, cfgErr := r.applyAndVerifyConfigForAdapter(
 		context.Background(),
@@ -512,6 +620,31 @@ done
 	amModel.mu.RUnlock()
 	if gotUnavail["claude-opus-5-6[1m]"] == "" {
 		t.Fatalf("expected applyAndVerifyConfigForAdapter to record unavailable model, got %+v", gotUnavail)
+	}
+	// Non-Pi runLiveInferenceProbe MUST fail when model option is missing or returns mismatched currentValue.
+	modeOpts := acp.SessionConfigSelectOptionsUngrouped{{Value: "default", Name: "Default"}}
+	if _, mErr := runLiveInferenceProbe(context.Background(), protocol.AdapterCodex, &errSetConfigDriver{}, acp.NewSessionResponse{
+		SessionId: "s-codex",
+		ConfigOptions: []acp.SessionConfigOption{{
+			Select: &acp.SessionConfigOptionSelect{
+				Id: "mode", Name: "Mode", CurrentValue: "default",
+				Options: acp.SessionConfigSelectOptions{Ungrouped: &modeOpts},
+			},
+		}},
+	}, newCommandProbeClient(), "gpt-5.4", ""); mErr == nil {
+		t.Fatalf("expected non-Pi live probe to fail when requested model configOption is missing")
+	}
+	modelOpts := acp.SessionConfigSelectOptionsUngrouped{{Value: "gpt-5.4", Name: "GPT-5.4"}}
+	if _, mErr := runLiveInferenceProbe(context.Background(), protocol.AdapterCodex, &errSetConfigDriver{}, acp.NewSessionResponse{
+		SessionId: "s-codex",
+		ConfigOptions: []acp.SessionConfigOption{{
+			Select: &acp.SessionConfigOptionSelect{
+				Id: "model", Name: "Model", CurrentValue: "gpt-5.3",
+				Options: acp.SessionConfigSelectOptions{Ungrouped: &modelOpts},
+			},
+		}},
+	}, newCommandProbeClient(), "gpt-5.4", "gpt-5.3"); mErr == nil {
+		t.Fatalf("expected non-Pi live probe to fail when SetConfigOption verification mismatches")
 	}
 	// Verify JSON marshaling of AgentProbe includes unavailableModels.
 	raw, _ := json.Marshal(protocol.AgentProbe{Adapter: protocol.AdapterPi, UnavailableModels: gotUnavail})

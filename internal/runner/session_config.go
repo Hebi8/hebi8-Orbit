@@ -1163,12 +1163,17 @@ func (r *Runner) applyAndVerifyConfigForAdapter(
 			return currentOpts, appliedMode, fmt.Errorf("config option %q=%q is not supported by session", k, want)
 		}
 
+		var cfgRev int64
+		var cfgEpoch uint64
+		if k == "model" && adapter != "" && r.agentMgr != nil {
+			cfgRev, cfgEpoch = r.agentMgr.adapterRevAndEpoch(adapter)
+		}
 		optCtx, cancel := context.WithTimeout(ctx, r.cfg.ConfigApplyTimeout)
 		resp, err := drv.SetConfigOption(optCtx, sid, resolvedID, resolvedVal)
 		cancel()
 		if err != nil {
 			if k == "model" {
-				r.recordModelConfigOutcome(adapter, want, err)
+				r.recordModelConfigOutcomeForRev(adapter, want, err, cfgRev, cfgEpoch)
 			}
 			return currentOpts, appliedMode, fmt.Errorf("configId %q (resolved %q=%q) failed: %w", k, resolvedID, resolvedVal, err)
 		}
@@ -1179,7 +1184,7 @@ func (r *Runner) applyAndVerifyConfigForAdapter(
 			return currentOpts, appliedMode, fmt.Errorf("configId %q (resolved %q) verification mismatch (expected %q)", k, resolvedID, resolvedVal)
 		}
 		if k == "model" {
-			r.recordModelConfigOutcome(adapter, want, nil)
+			r.recordModelConfigOutcomeForRev(adapter, want, nil, cfgRev, cfgEpoch)
 		}
 		isModeOpt := k == "mode" || resolvedID == "mode" || resolvedID == "approvals" || isModeConfigOption(matched)
 		if isModeOpt {

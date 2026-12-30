@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -122,7 +123,6 @@ func stripNPMLogPrefix(line string) (string, bool) {
 }
 
 func isBareNPMCodeLine(lowBody string) bool {
-	// Skip bare status echoes like "404" or "500" with no description.
 	for _, r := range lowBody {
 		if r < '0' || r > '9' {
 			return false
@@ -212,7 +212,12 @@ func sanitizeLiveTestError(err error) string {
 	if reason := classifyUnavailableModelReason(err); reason != "" {
 		return reason
 	}
-	tail := SanitizeAuthOutputTail(err.Error())
+	rawMsg := err.Error()
+	var reqErr *acp.RequestError
+	if errors.As(err, &reqErr) && strings.TrimSpace(reqErr.Message) != "" {
+		rawMsg = reqErr.Message
+	}
+	tail := protocol.SanitizeAuthOutputTail(rawMsg)
 	tail = strings.Join(strings.Fields(strings.ReplaceAll(tail, "\n", " ")), " ")
 	if tail == "" {
 		return "实时推理验活失败，请检查凭据与模型配置"
@@ -224,18 +229,43 @@ func sanitizeLiveTestError(err error) string {
 	return tail
 }
 
+func (m *AgentManager) adapterRevAndEpoch(adp protocol.Adapter) (int64, uint64) {
+	if m == nil {
+		return 0, 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.configRev, m.cacheEpoch[adp]
+}
+
 // RecordUnavailableModel records a model -> short reason entry in memory for adp and updates its cached probe.
 func (m *AgentManager) RecordUnavailableModel(adp protocol.Adapter, model, reason string) bool {
 	if m == nil || !protocol.SessionAdapter(adp).IsValid() {
 		return false
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.recordUnavailableModelLocked(adp, model, reason)
+}
+
+func (m *AgentManager) recordUnavailableModelIfRevAndEpoch(adp protocol.Adapter, model, reason string, expectedRev int64, expectedEpoch uint64) bool {
+	if m == nil || !protocol.SessionAdapter(adp).IsValid() {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.configRev != expectedRev || m.cacheEpoch[adp] != expectedEpoch {
+		return false
+	}
+	return m.recordUnavailableModelLocked(adp, model, reason)
+}
+
+func (m *AgentManager) recordUnavailableModelLocked(adp protocol.Adapter, model, reason string) bool {
 	model = strings.TrimSpace(model)
 	reason = strings.TrimSpace(sanitizeOneLine(reason, 120))
 	if model == "" || reason == "" {
 		return false
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.unavailableModels == nil {
 		m.unavailableModels = map[protocol.Adapter]map[string]string{}
 	}
@@ -266,12 +296,28 @@ func (m *AgentManager) ClearUnavailableModel(adp protocol.Adapter, model string)
 	if m == nil || !protocol.SessionAdapter(adp).IsValid() {
 		return false
 	}
-	model = strings.TrimSpace(model)
-	if model == "" {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.clearUnavailableModelLocked(adp, model)
+}
+
+func (m *AgentManager) clearUnavailableModelIfRevAndEpoch(adp protocol.Adapter, model string, expectedRev int64, expectedEpoch uint64) bool {
+	if m == nil || !protocol.SessionAdapter(adp).IsValid() {
 		return false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.configRev != expectedRev || m.cacheEpoch[adp] != expectedEpoch {
+		return false
+	}
+	return m.clearUnavailableModelLocked(adp, model)
+}
+
+func (m *AgentManager) clearUnavailableModelLocked(adp protocol.Adapter, model string) bool {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return false
+	}
 	cur := m.unavailableModels[adp]
 	if len(cur) == 0 {
 		return false
@@ -312,7 +358,7 @@ func (m *AgentManager) snapshotUnavailableModelsLocked(adp protocol.Adapter) map
 	return maps.Clone(cur)
 }
 
-func (r *Runner) recordModelConfigOutcome(adp protocol.Adapter, model string, err error) {
+func (r *Runner) recordModelConfigOutcomeForRev(adp protocol.Adapter, model string, err error, expectedRev int64, expectedEpoch uint64) {
 	if r == nil || r.agentMgr == nil || adp == "" {
 		return
 	}
@@ -321,13 +367,13 @@ func (r *Runner) recordModelConfigOutcome(adp protocol.Adapter, model string, er
 		return
 	}
 	if err == nil {
-		if r.agentMgr.ClearUnavailableModel(adp, model) {
+		if r.agentMgr.clearUnavailableModelIfRevAndEpoch(adp, model, expectedRev, expectedEpoch) {
 			go r.reportCurrentAgentsAsync()
 		}
 		return
 	}
 	if reason := classifyUnavailableModelReason(err); reason != "" {
-		if r.agentMgr.RecordUnavailableModel(adp, model, reason) {
+		if r.agentMgr.recordUnavailableModelIfRevAndEpoch(adp, model, reason, expectedRev, expectedEpoch) {
 			go r.reportCurrentAgentsAsync()
 		}
 	}
@@ -470,6 +516,51 @@ func isPiAutoRetryChunk(meta acp.Meta, text string) bool {
 	return json.Unmarshal(rawPi, &piObj) == nil && piObj.Notice == "auto_retry"
 }
 
+func currentSessionModel(opts []acp.SessionConfigOption) string {
+	for _, o := range opts {
+		if o.Select == nil {
+			continue
+		}
+		id := string(o.Select.Id)
+		cat := ""
+		if o.Select.Category != nil {
+			cat = string(*o.Select.Category)
+		}
+		if id == "model" || cat == "model" {
+			return strings.TrimSpace(string(o.Select.CurrentValue))
+		}
+	}
+	return ""
+}
+
+func piModelMatchesRequested(actual, requested string) bool {
+	actual = strings.TrimSpace(actual)
+	requested = strings.TrimSpace(requested)
+	if actual == "" || requested == "" {
+		return false
+	}
+	if actual == requested {
+		return true
+	}
+	// Allow bare model id (without provider prefix) to match provider/modelId reported by pi-acp,
+	// while enforcing exact provider/modelId equality whenever the caller specified a provider prefix.
+	if !strings.Contains(requested, "/") && strings.HasSuffix(actual, "/"+requested) {
+		return true
+	}
+	return false
+}
+
+func (m *AgentManager) invalidateAdapterCapCacheIfRevAndEpochLocked(adp protocol.Adapter, expectedRev int64, expectedEpoch uint64, keys ...string) {
+	if m.configRev != expectedRev || m.cacheEpoch[adp] != expectedEpoch {
+		return
+	}
+	for _, k := range keys {
+		if k != "" {
+			delete(m.capCache, k)
+		}
+	}
+}
+
 // TestAgentWithOptions runs an active ACP initialize + session/new connectivity & auth check
 // in a temp directory, optionally followed by a bounded 20s 1-token live inference probe when opts.LivePrompt is true.
 func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Adapter, opts TestAgentOptions) (protocol.AgentProbe, int64, error) {
@@ -480,13 +571,52 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 	startEpoch := m.cacheEpoch[adp]
 	m.mu.Unlock()
 
+	requestedModel := strings.TrimSpace(opts.Model)
+	if requestedModel == "" && opts.LivePrompt {
+		requestedModel = strings.TrimSpace(hubCfg.DefaultModel)
+	}
+
 	probe, probedCapKey, hasProbedCapKey, _ := m.probeOneForRevWithEpoch(ctx, adp, startRev, startEpoch)
 	if probe.State != protocol.AgentStateReady && probe.State != protocol.AgentStateNeedsLogin {
-		return probe, startRev, fmt.Errorf("agent %s is not ready (%s)", adp, probe.State)
+		detail := strings.TrimSpace(probe.Detail)
+		if detail == "" {
+			detail = fmt.Sprintf("agent %s is not ready (%s)", adp, probe.State)
+		}
+		errMsg := sanitizeLiveTestError(errors.New(detail))
+		now := m.now().UnixMilli()
+		probe.LastTest = &protocol.AgentTestResult{
+			OK:    false,
+			At:    now,
+			Error: errMsg,
+			Live:  opts.LivePrompt,
+			Model: requestedModel,
+		}
+		probe.ProbedAt = now
+		m.mu.Lock()
+		m.invalidateAdapterCapCacheIfRevAndEpochLocked(adp, startRev, startEpoch, probedCapKey)
+		probe.UnavailableModels = m.snapshotUnavailableModelsLocked(adp)
+		if m.configRev == startRev && m.cacheEpoch[adp] == startEpoch {
+			m.probes[adp] = probe
+		} else if cur, ok := m.probes[adp]; ok {
+			probe = cur
+		}
+		m.mu.Unlock()
+		return probe, startRev, errors.New(errMsg)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "orbit-agent-test-*")
 	if err != nil {
+		errMsg := sanitizeLiveTestError(err)
+		now := m.now().UnixMilli()
+		probe.LastTest = &protocol.AgentTestResult{
+			OK:    false,
+			At:    now,
+			Error: errMsg,
+			Live:  opts.LivePrompt,
+			Model: requestedModel,
+		}
+		probe.ProbedAt = now
+		probe, _ = m.storeProbeIfRevAndEpoch(adp, probe, startRev, startEpoch)
 		return probe, startRev, err
 	}
 	defer os.RemoveAll(tmpDir)
@@ -504,8 +634,20 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 	capKey, hasCapKey := m.probeCacheKey(adp, hubCfg, mainCLI, mainSource, binPath, args)
 	sameBinaryAsProbe := hasCapKey && hasProbedCapKey && capKey == probedCapKey
 
+	// For Pi, isolate session files inside tmpDir via PI_ACP_SESSION_DIR and select the target
+	// model via PI_ACP_MODEL instead of SetConfigOption (upstream pi-acp persists setModel to global settings).
+	var testEnv map[string]string
+	if adp == protocol.AdapterPi {
+		testEnv = map[string]string{
+			"PI_ACP_SESSION_DIR": filepath.Join(tmpDir, "pi-sessions"),
+		}
+		if opts.LivePrompt && requestedModel != "" {
+			testEnv["PI_ACP_MODEL"] = requestedModel
+		}
+	}
+
 	cmdCollector := newCommandProbeClient()
-	drv := m.buildDriver(adp, binPath, args, nil)
+	drv := m.buildDriver(adp, binPath, args, testEnv)
 	drv.observeProbeLine = cmdCollector.observeModels
 	testStage := "init"
 	err = drv.Start(testCtx, cmdCollector.SessionUpdate,
@@ -513,12 +655,11 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 			return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
 		})
 	var (
-		caps           cachedAgentCaps
-		drvVersion     string
-		liveModel      string
-		liveErr        error
-		liveModelErr   bool
-		sessionOpened  bool
+		caps          cachedAgentCaps
+		drvVersion    string
+		liveModel     string
+		liveErr       error
+		sessionOpened bool
 	)
 	if err == nil {
 		drv.mu.Lock()
@@ -546,14 +687,7 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 			caps.authChecked = true
 
 			if opts.LivePrompt {
-				liveModel = strings.TrimSpace(opts.Model)
-				if liveModel == "" {
-					liveModel = strings.TrimSpace(hubCfg.DefaultModel)
-				}
-				if liveModel == "" {
-					liveModel = strings.TrimSpace(caps.defaultModel)
-				}
-				liveErr, liveModelErr = runLiveInferenceProbe(testCtx, drv, sessResp, cmdCollector, liveModel)
+				liveModel, liveErr = runLiveInferenceProbe(testCtx, adp, drv, sessResp, cmdCollector, requestedModel, caps.defaultModel)
 			}
 
 			cctx, ccancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -567,9 +701,42 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 
 	// Handshake or session/new failure (non-live or before prompt).
 	if err != nil {
+		// On Pi live tests with an explicit/configured PI_ACP_MODEL, session/new throws directly when the
+		// model does not exist or is unavailable; classify that cleanly without corrupting adapter readiness.
+		if opts.LivePrompt && testStage == "session_new" && adp == protocol.AdapterPi && requestedModel != "" {
+			modelReason := classifyUnavailableModelReason(err)
+			isExplicitModelOnly := strings.TrimSpace(opts.Model) != "" && probe.State == protocol.AgentStateReady
+			if modelReason != "" || isExplicitModelOnly {
+				errDetail := sanitizeLiveTestError(err)
+				probe.LastTest = &protocol.AgentTestResult{
+					OK:        false,
+					At:        now,
+					LatencyMs: latencyMs,
+					Error:     errDetail,
+					Live:      true,
+					Model:     requestedModel,
+				}
+				probe.ProbedAt = now
+				m.mu.Lock()
+				if m.configRev == startRev && m.cacheEpoch[adp] == startEpoch {
+					if modelReason != "" {
+						m.recordUnavailableModelLocked(adp, requestedModel, modelReason)
+					}
+					probe.UnavailableModels = m.snapshotUnavailableModelsLocked(adp)
+					m.probes[adp] = probe
+				} else if cur, ok := m.probes[adp]; ok {
+					probe = cur
+				}
+				m.mu.Unlock()
+				return probe, startRev, errors.New(errDetail)
+			}
+		}
+
 		isAuth := looksLikeAuthError(err.Error())
 		var detail string
 		switch {
+		case opts.LivePrompt && testStage == "session_new":
+			detail = sanitizeLiveTestError(err)
 		case isAuth:
 			detail = "尚未登录，请先在该机器完成登录认证"
 		case errors.Is(err, context.DeadlineExceeded):
@@ -593,36 +760,40 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 			LatencyMs: latencyMs,
 			Error:     detail,
 			Live:      opts.LivePrompt,
-			Model:     strings.TrimSpace(opts.Model),
+			Model:     requestedModel,
 		}
 		probe.AuthChecked = true
 		if isAuth {
 			probe.State = protocol.AgentStateNeedsLogin
 			probe.HintCode = "needs_login"
 			probe.Detail = detail
-			if hasCapKey {
-				m.mu.Lock()
-				m.storeCachedCapsLocked(adp, capKey, startEpoch, cachedAgentCaps{
-					state:         protocol.AgentStateNeedsLogin,
-					hintCode:      "needs_login",
-					bridgeVersion: probe.BridgeVersion,
-					authChecked:   true,
-					needsLogin:    true,
-					detail:        detail,
-					probedAt:      now,
-				})
-				m.mu.Unlock()
-			}
 		} else {
 			probe.State = protocol.AgentStateError
 			probe.HintCode = "test_error"
 			probe.Detail = detail
 		}
 		probe.ProbedAt = now
-		m.mu.RLock()
-		probe.UnavailableModels = m.snapshotUnavailableModelsLocked(adp)
-		m.mu.RUnlock()
-		probe, _ = m.storeProbeIfRevAndEpoch(adp, probe, startRev, startEpoch)
+		m.mu.Lock()
+		if m.configRev == startRev && m.cacheEpoch[adp] == startEpoch {
+			m.invalidateAdapterCapCacheIfRevAndEpochLocked(adp, startRev, startEpoch, probedCapKey, capKey)
+			if isAuth && hasCapKey {
+				m.storeCachedCapsLocked(adp, capKey, startEpoch, cachedAgentCaps{
+					state:         protocol.AgentStateNeedsLogin,
+					hintCode:      "needs_login",
+					bridgeVersion: probe.BridgeVersion,
+					authChecked:   true,
+					authProviders: append([]protocol.AgentAuthProviderStatus(nil), probe.AuthProviders...),
+					needsLogin:    true,
+					detail:        detail,
+					probedAt:      now,
+				})
+			}
+			probe.UnavailableModels = m.snapshotUnavailableModelsLocked(adp)
+			m.probes[adp] = probe
+		} else if cur, ok := m.probes[adp]; ok {
+			probe = cur
+		}
+		m.mu.Unlock()
 		return probe, startRev, errors.New(detail)
 	}
 
@@ -658,6 +829,9 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 	probe.AuthChecked = true
 	if hubCfg.DefaultModel != "" {
 		probe.DefaultModel = hubCfg.DefaultModel
+	} else if opts.LivePrompt && adp == protocol.AdapterPi && strings.TrimSpace(opts.Model) != "" {
+		// One-off PI_ACP_MODEL live test must not overwrite the adapter's neutral defaultModel.
+		caps.defaultModel = probe.DefaultModel
 	} else if caps.defaultModel != "" {
 		probe.DefaultModel = caps.defaultModel
 	}
@@ -666,13 +840,8 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 	if opts.LivePrompt && sessionOpened && liveErr != nil {
 		errDetail := sanitizeLiveTestError(liveErr)
 		modelReason := classifyUnavailableModelReason(liveErr)
-		if modelReason == "" && liveModelErr && liveModel != "" {
-			modelReason = "模型不存在或不受支持"
-		}
-		if modelReason != "" && liveModel != "" {
-			m.RecordUnavailableModel(adp, liveModel, modelReason)
-		}
-		if modelReason == "" && strings.TrimSpace(opts.Model) == "" && looksLikeAuthError(liveErr.Error()) {
+		isDefaultAuthFailure := modelReason == "" && strings.TrimSpace(opts.Model) == "" && looksLikeAuthError(liveErr.Error())
+		if isDefaultAuthFailure {
 			probe.State = protocol.AgentStateNeedsLogin
 			probe.HintCode = "needs_login"
 			probe.Detail = errDetail
@@ -686,16 +855,40 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 			Model:     liveModel,
 		}
 		probe.ProbedAt = now
-		m.mu.RLock()
-		probe.UnavailableModels = m.snapshotUnavailableModelsLocked(adp)
-		m.mu.RUnlock()
-		probe, _ = m.storeProbeIfRevAndEpoch(adp, probe, startRev, startEpoch)
+
+		m.mu.Lock()
+		if m.configRev == startRev && m.cacheEpoch[adp] == startEpoch {
+			if modelReason != "" && liveModel != "" {
+				m.recordUnavailableModelLocked(adp, liveModel, modelReason)
+			}
+			// Always invalidate stale handshake Ready cache when default-model live test fails;
+			// persist NeedsLogin cache entry on default-model auth failure so periodic sweeps stay consistent.
+			if isDefaultAuthFailure {
+				m.invalidateAdapterCapCacheIfRevAndEpochLocked(adp, startRev, startEpoch, probedCapKey, capKey)
+				if hasCapKey {
+					m.storeCachedCapsLocked(adp, capKey, startEpoch, cachedAgentCaps{
+						state:         protocol.AgentStateNeedsLogin,
+						hintCode:      "needs_login",
+						bridgeVersion: probe.BridgeVersion,
+						authChecked:   true,
+						authProviders: append([]protocol.AgentAuthProviderStatus(nil), caps.authProviders...),
+						needsLogin:    true,
+						detail:        errDetail,
+						probedAt:      now,
+					})
+				}
+			} else if strings.TrimSpace(opts.Model) == "" {
+				m.invalidateAdapterCapCacheIfRevAndEpochLocked(adp, startRev, startEpoch, probedCapKey, capKey)
+			}
+			probe.UnavailableModels = m.snapshotUnavailableModelsLocked(adp)
+			m.probes[adp] = probe
+		} else if cur, ok := m.probes[adp]; ok {
+			probe = cur
+		}
+		m.mu.Unlock()
 		return probe, startRev, errors.New(errDetail)
 	}
 
-	if opts.LivePrompt && liveModel != "" {
-		m.ClearUnavailableModel(adp, liveModel)
-	}
 	probe.LastTest = &protocol.AgentTestResult{
 		OK:        true,
 		At:        now,
@@ -704,9 +897,6 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 		Model:     liveModel,
 	}
 	probe.ProbedAt = now
-	m.mu.RLock()
-	probe.UnavailableModels = m.snapshotUnavailableModelsLocked(adp)
-	m.mu.RUnlock()
 
 	caps.state = protocol.AgentStateReady
 	caps.hintCode = ""
@@ -715,32 +905,70 @@ func (m *AgentManager) TestAgentWithOptions(ctx context.Context, adp protocol.Ad
 	caps.probedAt = now
 	afterMainCLI, afterMainSrc, _ := m.resolveMainCLI(adp, hubCfg)
 	afterCapKey, hasAfterCapKey := m.probeCacheKey(adp, hubCfg, afterMainCLI, afterMainSrc, binPath, args)
-	if hasCapKey && hasAfterCapKey && afterCapKey == capKey {
-		m.mu.Lock()
-		m.storeCachedCapsLocked(adp, capKey, startEpoch, caps)
-		m.mu.Unlock()
+
+	m.mu.Lock()
+	if m.configRev == startRev && m.cacheEpoch[adp] == startEpoch {
+		if opts.LivePrompt && liveModel != "" {
+			m.clearUnavailableModelLocked(adp, liveModel)
+		}
+		if hasCapKey && hasAfterCapKey && afterCapKey == capKey {
+			m.storeCachedCapsLocked(adp, capKey, startEpoch, caps)
+		}
+		probe.UnavailableModels = m.snapshotUnavailableModelsLocked(adp)
+		m.probes[adp] = probe
+	} else if cur, ok := m.probes[adp]; ok {
+		probe = cur
 	}
-	probe, _ = m.storeProbeIfRevAndEpoch(adp, probe, startRev, startEpoch)
+	m.mu.Unlock()
 	return probe, startRev, nil
 }
 
 func runLiveInferenceProbe(
 	ctx context.Context,
+	adp protocol.Adapter,
 	drv AcpAdapterDriver,
 	sessResp acp.NewSessionResponse,
 	collector *commandProbeClient,
-	model string,
-) (err error, modelRejected bool) {
-	if model != "" {
-		matched, resolvedID, resolvedVal := resolveConfigOptionTarget(sessResp.ConfigOptions, "model", model)
-		if matched != nil || len(sessResp.ConfigOptions) == 0 {
-			optCtx, optCancel := context.WithTimeout(ctx, 10*time.Second)
-			_, setErr := drv.SetConfigOption(optCtx, sessResp.SessionId, resolvedID, resolvedVal)
-			optCancel()
-			if setErr != nil {
-				return setErr, true
+	requestedModel string,
+	defaultSessionModel string,
+) (effectiveModel string, err error) {
+	requestedModel = strings.TrimSpace(requestedModel)
+	actualModel := currentSessionModel(sessResp.ConfigOptions)
+	if actualModel == "" {
+		actualModel = strings.TrimSpace(defaultSessionModel)
+	}
+
+	if adp == protocol.AdapterPi {
+		// Pi selects the model at session open via PI_ACP_MODEL without calling persistent setModel.
+		// Verify that the session actually opened with the requested model when one was specified.
+		if requestedModel != "" {
+			if actualModel == "" {
+				return requestedModel, fmt.Errorf("unknown model %q: pi session did not report an active model", requestedModel)
 			}
+			if !piModelMatchesRequested(actualModel, requestedModel) {
+				return requestedModel, fmt.Errorf("model %q was not selected by pi session (active: %q)", requestedModel, actualModel)
+			}
+			effectiveModel = actualModel
+		} else {
+			effectiveModel = actualModel
 		}
+	} else if requestedModel != "" {
+		matched, resolvedID, resolvedVal := resolveConfigOptionTarget(sessResp.ConfigOptions, "model", requestedModel)
+		if matched == nil {
+			return requestedModel, fmt.Errorf("model %q is not supported by session (model config option missing)", requestedModel)
+		}
+		optCtx, optCancel := context.WithTimeout(ctx, 10*time.Second)
+		setResp, setErr := drv.SetConfigOption(optCtx, sessResp.SessionId, resolvedID, resolvedVal)
+		optCancel()
+		if setErr != nil {
+			return requestedModel, setErr
+		}
+		if !verifyConfigOptionApplied(setResp.ConfigOptions, resolvedID, resolvedVal) {
+			return requestedModel, fmt.Errorf("model %q verification mismatch (session did not switch to requested model)", requestedModel)
+		}
+		effectiveModel = resolvedVal
+	} else {
+		effectiveModel = actualModel
 	}
 
 	firstChunkCh := collector.enableLiveChunkSignal()
@@ -766,18 +994,18 @@ func runLiveInferenceProbe(
 		case <-doneCh:
 		case <-time.After(1 * time.Second):
 		}
-		return nil, false
+		return effectiveModel, nil
 
 	case pr := <-doneCh:
 		if pr.err != nil {
-			return pr.err, false
+			return effectiveModel, pr.err
 		}
-		return nil, false
+		return effectiveModel, nil
 
 	case <-promptCtx.Done():
 		cancelCtx, cancelDone := context.WithTimeout(context.Background(), 1*time.Second)
 		_ = drv.Cancel(cancelCtx, sessResp.SessionId)
 		cancelDone()
-		return promptCtx.Err(), false
+		return effectiveModel, promptCtx.Err()
 	}
 }

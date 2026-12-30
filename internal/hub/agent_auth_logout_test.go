@@ -119,6 +119,8 @@ func TestHubAgentAuthLogoutAndOutputTailSanitization(t *testing.T) {
 			ErrorCode: "auth_process_failed",
 			OutputTail: "\x1b[31mDevice code: ABCD-12345\x1b[0m\n" +
 				"Authorization: Bearer top_secret_jwt_9999\n" +
+				"{\"apiKey\":\"dummy12345678\"} MINIMAX_API_KEY=dummy888888\n" +
+				"Callback antigravity://oauth-callback?code=cb_secret_4444&state=s1\n" +
 				"Callback https://auth.openai.com/codex/device?code=secret_cb_12345&state=abc\n" +
 				"api_key=sk-live-secret-99999999",
 			UpdatedAt: time.Now().UnixMilli(),
@@ -143,10 +145,10 @@ func TestHubAgentAuthLogoutAndOutputTailSanitization(t *testing.T) {
 		}
 	}
 checkedWS:
-	if !strings.Contains(gotView.OutputTail, "ABCD-12345") || !strings.Contains(gotView.OutputTail, "https://auth.openai.com/codex/device") {
-		t.Fatalf("expected device code and base URL preserved in OutputTail, got %q", gotView.OutputTail)
+	if !strings.Contains(gotView.OutputTail, "ABCD-12345") || !strings.Contains(gotView.OutputTail, "https://auth.openai.com/codex/device") || !strings.Contains(gotView.OutputTail, "antigravity://oauth-callback") {
+		t.Fatalf("expected device code and base URLs preserved in OutputTail, got %q", gotView.OutputTail)
 	}
-	for _, secret := range []string{"top_secret_jwt_9999", "secret_cb_12345", "state=abc", "sk-live-secret-99999999", "\x1b["} {
+	for _, secret := range []string{"top_secret_jwt_9999", "dummy12345678", "dummy888888", "cb_secret_4444", "secret_cb_12345", "state=abc", "sk-live-secret-99999999", "\x1b["} {
 		if strings.Contains(gotView.OutputTail, secret) {
 			t.Fatalf("secret %q leaked into Hub OutputTail: %q", secret, gotView.OutputTail)
 		}
@@ -392,5 +394,28 @@ func TestHubClearAgentDefaultsNoEchoAndFollowupAdapterSwitch(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for switched claude followup dispatch")
+	}
+
+	// 4. Clearing global claude defaults immediately clears bootstrap projection without overwriting cached probes.
+	clearGlobal := doOnbJSONReq(t, ts, http.MethodPatch, "/api/agents/defaults/claude", map[string]any{
+		"defaultModel":  "",
+		"defaultEffort": "",
+	}, devHdrs)
+	clearGlobal.Body.Close()
+	if clearGlobal.StatusCode != http.StatusOK {
+		t.Fatalf("clear global claude defaults failed: %d", clearGlobal.StatusCode)
+	}
+	bootAfterGlobalResp := doOnbJSONReq(t, ts, http.MethodGet, "/api/bootstrap", nil, devHdrs)
+	var bootAfterGlobal protocol.BootstrapResponse
+	_ = json.NewDecoder(bootAfterGlobalResp.Body).Decode(&bootAfterGlobal)
+	bootAfterGlobalResp.Body.Close()
+	for _, m := range bootAfterGlobal.Machines {
+		if m.MachineID == machineID {
+			for _, ag := range m.Agents {
+				if ag.Adapter == protocol.AdapterClaude && (ag.DefaultModel != "" || ag.DefaultEffort != "") {
+					t.Fatalf("expected cleared global claude defaults to project empty in bootstrap, got %+v", ag)
+				}
+			}
+		}
 	}
 }
