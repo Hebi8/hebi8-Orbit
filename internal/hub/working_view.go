@@ -741,7 +741,7 @@ func buildWorkingViewSec5Entrypoints(snap store.WorkingSetSnapshot, now time.Tim
 	lines = append(lines, fmt.Sprintf("- Timestamp: %s", now.Format(time.RFC3339)))
 	switch snap.Continuity.Tier {
 	case protocol.ContinuityTierHebi8:
-		lines = append(lines, "- Role: Hebi8 main assistant across projects (no attached child sessions; summaries are cache, raw transcripts are evidence).")
+		lines = append(lines, "- Role: Hebi8 main assistant across projects (keep _pa context thin: offload >2-step probes via lightweight orbit_spawn_child, reuse active project sessions before spawning new ones; summaries are cache, raw transcripts are evidence).")
 		lines = append(lines, "- High-risk gate: confirm with human before destructive ops, external sends, git push, or production changes.")
 	case protocol.ContinuityTierWorker:
 		lines = append(lines, "- Role: bounded worker session (max sub-session depth = 1; do not spawn grandchild sessions; report clear final summary).")

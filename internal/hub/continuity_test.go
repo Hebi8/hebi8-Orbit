@@ -712,9 +712,10 @@ func TestHebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
 		t.Fatalf("recent verified human constraint dropped under heavy inbox/spine pressure")
 	}
 
+	inboxBlock := extractXMLBlock(dfH2.Prompt, "<hebi8_participated_inbox", "</hebi8_participated_inbox>")
 	displayed := 0
 	for _, tid := range taskIDs {
-		if strings.Contains(dfH2.Prompt, tid) {
+		if strings.Contains(inboxBlock, tid) {
 			displayed++
 		}
 	}
@@ -773,9 +774,10 @@ func TestHebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
 		t.Fatalf("hebi8 retry turn = %d: %s", code, string(b))
 	}
 	dfH3 := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
+	inboxBlockRetry := extractXMLBlock(dfH3.Prompt, "<hebi8_participated_inbox", "</hebi8_participated_inbox>")
 	displayedRetry := 0
 	for _, tid := range taskIDs {
-		if strings.Contains(dfH3.Prompt, tid) {
+		if strings.Contains(inboxBlockRetry, tid) {
 			displayedRetry++
 		}
 	}
