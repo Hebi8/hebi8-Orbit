@@ -205,6 +205,7 @@ export function SessionPage({
       if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented) return;
       const st = useWorkbenchStore.getState();
       if (st.cmdkOpen || st.machinesOpen || st.filePreview || st.review) return;
+      if (typeof document !== 'undefined' && document.querySelector('[role="dialog"]')) return;
       e.preventDefault();
       if (surfaceStageOpen && activeRightSurfaceKey) htmlSurfaceStore.dismissRightStage(taskId, activeRightSurfaceKey);
       else setInspectedAttemptId(null);

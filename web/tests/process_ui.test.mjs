@@ -574,7 +574,7 @@ test('Hebi8RunInspector uses concise step summary and wires MdLinkProvider for r
   }
 });
 
-test('Hebi8RunInspector opens child split view on row click while keeping sibling stop button isolated', async () => {
+test('Hebi8RunInspector renders single trailing StatusMark without status prose and opens child split view while keeping stop isolated', async () => {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   const attempt = streamAttempt({
     attemptId: 'att_pa_sub',
@@ -597,6 +597,15 @@ test('Hebi8RunInspector opens child split view on row click while keeping siblin
     machineId: 'hub-node',
     currentStep: '读取测试结果',
   });
+  const doneChild = makeChild({
+    taskId: 'tsk_pa_child_2',
+    parentTaskId: 'tsk_pa',
+    projectId: 'orbit',
+    title: '已完成缓存核对',
+    state: 'done',
+    preferredAdapter: 'agy',
+    machineId: 'mac-node',
+  });
   const tl = streamTimeline({
     task: makeTask({ taskId: 'tsk_pa', projectId: '_pa', title: 'Hebi8' }),
     attempts: [attempt],
@@ -613,21 +622,38 @@ test('Hebi8RunInspector opens child split view on row click while keeping siblin
             taskId: 'tsk_pa',
             attempt,
             tl,
-            dispatchedChildren: [liveChild],
+            dispatchedChildren: [liveChild, doneChild],
             onOpenChild,
             onClose: () => {},
           }),
         ),
       ),
     );
-    const row = host.querySelector('.h8-run-child[data-bg-child-id="tsk_pa_child_1"]');
-    const openBtn = row?.querySelector('button.h8-run-child-btn');
-    const stopBtn = row?.querySelector('button[aria-label="停止后台任务 后台分支巡检"]');
+    const liveRow = host.querySelector('.h8-run-child[data-bg-child-id="tsk_pa_child_1"]');
+    const doneRow = host.querySelector('.h8-run-child[data-bg-child-id="tsk_pa_child_2"]');
+    const openBtn = liveRow?.querySelector('button.h8-run-child-btn');
+    const stopBtn = liveRow?.querySelector('button[aria-label="停止后台任务 后台分支巡检"]');
     expect(openBtn).not.toBeNull();
     expect(stopBtn).not.toBeNull();
     // Non-nested sibling buttons inside .h8-run-child.
     expect(openBtn.contains(stopBtn)).toBe(false);
     expect(stopBtn.contains(openBtn)).toBe(false);
+
+    // Lunar Umbra contract: single trailing StatusMark after title, zero literal status words in meta.
+    const liveTop = openBtn.querySelector('.h8-run-child-top');
+    expect(liveTop.children).toHaveLength(2);
+    expect(liveTop.firstElementChild.classList.contains('h8-run-child-ttl')).toBe(true);
+    expect(liveTop.lastElementChild.getAttribute('data-status-mark')).toBe('running');
+    expect(liveRow.querySelector('.h8-run-child-meta')?.textContent).toBe('hub-node · Antigravity · 读取测试结果');
+    expect(liveRow.querySelector('.h8-run-child-meta')?.textContent).not.toMatch(/运行中|已完成|已结束|待审批/);
+
+    const doneTop = doneRow.querySelector('.h8-run-child-top');
+    expect(doneTop.children).toHaveLength(2);
+    expect(doneTop.firstElementChild.classList.contains('h8-run-child-ttl')).toBe(true);
+    expect(doneTop.lastElementChild.classList.contains('smark')).toBe(true);
+    expect(doneTop.lastElementChild.getAttribute('data-status-mark')).toBeNull();
+    expect(doneRow.querySelector('.h8-run-child-meta')?.textContent).toBe('mac-node · Antigravity');
+    expect(doneRow.querySelector('.h8-run-child-meta')?.textContent).not.toMatch(/运行中|已完成|已结束|待审批/);
 
     await act(async () => openBtn.click());
     expect(onOpenChild).toHaveBeenCalledExactlyOnceWith('tsk_pa_child_1');

@@ -1,6 +1,6 @@
 import { useContext, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Activity, ChevronRight, Square, X } from 'lucide-react';
+import { Activity, Square, X } from 'lucide-react';
 import type {
   AttemptView,
   ChildResultMeta,
@@ -14,7 +14,6 @@ import { api, errMsg } from '../lib/api';
 import {
   attemptStateLabel,
   childSessionMark,
-  childStateLabel,
   cleanMachineName,
   formatTurnTokenMeta,
   hhmm,
@@ -242,12 +241,7 @@ export function Hebi8RunInspector({
                 const adpLabel = child.preferredAdapter
                   ? ADAPTER_LABELS[child.preferredAdapter] ?? child.preferredAdapter
                   : '';
-                const meta = [
-                  childStateLabel(child.state, child.openApprovalCount),
-                  machName,
-                  adpLabel,
-                  child.currentStep?.trim() || '',
-                ]
+                const meta = [machName, adpLabel, child.currentStep?.trim() || '']
                   .filter(Boolean)
                   .join(' · ');
                 return (
@@ -260,24 +254,21 @@ export function Hebi8RunInspector({
                         aria-label={`查看后台子任务 ${title}`}
                         onClick={() => onOpenChild(child.taskId)}
                       >
-                        <span className="h8-run-child-btn-body">
-                          <span className="h8-run-child-top">
-                            <StatusMark mark={childSessionMark(child)} />
-                            <span className="h8-run-child-ttl ell">{title}</span>
-                          </span>
-                          <span className="h8-run-child-meta ell">{meta}</span>
+                        <span className="h8-run-child-top">
+                          <span className="h8-run-child-ttl ell grow">{title}</span>
+                          <StatusMark mark={childSessionMark(child)} reserveSlot />
                         </span>
-                        <ChevronRight size={13} strokeWidth={1.7} className="h8-run-child-chev" aria-hidden="true" />
+                        {meta && <span className="h8-run-child-meta ell">{meta}</span>}
                       </button>
                     ) : (
                       <div className="h8-run-child-main">
                         <div className="h8-run-child-top">
-                          <StatusMark mark={childSessionMark(child)} />
-                          <span className="h8-run-child-ttl ell" title={child.goal || title}>
+                          <span className="h8-run-child-ttl ell grow" title={child.goal || title}>
                             {title}
                           </span>
+                          <StatusMark mark={childSessionMark(child)} reserveSlot />
                         </div>
-                        <div className="h8-run-child-meta ell">{meta}</div>
+                        {meta && <div className="h8-run-child-meta ell">{meta}</div>}
                       </div>
                     )}
                     {childLive && (

@@ -53,6 +53,7 @@ export interface Hebi8DeskProps {
   archived?: boolean;
   childrenList: ChildTaskView[];
   inboxByTask: ReadonlyMap<string, InboxItemView[]>;
+  openHopAlertTaskIds: ReadonlySet<string>;
   mailboxTasks: TaskSummary[];
   inboxQuery: ReturnType<typeof useHebi8Inbox>;
   sample?: BusBackplaneResponse;
@@ -84,6 +85,7 @@ export function Hebi8Desk({
   archived = false,
   childrenList,
   inboxByTask,
+  openHopAlertTaskIds,
   mailboxTasks,
   inboxQuery,
   sample,
@@ -134,17 +136,6 @@ export function Hebi8Desk({
     }
     return map;
   }, [boot.projects]);
-
-  const openHopAlertTaskIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const a of inboxQuery.data?.alerts ?? []) {
-      if (a.open && a.reason === 'hop_ttl_circuit_breaker' && a.taskId) ids.add(a.taskId);
-    }
-    for (const a of sample?.recentAlerts ?? []) {
-      if (a.open && a.reason === 'hop_ttl_circuit_breaker' && a.taskId) ids.add(a.taskId);
-    }
-    return ids;
-  }, [inboxQuery.data?.alerts, sample?.recentAlerts]);
 
   const { visibleChildren, hiddenSettledCount } = useMemo(() => {
     const entries = childrenList.map((child) => {

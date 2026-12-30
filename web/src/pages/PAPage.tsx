@@ -183,13 +183,14 @@ function Hebi8MainView({
     });
   }, [activeTaskId]);
 
-  // Escape closes the right dock cleanly (respecting higher-layer popovers)
+  // Escape closes the right dock cleanly (yielding to higher-layer popovers and modal dialogs)
   useEffect(() => {
     if (!dockOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.isComposing && !e.defaultPrevented) {
         const st = useWorkbenchStore.getState();
         if (st.cmdkOpen || st.machinesOpen || st.filePreview || st.review) return;
+        if (typeof document !== 'undefined' && document.querySelector('[role="dialog"]')) return;
         e.preventDefault();
         closeRightDock();
       }
@@ -378,19 +379,11 @@ function Hebi8MainView({
     });
   };
 
-  const openChildFromDesk = (childTaskId: string) => {
-    if (rightDock?.kind === 'surface' && activeTaskId) {
-      htmlSurfaceStore.closeRightStage(activeTaskId);
-    }
+  const openChildFromDesk = (childTaskId: string) =>
     setRightDock({ kind: 'child', childTaskId, fromDesk: true });
-  };
 
-  const openChildFromInspector = (childTaskId: string) => {
-    if (rightDock?.kind === 'surface' && activeTaskId) {
-      htmlSurfaceStore.closeRightStage(activeTaskId);
-    }
+  const openChildFromInspector = (childTaskId: string) =>
     setRightDock({ kind: 'child', childTaskId, fromDesk: false });
-  };
 
   const emptyWelcome = (
     <div className="h8-empty-stage">
@@ -572,6 +565,7 @@ function Hebi8MainView({
                       archived={Boolean(liveTask?.archivedAt)}
                       childrenList={childrenList}
                       inboxByTask={inboxByTask}
+                      openHopAlertTaskIds={openHopAlertTaskIds}
                       mailboxTasks={mailboxTasks}
                       inboxQuery={inboxQ}
                       sample={busProjection.data}

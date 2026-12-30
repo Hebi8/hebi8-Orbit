@@ -280,6 +280,28 @@ test('Hebi8 desk stays default-closed, isolates PA subs globally, conditionally 
   expect(get('.sub-switcher-ttl').textContent).toBe('核对弱网缓存与分屏测试');
   expect(get('.sub-drawer').textContent).toContain('只读核查结论');
   expect(get('.sub-drawer .composer textarea')).not.toBeNull();
+
+  // Narrow-viewport Escape layering: opening mobile Composer config dialog inside sub-drawer yields 1st Esc to dialog,
+  // keeping sub-drawer open; 2nd Esc closes sub-drawer cleanly.
+  const tuneBtn = get('.sub-drawer button.composer-mobile-tune[aria-label="会话运行配置"]');
+  expect(tuneBtn).not.toBeNull();
+  await click(tuneBtn);
+  expect(document.body.querySelector('[role="dialog"][aria-label="会话运行配置"]')).not.toBeNull();
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  });
+  await tick();
+  expect(document.body.querySelector('[role="dialog"][aria-label="会话运行配置"]')).toBeNull();
+  expect(get('.sub-drawer')).not.toBeNull();
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  });
+  await tick();
+  expect(get('.sub-drawer')).toBeNull();
+
+  // Re-open sub from 书桌 and verify 返回书桌 returns directly to 书桌.
+  await click(label('书桌'));
+  await click(get('.child-row .frow', get('.h8-desk-drawer')));
   const backBtn = label('返回书桌');
   expect(backBtn).not.toBeNull();
   await click(backBtn);
