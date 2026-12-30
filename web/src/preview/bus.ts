@@ -1,5 +1,5 @@
 import type {
-  BootstrapResponse, BusBackplaneResponse, BusMailboxView, BusMessagePeekView, BusScheduleView, TaskSummary, WorkspacePresence,
+  BootstrapResponse, BusAlertView, BusBackplaneResponse, BusMailboxView, BusMessagePeekView, BusScheduleView, InboxItemView, TaskSummary, WorkspacePresence,
 } from '../generated/protocol';
 import { type api, ApiError, assertWorkWrite } from '../lib/api';
 import type { GitHubPollResult, GitHubSource, RSSPollResult, RSSSource, Schedule, Subscription, WakeGate, WebhookSource } from '../lib/bus';
@@ -40,10 +40,26 @@ export function previewBus(boot: BootstrapResponse, now: number) {
     let next = 0;
     const polls = new Map<string, number>();
     const sampled = new Set<string>();
+    const resolvedAlerts = new Set<string>();
     const enabled = () => preset !== 'disabled';
     const healthy = () => enabled() && preset !== 'unhealthy';
+    function currentAlerts(): BusAlertView[] {
+      const dead = preset === 'failed';
+      const hop = dead || preset === 'hop';
+      return [
+        { seq: 86, taskId: 'spacing', alertKey: 'hop-spacing', reason: 'hop_ttl_circuit_breaker',
+          title: '分屏自动回传已熔断', summary: '自动跳数达到上限，消息保留未读。', open: hop && !resolvedAlerts.has('hop-spacing'), autoHopCount: 5,
+          msgIds: ['spacing-1'], ticketId: 'wake-spacing', traceId: 'trace-spacing', createdAt: now - 12_000 },
+        { seq: 84, taskId: 'lunar', alertKey: 'hop-lunar', reason: 'hop_ttl_circuit_breaker',
+          title: '自动回传已熔断', summary: '自动跳数达到上限，消息保留未读。', open: hop && !resolvedAlerts.has('hop-lunar'), autoHopCount: 5,
+          msgIds: ['msg-in-1'], ticketId: 'wake-hop', traceId: 'trace-lunar', createdAt: now - 15_000 },
+        { seq: 81, taskId: 'cache', alertKey: 'dead-cache', reason: 'wake_ticket_dead_letter', title: '唤醒票据已隔离',
+          summary: '执行机器不可用', open: dead && !resolvedAlerts.has('dead-cache'), msgIds: [], ticketId: 'wake-dead', createdAt: now - 65_000 },
+      ];
+    }
     function setBusPreset(value: BusPreset) {
       preset = value;
+      resolvedAlerts.clear();
       const weather = feeds.find((s) => s.source_id === 'weather');
       if (weather) {
         weather.consecutive_failures = value === 'failed' || value === 'rss' ? 3 : 0;
@@ -88,9 +104,10 @@ export function previewBus(boot: BootstrapResponse, now: number) {
       const tasks = allTasks();
       const title = (id: string) => tasks.find((t) => t.taskId === id)?.title;
       const dead = preset === 'failed';
-      const hop = dead || preset === 'hop';
       const live = healthy();
       const subsLive = live && preset !== 'partial';
+      const recentAlerts = currentAlerts();
+      const openHopAlerts = recentAlerts.filter((a) => a.open && a.reason === 'hop_ttl_circuit_breaker').length;
       Object.assign(inboxSub, mirror());
       const activeSubs = subscriptions.filter((s) => s.active);
       const ids = new Set(['task:lunar', 'task:spacing', 'task:cache', 'task:reviewer', 'task:serial', main, 'spawn:orbit',
@@ -143,7 +160,7 @@ export function previewBus(boot: BootstrapResponse, now: number) {
         busStatus: { enabled: enabled(), healthy: live, managed: preset !== 'hop', mode: preset === 'hop' ? 'url' : 'socket',
           pid: live ? 4231 : undefined, instanceId: live ? 'bus-preview-01' : undefined,
           fenced: live ? preset === 'fenced' : undefined, error: preset === 'unhealthy' ? '健康检查超时' : undefined },
-        counts: { armed: gates.filter((g) => g.state === 'armed').length, openHopAlerts: hop ? 2 : 0,
+        counts: { armed: gates.filter((g) => g.state === 'armed').length, openHopAlerts,
           ...(githubFailing > 0 && { githubFailing }),
           ...(live && { pending: pending.length, leased: leased.length, failed: failed.length,
             rssFailing: feeds.filter((f) => f.enabled && f.consecutive_failures >= 3).length }) },
@@ -171,16 +188,7 @@ export function previewBus(boot: BootstrapResponse, now: number) {
             inFlightTaskIds: ['serial'], shortCircuit: true, ready: true },
         ],
         wakeupEdges,
-        recentAlerts: [
-          { seq: 86, taskId: 'spacing', alertKey: 'hop-spacing', reason: 'hop_ttl_circuit_breaker',
-            title: '分屏自动回传已熔断', summary: '自动跳数达到上限，消息保留未读。', open: hop, autoHopCount: 5,
-            msgIds: ['spacing-1'], ticketId: 'wake-spacing', traceId: 'trace-spacing', createdAt: now - 12_000 },
-          { seq: 84, taskId: 'lunar', alertKey: 'hop-lunar', reason: 'hop_ttl_circuit_breaker',
-            title: '自动回传已熔断', summary: '自动跳数达到上限，消息保留未读。', open: hop, autoHopCount: 5,
-            msgIds: ['msg-in-1'], ticketId: 'wake-hop', traceId: 'trace-lunar', createdAt: now - 15_000 },
-          { seq: 81, taskId: 'cache', alertKey: 'dead-cache', reason: 'wake_ticket_dead_letter', title: '唤醒票据已隔离',
-            summary: '执行机器不可用', open: dead, msgIds: [], ticketId: 'wake-dead', createdAt: now - 65_000 },
-        ],
+        recentAlerts,
         runnerSpools: boot.machines.filter((m) => m.transportMode !== 'ssh_outbound').map((m) =>
           m.spool ?? { machineId: m.machineId, connected: m.status === 'online', uncertainApprovalCount: 0 }),
         unavailable: !live ? ['wakeTickets', 'mailboxes', 'subscriptions', 'schedules', 'recentFeedItems', 'rss'] : subsLive ? [] : ['subscriptions'],
@@ -400,7 +408,39 @@ export function previewBus(boot: BootstrapResponse, now: number) {
         const page = msgId ? unread.filter((m) => m.msgId === msgId) : unread.filter((m) => m.msgSeq > afterSeq).slice(0, limit);
         return structuredClone({ messages: page, remainingUnread: unread.length });
       },
+      async resolveBusAlert(req) {
+        assertWorkWrite();
+        const alertKey = req.alertKey?.trim() ?? '';
+        const taskId = req.taskId?.trim() ?? '';
+        if (!alertKey && !taskId) throw new ApiError(400, 'ERR_INVALID_INPUT', 'alertKey or taskId is required');
+        let resolvedCount = 0;
+        for (const a of currentAlerts()) {
+          if (!a.open) continue;
+          if (alertKey && a.alertKey !== alertKey) continue;
+          if (taskId && a.taskId !== taskId) continue;
+          resolvedAlerts.add(a.alertKey);
+          resolvedCount++;
+        }
+        return { resolvedCount };
+      },
     };
-    return { methods: { ...methods, setBusPreset }, reviewGates, wakeupEdges };
+    const openAlerts = () => currentAlerts().filter((a) => a.open);
+    const openAlertInboxItems = (): InboxItemView[] => {
+      const tasksById = new Map(allTasks().map((t) => [t.taskId, t]));
+      return openAlerts().map((a) => ({
+        inboxId: a.alertKey,
+        projectId: tasksById.get(a.taskId)?.projectId ?? 'orbit',
+        taskId: a.taskId,
+        category: 'task_blocked',
+        refId: a.alertKey,
+        title: a.title,
+        summary: a.summary,
+        priority: 1,
+        state: 'open',
+        createdAt: a.createdAt,
+        updatedAt: a.createdAt,
+      }));
+    };
+    return { methods: { ...methods, setBusPreset }, reviewGates, wakeupEdges, openAlerts, openAlertInboxItems };
   };
 }

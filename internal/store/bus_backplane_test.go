@@ -227,3 +227,169 @@ func TestWebhookMetaMigrationAndEdits(t *testing.T) {
 	upsert("inbox", "spawn:proj-b", nil, nil)
 	upsert("immediate", "spawn:proj-b", nil, nil)
 }
+
+func TestBusAlertsBackplaneResolveAndAutoResolve(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := openTestStore(t)
+
+	cr, err := st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID: "proj-a", Title: "Alert Target", Goal: "run",
+		MachineID: "hub-node", Adapter: protocol.AdapterAgy, CreateAttempt: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID := cr.Task.TaskID
+
+	// 1. All 3 bus alert reasons (hop_ttl_circuit_breaker, wake_ticket_dead_letter, bg_wake_circuit_breaker)
+	// appear in BusBackplane().RecentAlerts and ListOpenBusAlerts().
+	if _, err := st.RecordTaskBusAlert(ctx, taskID, "hop:"+taskID+":msg_a", "Hop Alert", "hop blocked", map[string]any{
+		"reason": "hop_ttl_circuit_breaker", "autoHopCount": 5, "msgIds": []string{"msg_a", "msg_b"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordTaskBusAlert(ctx, taskID, "dlq:wt_1", "DLQ Alert", "dead letter", map[string]any{
+		"reason": "wake_ticket_dead_letter", "ticketId": "wt_1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordTaskBusAlert(ctx, taskID, "bghop:"+taskID+":job_9", "BG Alert", "bg circuit", map[string]any{
+		"reason": "bg_wake_circuit_breaker", "jobId": "job_9",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	bp, err := st.BusBackplane(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openAlerts, err := st.ListOpenBusAlerts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bp.RecentAlerts) != 3 || len(openAlerts) != 3 {
+		t.Fatalf("expected 3 alerts in backplane (%d) and open list (%d)", len(bp.RecentAlerts), len(openAlerts))
+	}
+
+	// 2. ResolveTaskHopAlertsForMessages matches secondary msg_b inside payload_json.msgIds without resolving DLQ/BG alerts.
+	nHop, hopEvs, err := st.ResolveTaskHopAlertsForMessages(ctx, taskID, []string{"msg_b"})
+	if err != nil || nHop != 1 || len(hopEvs) != 2 {
+		t.Fatalf("ResolveTaskHopAlertsForMessages(msg_b) = (%d, len=%d, err=%v)", nHop, len(hopEvs), err)
+	}
+	openAlerts, _ = st.ListOpenBusAlerts(ctx)
+	if len(openAlerts) != 2 {
+		t.Fatalf("expected 2 remaining open alerts after hop resolve, got %+v", openAlerts)
+	}
+
+	// 3. ResolveBusAlerts rejects empty input, resolves single AlertKey, and resolves remaining alerts by TaskID.
+	if _, _, err := st.ResolveBusAlerts(ctx, protocol.ResolveBusAlertRequest{}, protocol.ActorHuman, "human"); err == nil {
+		t.Fatalf("expected ErrInvalidInput for empty ResolveBusAlertRequest")
+	}
+	resSingle, evsSingle, err := st.ResolveBusAlerts(ctx, protocol.ResolveBusAlertRequest{AlertKey: "dlq:wt_1", TaskID: taskID}, protocol.ActorHuman, "human")
+	if err != nil || resSingle.ResolvedCount != 1 || len(evsSingle) != 2 {
+		t.Fatalf("ResolveBusAlerts single = (%+v, evs=%d, err=%v)", resSingle, len(evsSingle), err)
+	}
+	resTask, _, err := st.ResolveBusAlerts(ctx, protocol.ResolveBusAlertRequest{TaskID: taskID}, protocol.ActorHuman, "human")
+	if err != nil || resTask.ResolvedCount != 1 {
+		t.Fatalf("ResolveBusAlerts by task = (%+v, err=%v)", resTask, err)
+	}
+	if rem, _ := st.ListOpenBusAlerts(ctx); len(rem) != 0 {
+		t.Fatalf("expected 0 open alerts after explicit resolve, got %+v", rem)
+	}
+
+	// 4. Auto-resolve on human SubmitFollowupAtomic (idle), SteerPendingInput, CreateNextAttempt (retry), DispatchAnnotations.
+	reopenAlert := func(key string) {
+		t.Helper()
+		if _, err := st.RecordTaskBusAlert(ctx, taskID, key, "Auto Alert", "open", map[string]any{"reason": "bg_wake_circuit_breaker"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 4a. Human SubmitFollowupAtomic (idle -> creates active attempt) auto-resolves open alert.
+	reopenAlert("bghop:" + taskID + ":auto_1")
+	sub1, err := st.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
+		TaskID: taskID, Body: "human stepping in", Mode: protocol.FollowupModeQueue,
+		MachineID: "hub-node", Adapter: protocol.AdapterAgy, ActorKind: protocol.ActorHuman, ActorID: "human",
+	})
+	if err != nil || sub1.Attempt == nil {
+		t.Fatalf("SubmitFollowupAtomic: %+v err=%v", sub1, err)
+	}
+	if rem, _ := st.ListOpenBusAlerts(ctx); len(rem) != 0 {
+		t.Fatalf("expected human followup to auto-resolve alert, got %+v", rem)
+	}
+
+	// 4b. Enqueue a pending input while active, reopen alert, then SteerPendingInput auto-resolves it.
+	pi, _, err := st.EnqueuePendingInput(ctx, taskID, protocol.PendingInputFollowup, protocol.PendingSourceHuman, "steer me", nil, "human")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopenAlert("bghop:" + taskID + ":auto_2")
+	if _, _, _, err := st.SteerPendingInput(ctx, taskID, pi.InputID, "human"); err != nil {
+		t.Fatalf("SteerPendingInput: %v", err)
+	}
+	if rem, _ := st.ListOpenBusAlerts(ctx); len(rem) != 0 {
+		t.Fatalf("expected SteerPendingInput to auto-resolve alert, got %+v", rem)
+	}
+
+	// 4c. ConsumeNextPendingInput (human source) auto-resolves reopened alert.
+	if _, err := st.WriteDB().ExecContext(ctx, `UPDATE attempts SET state = 'cancelled', finished_at = 1 WHERE task_id = ?`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriteDB().ExecContext(ctx, `UPDATE tasks SET active_attempt_id = NULL, state = 'in_review' WHERE task_id = ?`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	reopenAlert("bghop:" + taskID + ":auto_3")
+	if consumed, att, _, err := st.ConsumeNextPendingInput(ctx, store.ConsumeNextPendingInputParams{
+		TaskID: taskID, MachineID: "hub-node", Adapter: protocol.AdapterAgy,
+	}); err != nil || consumed == nil || att == nil {
+		t.Fatalf("ConsumeNextPendingInput: consumed=%v att=%v err=%v", consumed, att, err)
+	}
+	if rem, _ := st.ListOpenBusAlerts(ctx); len(rem) != 0 {
+		t.Fatalf("expected human ConsumeNextPendingInput to auto-resolve alert, got %+v", rem)
+	}
+
+	// 4d. CreateNextAttempt (human retry) auto-resolves reopened alert, while voice_prewarm does NOT.
+	if _, err := st.WriteDB().ExecContext(ctx, `UPDATE attempts SET state = 'failed', finished_at = 2 WHERE task_id = ?`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriteDB().ExecContext(ctx, `UPDATE tasks SET active_attempt_id = NULL, state = 'failed' WHERE task_id = ?`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	reopenAlert("bghop:" + taskID + ":auto_4")
+	if _, _, _, err := st.CreateNextAttempt(ctx, store.CreateNextAttemptParams{
+		TaskID: taskID, MachineID: "hub-node", Adapter: protocol.AdapterAgy,
+		TriggerKind: protocol.TriggerRetry, ActorKind: protocol.ActorHuman, ActorID: "human",
+	}); err != nil {
+		t.Fatalf("CreateNextAttempt retry: %v", err)
+	}
+	if rem, _ := st.ListOpenBusAlerts(ctx); len(rem) != 0 {
+		t.Fatalf("expected human retry CreateNextAttempt to auto-resolve alert, got %+v", rem)
+	}
+
+	// 4e. Human DispatchAnnotations auto-resolves reopened alert.
+	if _, err := st.WriteDB().ExecContext(ctx, `
+		INSERT INTO deliveries (delivery_id, project_id, task_id, attempt_id, source_machine_id, repo_identity, base_sha, head_sha, git_ref, kind, summary, manifest_json, verified_machines_json, ryugi_sync_state, late_arrival, pinned, created_at)
+		SELECT 'dlv_auto_ann', 'proj-a', ?, attempt_id, 'hub-node', 'proj-a', 'a', 'b', 'refs/orbit/deliveries/dlv_auto_ann', 'code_diff', 's', '{}', '{}', 'none', 0, 1, 10
+		FROM attempts WHERE task_id = ? LIMIT 1
+	`, taskID, taskID); err != nil {
+		t.Fatal(err)
+	}
+	ann, _, _, err := st.CreateAnnotation(ctx, store.CreateAnnotationParams{
+		DeliveryID: "dlv_auto_ann", Source: protocol.AnnotationSourceDiffDrawer,
+		Anchor: protocol.AnnotationAnchor{Path: "a.go", StartLine: 1, EndLine: 1}, Body: "fix", ActorID: "human",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopenAlert("bghop:" + taskID + ":auto_5")
+	if _, err := st.DispatchAnnotations(ctx, store.DispatchAnnotationsParams{
+		TaskID: taskID, AnnotationIDs: []string{ann.AnnotationID},
+		MachineID: "hub-node", Adapter: protocol.AdapterAgy, ActorKind: protocol.ActorHuman, ActorID: "human",
+	}); err != nil {
+		t.Fatalf("DispatchAnnotations: %v", err)
+	}
+	if rem, _ := st.ListOpenBusAlerts(ctx); len(rem) != 0 {
+		t.Fatalf("expected human DispatchAnnotations to auto-resolve alert, got %+v", rem)
+	}
+}

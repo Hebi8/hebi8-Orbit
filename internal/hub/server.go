@@ -102,6 +102,7 @@ type Server struct {
 	hebi8BeforeCommitHook        func() error
 	childNotifMu                 sync.Mutex
 	dagMu                        sync.Mutex
+	delegationBatchMu            sync.Mutex
 	deliveryLocks                *deliveryLocker
 	childReceiptLocks            *deliveryLocker
 	testHookMu                   sync.Mutex
@@ -628,6 +629,7 @@ func (s *Server) buildRouter() http.Handler {
 
 		api.Get("/v1/bus/status", s.handleBusStatus)
 		api.Get("/v1/bus/backplane", s.handleBusBackplane)
+		api.Post("/v1/bus/alerts/resolve", s.handleBusResolveAlert)
 		api.Get("/v1/bus/presence", s.handleBusGetPresence)
 		api.Put("/v1/bus/presence", s.handleBusSetPresence)
 		api.Post("/v1/bus/say", s.handleBusSay)

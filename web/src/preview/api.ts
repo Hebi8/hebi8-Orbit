@@ -1,4 +1,4 @@
-import type { CreateAnnotationRequest, CreateTaskSourceInput, EventRecord, GoalEntry, GoalProposal, GoalTrailView, MachineMCPCatalogResponse, MachineMCPServerView, MachineMCPTransport, MarkTasksSeenRequest, PromptAttachment, SeenTaskSyncEntry, TaskCodeReviewSummary, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest, UpsertMachineMCPRequest, VoiceInterruptNote, VoiceInterruptRequest, VoiceInterruptResponse } from '../generated/protocol';
+import type { CreateAnnotationRequest, CreateTaskSourceInput, EventRecord, GoalEntry, GoalProposal, GoalTrailView, InboxItemView, MachineMCPCatalogResponse, MachineMCPServerView, MachineMCPTransport, MarkTasksSeenRequest, PromptAttachment, SeenTaskSyncEntry, TaskCodeReviewSummary, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest, UpsertMachineMCPRequest, VoiceInterruptNote, VoiceInterruptRequest, VoiceInterruptResponse } from '../generated/protocol';
 import { api, ApiError, assertWorkWrite } from '../lib/api';
 import { ATTEMPT_RAW_PAGE_SIZE, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
 import { validTaskSource } from '../lib/taskSources';
@@ -25,7 +25,8 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
   const getMachine = (id: string) => boot.machines.find((m) => m.machineId === id)!;
   const allTasks = () => Array.from(timelines.values(), (tl) => tl.task);
   const inbox = previewParticipation(timelines);
-  const { methods, reviewGates, wakeupEdges } = bus(pa.task.taskId, allTasks, inbox.mirror);
+  const { methods, reviewGates, wakeupEdges, openAlerts, openAlertInboxItems } = bus(pa.task.taskId, allTasks, inbox.mirror);
+  inbox.setAlertsSource(openAlerts);
   const renameHub = (alias: string) => {
     const host = network.hubHost!;
     host.displayAlias = alias.trim();
@@ -410,10 +411,10 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         project.activeTaskCount = tasks.length;
         project.blockedTaskCount = tasks.filter((t) => t.state === 'failed' || t.state === 'waiting_approval').length;
       }
-      boot.openInboxItems = allApprovals().filter((a) => a.state === 'pending').map((a) => ({
+      boot.openInboxItems = [...allApprovals().filter((a) => a.state === 'pending').map((a): InboxItemView => ({
         inboxId: a.approvalId, projectId: a.projectId, taskId: a.taskId, category: 'approval_pending',
         refId: a.approvalId, title: a.actionName, summary: '', priority: 1, state: 'open', createdAt: a.createdAt, updatedAt: a.createdAt,
-      }));
+      })), ...openAlertInboxItems()];
       boot.hebi8MainTaskId = pa.task.archivedAt ? undefined : pa.task.taskId;
       boot.seenTasks = { ...seenByTask };
       const snapshot = structuredClone(boot);
@@ -725,7 +726,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     async getHebi8Main() {
       return { ...lineState(), task: structuredClone(pa.task), updatedTopLevelTaskCount: inbox.snapshot().unreadCount };
     },
-    async getHebi8Inbox() { return inbox.snapshot(); },
+    async getHebi8Inbox(opts) { return structuredClone(inbox.snapshot(Boolean(opts?.all))); },
     async ackHebi8Inbox(req) { assertWorkWrite(); return inbox.ack(req); },
     async getHebi8Line() { return lineState(); },
     async expandHebi8Node(id) {
@@ -1026,14 +1027,13 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       boot.voiceSettings = next;
       return structuredClone(next);
     },
-    async getCompanionSettings() {
-      return structuredClone(boot.companionSettings ?? { displayName: 'Hebi8' });
-    },
+    async getCompanionSettings() { return structuredClone({ wakeBatchThreshold: 3, ...(boot.companionSettings ?? { displayName: 'Hebi8' }) }); },
     async updateCompanionSettings(input) {
-      const cur = boot.companionSettings ?? { displayName: 'Hebi8' };
+      const cur = { wakeBatchThreshold: 3, ...(boot.companionSettings ?? { displayName: 'Hebi8' }) };
       const displayName = input.displayName != null ? (input.displayName.trim().slice(0, 32) || 'Hebi8') : cur.displayName;
       const avatarSha256 = input.avatarSha256 !== undefined ? (input.avatarSha256?.trim().toLowerCase() || undefined) : cur.avatarSha256;
-      boot.companionSettings = { displayName, ...(avatarSha256 ? { avatarSha256 } : {}) };
+      const wakeBatchThreshold = input.wakeBatchThreshold != null ? Math.min(20, Math.max(1, Math.trunc(input.wakeBatchThreshold))) : cur.wakeBatchThreshold;
+      boot.companionSettings = { displayName, ...(avatarSha256 ? { avatarSha256 } : {}), wakeBatchThreshold };
       return structuredClone(boot.companionSettings);
     },
     async transcribeAudio(_blob, opts) {

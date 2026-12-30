@@ -31,6 +31,10 @@ func (s *Server) handleUpdateCompanionSettings(w http.ResponseWriter, r *http.Re
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_AVATAR_BLOB", err.Error())
 		return
 	}
+	if errors.Is(err, store.ErrInvalidInput) {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
+		return
+	}
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "ERR_COMPANION_SETTINGS_SAVE", err.Error())
 		return

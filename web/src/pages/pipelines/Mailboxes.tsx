@@ -1,7 +1,10 @@
 import { useState } from 'react';
 import { Search } from 'lucide-react';
 import type { BusMailboxView } from '../../generated/protocol';
+import { useResolveBusAlert, useWorkReadOnly } from '../../hooks/queries';
 import { useMessagePeek } from '../../hooks/useMessagePeek';
+import { errMsg } from '../../lib/api';
+import { toast } from '../../store/useWorkbenchStore';
 import { CopyValue, Disclosure, ErrorLine, Section, Timestamp, matches, usePipeline } from './shared';
 import { TaskLink, Unavailable, taskPath, targetName, type ProjectionProps } from './projection';
 
@@ -53,6 +56,27 @@ function Feed({ sample, filter: globalFilter }: ProjectionProps) {
 
 export function Mailboxes({ sample, filter }: ProjectionProps) {
   const { boot } = usePipeline();
+  const readOnly = useWorkReadOnly();
+  const resolveAlert = useResolveBusAlert();
+  const [resolvingKeys, setResolvingKeys] = useState<ReadonlySet<string>>(() => new Set());
+
+  const handleResolveAlert = async (alertKey: string) => {
+    if (readOnly || resolvingKeys.has(alertKey)) return;
+    setResolvingKeys((prev) => new Set(prev).add(alertKey));
+    try {
+      await resolveAlert.mutateAsync({ alertKey });
+      toast('已消除告警');
+    } catch (err) {
+      toast(errMsg(err), 'err');
+    } finally {
+      setResolvingKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(alertKey);
+        return next;
+      });
+    }
+  };
+
   const mailboxes = sample.mailboxes.filter((m) => matches(filter, m.mailboxId, m.title, m.wakePolicy, m.presence));
   const alerts = sample.recentAlerts.filter((a) => matches(filter, a.taskId, a.reason, a.title, a.summary,
     a.ticketId, a.traceId, targetName(boot, 'task:' + a.taskId, sample)));
@@ -79,22 +103,37 @@ export function Mailboxes({ sample, filter }: ProjectionProps) {
       {!mailboxes.length && !sample.unavailable.includes('mailboxes') && <p className="pipe-note">暂无匹配的信箱</p>}
       <Feed sample={sample} filter={filter} />
       <h3>防环告警与死信</h3>
-      {alerts.map((alert) =>
-        <article className="pipe-alert" key={alert.alertKey}>
-          <div className="pipe-inline">
-            <Timestamp ms={alert.createdAt} />
-            <span>{alert.title} · {alert.open ? '未解除' : '已解除'}</span>
-            <TaskLink id={alert.taskId} sample={sample} />
-            <a className="pipe-link" href={taskPath(boot, alert.taskId)}>查看会话 →</a>
-          </div>
-          <p className="pipe-sub">{alert.summary}</p>
-          <div className="pipe-inline mono">
-            <span>{alert.reason}</span>
-            {alert.ticketId && <CopyValue label="复制票据 ID" value={alert.ticketId} />}
-            {alert.autoHopCount != null && <span>跳数 {alert.autoHopCount}</span>}
-            {alert.traceId && <CopyValue label="复制 trace ID" value={alert.traceId} />}
-          </div>
-        </article>)}
+      {alerts.map((alert) => {
+        const resolving = resolvingKeys.has(alert.alertKey);
+        return (
+          <article className="pipe-alert" key={alert.alertKey}>
+            <div className="pipe-inline">
+              <Timestamp ms={alert.createdAt} />
+              <span>{alert.title} · {alert.open ? '未解除' : '已解除'}</span>
+              <TaskLink id={alert.taskId} sample={sample} />
+              <a className="pipe-link" href={taskPath(boot, alert.taskId)}>查看会话 →</a>
+              {alert.open && (
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  disabled={readOnly || resolving}
+                  title={`消除告警 · ${alert.title}`}
+                  onClick={() => void handleResolveAlert(alert.alertKey)}
+                >
+                  {resolving ? '消除中…' : '消除'}
+                </button>
+              )}
+            </div>
+            <p className="pipe-sub">{alert.summary}</p>
+            <div className="pipe-inline mono">
+              <span>{alert.reason}</span>
+              {alert.ticketId && <CopyValue label="复制票据 ID" value={alert.ticketId} />}
+              {alert.autoHopCount != null && <span>跳数 {alert.autoHopCount}</span>}
+              {alert.traceId && <CopyValue label="复制 trace ID" value={alert.traceId} />}
+            </div>
+          </article>
+        );
+      })}
       {!alerts.length && <p className="pipe-note">暂无匹配的告警</p>}
     </Section>
   );

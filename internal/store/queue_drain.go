@@ -129,6 +129,13 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 			return fmt.Errorf("%w: expected %d open annotations on task %s, matched %d", ErrConflict, len(uniqueIDs), p.TaskID, affected)
 		}
 		res.QueuedCount = int(affected)
+		if effActorKind == protocol.ActorHuman {
+			if alertEvs, aErr := resolveTaskOpenBusAlertsTx(ctx, tx, p.TaskID, effActorKind, p.ActorID, now); aErr != nil {
+				return aErr
+			} else if len(alertEvs) > 0 {
+				res.Events = append(res.Events, alertEvs...)
+			}
+		}
 
 		// Load annotations to build structured prompt
 		anRows, err := tx.QueryContext(ctx, fmt.Sprintf(`
@@ -910,6 +917,13 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 		if p.ValidateRoute != nil {
 			if err := p.ValidateRoute(machineID, adapter, anchor, actorKind); err != nil {
 				return err
+			}
+		}
+		if actorKind == protocol.ActorHuman {
+			if alertEvs, aErr := resolveTaskOpenBusAlertsTx(ctx, tx, p.TaskID, actorKind, string(actorKind), now); aErr != nil {
+				return aErr
+			} else if len(alertEvs) > 0 {
+				events = append(events, alertEvs...)
 			}
 		}
 

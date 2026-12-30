@@ -197,10 +197,12 @@
 - **连续静默后台巡检自动折叠**：非人类唤醒且全程 `0` 条 `bus_say(to="user")`、无人类插话、无待处理审批/表单/交付物的已完成后台巡检或 `child_result` 轮次，其内部收尾文本自动归入过程块，且不被 `FoldDividerBar` 打断的连续 1 次或多次静默轮次自动聚合为单行低刺激折叠块（`后台巡检 · N 次无新动态` + 时间范围，点击展开查看内部各轮唤醒轨与过程）。
 - **Hidden Background Branches (`orbit_spawn_child`) vs Explicit Cross-Directory Jump Cards**: `Hebi8` (`_pa`) can dispatch depth-1 hidden background child sessions (`orbit_spawn_child`) that stay invisible across `Sidebar`, `HomePage`, `ProjectPage`, `ArchivedPage`, project `active_count`/`blocked_count`, `OpenInboxItems`, and jump cards; cross-directory jump cards render strictly for top-level non-PA sessions explicitly linked (`#/t/<taskId>`) in visible non-late `bus_say` (`body`/`detail`) or native `Detail` (`msg`) replies. Automatic Hebi8 turn/token fold and top-bar fold-suggestion nag are disabled (manual `POST /api/hebi8/fold` remains in the tree drawer).
 
-### 2. 顶栏与「快速汇总」位置收敛
-- **顶栏右上单一树形图标**：删除显眼的「折叠树」「折叠换代」文字按钮与「快速汇总」按钮，顶栏右上仅保留**单一克制的树形图标**用于打开/关闭上下文节点树。
-- **按需「快速汇总」建议提示条** 位于输入框正上方，展示未读顶层会话数，未读归零时自动隐藏。点正文把汇总请求另起一行追加到草稿，连续点击同一提示只追加一次，保留原文与引用。编辑排队消息时禁用追加。「直接发送」独立发送汇总请求，保留当前草稿。点 `×` 收起提示。
-- **参与信箱** 与「快速汇总」共用输入框上方区域，单击标题只跳转，逐行或整批「已阅」只提交当前显示的水位。静默时保留信箱阅读和跳转，禁用已阅操作。
+### 2. 顶栏邮箱化「信箱」与右侧抽屉收敛
+- **顶栏右上双克制图标（`信箱` + `上下文节点树`）**：永久移除输入框正上方的 `.h8-prompt-bar`（「快速汇总 N 个未读会话…」）与折叠 `.h8-inbox-bar`，彻底消除 `Composer` 顶边跳动；顶栏右上改为并列放置 **「信箱」**（`Inbox` 图标 + 紧凑扁平计数微标，计数 = 未读顶层会话数 + 未解除总线告警数，为 `0` 时纯留白、零发光 `box-shadow`）与 **「上下文节点树」**（`GitBranch` 图标）。
+- **右侧互斥邮箱抽屉（`Hebi8Inbox`）**：与 `上下文节点树`、`Hebi8RunInspector`、`HtmlSurfaceStage` 共享同一右侧停靠槽位（互斥展开、上报 `setRightSlotOccupied`，支持 `Escape` 与背景点击关闭）。
+  - 数据源为 `GET /api/hebi8/inbox?all=1`，仅展示用户已订阅/显式监听/入站流创建的顶层非 `_pa` 会话（严格过滤未订阅子会话），并在抽屉顶部展示未解除总线告警（`hop_ttl_circuit_breaker` / `wake_ticket_dead_letter` / `bg_wake_circuit_breaker`）及一键 **「消除」**（`POST /api/v1/bus/alerts/resolve`）；
+  - 抽屉内提供 **`未读` / `最近已读`** 分段切换：点击标题直达 `#/t/<taskId>` 且不隐式标读；未读行提供单行 **「已阅」**（`{taskIds:[taskId],upToSeq:lastEventSeq}`），抽屉顶栏提供 **「全部已阅」**（`{upToSeq:maxEventSeq}`）；休眠（`Umbra`）与断连（`Coasting`）下保持可读与跳转，禁用所有已阅与消除写操作。
+- **主线监听攒批阈值（设置 → 主线助手）**：在 `SettingsCompanionSection` 提供 `监听攒批阈值`（`wakeBatchThreshold`，默认 `3`，范围 `1–20`：`1` 表示每单即醒，`3` 表示默认攒满 3 单或在途监听归零时合并唤醒）。
 
 ### 3. 纵向 Git-Tree 上下文节点树
 - 树入口内与普通会话右栏共用默认折叠的「生效决策与连续性」。确认和解除追加决策，工作视图按本会话的目标适配器只读展开。休眠和断连都不排队补发写入。

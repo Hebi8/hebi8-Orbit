@@ -9,6 +9,9 @@ import { sha256Hex } from '../../lib/mediaUpload';
 import { toast, useWorkbenchStore } from '../../store/useWorkbenchStore';
 
 const MAX_AVATAR_BYTES = 8 * 1024 * 1024;
+const DEFAULT_WAKE_BATCH_THRESHOLD = 3;
+const MIN_WAKE_BATCH_THRESHOLD = 1;
+const MAX_WAKE_BATCH_THRESHOLD = 20;
 
 export interface SettingsCompanionSectionProps {
   companionSettings?: CompanionSettingsView;
@@ -35,12 +38,18 @@ export function SettingsCompanionSection({
     }
   }, [companionProp, setCompanionSettings]);
 
+  const currentThreshold = current.wakeBatchThreshold ?? DEFAULT_WAKE_BATCH_THRESHOLD;
   const [nameDraft, setNameDraft] = useState(current.displayName || DEFAULT_COMPANION_NAME);
+  const [batchDraft, setBatchDraft] = useState(String(currentThreshold));
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     setNameDraft(current.displayName || DEFAULT_COMPANION_NAME);
   }, [current.displayName]);
+
+  useEffect(() => {
+    setBatchDraft(String(currentThreshold));
+  }, [currentThreshold]);
 
   const applyUpdated = (updated: CompanionSettingsView) => {
     setCompanionSettings(updated);
@@ -88,6 +97,28 @@ export function SettingsCompanionSection({
       toast('已更新主线助手头像');
     } catch (err) {
       toast(errMsg(err), 'err');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const parsedBatch = Number(batchDraft.trim());
+  const batchValid =
+    /^\d+$/.test(batchDraft.trim()) &&
+    parsedBatch >= MIN_WAKE_BATCH_THRESHOLD &&
+    parsedBatch <= MAX_WAKE_BATCH_THRESHOLD;
+  const batchChanged = batchValid && parsedBatch !== currentThreshold;
+
+  const saveWakeBatchThreshold = async () => {
+    if (!batchValid || saving) return;
+    setSaving(true);
+    try {
+      const updated = await api.updateCompanionSettings({ wakeBatchThreshold: parsedBatch });
+      applyUpdated(updated);
+      setBatchDraft(String(updated.wakeBatchThreshold ?? DEFAULT_WAKE_BATCH_THRESHOLD));
+      toast(`已更新监听攒批阈值：${updated.wakeBatchThreshold ?? DEFAULT_WAKE_BATCH_THRESHOLD}`);
+    } catch (e) {
+      toast(errMsg(e), 'err');
     } finally {
       setSaving(false);
     }
@@ -217,6 +248,40 @@ export function SettingsCompanionSection({
             </div>
             <div className="faint" style={{ fontSize: 11.5, marginTop: 6 }}>
               支持 PNG / JPEG / WebP / SVG，全局同步到所有已连接客户端
+            </div>
+          </div>
+        </div>
+
+        <div className="set-row">
+          <div className="set-k">监听攒批阈值</div>
+          <div className="set-v">
+            <div className="set-inline">
+              <input
+                type="number"
+                className="field mono"
+                style={{ width: 88 }}
+                aria-label="监听攒批阈值"
+                min={MIN_WAKE_BATCH_THRESHOLD}
+                max={MAX_WAKE_BATCH_THRESHOLD}
+                step={1}
+                value={batchDraft}
+                onChange={(e) => setBatchDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && batchChanged && !saving) void saveWakeBatchThreshold();
+                }}
+              />
+              <button
+                type="button"
+                className="btn pri sm"
+                aria-label="保存监听攒批阈值"
+                disabled={saving || !batchChanged}
+                onClick={() => void saveWakeBatchThreshold()}
+              >
+                保存
+              </button>
+            </div>
+            <div className="faint" style={{ fontSize: 11.5, marginTop: 6 }}>
+              范围 1–20：1 = 每单即醒；3 = 默认攒满 3 单或在途监听归零时合并唤醒
             </div>
           </div>
         </div>

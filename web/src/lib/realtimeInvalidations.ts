@@ -401,7 +401,12 @@ export function collectInvalidations(
     const kind = ev.kind;
     if (ev.visibility === 'inbox') add('bootstrap');
 
-    if (kind === 'task.seen_updated' || kind === 'task.human_notify_updated') {
+    if (kind === 'task.seen_updated') {
+      continue;
+    }
+    if (kind === 'task.human_notify_updated') {
+      add('hebi8-inbox');
+      add('hebi8-main');
       continue;
     }
     if (kind === 'hebi8.inbox_acked') {
@@ -412,6 +417,11 @@ export function collectInvalidations(
     }
     if (kind === 'bus.state_changed') {
       add(BUS_KEY);
+      add('hebi8-inbox');
+      add('hebi8-main');
+      if (p.alertResolved === true) {
+        add('bootstrap');
+      }
       continue;
     }
     if (kind === 'task.child_receipt') {

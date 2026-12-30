@@ -87,10 +87,10 @@ test('row ACKs do not skip earlier feed entries of an unread task, and a batch l
   await mock.ackHebi8Inbox({ taskIds: [lunar.taskId], upToSeq: lunar.lastEventSeq });
   expect(await mirror()).toEqual(initial);
   expect((await mock.getHebi8Main()).updatedTopLevelTaskCount).toBe(2);
-  await mock.followup('cache', { message: 'H+1' });
+  await mock.followup('field', { message: 'H+1' });
   const result = await mock.ackHebi8Inbox({ upToSeq: before.maxEventSeq });
   expect(result.unreadCount).toBe(1);
-  expect((await mock.getHebi8Inbox()).items[0]).toMatchObject({ taskId: 'cache', lastEventSeq: before.maxEventSeq + 1 });
+  expect((await mock.getHebi8Inbox()).items[0]).toMatchObject({ taskId: 'field', lastEventSeq: before.maxEventSeq + 1 });
   expect(await mirror()).toMatchObject({ wakeMode: 'never', cursorLag: 1 });
   expect(http).not.toHaveBeenCalled();
 });
@@ -101,23 +101,23 @@ test('an earlier batch unblocks the row already read beyond its bound and leaves
   expect(await mock.ackHebi8Inbox({ upToSeq: 171 })).toMatchObject({ upToSeq: 172, unreadCount: 1 });
   const mirror = (await mock.getBusBackplane()).subscriptions.find((s) => s.topicId === 'hebi8:inbox');
   expect(mirror).toMatchObject({ cursorSeq: 45, cursorLag: 1 });
-  expect((await mock.getHebi8Inbox()).items[0]).toMatchObject({ taskId: 'cache', lastEventSeq: 173 });
+  expect((await mock.getHebi8Inbox()).items[0]).toMatchObject({ taskId: 'field', lastEventSeq: 173 });
 });
 
 test('archived and deleted rows leave the mirror prefix without ACKing them or skipping a live zero watermark', async () => {
   const mock = createPreviewApi();
   const mirror = async () => (await mock.getBusBackplane()).subscriptions.find((s) => s.topicId === 'hebi8:inbox');
-  await mock.archiveTask('cache');
+  await mock.archiveTask('field');
   await mock.deleteTask('tides');
-  await mock.followup('field', { message: 'New update' });
-  await mock.ackHebi8Inbox({ taskIds: ['field'], upToSeq: 174 });
+  await mock.followup('context', { message: 'New update' });
+  await mock.ackHebi8Inbox({ taskIds: ['context'], upToSeq: 174 });
   expect(await mirror()).toMatchObject({ cursorSeq: 44, cursorLag: 3 });
-  await mock.unarchiveTask('cache');
+  await mock.unarchiveTask('field');
   expect(await mirror()).toMatchObject({ cursorSeq: 44, cursorLag: 3 });
-  expect((await mock.getHebi8Inbox()).items.find((row) => row.taskId === 'cache').hebi8AckSeq).toBe(0);
+  expect((await mock.getHebi8Inbox()).items.find((row) => row.taskId === 'field').hebi8AckSeq).toBe(0);
   await mock.ackHebi8Inbox({ taskIds: ['lunar'], upToSeq: 172 });
   expect(await mirror()).toMatchObject({ cursorSeq: 45, cursorLag: 2 });
-  await mock.ackHebi8Inbox({ taskIds: ['cache'], upToSeq: 173 });
+  await mock.ackHebi8Inbox({ taskIds: ['field'], upToSeq: 173 });
   expect(await mirror()).toMatchObject({ cursorSeq: 47, cursorLag: 0 });
 });
 

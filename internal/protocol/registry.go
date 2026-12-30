@@ -401,6 +401,8 @@ func ExportedDTOTypes() []reflect.Type {
 		// Companion identity settings DTOs
 		reflect.TypeOf(CompanionSettingsView{}),
 		reflect.TypeOf(UpdateCompanionSettingsRequest{}),
+		reflect.TypeOf(ResolveBusAlertRequest{}),
+		reflect.TypeOf(ResolveBusAlertResponse{}),
 		// Voice dictation, ASR & TTS plugin DTOs
 		reflect.TypeOf(VoiceSettingsView{}),
 		reflect.TypeOf(UpdateVoiceSettingsRequest{}),

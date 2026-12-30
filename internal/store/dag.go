@@ -834,3 +834,90 @@ func (s *Store) IdleCloseTaskAgentSessions(ctx context.Context, taskIDs ...strin
 	})
 	return closed, err
 }
+
+// CountOtherPendingDelegationEdges counts other unarchived, non-cancelled delegation edges
+// targeting toTaskID that are still active or fired-but-undelivered.
+func (s *Store) CountOtherPendingDelegationEdges(ctx context.Context, toTaskID, excludeEdgeID string) (int, error) {
+	toTaskID = strings.TrimSpace(toTaskID)
+	excludeEdgeID = strings.TrimSpace(excludeEdgeID)
+	if toTaskID == "" {
+		return 0, nil
+	}
+	var count int
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM wakeup_edges e
+			JOIN tasks t ON t.task_id = e.from_task_id
+			WHERE e.kind = 'delegation'
+			  AND e.to_task_id = ?
+			  AND (? = '' OR e.edge_id != ?)
+			  AND (e.state = 'active' OR (e.state = 'fired' AND e.bus_delivered = 0))
+			  AND t.archived_at IS NULL
+			  AND t.state != 'cancelled'
+		`, toTaskID, excludeEdgeID, excludeEdgeID).Scan(&count)
+	})
+	return count, err
+}
+
+// RecordWatchedDelegationInboxItem atomically records/updates a watched top-level delegation completion
+// in human_participated_tasks (ensuring last_event_seq > hebi8_ack_seq via an idempotent inbox event)
+// so the Mailbox surfaces the completion immediately even while Hebi8 sleeps.
+func (s *Store) RecordWatchedDelegationInboxItem(ctx context.Context, fromTaskID, edgeID string, termState protocol.AttemptState, summary string) (*protocol.EventRecord, error) {
+	fromTaskID = strings.TrimSpace(fromTaskID)
+	edgeID = strings.TrimSpace(edgeID)
+	if fromTaskID == "" || edgeID == "" {
+		return nil, nil
+	}
+	now := time.Now().UnixMilli()
+	var emitted *protocol.EventRecord
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var projectID string
+		var parentID sql.NullString
+		var archivedAt sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT project_id, parent_task_id, archived_at FROM tasks WHERE task_id = ?`, fromTaskID).Scan(&projectID, &parentID, &archivedAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if archivedAt.Valid || projectID == protocol.PAProjectID || (parentID.Valid && strings.TrimSpace(parentID.String) != "") {
+			return nil
+		}
+		if err := upsertWatchedOrFeedTaskTx(ctx, tx, fromTaskID, now); err != nil {
+			return err
+		}
+		compact := compactOneLineSummary(summary, 280)
+		if compact == "" {
+			compact = fmt.Sprintf("委派任务已结束（%s）", termState)
+		}
+		ev, inserted, err := insertEventIdempotentTx(ctx, tx, eventInsert{
+			EventID:    "evt_deleg_inbox_" + edgeID,
+			StreamID:   "task:" + fromTaskID,
+			ProjectID:  projectID,
+			TaskID:     fromTaskID,
+			ActorKind:  protocol.ActorSystem,
+			ActorID:    "delegation-inbox",
+			Kind:       protocol.EventTaskUpdated,
+			Visibility: protocol.VisibilityInbox,
+			Payload: map[string]any{
+				"taskId":           fromTaskID,
+				"delegationEdgeId": edgeID,
+				"terminalState":    string(termState),
+				"summary":          compact,
+			},
+			CreatedAt: now,
+		})
+		if err != nil {
+			return err
+		}
+		if err := touchHumanParticipatedEventTx(ctx, tx, fromTaskID, ev.Seq, compact); err != nil {
+			return err
+		}
+		if inserted {
+			emitted = &ev
+		}
+		return nil
+	})
+	return emitted, err
+}

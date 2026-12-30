@@ -132,6 +132,9 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 	} else if delivered {
 		if receipt.HasExplicitSet {
 			_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, receipt.ConsumedMsgIDs, receipt.ConsumedFeedSeqs, receipt.RequeueRemaining)
+			if len(receipt.ConsumedMsgIDs) > 0 {
+				_, _ = b.AckMessages(ctx, tk.MailboxID, receipt.ConsumedMsgIDs, nil)
+			}
 		} else {
 			_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, true)
 		}
@@ -259,6 +262,10 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 			_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, cleanupMsgIDs, nil, false)
 			return
 		}
+	}
+	var batchedMsgSet map[string]bool
+	if len(allowedMsgs) > 0 || len(inspected.FeedItems) > 0 {
+		allowedMsgs, cleanupMsgIDs, batchedMsgSet = b.mergeBatchedDelegationReceiptsForWake(ctx, taskID, tk.MailboxID, allowedMsgs, cleanupMsgIDs, msgByID)
 	}
 	inspected.Messages = allowedMsgs
 
@@ -388,6 +395,7 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 	// atomically ack the ticket AND consume ONLY the exact subset included in this prompt
 	// (plus terminal pending_input cleanup IDs), requeuing any 8000-rune overflow tail cleanly.
 	_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, consumedMsgIDs, built.IncludedFeedSeqs, built.HasOverflow)
+	b.ackIncludedBatchedMessages(ctx, tk.MailboxID, built.IncludedMsgIDs, batchedMsgSet)
 }
 
 type spawnMailboxConfig struct {
@@ -604,6 +612,9 @@ func (b *BusBridge) processSpawnWakeTicket(ctx context.Context, leaseOwner strin
 	} else if delivered {
 		if receipt.HasExplicitSet {
 			_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, receipt.ConsumedMsgIDs, receipt.ConsumedFeedSeqs, receipt.RequeueRemaining)
+			if len(receipt.ConsumedMsgIDs) > 0 {
+				_, _ = b.AckMessages(ctx, tk.MailboxID, receipt.ConsumedMsgIDs, nil)
+			}
 		} else {
 			_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, true)
 		}

@@ -282,14 +282,13 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 			barrierGroup = "default"
 		}
 
-		var delegProjectID string
 		if p.ParentTaskID == "" {
 			if afterTaskID != "" || p.ReviewGate != nil {
 				return fmt.Errorf("%w: afterTaskId and reviewGate are only supported on child tasks", ErrInvalidInput)
 			}
 			if delegBy := strings.TrimSpace(p.DelegatedByTaskID); delegBy != "" {
 				var delegArchived sql.NullInt64
-				if err := tx.QueryRowContext(ctx, `SELECT project_id, archived_at FROM tasks WHERE task_id = ?`, delegBy).Scan(&delegProjectID, &delegArchived); err != nil {
+				if err := tx.QueryRowContext(ctx, `SELECT archived_at FROM tasks WHERE task_id = ?`, delegBy).Scan(&delegArchived); err != nil {
 					if errors.Is(err, sql.ErrNoRows) {
 						return fmt.Errorf("%w: delegatedByTaskId %s", ErrNotFound, delegBy)
 					}
@@ -692,19 +691,25 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 		}
 		res.Events = append(res.Events, evTask)
 
-		// Implicitly enroll human-created top-level sessions (including _pa for human OS notifications,
-		// plus direct human REST child sessions) and Hebi8-initiated top-level non-_pa sessions;
-		// pure background bus:spawn:* tasks without _pa origin and pure agent-spawned children stay excluded.
+		// Enroll human-created top-level sessions (including _pa for human OS notifications,
+		// plus direct human REST child sessions); enroll watched top-level delegations and
+		// feed_alert-spawned top-level tasks with human_subscribed=0 (so they surface in
+		// Hebi8 Inbox without spamming desktop notifications); exclude unwatched agent/PA errands.
 		if p.RunnerParentGuard == nil && p.ReviewGateBind == nil && p.ReviewGateArbiterBind == nil {
-			isTopHuman := isHumanCreatedBy(p.CreatedBy) && p.ParentTaskID == "" && (p.ActorKind == "" || p.ActorKind == protocol.ActorHuman)
+			isTopHuman := isHumanCreatedBy(p.CreatedBy) && p.ParentTaskID == "" &&
+				(p.ActorKind == "" || p.ActorKind == protocol.ActorHuman)
 			isDirectHumanChild := isHumanCreatedBy(p.CreatedBy) && p.ParentTaskID != "" && p.ActorKind == protocol.ActorHuman
-			isTopHebi8 := p.ParentTaskID == "" && p.ProjectID != protocol.PAProjectID &&
-				(p.ActorKind == protocol.ActorPA || p.CreatedBy == protocol.TaskCreatedByPA || delegProjectID == protocol.PAProjectID)
-			if isTopHuman || isDirectHumanChild || isTopHebi8 {
+			isWatchedDelegation := p.ParentTaskID == "" && p.ProjectID != protocol.PAProjectID && p.NotifyUpstream && rootTaskID != ""
+			isFeedAlertSpawn := p.ParentTaskID == "" && p.ProjectID != protocol.PAProjectID && strings.TrimSpace(p.ActorID) == "bus:spawn:feed_alert"
+			if isTopHuman || isDirectHumanChild {
 				if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
 					return err
 				}
 				if err := advanceHumanAckSeqTx(ctx, tx, taskID, evTask.Seq); err != nil {
+					return err
+				}
+			} else if isWatchedDelegation || isFeedAlertSpawn {
+				if err := upsertWatchedOrFeedTaskTx(ctx, tx, taskID, now); err != nil {
 					return err
 				}
 			}

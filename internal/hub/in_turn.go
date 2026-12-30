@@ -1031,6 +1031,7 @@ func (s *Server) readBusMessagesOnce(
 	}
 	resp.Messages = filtered
 	resp.RemainingUnread = max(0, resp.RemainingUnread-len(receipts)-len(staleIDs))
+	s.resolveBusReadHopAlerts(ctx, req.CallerTaskID, reqMsgID, resp)
 	out.resp = resp
 	out.receipts = receipts
 	out.receiptInputs = receiptInputs

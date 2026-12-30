@@ -122,6 +122,20 @@ func TestReadSyncClampsVersionsAndIsolatesWatermarks(t *testing.T) {
 	}
 	verN := childNow.ReadyVersion
 
+	// Create a completed subscribed top-level task so Hebi8 participated inbox has an unread top-level item
+	// while parentID remains running for the 3-watermark isolation check.
+	auxCode, auxRaw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Top-Level Inbox Baseline",
+		Goal:  "Produce top-level unread inbox item",
+	}, nil)
+	if auxCode != http.StatusCreated {
+		t.Fatal(string(auxRaw))
+	}
+	var auxResp protocol.CreateTaskResponse
+	_ = json.Unmarshal(auxRaw, &auxResp)
+	dfAux := env.waitDispatchForTask(t, auxResp.Task.TaskID, 5*time.Second)
+	finishChildWithSummary(t, env, dfAux, "TOP_LEVEL_INBOX_READY", protocol.AttemptSucceeded)
+
 	// Also verify Hebi8 participated inbox currently has unread items > 0, and parent mailbox has remainingUnread == 2!
 	_, hebiBeforeRaw := env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
 	var hebiInboxBefore protocol.Hebi8InboxResponse

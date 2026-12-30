@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, GitBranch, X, Zap } from 'lucide-react';
+import { ArrowRight, GitBranch, Inbox } from 'lucide-react';
 import type { BootstrapResponse, Hebi8MainResponse, TaskTimelineResponse } from '../generated/protocol';
 import { applyHebi8FoldToTimelineCache } from '../lib/contextUsage';
 import { CompanionAvatar, useCompanionIdentity } from '../components/CompanionIdentity';
@@ -11,7 +11,7 @@ import { HtmlSurfaceStage } from '../components/HtmlSurface';
 import { MdLinkProvider } from '../components/Md';
 import { PageHeader } from '../components/PageHeader';
 import { StatusMark } from '../components/StatusMark';
-import { useAllTasks, useHebi8Main, useMdLinkRecommendedSshHost, useTimeline, useWorkReadOnly } from '../hooks/queries';
+import { useAllTasks, useHebi8Inbox, useHebi8Main, useMdLinkRecommendedSshHost, useTimeline, useWorkReadOnly } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import { PA_PROJECT_ID, renderedTimelineWatermark, indexInboxByTask, isTaskBusy, sessionMark } from '../lib/format';
 import {
@@ -82,16 +82,17 @@ function Hebi8MainView({
   const tlq = useTimeline(activeTaskId);
   const displayOnly = mainQ.isPlaceholderData || tlq.isPlaceholderData;
   const readOnly = useWorkReadOnly(displayOnly);
+  const inboxQ = useHebi8Inbox();
   const recentNonPATasksQ = useAllTasks({ excludeProject: PA_PROJECT_ID, limit: 80, enabled: !!activeTaskId });
 
   type RightDock =
     | null
+    | { kind: 'inbox' }
     | { kind: 'tree' }
     | { kind: 'inspector'; attemptId: string }
     | { kind: 'surface'; surfaceKey: string };
   const [rightDock, setRightDock] = useState<RightDock>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [dismissedAtCount, setDismissedAtCount] = useState<number | null>(null);
   const activeRightSurfaceKey = useActiveRightSurface(activeTaskId);
   const manualRightOpenSeq = useManualRightOpenSeq(activeTaskId);
   const lastManualRightSeqRef = useRef(manualRightOpenSeq);
@@ -106,11 +107,13 @@ function Hebi8MainView({
     return pool.filter((c) => resolveChildAnchorAttemptId(c, tlq.data!.attempts) === inspectedAttempt.attemptId);
   }, [inspectedAttempt, tlq.data]);
   const otherRightDockOpen =
-    rightDock?.kind === 'tree' || (rightDock?.kind === 'inspector' && Boolean(inspectedAttempt));
+    rightDock?.kind === 'inbox' ||
+    rightDock?.kind === 'tree' ||
+    (rightDock?.kind === 'inspector' && Boolean(inspectedAttempt));
   const dockOpen =
     otherRightDockOpen || (rightDock?.kind === 'surface' && Boolean(activeTaskId));
 
-  // Report tree/inspector occupancy to 6-gate auto-open tracker.
+  // Report inbox/tree/inspector occupancy to 6-gate auto-open tracker.
   useLayoutEffect(() => {
     if (!activeTaskId) return;
     htmlSurfaceStore.setRightSlotOccupied(activeTaskId, otherRightDockOpen);
@@ -126,7 +129,7 @@ function Hebi8MainView({
     if (activeRightSurfaceKey) {
       setRightDock((cur) => {
         if (cur?.kind === 'surface' && cur.surfaceKey === activeRightSurfaceKey) return cur;
-        if (!manualTriggered && (cur?.kind === 'tree' || cur?.kind === 'inspector')) return cur;
+        if (!manualTriggered && (cur?.kind === 'inbox' || cur?.kind === 'tree' || cur?.kind === 'inspector')) return cur;
         return { kind: 'surface', surfaceKey: activeRightSurfaceKey };
       });
     } else {
@@ -275,18 +278,19 @@ function Hebi8MainView({
     maxLevel: 0,
   };
   const pendingTurns = mainQ.data?.pendingTurnsSinceLastFold ?? lineSummary.pendingTurns ?? 0;
-  const updatedTopLevelCount = mainQ.data?.updatedTopLevelTaskCount ?? 0;
-
-  // Reset dismissal when updated count drops to 0 so future updates can surface naturally
-  useEffect(() => {
-    if (updatedTopLevelCount === 0 && dismissedAtCount !== null) {
-      setDismissedAtCount(null);
-    }
-  }, [updatedTopLevelCount, dismissedAtCount]);
+  const openAlerts = useMemo(
+    () => (inboxQ.data?.alerts ?? []).filter((a) => a.open),
+    [inboxQ.data?.alerts],
+  );
+  const inboxBadgeCount = (inboxQ.data?.unreadCount ?? 0) + openAlerts.length;
+  const mailboxTasks = useMemo(() => {
+    const byId = new Map<string, typeof boot.activeTasks[number]>();
+    for (const t of boot.activeTasks) byId.set(t.taskId, t);
+    for (const t of recentNonPATasksQ.data ?? []) byId.set(t.taskId, t);
+    return [...byId.values()];
+  }, [boot.activeTasks, recentNonPATasksQ.data]);
 
   const resting = useResting();
-  const showQuickBrief = !resting && updatedTopLevelCount > 0 && dismissedAtCount !== updatedTopLevelCount;
-  const quickBriefPrompt = `请帮我快速汇总当前 ${updatedTopLevelCount} 个有更新的参与会话进展、待确认审批与阻塞项，并按优先级给出接下来的建议。`;
 
   const openFoldNode = (nodeId: string) => {
     if (rightDock?.kind === 'surface' && activeTaskId) {
@@ -304,44 +308,6 @@ function Hebi8MainView({
       return cur?.kind === 'inspector' && cur.attemptId === attemptId ? null : { kind: 'inspector', attemptId };
     });
   };
-
-  const quickBriefSlot = (appendDraft?: (text: string) => void) => showQuickBrief ? (
-    <div className="h8-prompt-bar" role="region" aria-label="快速汇总建议">
-      <button
-        type="button"
-        className="h8-prompt-chip"
-        title={appendDraft ? '将汇总请求追加到草稿' : '编辑完成后可追加汇总请求'}
-        disabled={!appendDraft}
-        onClick={() => appendDraft?.(quickBriefPrompt)}
-      >
-        <span className="h8-prompt-ico" aria-hidden="true">
-          <Zap size={12.5} strokeWidth={1.8} />
-        </span>
-        <span>快速汇总 {updatedTopLevelCount} 个未读会话的新进展与阻塞项</span>
-      </button>
-      <button
-        type="button"
-        className="h8-prompt-send"
-        title="立即发送汇总请求"
-        disabled={readOnly || !hasReadyAgent || busy || quickSend.isPending || !activeTaskId}
-        onClick={() => {
-          setDismissedAtCount(updatedTopLevelCount);
-          quickSend.mutate(quickBriefPrompt);
-        }}
-      >
-        {quickSend.isPending ? '发送中…' : '直接发送'}
-      </button>
-      <button
-        type="button"
-        className="ib h8-prompt-dismiss"
-        title="暂不需要"
-        aria-label="关闭快速汇总建议"
-        onClick={() => setDismissedAtCount(updatedTopLevelCount)}
-      >
-        <X size={12.5} strokeWidth={1.8} />
-      </button>
-    </div>
-  ) : null;
 
   const emptyWelcome = (
     <div className="h8-empty-stage">
@@ -388,23 +354,47 @@ function Hebi8MainView({
       <PageHeader
         hideCmdK
         right={
-          <button
-            type="button"
-            className={`ib ${rightDock?.kind === 'tree' ? 'on' : ''}`}
-            title="上下文节点树"
-            aria-label="上下文节点树"
-            aria-pressed={rightDock?.kind === 'tree'}
-            onClick={() =>
-              setRightDock((cur) => {
-                if (cur?.kind === 'surface' && activeTaskId) {
-                  htmlSurfaceStore.closeRightStage(activeTaskId);
-                }
-                return cur?.kind === 'tree' ? null : { kind: 'tree' };
-              })
-            }
-          >
-            <GitBranch size={15} strokeWidth={1.7} />
-          </button>
+          <>
+            <button
+              type="button"
+              className={`ib h8-inbox-nav-btn ${rightDock?.kind === 'inbox' ? 'on' : ''}`}
+              title="信箱"
+              aria-label="信箱"
+              aria-pressed={rightDock?.kind === 'inbox'}
+              onClick={() =>
+                setRightDock((cur) => {
+                  if (cur?.kind === 'surface' && activeTaskId) {
+                    htmlSurfaceStore.closeRightStage(activeTaskId);
+                  }
+                  return cur?.kind === 'inbox' ? null : { kind: 'inbox' };
+                })
+              }
+            >
+              <Inbox size={15} strokeWidth={1.7} />
+              {inboxBadgeCount > 0 && (
+                <span className="h8-inbox-badge mono">
+                  {inboxBadgeCount > 99 ? '99+' : inboxBadgeCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`ib ${rightDock?.kind === 'tree' ? 'on' : ''}`}
+              title="上下文节点树"
+              aria-label="上下文节点树"
+              aria-pressed={rightDock?.kind === 'tree'}
+              onClick={() =>
+                setRightDock((cur) => {
+                  if (cur?.kind === 'surface' && activeTaskId) {
+                    htmlSurfaceStore.closeRightStage(activeTaskId);
+                  }
+                  return cur?.kind === 'tree' ? null : { kind: 'tree' };
+                })
+              }
+            >
+              <GitBranch size={15} strokeWidth={1.7} />
+            </button>
+          </>
         }
       >
         <div className="h8-head-title">
@@ -433,9 +423,6 @@ function Hebi8MainView({
             boot={boot}
             extraTasks={recentNonPATasksQ.data}
             emptySlot={emptyWelcome}
-            composerTopSlot={(appendDraft) => (
-              <Hebi8Inbox readOnly={readOnly} tasks={recentNonPATasksQ.data}>{quickBriefSlot(appendDraft)}</Hebi8Inbox>
-            )}
             onOpenFoldNode={openFoldNode}
             inspectedAttemptId={rightDock?.kind === 'inspector' ? rightDock.attemptId : null}
             onInspectRun={handleInspectRun}
@@ -460,6 +447,13 @@ function Hebi8MainView({
                     taskId={activeTaskId}
                     surfaceKey={rightDock.surfaceKey}
                     variant="dock"
+                    onClose={closeRightDock}
+                  />
+                ) : rightDock?.kind === 'inbox' ? (
+                  <Hebi8Inbox
+                    readOnly={readOnly}
+                    tasks={mailboxTasks}
+                    query={inboxQ}
                     onClose={closeRightDock}
                   />
                 ) : rightDock?.kind === 'inspector' && inspectedAttempt ? (

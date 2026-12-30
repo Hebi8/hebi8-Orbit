@@ -1858,6 +1858,7 @@ type Hebi8InboxItem struct {
 // Hebi8InboxResponse is returned by GET /api/hebi8/inbox.
 type Hebi8InboxResponse struct {
 	Items       []Hebi8InboxItem `json:"items"`
+	Alerts      []BusAlertView   `json:"alerts,omitempty"`
 	MaxEventSeq int64            `json:"maxEventSeq"`
 	UnreadCount int              `json:"unreadCount"`
 }

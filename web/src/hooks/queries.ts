@@ -3,7 +3,7 @@ import { useMutation, useQueries, useQuery, useQueryClient, type Query, type Que
 import type {
   BootstrapResponse, BusBackplaneResponse, ChildTaskView, CreateChildTaskRequest, EventRecord,
   GoalTrailView, Hebi8InboxAckRequest, Hebi8MainResponse, ListChildrenResponse, MachineView, ProjectView,
-  TaskSummary, TaskTimelineResponse, UpdateTaskMCPsResponse,
+  ResolveBusAlertRequest, TaskSummary, TaskTimelineResponse, UpdateTaskMCPsResponse,
 } from '../generated/protocol';
 import {
   api, ApiError, errMsg, hasDesktopBridge, getStoredClientToken, getStoredDevToken,
@@ -871,7 +871,10 @@ export function useSpawnChild(parentId: string) {
 
 export function useHebi8Inbox() {
   return useQuery({
-    queryKey: ['hebi8-inbox'], queryFn: api.getHebi8Inbox, staleTime: 0, refetchOnWindowFocus: true,
+    queryKey: ['hebi8-inbox'],
+    queryFn: () => api.getHebi8Inbox({ all: true }),
+    staleTime: 0,
+    refetchOnWindowFocus: true,
   });
 }
 
@@ -883,6 +886,20 @@ export function useAckHebi8Inbox() {
     onSuccess: () => Promise.all([
       qc.invalidateQueries({ queryKey: ['hebi8-inbox'] }),
       qc.invalidateQueries({ queryKey: ['hebi8-main'] }),
+    ]),
+  });
+}
+
+export function useResolveBusAlert() {
+  const qc = useQueryClient();
+  return useMutation({
+    ...liveMutation,
+    mutationFn: (req: ResolveBusAlertRequest) => api.resolveBusAlert(req),
+    onSuccess: () => Promise.all([
+      qc.invalidateQueries({ queryKey: ['hebi8-inbox'] }),
+      qc.invalidateQueries({ queryKey: ['hebi8-main'] }),
+      qc.invalidateQueries({ queryKey: ['bootstrap'] }),
+      refreshBus(qc),
     ]),
   });
 }

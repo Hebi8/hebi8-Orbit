@@ -192,7 +192,19 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
             ? ev.payload.displayName.trim()
             : 'Hebi8';
           const avatarSha256 = typeof ev.payload?.avatarSha256 === 'string' ? ev.payload.avatarSha256.trim() : '';
-          const updated = { displayName, ...(avatarSha256 ? { avatarSha256 } : {}) };
+          const rawThreshold = ev.payload?.wakeBatchThreshold;
+          const prevThreshold =
+            useWorkbenchStore.getState().companionSettings?.wakeBatchThreshold ??
+            queryClient.getQueryData<BootstrapResponse>(['bootstrap'])?.companionSettings?.wakeBatchThreshold;
+          const wakeBatchThreshold =
+            typeof rawThreshold === 'number' && Number.isFinite(rawThreshold) && rawThreshold >= 1
+              ? Math.min(20, Math.trunc(rawThreshold))
+              : prevThreshold;
+          const updated = {
+            displayName,
+            ...(avatarSha256 ? { avatarSha256 } : {}),
+            ...(wakeBatchThreshold !== undefined ? { wakeBatchThreshold } : {}),
+          };
           useWorkbenchStore.getState().setCompanionSettings(updated);
           queryClient.setQueryData(['companion-settings'], updated);
           queryClient.setQueryData<BootstrapResponse>(['bootstrap'], (prev) =>

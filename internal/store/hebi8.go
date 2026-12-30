@@ -16,7 +16,17 @@ import (
 const (
 	hebi8MainTaskSettingKey = "hebi8_main_task_id"
 	hebi8RolloverStateKey   = "hebi8_rollover_state"
+	hebi8InboxReadLimit     = 30
 )
+
+const hebi8InboxTopLevelBaseWhereSQL = `h.active = 1 AND t.archived_at IS NULL AND t.project_id != ? AND (t.parent_task_id IS NULL OR t.parent_task_id = '')`
+
+const hebi8InboxSourcePredicateSQL = `h.human_subscribed = 1` +
+	` OR EXISTS (SELECT 1 FROM wakeup_edges e WHERE e.from_task_id = h.task_id AND e.kind = 'delegation' AND e.state IN ('active', 'fired'))` +
+	` OR EXISTS (SELECT 1 FROM attempts a WHERE a.task_id = h.task_id AND COALESCE(json_extract(a.trigger_payload_json, '$.busWakeReason'), '') = 'feed_alert')` +
+	` OR EXISTS (SELECT 1 FROM events ev WHERE ev.task_id = h.task_id AND ev.kind = 'task.created' AND ev.actor_id = 'bus:spawn:feed_alert')`
+
+const hebi8InboxEligibleWhereSQL = hebi8InboxTopLevelBaseWhereSQL + ` AND (` + hebi8InboxSourcePredicateSQL + `)`
 
 // Hebi8RolloverState persists the authoritative Fold-Rollover generation, attempt watermark,
 // and committed node IDs in SQLite so fold commits, crash recovery, and concurrent attempt
@@ -154,9 +164,7 @@ func (s *Store) GetHebi8ActivitySummary(ctx context.Context, hebi8TaskID string)
 			SELECT COUNT(*)
 			FROM human_participated_tasks h
 			JOIN tasks t ON t.task_id = h.task_id
-			WHERE h.active = 1
-			  AND t.archived_at IS NULL
-			  AND t.project_id != ?
+			WHERE `+hebi8InboxEligibleWhereSQL+`
 			  AND h.last_event_seq > h.hebi8_ack_seq
 		`, protocol.PAProjectID).Scan(&updatedCount)
 	})
@@ -221,6 +229,42 @@ func upsertHumanParticipatedTaskTx(ctx context.Context, tx *sql.Tx, taskID strin
 			last_human_at = MAX(human_participated_tasks.last_human_at, excluded.last_human_at),
 			active = excluded.active
 	`, taskID, projectID, isChild, now, active)
+	return err
+}
+
+// upsertWatchedOrFeedTaskTx ensures a human_participated_tasks row exists with human_subscribed=0
+// (preserving an existing human_subscribed=1) for watched delegations and feed_alert tasks.
+func upsertWatchedOrFeedTaskTx(ctx context.Context, tx *sql.Tx, taskID string, now int64) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil
+	}
+	if now == 0 {
+		now = time.Now().UnixMilli()
+	}
+	var projectID string
+	var parentID sql.NullString
+	var archivedAt sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT project_id, parent_task_id, archived_at FROM tasks WHERE task_id = ?`, taskID).Scan(&projectID, &parentID, &archivedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if projectID == protocol.PAProjectID || (parentID.Valid && strings.TrimSpace(parentID.String) != "") {
+		return nil
+	}
+	active := 1
+	if archivedAt.Valid {
+		active = 0
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO human_participated_tasks (
+			task_id, project_id, is_child, last_human_at, last_event_seq, last_summary, hebi8_ack_seq, active,
+			human_subscribed, human_ack_seq, human_notify_seq, human_notify_kind, human_notify_summary
+		) VALUES (?, ?, 0, ?, 0, '', 0, ?, 0, 0, 0, '', '')
+		ON CONFLICT(task_id) DO UPDATE SET project_id = excluded.project_id, is_child = 0, active = excluded.active
+	`, taskID, projectID, now, active)
 	return err
 }
 
@@ -879,7 +923,7 @@ func buildAttemptFinishedParticipatedSummaryTx(ctx context.Context, tx *sql.Tx, 
 	}
 }
 
-// GetHumanParticipatedTask returns the participation record for taskID if enrolled and active.
+// GetHumanParticipatedTask returns the participation record for taskID if eligible for Hebi8 Inbox.
 func (s *Store) GetHumanParticipatedTask(ctx context.Context, taskID string) (protocol.Hebi8InboxItem, bool, error) {
 	var out protocol.Hebi8InboxItem
 	var found bool
@@ -897,8 +941,7 @@ func (s *Store) GetHumanParticipatedTask(ctx context.Context, taskID string) (pr
 			       h.hebi8_ack_seq, h.last_human_at
 			FROM human_participated_tasks h
 			JOIN tasks t ON t.task_id = h.task_id
-			WHERE h.task_id = ? AND h.active = 1 AND t.archived_at IS NULL AND t.project_id != ?
-		`, taskID, protocol.PAProjectID).Scan(
+			WHERE h.task_id = ? AND `+hebi8InboxEligibleWhereSQL, taskID, protocol.PAProjectID).Scan(
 			&out.TaskID, &out.ProjectID, &out.Title, &isChildInt, &parentID,
 			&stateStr, &latestDlv, &out.LastSummary, &out.LastEventSeq,
 			&out.Hebi8AckSeq, &out.LastHumanAt,
@@ -923,37 +966,36 @@ func (s *Store) GetHumanParticipatedTask(ctx context.Context, taskID string) (pr
 	return out, found, err
 }
 
-// ListHebi8Inbox returns active human-participated non-_pa sessions sorted by urgency
-// (waiting_approval/waiting_resource/failed > in_review with delivery > in_review > done/running).
-// When unreadOnly is true, returns only items with last_event_seq > hebi8_ack_seq.
+// ListHebi8Inbox returns eligible top-level subscribed/watched/feed sessions and open bus safety alerts
+// in one read transaction, sharing the exact hebi8InboxEligibleWhereSQL predicate with activity summary & ACK.
 func (s *Store) ListHebi8Inbox(ctx context.Context, unreadOnly bool) (protocol.Hebi8InboxResponse, error) {
-	resp := protocol.Hebi8InboxResponse{
-		Items: []protocol.Hebi8InboxItem{},
+	resp := protocol.Hebi8InboxResponse{Items: []protocol.Hebi8InboxItem{}}
+	cte := `WITH eligible AS (
+		SELECT h.task_id, h.project_id, t.title, h.is_child, t.parent_task_id,
+		       t.state, t.latest_delivery_id, h.last_summary, h.last_event_seq,
+		       h.hebi8_ack_seq, h.last_human_at,
+		       CASE WHEN h.last_event_seq > h.hebi8_ack_seq THEN 0 ELSE 1 END AS is_read,
+		       CASE
+		           WHEN t.state IN ('waiting_approval', 'waiting_resource', 'failed') THEN 0
+		           WHEN EXISTS (SELECT 1 FROM wakeup_edges e WHERE e.from_task_id = h.task_id AND e.kind = 'delegation' AND e.state = 'fired') THEN 1
+		           WHEN t.state = 'in_review' AND COALESCE(t.latest_delivery_id, '') != '' THEN 2
+		           WHEN t.state = 'in_review' THEN 3
+		           ELSE 4
+		       END AS prio_rank
+		FROM human_participated_tasks h JOIN tasks t ON t.task_id = h.task_id
+		WHERE ` + hebi8InboxEligibleWhereSQL + ` AND h.last_event_seq > 0
+	)`
+	cols := `SELECT task_id, project_id, title, is_child, parent_task_id, state, latest_delivery_id, last_summary, last_event_seq, hebi8_ack_seq, last_human_at`
+	query := cte + cols + ` FROM eligible WHERE is_read = 0 ORDER BY prio_rank ASC, last_event_seq DESC, last_human_at DESC`
+	if !unreadOnly {
+		query = fmt.Sprintf(cte+`, selected AS (
+			SELECT * FROM eligible WHERE is_read = 0
+			UNION ALL
+			SELECT * FROM (SELECT * FROM eligible WHERE is_read = 1 ORDER BY last_event_seq DESC, last_human_at DESC LIMIT %d)
+		) `+cols+` FROM selected ORDER BY is_read ASC, prio_rank ASC, last_event_seq DESC, last_human_at DESC`, hebi8InboxReadLimit)
 	}
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
-		whereExtra := ""
-		if unreadOnly {
-			whereExtra = " AND h.last_event_seq > h.hebi8_ack_seq"
-		}
-		rows, err := tx.QueryContext(ctx, `
-			SELECT h.task_id, h.project_id, t.title, h.is_child, t.parent_task_id,
-			       t.state, t.latest_delivery_id, h.last_summary, h.last_event_seq,
-			       h.hebi8_ack_seq, h.last_human_at
-			FROM human_participated_tasks h
-			JOIN tasks t ON t.task_id = h.task_id
-			WHERE h.active = 1
-			  AND t.archived_at IS NULL
-			  AND t.project_id != ?`+whereExtra+`
-			ORDER BY
-				CASE
-					WHEN t.state IN ('waiting_approval', 'waiting_resource', 'failed') THEN 0
-					WHEN t.state = 'in_review' AND COALESCE(t.latest_delivery_id, '') != '' THEN 1
-					WHEN t.state = 'in_review' THEN 2
-					ELSE 3
-				END ASC,
-				h.last_event_seq DESC,
-				h.last_human_at DESC
-		`, protocol.PAProjectID)
+		rows, err := tx.QueryContext(ctx, query, protocol.PAProjectID)
 		if err != nil {
 			return err
 		}
@@ -963,11 +1005,7 @@ func (s *Store) ListHebi8Inbox(ctx context.Context, unreadOnly bool) (protocol.H
 			var isChildInt int
 			var parentID, latestDlv sql.NullString
 			var stateStr string
-			if err := rows.Scan(
-				&it.TaskID, &it.ProjectID, &it.Title, &isChildInt, &parentID,
-				&stateStr, &latestDlv, &it.LastSummary, &it.LastEventSeq,
-				&it.Hebi8AckSeq, &it.LastHumanAt,
-			); err != nil {
+			if err := rows.Scan(&it.TaskID, &it.ProjectID, &it.Title, &isChildInt, &parentID, &stateStr, &latestDlv, &it.LastSummary, &it.LastEventSeq, &it.Hebi8AckSeq, &it.LastHumanAt); err != nil {
 				return err
 			}
 			it.IsChild = isChildInt != 0
@@ -986,7 +1024,15 @@ func (s *Store) ListHebi8Inbox(ctx context.Context, unreadOnly bool) (protocol.H
 			}
 			resp.Items = append(resp.Items, it)
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		alerts, err := listOpenBusAlertsTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		resp.Alerts = alerts
+		return nil
 	})
 	return resp, err
 }
@@ -1040,12 +1086,11 @@ func maxHebi8AckSeqTx(ctx context.Context, tx *sql.Tx) (int64, error) {
 	err := tx.QueryRowContext(ctx, `
 		SELECT COALESCE(MAX(h.hebi8_ack_seq), 0)
 		FROM human_participated_tasks h JOIN tasks t ON t.task_id = h.task_id
-		WHERE h.active = 1 AND t.archived_at IS NULL AND t.project_id != ?
-	`, protocol.PAProjectID).Scan(&seq)
+		WHERE `+hebi8InboxEligibleWhereSQL, protocol.PAProjectID).Scan(&seq)
 	return seq, err
 }
 
-// Hebi8InboxAckWatermarks includes zero for active tasks never read. Missing tasks
+// Hebi8InboxAckWatermarks includes zero for active eligible tasks never read. Missing tasks
 // have left the inbox and their old mirror entries no longer block the cursor.
 func (s *Store) Hebi8InboxAckWatermarks(ctx context.Context) (map[string]int64, error) {
 	acked := make(map[string]int64)
@@ -1053,8 +1098,7 @@ func (s *Store) Hebi8InboxAckWatermarks(ctx context.Context) (map[string]int64, 
 		rows, err := tx.QueryContext(ctx, `
 			SELECT h.task_id, h.hebi8_ack_seq
 			FROM human_participated_tasks h JOIN tasks t ON t.task_id = h.task_id
-			WHERE h.active = 1 AND t.archived_at IS NULL AND t.project_id != ?
-		`, protocol.PAProjectID)
+			WHERE `+hebi8InboxEligibleWhereSQL, protocol.PAProjectID)
 		if err != nil {
 			return err
 		}
@@ -1143,7 +1187,11 @@ func (s *Store) AckHebi8InboxWithEvent(ctx context.Context, req protocol.Hebi8In
 				WHERE active = 1
 				  AND last_event_seq > hebi8_ack_seq
 				  AND hebi8_ack_seq < ?
-			`, req.UpToSeq, req.UpToSeq)
+				  AND task_id IN (
+				      SELECT h.task_id FROM human_participated_tasks h JOIN tasks t ON t.task_id = h.task_id
+				      WHERE `+hebi8InboxEligibleWhereSQL+`
+				  )
+			`, req.UpToSeq, req.UpToSeq, protocol.PAProjectID)
 			if err != nil {
 				return err
 			}
@@ -1155,7 +1203,11 @@ func (s *Store) AckHebi8InboxWithEvent(ctx context.Context, req protocol.Hebi8In
 				SET hebi8_ack_seq = last_event_seq
 				WHERE active = 1
 				  AND last_event_seq > hebi8_ack_seq
-			`)
+				  AND task_id IN (
+				      SELECT h.task_id FROM human_participated_tasks h JOIN tasks t ON t.task_id = h.task_id
+				      WHERE `+hebi8InboxEligibleWhereSQL+`
+				  )
+			`, protocol.PAProjectID)
 			if err != nil {
 				return err
 			}
@@ -1168,9 +1220,7 @@ func (s *Store) AckHebi8InboxWithEvent(ctx context.Context, req protocol.Hebi8In
 			SELECT COUNT(*)
 			FROM human_participated_tasks h
 			JOIN tasks t ON t.task_id = h.task_id
-			WHERE h.active = 1
-			  AND t.archived_at IS NULL
-			  AND t.project_id != ?
+			WHERE `+hebi8InboxEligibleWhereSQL+`
 			  AND h.last_event_seq > h.hebi8_ack_seq
 		`, protocol.PAProjectID).Scan(&resp.UnreadCount); err != nil {
 			return err

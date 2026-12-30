@@ -35,7 +35,8 @@ import type {
   MachineQuotasResponse, MachineView, RefreshMachineQuotasRequest, NetworkDiscoverResponse,
   NetworkSettingsView, PABriefRequest, PABriefResponse, PairClientResponse,
   PairingCodeStatusResponse, PendingInput, ProjectLocationView, ProjectPartView,
-  ProjectSuggestionsResponse, ProjectView, RetryTaskRequest, RetryTaskResponse,
+  ProjectSuggestionsResponse, ProjectView, ResolveBusAlertRequest, ResolveBusAlertResponse,
+  RetryTaskRequest, RetryTaskResponse,
   RevokeClientResponse, RyugiArtifactContentResponse, RyugiOpenResponse, RyugiSyncResponse,
   SSHCandidatesResponse, StartAgentAuthRequest, SubmitAgentAuthInputRequest,
   TailscaleDisableResponse, TailscaleEnableRequest, TailscaleEnableResponse,
@@ -495,6 +496,9 @@ export const api = {
   }): Promise<BusMessagePeekResponse> {
     return apiFetch(busQuery('messages/peek', msgId ? { mailboxId, msgId } : { mailboxId, afterSeq, limit }));
   },
+  resolveBusAlert(req: ResolveBusAlertRequest): Promise<ResolveBusAlertResponse> {
+    return apiFetch(`${bus}/alerts/resolve`, { method: 'POST', json: req });
+  },
   busSay(req: {
     to: string;
     body: string;
@@ -804,8 +808,9 @@ export const api = {
     return apiFetch<Hebi8MainResponse>('/api/hebi8/main');
   },
 
-  getHebi8Inbox(): Promise<Hebi8InboxResponse> {
-    return apiFetch('/api/hebi8/inbox');
+  getHebi8Inbox(opts?: { all?: boolean }): Promise<Hebi8InboxResponse> {
+    const qs = opts?.all ? '?all=1' : '';
+    return apiFetch(`/api/hebi8/inbox${qs}`);
   },
 
   ackHebi8Inbox(json: Hebi8InboxAckRequest): Promise<Hebi8InboxAckResponse> {

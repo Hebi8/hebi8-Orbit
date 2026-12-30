@@ -32,7 +32,7 @@ func TestCompanionSettingsNormalizationBlobValidationWSAndWorkerRestriction(t *t
 	if err := json.Unmarshal(raw, &defView); err != nil {
 		t.Fatalf("unmarshal default companion settings: %v", err)
 	}
-	if defView.DisplayName != protocol.DefaultCompanionDisplayName || defView.AvatarSha256 != "" {
+	if defView.DisplayName != protocol.DefaultCompanionDisplayName || defView.AvatarSha256 != "" || defView.WakeBatchThreshold != protocol.DefaultCompanionWakeBatchThreshold {
 		t.Fatalf("unexpected default companion settings: %+v", defView)
 	}
 
@@ -42,7 +42,7 @@ func TestCompanionSettingsNormalizationBlobValidationWSAndWorkerRestriction(t *t
 	}
 	var boot protocol.BootstrapResponse
 	_ = json.Unmarshal(bRaw, &boot)
-	if boot.CompanionSettings == nil || boot.CompanionSettings.DisplayName != protocol.DefaultCompanionDisplayName {
+	if boot.CompanionSettings == nil || boot.CompanionSettings.DisplayName != protocol.DefaultCompanionDisplayName || boot.CompanionSettings.WakeBatchThreshold != protocol.DefaultCompanionWakeBatchThreshold {
 		t.Fatalf("expected default CompanionSettings in bootstrap, got %+v", boot.CompanionSettings)
 	}
 
@@ -216,6 +216,50 @@ func TestCompanionSettingsNormalizationBlobValidationWSAndWorkerRestriction(t *t
 	blobRecAfter, err := env.st.GetBlobRecord(ctx, avatarSha)
 	if err != nil || blobRecAfter.RefCount != 0 {
 		t.Fatalf("expected avatar blob ref_count=0 after clear, got %+v err=%v", blobRecAfter, err)
+	}
+
+	// 4b. WakeBatchThreshold validation (< 1 or > 20 -> 400 ERR_INVALID_INPUT), valid updates persist & broadcast.
+	for _, badThresh := range []int{-1, 0, 21} {
+		v := badThresh
+		badCode, badRaw := env.doAPI(t, http.MethodPatch, "/api/settings/companion", protocol.UpdateCompanionSettingsRequest{
+			WakeBatchThreshold: &v,
+		}, nil)
+		if badCode != http.StatusBadRequest || !strings.Contains(string(badRaw), "ERR_INVALID_INPUT") {
+			t.Fatalf("wakeBatchThreshold=%d expected 400 ERR_INVALID_INPUT, got %d: %s", badThresh, badCode, string(badRaw))
+		}
+	}
+	for _, validThresh := range []int{1, 5} {
+		v := validThresh
+		okCode, okRaw := env.doAPI(t, http.MethodPatch, "/api/settings/companion", protocol.UpdateCompanionSettingsRequest{
+			WakeBatchThreshold: &v,
+		}, nil)
+		if okCode != http.StatusOK {
+			t.Fatalf("wakeBatchThreshold=%d expected 200, got %d: %s", validThresh, okCode, string(okRaw))
+		}
+		var updated protocol.CompanionSettingsView
+		_ = json.Unmarshal(okRaw, &updated)
+		if updated.WakeBatchThreshold != validThresh {
+			t.Fatalf("expected wakeBatchThreshold=%d, got %+v", validThresh, updated)
+		}
+		// Drain any prior avatar-clear WS event until we see matching wakeBatchThreshold.
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case ev := <-compEvents:
+				if num, ok := ev.Payload["wakeBatchThreshold"].(float64); ok && int(num) == validThresh {
+					goto gotBatchEvent
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for wakeBatchThreshold=%d WS event", validThresh)
+			}
+		}
+	gotBatchEvent:
+	}
+	bCode, bRaw = env.doAPI(t, http.MethodGet, "/api/bootstrap", nil, nil)
+	var bootBatch protocol.BootstrapResponse
+	_ = json.Unmarshal(bRaw, &bootBatch)
+	if bCode != http.StatusOK || bootBatch.CompanionSettings == nil || bootBatch.CompanionSettings.WakeBatchThreshold != 5 {
+		t.Fatalf("expected bootstrap wakeBatchThreshold=5, got %d %+v", bCode, bootBatch.CompanionSettings)
 	}
 
 	// 5. Worker-bound ock_ client token: GET allowed, PATCH rejected with 403 ERR_WORKER_RESTRICTED.

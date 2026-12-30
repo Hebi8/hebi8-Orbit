@@ -380,13 +380,13 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			return nil
 		}
 
-		var projectID, prefAdapter, desiredCfgJSON, reqResJSON, taskStateStr string
+		var projectID, parentTaskID, prefAdapter, desiredCfgJSON, reqResJSON, taskStateStr string
 		var activeAtt, latestDlv sql.NullString
 		var archivedAt sql.NullInt64
 		err := tx.QueryRowContext(ctx, `
-			SELECT project_id, state, active_attempt_id, latest_delivery_id, preferred_adapter, desired_config_json, required_resources, archived_at
+			SELECT project_id, COALESCE(parent_task_id, ''), state, active_attempt_id, latest_delivery_id, preferred_adapter, desired_config_json, required_resources, archived_at
 			FROM tasks WHERE task_id = ?
-		`, p.TaskID).Scan(&projectID, &taskStateStr, &activeAtt, &latestDlv, &prefAdapter, &desiredCfgJSON, &reqResJSON, &archivedAt)
+		`, p.TaskID).Scan(&projectID, &parentTaskID, &taskStateStr, &activeAtt, &latestDlv, &prefAdapter, &desiredCfgJSON, &reqResJSON, &archivedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			if len(notifChildAttemptIDs) > 0 {
 				_ = markChildNotificationsSkippedTx("parent task deleted")
@@ -439,6 +439,11 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			`, newTraceID(), p.TaskID); err != nil {
 				return err
 			}
+			if alertEvs, aErr := resolveTaskOpenBusAlertsTx(ctx, tx, p.TaskID, p.ActorKind, p.ActorID, now); aErr != nil {
+				return aErr
+			} else if len(alertEvs) > 0 {
+				res.Events = append(res.Events, alertEvs...)
+			}
 		} else if p.PayloadExtra != nil {
 			if _, hasHop := p.PayloadExtra["busWakeAutoHopCount"]; hasHop {
 				hopVal := int(int64Field(p.PayloadExtra, "busWakeAutoHopCount"))
@@ -460,6 +465,10 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			(p.ActorKind == protocol.ActorHuman || (p.ActorKind == "" && p.Source == protocol.PendingSourceHuman))
 		if isHumanParticipated {
 			if err := upsertHumanParticipatedTaskTx(ctx, tx, p.TaskID, now); err != nil {
+				return err
+			}
+		} else if strings.TrimSpace(parentTaskID) == "" && projectID != protocol.PAProjectID && strings.TrimSpace(stringField(p.PayloadExtra, "busWakeReason")) == "feed_alert" {
+			if err := upsertWatchedOrFeedTaskTx(ctx, tx, p.TaskID, now); err != nil {
 				return err
 			}
 		}
@@ -923,6 +932,11 @@ func (s *Store) SteerPendingInput(ctx context.Context, taskID, inputID, actorID 
 			UPDATE tasks SET auto_hop_count = 0, bg_wake_jobs_json = '[]', trace_id = ? WHERE task_id = ?
 		`, newTraceID(), taskID); err != nil {
 			return err
+		}
+		if alertEvs, aErr := resolveTaskOpenBusAlertsTx(ctx, tx, taskID, protocol.ActorHuman, actorID, now); aErr != nil {
+			return aErr
+		} else if len(alertEvs) > 0 {
+			events = append(events, alertEvs...)
 		}
 		if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
 			return err

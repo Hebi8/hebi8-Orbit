@@ -1,10 +1,14 @@
 package hub_test
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -653,4 +657,390 @@ func TestDelegationEdgeFiresWhenSilentChildSettles(t *testing.T) {
 	}
 	finishAttemptWithReply(t, env, dfHebiArch, "prov_hebi_1", "handled archived child recovery", protocol.AttemptSucceeded)
 	col.assertNoTask(t, hebiID, 300*time.Millisecond)
+
+	// Subcase: Watched top-level task internally reaching auto_hop_count >= 5 (multi-round ReviewGate/children)
+	// completing via delegation edge MUST set AutoHopCount=1 and NEVER trip Hop-TTL circuit breaker!
+	t.Run("DelegationEdgeNeverTripsHopTTL", func(t *testing.T) {
+		c, r := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+			Title:             "Deep Multi-Round Watched Task",
+			Goal:              "Run internal ReviewGate rounds then report to Hebi8",
+			DelegatedByTaskID: hebiID,
+			NotifyUpstream:    true,
+		}, map[string]string{"X-Orbit-Actor-Kind": string(protocol.ActorPA)})
+		if c != http.StatusCreated {
+			t.Fatalf("create deep watched task = %d: %s", c, string(r))
+		}
+		var deepTask protocol.CreateTaskResponse
+		_ = json.Unmarshal(r, &deepTask)
+		dfDeep := col.waitTask(t, deepTask.Task.TaskID, 5*time.Second)
+
+		if err := env.st.RaiseTaskAutoHopCount(ctx, deepTask.Task.TaskID, 5, "trc_deep_review"); err != nil {
+			t.Fatalf("RaiseTaskAutoHopCount: %v", err)
+		}
+		finishAttemptWithReply(t, env, dfDeep, "prov_deep", "DEEP_MULTI_ROUND_CONVERGED", protocol.AttemptSucceeded)
+
+		dfHebiDeep := col.waitTask(t, hebiID, 5*time.Second)
+		if !strings.Contains(dfHebiDeep.Prompt, deepTask.Task.TaskID) || !strings.Contains(dfHebiDeep.Prompt, "DEEP_MULTI_ROUND_CONVERGED") {
+			t.Fatalf("expected Hebi8 to wake cleanly without Hop-TTL block, got:\n%s", dfHebiDeep.Prompt)
+		}
+		bctx, err := env.st.GetTaskBusContext(ctx, hebiID)
+		if err != nil || bctx.AutoHopCount != 1 {
+			t.Fatalf("expected delegation wakeup to set Hebi8 auto_hop_count=1, got %+v err=%v", bctx, err)
+		}
+		var hopAlerts int
+		_ = env.st.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_items WHERE task_id = ? AND inbox_id GLOB 'inb:bus:hop:*' AND state = 'open'`, hebiID).Scan(&hopAlerts)
+		if hopAlerts != 0 {
+			t.Fatalf("expected 0 Hop-TTL alerts on Hebi8, got %d", hopAlerts)
+		}
+		finishAttemptWithReply(t, env, dfHebiDeep, "prov_hebi_1", "acknowledged deep watched completion", protocol.AttemptSucceeded)
+		col.assertNoTask(t, hebiID, 250*time.Millisecond)
+	})
+
+	// Subcase: Hebi8 wakeBatchThreshold=3 coalescing, 0-remaining flush, archive flush, failure fast-track, and threshold=1.
+	t.Run("Hebi8WakeBatchThresholdCoalescingAndFastTrack", func(t *testing.T) {
+		spawnWatched := func(title string) (string, protocol.AttemptDispatchFrame) {
+			t.Helper()
+			c, r := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+				Title:             title,
+				Goal:              "Execute " + title,
+				DelegatedByTaskID: hebiID,
+				NotifyUpstream:    true,
+			}, map[string]string{"X-Orbit-Actor-Kind": string(protocol.ActorPA)})
+			if c != http.StatusCreated {
+				t.Fatalf("create watched %s = %d: %s", title, c, string(r))
+			}
+			var cr protocol.CreateTaskResponse
+			_ = json.Unmarshal(r, &cr)
+			return cr.Task.TaskID, col.waitTask(t, cr.Task.TaskID, 5*time.Second)
+		}
+		spawnWatchedManual := func(title string) string {
+			t.Helper()
+			c, r := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+				Title:             title,
+				Goal:              "Execute " + title,
+				Adapter:           protocol.AdapterManual,
+				DelegatedByTaskID: hebiID,
+				NotifyUpstream:    true,
+			}, map[string]string{"X-Orbit-Actor-Kind": string(protocol.ActorPA)})
+			if c != http.StatusCreated {
+				t.Fatalf("create watched manual %s = %d: %s", title, c, string(r))
+			}
+			var cr protocol.CreateTaskResponse
+			_ = json.Unmarshal(r, &cr)
+			return cr.Task.TaskID
+		}
+		waitInHebi8Inbox := func(taskID string) {
+			t.Helper()
+			waitForCondition(t, 5*time.Second, taskID+" in /api/hebi8/inbox", func() bool {
+				c, r := env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
+				if c != http.StatusOK {
+					return false
+				}
+				var ib protocol.Hebi8InboxResponse
+				if json.Unmarshal(r, &ib) != nil {
+					return false
+				}
+				for _, it := range ib.Items {
+					if it.TaskID == taskID {
+						return true
+					}
+				}
+				return false
+			})
+		}
+
+		// 1) 3 concurrent --watch tasks with default threshold=3:
+		//    W1 and W2 deposit state="unread" + no_wake=true + appear in /api/hebi8/inbox with ZERO Hebi8 wake;
+		//    W3 wakes Hebi8 ONCE with W1+W2+W3 combined and marks all 3 read!
+		w1ID, dfW1 := spawnWatched("Batch W1")
+		w2ID, dfW2 := spawnWatched("Batch W2")
+		w3ID, dfW3 := spawnWatched("Batch W3")
+
+		finishAttemptWithReply(t, env, dfW1, "prov_w1", "BATCH_SUMMARY_W1", protocol.AttemptSucceeded)
+		waitInHebi8Inbox(w1ID)
+		waitForCondition(t, 5*time.Second, "W1 buffered unread no_wake in hebi8 mailbox", func() bool {
+			peek, err := env.srv.BusBridge().PeekUnreadMessages(ctx, "task:"+hebiID, 20)
+			if err != nil || len(peek.Messages) != 1 {
+				return false
+			}
+			return strings.Contains(string(peek.Messages[0].Meta), `"no_wake":true`) &&
+				strings.Contains(string(peek.Messages[0].Meta), `"delegation_batched":true`)
+		})
+		col.assertNoTask(t, hebiID, 350*time.Millisecond)
+
+		finishAttemptWithReply(t, env, dfW2, "prov_w2", "BATCH_SUMMARY_W2", protocol.AttemptSucceeded)
+		waitInHebi8Inbox(w2ID)
+		waitForCondition(t, 5*time.Second, "W1+W2 buffered unread in hebi8 mailbox", func() bool {
+			peek, err := env.srv.BusBridge().PeekUnreadMessages(ctx, "task:"+hebiID, 20)
+			return err == nil && len(peek.Messages) == 2
+		})
+		col.assertNoTask(t, hebiID, 350*time.Millisecond)
+
+		finishAttemptWithReply(t, env, dfW3, "prov_w3", "BATCH_SUMMARY_W3", protocol.AttemptSucceeded)
+		dfHebiBatch3 := col.waitTask(t, hebiID, 6*time.Second)
+		for _, want := range []string{w1ID, "BATCH_SUMMARY_W1", w2ID, "BATCH_SUMMARY_W2", w3ID, "BATCH_SUMMARY_W3"} {
+			if !strings.Contains(dfHebiBatch3.Prompt, want) {
+				t.Fatalf("expected combined 3-batch wake prompt to include %q, got:\n%s", want, dfHebiBatch3.Prompt)
+			}
+		}
+		waitForCondition(t, 5*time.Second, "all 3 batched receipts marked read in hebi8 mailbox", func() bool {
+			peek, err := env.srv.BusBridge().PeekUnreadMessages(ctx, "task:"+hebiID, 20)
+			return err == nil && len(peek.Messages) == 0
+		})
+		finishAttemptWithReply(t, env, dfHebiBatch3, "prov_hebi_1", "processed 3-batch", protocol.AttemptSucceeded)
+		col.assertNoTask(t, hebiID, 300*time.Millisecond)
+
+		// 2) 2 concurrent --watch tasks (threshold=3): F1 buffers silently; F2 hits 0-remaining fallback and wakes ONCE with F1+F2!
+		f1ID, dfF1 := spawnWatched("Flush F1")
+		f2ID, dfF2 := spawnWatched("Flush F2")
+		finishAttemptWithReply(t, env, dfF1, "prov_f1", "FLUSH_SUMMARY_F1", protocol.AttemptSucceeded)
+		waitInHebi8Inbox(f1ID)
+		col.assertNoTask(t, hebiID, 350*time.Millisecond)
+
+		finishAttemptWithReply(t, env, dfF2, "prov_f2", "FLUSH_SUMMARY_F2", protocol.AttemptSucceeded)
+		dfHebiFlush2 := col.waitTask(t, hebiID, 6*time.Second)
+		for _, want := range []string{f1ID, "FLUSH_SUMMARY_F1", f2ID, "FLUSH_SUMMARY_F2"} {
+			if !strings.Contains(dfHebiFlush2.Prompt, want) {
+				t.Fatalf("expected 0-remaining fallback wake prompt to include %q, got:\n%s", want, dfHebiFlush2.Prompt)
+			}
+		}
+		finishAttemptWithReply(t, env, dfHebiFlush2, "prov_hebi_1", "processed 2-flush", protocol.AttemptSucceeded)
+		col.assertNoTask(t, hebiID, 250*time.Millisecond)
+
+		// 3) Archive flush: A1 completes (buffered while A2 active), then uncompleted A2 is archived -> buffered A1 flushes to Hebi8!
+		a1ID, dfA1 := spawnWatched("ArchiveFlush A1")
+		a2ID := spawnWatchedManual("ArchiveFlush A2")
+		finishAttemptWithReply(t, env, dfA1, "prov_a1", "ARCHIVE_FLUSH_A1", protocol.AttemptSucceeded)
+		waitInHebi8Inbox(a1ID)
+		col.assertNoTask(t, hebiID, 350*time.Millisecond)
+
+		if c, r := env.doAPI(t, http.MethodPost, "/api/tasks/"+a2ID+"/archive", protocol.ArchiveTaskRequest{}, nil); c != http.StatusOK {
+			t.Fatalf("archive A2 = %d: %s", c, string(r))
+		}
+		dfHebiArchFlush := col.waitTask(t, hebiID, 6*time.Second)
+		if !strings.Contains(dfHebiArchFlush.Prompt, a1ID) || !strings.Contains(dfHebiArchFlush.Prompt, "ARCHIVE_FLUSH_A1") {
+			t.Fatalf("expected archive flush wakeup to deliver buffered A1, got:\n%s", dfHebiArchFlush.Prompt)
+		}
+		finishAttemptWithReply(t, env, dfHebiArchFlush, "prov_hebi_1", "processed archive flush", protocol.AttemptSucceeded)
+		col.assertNoTask(t, hebiID, 250*time.Millisecond)
+
+		// 3b) While Hebi8 is RUNNING and 2 watched tasks finish (R1 buffered, R2 wakeable),
+		//     RecoverPendingOrchestration MUST NOT inject a redundant delegation_batch_flush;
+		//     after Hebi8 reads both via bus-read and ends its turn, ZERO duplicate wakeup fires!
+		if c, r := env.doAPI(t, http.MethodPost, "/api/tasks/"+hebiID+"/followup", protocol.FollowupTaskRequest{
+			Message: "Keep Hebi8 running while R1 and R2 finish",
+			Mode:    protocol.FollowupModeQueue,
+		}, nil); c != http.StatusCreated {
+			t.Fatalf("start running Hebi8 turn = %d: %s", c, string(r))
+		}
+		dfHebiRun1 := col.waitTask(t, hebiID, 5*time.Second)
+		sendAttemptRunningOnly(t, env, dfHebiRun1, 1)
+
+		_, dfR1 := spawnWatched("RunningBatch R1")
+		_, dfR2 := spawnWatched("RunningBatch R2")
+		finishAttemptWithReply(t, env, dfR1, "prov_r1", "RUN_BATCH_R1", protocol.AttemptSucceeded)
+		finishAttemptWithReply(t, env, dfR2, "prov_r2", "RUN_BATCH_R2", protocol.AttemptSucceeded)
+		waitForCondition(t, 5*time.Second, "R1 and R2 both delivered to running Hebi8 mailbox", func() bool {
+			peek, err := env.srv.BusBridge().PeekUnreadMessages(ctx, "task:"+hebiID, 20)
+			return err == nil && len(peek.Messages) == 2
+		})
+		env.srv.RecoverPendingOrchestration(ctx)
+		if peek, err := env.srv.BusBridge().PeekUnreadMessages(ctx, "task:"+hebiID, 20); err != nil || len(peek.Messages) != 2 {
+			t.Fatalf("RecoverPendingOrchestration must not add synthetic flush when R2 is already wakeable, got %d err=%v", len(peek.Messages), err)
+		}
+		if c, r := env.doRunnerDelegate(t, "bus-read", map[string]any{
+			"callerTaskId":    hebiID,
+			"callerAttemptId": dfHebiRun1.AttemptID,
+			"limit":           2,
+		}); c != http.StatusOK {
+			t.Fatalf("hebi8 bus-read(limit=2) = %d: %s", c, string(r))
+		}
+		finishRunningAttemptWithReply(t, env, dfHebiRun1, 2, "already read R1 and R2", protocol.AttemptSucceeded)
+		col.assertNoTask(t, hebiID, 400*time.Millisecond)
+
+		// 3c) While Hebi8 is RUNNING, S1 finishes (buffered) and S2 is archived (posting delegation_batch_flush);
+		//     if Hebi8 reads S1 mid-turn via bus-read(msg_id) before ending its turn, the now-empty flush notice
+		//     MUST be discarded/marked read with ZERO empty wakeup on Hebi8!
+		if c, r := env.doAPI(t, http.MethodPost, "/api/tasks/"+hebiID+"/followup", protocol.FollowupTaskRequest{
+			Message: "Keep Hebi8 running while S1 finishes and S2 archives",
+			Mode:    protocol.FollowupModeQueue,
+		}, nil); c != http.StatusCreated {
+			t.Fatalf("start running Hebi8 turn 2 = %d: %s", c, string(r))
+		}
+		dfHebiRun2 := col.waitTask(t, hebiID, 5*time.Second)
+		sendAttemptRunningOnly(t, env, dfHebiRun2, 1)
+
+		s1ID, dfS1 := spawnWatched("StaleFlush S1")
+		s2ID := spawnWatchedManual("StaleFlush S2")
+		finishAttemptWithReply(t, env, dfS1, "prov_s1", "STALE_FLUSH_S1", protocol.AttemptSucceeded)
+		var s1MsgID string
+		waitForCondition(t, 5*time.Second, "S1 buffered in running Hebi8 mailbox", func() bool {
+			peek, err := env.srv.BusBridge().PeekUnreadMessages(ctx, "task:"+hebiID, 20)
+			if err != nil || len(peek.Messages) != 1 {
+				return false
+			}
+			s1MsgID = peek.Messages[0].MsgID
+			return strings.Contains(peek.Messages[0].Body, s1ID)
+		})
+		if c, r := env.doAPI(t, http.MethodPost, "/api/tasks/"+s2ID+"/archive", protocol.ArchiveTaskRequest{}, nil); c != http.StatusOK {
+			t.Fatalf("archive S2 = %d: %s", c, string(r))
+		}
+		waitForCondition(t, 5*time.Second, "synthetic flush posted alongside buffered S1", func() bool {
+			peek, err := env.srv.BusBridge().PeekUnreadMessages(ctx, "task:"+hebiID, 20)
+			return err == nil && len(peek.Messages) == 2 &&
+				(strings.Contains(string(peek.Messages[0].Meta), `"delegation_batch_flush":true`) ||
+					strings.Contains(string(peek.Messages[1].Meta), `"delegation_batch_flush":true`))
+		})
+		// Hebi8 reads S1 directly mid-turn, leaving only the synthetic delegation_batch_flush unread.
+		if c, r := env.doRunnerDelegate(t, "bus-read", map[string]any{
+			"callerTaskId":    hebiID,
+			"callerAttemptId": dfHebiRun2.AttemptID,
+			"msg_id":          s1MsgID,
+		}); c != http.StatusOK {
+			t.Fatalf("hebi8 bus-read(msg_id=S1) = %d: %s", c, string(r))
+		}
+		finishRunningAttemptWithReply(t, env, dfHebiRun2, 2, "already read S1", protocol.AttemptSucceeded)
+		col.assertNoTask(t, hebiID, 450*time.Millisecond)
+		waitForCondition(t, 5*time.Second, "empty synthetic flush marked read with zero wakeup", func() bool {
+			peek, err := env.srv.BusBridge().PeekUnreadMessages(ctx, "task:"+hebiID, 20)
+			return err == nil && len(peek.Messages) == 0
+		})
+
+		// 3d) Orphaned unread message whose wake ticket already entered state='failed' (dead-lettered)
+		//     MUST NOT prevent archiving the last watched task from flushing buffered completions!
+		sockPath, _ := env.srv.BusBridge().Status(ctx)["socket_path"].(string)
+		if sockPath == "" {
+			t.Fatalf("missing busd socket_path in status")
+		}
+		busHTTP := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+				},
+			},
+		}
+		callBusd := func(path string, reqBody any, out any) {
+			t.Helper()
+			rawReq, _ := json.Marshal(reqBody)
+			resp, err := busHTTP.Post("http://busd"+path, "application/json", bytes.NewReader(rawReq))
+			if err != nil {
+				t.Fatalf("POST %s: %v", path, err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("POST %s status=%d", path, resp.StatusCode)
+			}
+			if out != nil {
+				_ = json.NewDecoder(resp.Body).Decode(out)
+			}
+		}
+		callBusd("/v1/mailboxes/upsert", map[string]any{
+			"mailbox_id": "task:" + hebiID,
+			"host_kind":  "orbit",
+			"host_id":    "dlq-isolated-host",
+		}, nil)
+		var dlqSay struct {
+			Message struct {
+				MsgID string `json:"msg_id"`
+			} `json:"message"`
+			WakeTicketID string `json:"wake_ticket_id"`
+		}
+		callBusd("/v1/messages/say", map[string]any{
+			"to_mailbox_id":   "task:" + hebiID,
+			"from_mailbox_id": "user",
+			"priority":        "urgent",
+			"body":            "DEAD_LETTER_ORPHAN_UNREAD",
+		}, &dlqSay)
+		var claimed struct {
+			Tickets []struct {
+				TicketID string `json:"ticket_id"`
+				LeaseSeq int64  `json:"lease_seq"`
+			} `json:"tickets"`
+		}
+		callBusd("/v1/wake/claim", map[string]any{
+			"host_id": "dlq-isolated-host", "lease_owner": "dlq-probe", "limit": 5, "lease_ms": 5000, "wait_ms": 200,
+		}, &claimed)
+		if len(claimed.Tickets) != 1 || claimed.Tickets[0].TicketID != dlqSay.WakeTicketID {
+			t.Fatalf("expected leased ticket %s, got %+v", dlqSay.WakeTicketID, claimed.Tickets)
+		}
+		busDB, dbErr := sql.Open("sqlite3", filepath.Join(filepath.Dir(sockPath), "bus.db"))
+		if dbErr != nil {
+			t.Fatalf("open busd.db: %v", dbErr)
+		}
+		if _, err := busDB.ExecContext(ctx, `UPDATE wake_tickets SET attempts = 5 WHERE ticket_id = ?`, dlqSay.WakeTicketID); err != nil {
+			_ = busDB.Close()
+			t.Fatalf("advance attempts on busd.db: %v", err)
+		}
+		_ = busDB.Close()
+		var nacked struct {
+			Ticket struct {
+				State string `json:"state"`
+			} `json:"ticket"`
+		}
+		callBusd("/v1/wake/nack", map[string]any{
+			"ticket_id": dlqSay.WakeTicketID, "lease_owner": "dlq-probe", "lease_seq": claimed.Tickets[0].LeaseSeq,
+			"error": "simulated dlq", "retry_after_ms": 1,
+		}, &nacked)
+		if nacked.Ticket.State != "failed" {
+			t.Fatalf("expected ticket %s to reach failed DLQ state, got %q", dlqSay.WakeTicketID, nacked.Ticket.State)
+		}
+		callBusd("/v1/mailboxes/upsert", map[string]any{
+			"mailbox_id": "task:" + hebiID,
+			"host_kind":  "orbit",
+			"host_id":    "orbit-hub",
+		}, nil)
+
+		d1ID, dfD1 := spawnWatched("DLQFlush D1")
+		d2ID := spawnWatchedManual("DLQFlush D2")
+		finishAttemptWithReply(t, env, dfD1, "prov_d1", "DLQ_BUFFERED_D1", protocol.AttemptSucceeded)
+		waitInHebi8Inbox(d1ID)
+		if c, r := env.doAPI(t, http.MethodPost, "/api/tasks/"+d2ID+"/archive", protocol.ArchiveTaskRequest{}, nil); c != http.StatusOK {
+			t.Fatalf("archive D2 = %d: %s", c, string(r))
+		}
+		dfHebiDLQFlush := col.waitTask(t, hebiID, 6*time.Second)
+		if !strings.Contains(dfHebiDLQFlush.Prompt, d1ID) || !strings.Contains(dfHebiDLQFlush.Prompt, "DLQ_BUFFERED_D1") {
+			t.Fatalf("expected archive flush to wake Hebi8 with D1 despite dead-lettered unread message, got:\n%s", dfHebiDLQFlush.Prompt)
+		}
+		_, _ = env.srv.BusBridge().AckMessages(ctx, "task:"+hebiID, []string{dlqSay.Message.MsgID}, nil)
+		finishAttemptWithReply(t, env, dfHebiDLQFlush, "prov_hebi_1", "processed dlq archive flush", protocol.AttemptSucceeded)
+		col.assertNoTask(t, hebiID, 250*time.Millisecond)
+
+		// 4) Exception Fast-Track: failed watched task wakes Hebi8 IMMEDIATELY even while sibling is still running!
+		e1ID, dfE1 := spawnWatched("FailFast E1")
+		e2ID, dfE2 := spawnWatched("FailFast E2")
+		finishAttemptWithReply(t, env, dfE1, "prov_e1", "FAST_TRACK_FAILURE_E1", protocol.AttemptFailed)
+		dfHebiFail := col.waitTask(t, hebiID, 6*time.Second)
+		if !strings.Contains(dfHebiFail.Prompt, e1ID) || !strings.Contains(dfHebiFail.Prompt, "URGENT") {
+			t.Fatalf("expected failed watched task %s to fast-track urgent wakeup immediately, got:\n%s", e1ID, dfHebiFail.Prompt)
+		}
+		finishAttemptWithReply(t, env, dfHebiFail, "prov_hebi_1", "handled failure", protocol.AttemptSucceeded)
+		finishAttemptWithReply(t, env, dfE2, "prov_e2", "SIBLING_E2_DONE", protocol.AttemptSucceeded)
+		dfHebiE2 := col.waitTask(t, hebiID, 6*time.Second)
+		if !strings.Contains(dfHebiE2.Prompt, e2ID) {
+			t.Fatalf("expected remaining E2 to wake Hebi8, got:\n%s", dfHebiE2.Prompt)
+		}
+		finishAttemptWithReply(t, env, dfHebiE2, "prov_hebi_1", "handled E2", protocol.AttemptSucceeded)
+
+		// 5) wakeBatchThreshold=1 wakes immediately on every normal completion even while sibling runs!
+		one := 1
+		if c, r := env.doAPI(t, http.MethodPatch, "/api/settings/companion", protocol.UpdateCompanionSettingsRequest{
+			WakeBatchThreshold: &one,
+		}, nil); c != http.StatusOK {
+			t.Fatalf("PATCH wakeBatchThreshold=1 = %d: %s", c, string(r))
+		}
+		i1ID, dfI1 := spawnWatched("Immediate I1")
+		i2ID, dfI2 := spawnWatched("Immediate I2")
+		finishAttemptWithReply(t, env, dfI1, "prov_i1", "IMMEDIATE_I1_DONE", protocol.AttemptSucceeded)
+		dfHebiI1 := col.waitTask(t, hebiID, 6*time.Second)
+		if !strings.Contains(dfHebiI1.Prompt, i1ID) || !strings.Contains(dfHebiI1.Prompt, "IMMEDIATE_I1_DONE") {
+			t.Fatalf("expected threshold=1 to wake immediately for I1, got:\n%s", dfHebiI1.Prompt)
+		}
+		finishAttemptWithReply(t, env, dfHebiI1, "prov_hebi_1", "handled I1", protocol.AttemptSucceeded)
+		finishAttemptWithReply(t, env, dfI2, "prov_i2", "IMMEDIATE_I2_DONE", protocol.AttemptSucceeded)
+		dfHebiI2 := col.waitTask(t, hebiID, 6*time.Second)
+		if !strings.Contains(dfHebiI2.Prompt, i2ID) {
+			t.Fatalf("expected threshold=1 to wake immediately for I2, got:\n%s", dfHebiI2.Prompt)
+		}
+		finishAttemptWithReply(t, env, dfHebiI2, "prov_hebi_1", "handled I2", protocol.AttemptSucceeded)
+	})
 }

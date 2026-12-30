@@ -2194,6 +2194,7 @@ export interface Hebi8InboxItem {
 
 export interface Hebi8InboxResponse {
   items: Hebi8InboxItem[];
+  alerts?: BusAlertView[];
   maxEventSeq: number;
   unreadCount: number;
 }
@@ -3143,11 +3144,22 @@ export interface ArmSetupLinkResponse {
 export interface CompanionSettingsView {
   displayName: string;
   avatarSha256?: string;
+  wakeBatchThreshold?: number;
 }
 
 export interface UpdateCompanionSettingsRequest {
   displayName?: string | null;
   avatarSha256?: string | null;
+  wakeBatchThreshold?: number | null;
+}
+
+export interface ResolveBusAlertRequest {
+  alertKey?: string;
+  taskId?: string;
+}
+
+export interface ResolveBusAlertResponse {
+  resolvedCount: number;
 }
 
 export interface VoiceSettingsView {

@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	companionSettingsKey         = "companion_settings"
-	maxCompanionDisplayNameRunes = 32
+	companionSettingsKey           = "companion_settings"
+	maxCompanionDisplayNameRunes   = 32
+	maxCompanionWakeBatchThreshold = 20
 )
 
 // ErrInvalidAvatarBlob indicates an invalid or nonexistent SHA-256 avatar blob reference.
@@ -68,6 +69,11 @@ func normalizeCompanionSettingsView(v protocol.CompanionSettingsView) protocol.C
 	if v.AvatarSha256 != "" && !isLowercaseSHA256Hex(v.AvatarSha256) {
 		v.AvatarSha256 = ""
 	}
+	if v.WakeBatchThreshold <= 0 {
+		v.WakeBatchThreshold = protocol.DefaultCompanionWakeBatchThreshold
+	} else if v.WakeBatchThreshold > maxCompanionWakeBatchThreshold {
+		v.WakeBatchThreshold = maxCompanionWakeBatchThreshold
+	}
 	return v
 }
 
@@ -75,7 +81,7 @@ func loadCompanionSettingsTx(ctx context.Context, tx *sql.Tx) (protocol.Companio
 	var raw string
 	err := tx.QueryRowContext(ctx, `SELECT value_json FROM hub_settings WHERE key = ?`, companionSettingsKey).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return protocol.CompanionSettingsView{DisplayName: protocol.DefaultCompanionDisplayName}, nil
+		return normalizeCompanionSettingsView(protocol.CompanionSettingsView{DisplayName: protocol.DefaultCompanionDisplayName}), nil
 	}
 	if err != nil {
 		return protocol.CompanionSettingsView{}, err
@@ -148,7 +154,13 @@ func (s *Store) UpdateCompanionSettings(
 				cur.AvatarSha256 = sha
 			}
 		}
-		cur.DisplayName = NormalizeCompanionDisplayName(cur.DisplayName)
+		if req.WakeBatchThreshold != nil {
+			if *req.WakeBatchThreshold < 1 || *req.WakeBatchThreshold > maxCompanionWakeBatchThreshold {
+				return fmt.Errorf("%w: wakeBatchThreshold must be between 1 and %d", ErrInvalidInput, maxCompanionWakeBatchThreshold)
+			}
+			cur.WakeBatchThreshold = *req.WakeBatchThreshold
+		}
+		cur = normalizeCompanionSettingsView(cur)
 
 		if cur.AvatarSha256 != prevAvatar {
 			if prevAvatar != "" {
@@ -182,8 +194,9 @@ func (s *Store) UpdateCompanionSettings(
 			Kind:       protocol.EventCompanionSettingsChanged,
 			Visibility: protocol.VisibilityTimeline,
 			Payload: map[string]any{
-				"displayName":  cur.DisplayName,
-				"avatarSha256": cur.AvatarSha256,
+				"displayName":        cur.DisplayName,
+				"avatarSha256":       cur.AvatarSha256,
+				"wakeBatchThreshold": cur.WakeBatchThreshold,
 			},
 			CreatedAt: now,
 		})

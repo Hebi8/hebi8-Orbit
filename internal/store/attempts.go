@@ -281,11 +281,16 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 				WHERE inbox_id = ? AND state = 'open'
 			`, now, now, "inb:blk:"+lastAtt.AttemptID)
 		}
-		if p.ActorKind == protocol.ActorHuman {
+		if p.ActorKind == protocol.ActorHuman && p.TriggerKind != protocol.TriggerVoicePrewarm {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE tasks SET auto_hop_count = 0, bg_wake_jobs_json = '[]', trace_id = ? WHERE task_id = ?
 			`, newTraceID(), p.TaskID); err != nil {
 				return err
+			}
+			if alertEvs, aErr := resolveTaskOpenBusAlertsTx(ctx, tx, p.TaskID, p.ActorKind, p.ActorID, now); aErr != nil {
+				return aErr
+			} else if len(alertEvs) > 0 {
+				events = append(events, alertEvs...)
 			}
 		}
 

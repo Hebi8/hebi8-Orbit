@@ -72,7 +72,7 @@ v0.3.7 已收口工作区启动快照、停滞 WebSocket 恢复、鉴权 `sha256
 
 **连续性与真值时间线注入微条**　原右侧「生效决策与连续性」账本及静态工作视图弹窗已下线（见 [连续性契约](../architecture/context-continuity.md)）。普通会话与 Hebi8 主线仅在 Runner 实际向底层驱动派发上下文注入块（`<cross_adapter_delta>`、`<session_recovery_opening>`、`<hebi8_fold_opening>`）时，由 `attempt.state_changed` 附带 `contextInjection` 元数据，时间线在对应回合顶部渲染默认收起的低刺激单行 `ContextInjectionRail`（展示中文类型文案、可选适配器/原因及 `<N> units`，点击原位展开正文；热复用未发生注入时零 DOM 占位）。
 
-**参与信箱**　`PAPage` 在 Composer 上方与「快速汇总」分列，顶栏仍只有树入口。以 `GET /api/hebi8/inbox` 的 `unreadCount` 决定折叠入口，展开按服务端顺序列标题、子会话归属、`lastSummary` 与跳转。点标题直达 `#/t/<taskId>`，不隐式 ACK。每行「已阅」发 `POST /api/hebi8/inbox/ack`，体为 `{taskIds:[taskId],upToSeq:lastEventSeq}`，整批用 `{upToSeq:maxEventSeq}`。成功刷新 inbox 和 main，绝不发送 brief、followup 或唤醒，H+1 保持未读。`advanceHebi8BusInboxCursor` 逐条校验镜像的任务 ID 与事件序号，只推进连续已确认前缀，不越过另一任务的较早未读项。主库逐任务 ACK 为准，镜像仍为 `wake_mode=never`。休眠时可读不可确认。
+**参与信箱与总线告警消除**　`PAPage` 永久移除 Composer 上方的「快速汇总」与折叠信箱条，将 **「信箱」** 收口至顶栏右上（紧邻上下文节点树图标，扁平计数微标展示 `unreadCount + openAlerts`，归零留白），点击在右侧互斥抽屉中展开 `Hebi8Inbox`。抽屉拉取 `GET /api/hebi8/inbox?all=1`，仅包含已订阅/监听/入站流顶层会话（排除未订阅子会话）及未解除总线告警（提供一键「消除」调 `POST /api/v1/bus/alerts/resolve`），并提供 `未读` / `最近已读` 分段切换。点标题直达 `#/t/<taskId>`，不隐式 ACK。每行「已阅」发 `POST /api/hebi8/inbox/ack`（`{taskIds:[taskId],upToSeq:lastEventSeq}`），顶栏「全部已阅」用 `{upToSeq:maxEventSeq}`。成功刷新 inbox 和 main，绝不发送 brief、followup 或唤醒，H+1 保持未读。`advanceHebi8BusInboxCursor` 逐条校验镜像的任务 ID 与事件序号，只推进连续已确认前缀，不越过另一任务的较早未读项。主库逐任务 ACK 为准，镜像仍为 `wake_mode=never`。休眠与断连时可读可跳转，禁用已阅与消除写操作。
 
 **协作子会话**　非 Hebi8、未归档的顶层任务在 `RightCard` 区标题旁提供「新建」，零子会话也可用。展开同级表单，使用现有 `POST /api/tasks/{taskId}/children` 与 `CreateChildTaskRequest`。必填 goal，沿用项目/机器/Agent 选择器。可选项如下。
 
@@ -268,7 +268,7 @@ pending 显示防抖/退避剩余 `max(0, availableAtMs − now)`，到零仅表
 
 - 信箱按标题列 `running | idle | detached`、`wakePolicy`、未读直达数、活跃订阅数、积压条目数。展开按 topic 显示 `wakeMode/wakeFilter/cursorSeq/cursorLag`，点击未读取[只读详情](#peek)。直达与 feed 分栏，避免把订阅积压算成直达未读。
 - 入站流按实际入库顺序倒序，列 `topicId/severity/title/publishedAt/dedupKey`。允许过滤当前样本和复制去重键，不显示原始 payload。即使没有订阅、已读或被抑制唤醒，已落库事件仍可查。immediate Webhook 走直达，不能从 feed 缺席推断未到。
-- 「防环告警」列出 `bus.alert` 的触发时间、原因、受影响任务、ticketId、摘要、跳数与 trace（有则显示）。`auto_hop_count >= 5` 时 Hub 熔断对应消息并设 `no_wake=true`，保留 unread。用「查看会话」核查，不自动重置跳数或重投。普通静默广播也可能 no_wake，不能据此认定熔断。
+- 「防环告警」列出 `bus.alert` 的触发时间、原因、受影响任务、ticketId、摘要、跳数与 trace（有则显示）。`auto_hop_count >= 5` 时 Hub 熔断对应消息并设 `no_wake=true`，保留 unread。用「查看会话」核查，并对仍未解除的告警提供一键「消除」（`POST /api/v1/bus/alerts/resolve`，在 `Umbra` / `Coasting` 禁用），不自动重置跳数或重投。普通静默广播也可能 no_wake，不能据此认定熔断。
 
 <a id="preview"></a>
 ### 3.4 Workbench Preview 与验收数据
@@ -470,7 +470,7 @@ interface RunnerSpoolView {
 | `recentAlerts` | 见下文实际事件映射。最近 30 条外加仍 open 的告警，按 alertKey 去重、seq 降序。 |
 | `runnerSpools` | 与 Wave 1 机器行同一来源，按 machineId 排，不向 Runner 发额外查询。 |
 
-**告警识别**　`bus.alert` 是产品分类。现有 `internal/store/bus.go::RecordTaskBusAlert` 写 `events.kind='task.blocked'`、`actor_id='bus-bridge'`、`visibility='inbox'`，不能查一个不存在的 EventKind。读取 `payload_json.alertKey/inboxId/reason/title/summary/ticketId/msgIds/autoHopCount/traceId`，按 inboxId 左联 `inbox_items.inbox_id` 得 open。只取 `hop_ttl_circuit_breaker` 与 `wake_ticket_dead_letter`。熔断项按 open 计入 needs-you，死信按票据状态计入 failed。浏览不关闭 inbox。Hub 现有事件不带逐条 no_wake 写回结果，须检查消息本身，不能伪造确认。
+**告警识别**　`bus.alert` 是产品分类。现有 `internal/store/bus.go::RecordTaskBusAlert` 写 `events.kind='task.blocked'`、`actor_id='bus-bridge'`、`visibility='inbox'`，不能查一个不存在的 EventKind。读取 `payload_json.alertKey/inboxId/reason/title/summary/ticketId/msgIds/autoHopCount/traceId`，按 inboxId 左联 `inbox_items.inbox_id` 得 open。涵盖 `hop_ttl_circuit_breaker`、`wake_ticket_dead_letter` 与 `bg_wake_circuit_breaker`。熔断项按 open 计入 needs-you，死信按票据状态计入 failed。浏览不关闭 inbox；显式调用 `POST /api/v1/bus/alerts/resolve`（或 `bus_read` 消费对应消息时自动解除相关 hop 告警）可将未解除告警关闭并广播 `bus.state_changed`。Hub 现有事件不带逐条 no_wake 写回结果，须检查消息本身，不能伪造确认。
 
 **降级**　`--disable-bus` 返回 HTTP 200、`busStatus.enabled=false, healthy=false`，不发 daemon 请求。Hub 侧 presence、门闩、审查、批次、边、历史告警、Runner 信息照常返回。daemon 数组为空，对应 counts 数值省略。`unavailable` 取未能采样的分区名 `wakeTickets/mailboxes/subscriptions/recentFeedItems/rss`，正常为 []。启用但探活失败时保留 enabled、记录健康失败，同样保留 Hub 投影。探活正常而单个读取失败只标对应分区，订阅失败时省略信箱的订阅数与 lag。前端按分区保留旧数据并标过期，不把未知计为 0。围栏可健康且只读。Hub 自身查询失败走 500 `ERR_BUS_BACKPLANE`，不拼造健康快照。
 

@@ -3,7 +3,10 @@ package hub
 import (
 	"cmp"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -40,6 +43,50 @@ func (s *Server) handleBusBackplane(w http.ResponseWriter, r *http.Request) {
 	}
 	out.SampledAt = time.Now().UnixMilli()
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleBusResolveAlert(w http.ResponseWriter, r *http.Request) {
+	var req protocol.ResolveBusAlertRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
+		return
+	}
+	resp, events, err := s.store.ResolveBusAlerts(r.Context(), req, actorKindFromContext(r.Context()), actorFromContext(r.Context()))
+	if errors.Is(err, store.ErrInvalidInput) {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "ERR_BUS_ALERT_RESOLVE", err.Error())
+		return
+	}
+	if len(events) > 0 {
+		s.broker.Broadcast(events...)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) resolveBusReadHopAlerts(ctx context.Context, taskID, reqMsgID string, resp busReadMessagesResponse) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	msgIDs := make([]string, 0, len(resp.MarkedReadIDs)+len(resp.Messages)+1)
+	msgIDs = append(msgIDs, resp.MarkedReadIDs...)
+	if reqMsgID = strings.TrimSpace(reqMsgID); reqMsgID != "" && len(resp.Messages) > 0 {
+		msgIDs = append(msgIDs, reqMsgID)
+		for _, m := range resp.Messages {
+			if id := strings.TrimSpace(m.MsgID); id != "" {
+				msgIDs = append(msgIDs, id)
+			}
+		}
+	}
+	if len(msgIDs) == 0 {
+		return
+	}
+	if n, events, err := s.store.ResolveTaskHopAlertsForMessages(ctx, taskID, msgIDs); err == nil && n > 0 && len(events) > 0 {
+		s.broker.Broadcast(events...)
+	}
 }
 
 // Status contains private connection details and raw transport errors. Only project safe fields.

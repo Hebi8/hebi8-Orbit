@@ -1493,16 +1493,24 @@ func (s *Server) handleBusRead(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "mailbox_id (or task_id) is required")
 		return
 	}
-	if tid, isTask := parseTaskMailboxID(mb); isTask {
-		unlockMailbox := s.bus.lockTaskMailbox(tid)
+	taskID, isTask := parseTaskMailboxID(mb)
+	if isTask {
+		unlockMailbox := s.bus.lockTaskMailbox(taskID)
 		defer unlockMailbox()
 	}
+	reqMsgID := strings.TrimSpace(req.MsgID)
 	status, data, err := s.bus.doRawJSON(r.Context(), http.MethodPost, "/v1/messages/read", busReadMessagesRequest{
 		MailboxID:   mb,
 		Limit:       req.Limit,
 		IncludeRead: req.IncludeRead,
-		MsgID:       strings.TrimSpace(req.MsgID),
+		MsgID:       reqMsgID,
 	})
+	if err == nil && isTask && status >= 200 && status < 300 && len(data) > 0 {
+		var readResp busReadMessagesResponse
+		if json.Unmarshal(data, &readResp) == nil {
+			s.resolveBusReadHopAlerts(r.Context(), taskID, reqMsgID, readResp)
+		}
+	}
 	s.proxyBusRawResponse(w, status, data, err)
 }
 

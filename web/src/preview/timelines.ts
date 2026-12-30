@@ -235,6 +235,7 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   }
 
   const parent = addTask(mainId, 'orbit', '个人 ADE 视觉与无感漫游', '切换网络时，让我能接着读刚才的内容。', 'in_review', 3);
+  parent.task.humanSubscribed = true;
   parent.sources = [
     { sourceId: 'decision', projectId: 'orbit', taskId: mainId, kind: 'h8s', label: '漫游时保留已读内容', uriOrRef: 'note://roaming', createdAt: now - 420_000 },
     { sourceId: 'transcript', projectId: 'orbit', taskId: mainId, kind: 'h8c', label: '双栏对齐讨论', uriOrRef: 'h8c://mac-node/agent:orbit:layout#id42', createdAt: now - 390_000 },
@@ -610,6 +611,7 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   );
 
   const folder = addTask('field', 'notes', '整理沿岸观测手记', '把沿岸观测整理成一篇手记，并把潮位数据单独保留。', 'in_review', 18);
+  folder.task.humanSubscribed = true;
   turn(folder, folder.task.goal, '## 潮水退去以后\n\n将三次观测按潮位排序，合并了重复的地点描述。手记和原始数据分别保存在当前目录中。', {
     tokenUsage: { input: 8_400, cachedRead: 5_600, output: 620 },
     folderChanges: { totalAdds: 23, totalDels: 6, files: [
@@ -618,6 +620,7 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
     ] },
   });
   const approval = addTask('tides', 'atlas', '更新潮汐采样表', '检查并合入本周新增的采样点。', 'waiting_approval', 8);
+  approval.task.humanSubscribed = true;
   const pending = turn(approval, approval.task.goal, '采样点已核对，等待确认写入汇总表。', { state: 'waiting_approval', finishedAt: null });
   approval.task.activeAttemptId = pending.attemptId;
   approval.task.activeAttemptState = 'waiting_approval';

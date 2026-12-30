@@ -1573,6 +1573,7 @@ func (s *Server) cancelTaskInternalWithGuards(ctx context.Context, taskID, actor
 			s.idleCloseSettledReviewGateHelpersForTask(ctx, sid)
 		}
 		s.triggerChildNotificationDrainAsync()
+		s.maybeFlushBatchedDelegationsForHebi8(ctx)
 	}
 
 	cancelSent := false
@@ -2169,6 +2170,7 @@ func (s *Server) handleArchiveTask(w http.ResponseWriter, r *http.Request) {
 		s.idleCloseSettledReviewGateHelpersForTask(r.Context(), aid)
 	}
 	s.triggerChildNotificationDrainAsync()
+	s.maybeFlushBatchedDelegationsForHebi8(r.Context())
 	writeJSON(w, http.StatusOK, protocol.ArchiveTaskResponse{Task: task})
 }
 
@@ -2231,6 +2233,7 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 	s.broadcastBgCancelTasks(syncIDs, "task deleted")
 	s.syncBusTaskTreeFromStore(r.Context(), syncIDs)
 	s.triggerChildNotificationDrainAsync()
+	s.maybeFlushBatchedDelegationsForHebi8(r.Context())
 	writeJSON(w, http.StatusOK, protocol.DeleteTaskResponse{
 		TaskID:    taskID,
 		ProjectID: projectID,

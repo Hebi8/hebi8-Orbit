@@ -124,12 +124,72 @@ func TestHopTTLCircuitBreakerAndClaimCheckTruncation(t *testing.T) {
 	// Task B MUST NOT have been woken!
 	assertNoDispatchForTask(t, env, respB.Task.TaskID, 400*time.Millisecond)
 
-	// Unread message must still be preserved (consume_items=false) in Task B's mailbox!
+	// Open Hop-TTL alert MUST surface in both /api/v1/bus/backplane and /api/hebi8/inbox!
+	bpCode, bpRaw := env.doAPI(t, http.MethodGet, "/api/v1/bus/backplane", nil, nil)
+	var bpResp protocol.BusBackplaneResponse
+	if bpCode != http.StatusOK || json.Unmarshal(bpRaw, &bpResp) != nil {
+		t.Fatalf("GET /api/v1/bus/backplane = %d: %s", bpCode, string(bpRaw))
+	}
+	ibCode, ibRaw := env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
+	var ibResp protocol.Hebi8InboxResponse
+	if ibCode != http.StatusOK || json.Unmarshal(ibRaw, &ibResp) != nil {
+		t.Fatalf("GET /api/hebi8/inbox = %d: %s", ibCode, string(ibRaw))
+	}
+	foundBackplaneHop, foundInboxHop := false, false
+	for _, a := range bpResp.RecentAlerts {
+		if a.TaskID == respB.Task.TaskID && a.Reason == "hop_ttl_circuit_breaker" && a.Open {
+			foundBackplaneHop = true
+		}
+	}
+	for _, a := range ibResp.Alerts {
+		if a.TaskID == respB.Task.TaskID && a.Reason == "hop_ttl_circuit_breaker" && a.Open {
+			foundInboxHop = true
+		}
+	}
+	if !foundBackplaneHop || !foundInboxHop {
+		t.Fatalf("expected open hop_ttl_circuit_breaker alert in backplane (%v) and hebi8 inbox (%v)", foundBackplaneHop, foundInboxHop)
+	}
+
+	// Unread message must still be preserved (consume_items=false) in Task B's mailbox,
+	// AND reading it via /api/v1/bus/read auto-resolves the Hop-TTL alert!
 	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/read", map[string]any{
 		"mailbox_id": respB.Task.TaskID,
 	}, nil)
 	if code != http.StatusOK || !strings.Contains(string(raw), "5th consecutive autonomous hop") {
 		t.Fatalf("expected unread message preserved after Hop-TTL block, got %d: %s", code, string(raw))
+	}
+	ibCode, ibRaw = env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
+	var ibAfterRead protocol.Hebi8InboxResponse
+	_ = json.Unmarshal(ibRaw, &ibAfterRead)
+	for _, a := range ibAfterRead.Alerts {
+		if a.TaskID == respB.Task.TaskID && a.Reason == "hop_ttl_circuit_breaker" && a.Open {
+			t.Fatalf("expected bus_read to auto-resolve Hop-TTL alert on %s, still open: %+v", respB.Task.TaskID, a)
+		}
+	}
+
+	// Verify POST /api/v1/bus/alerts/resolve resolves an open dead-letter alert and rejects empty payload.
+	if _, err := env.st.RecordTaskBusAlert(ctx, respB.Task.TaskID, "dlq:wt_resolve_api_1", "DLQ", "dead letter", map[string]any{
+		"reason": "wake_ticket_dead_letter", "ticketId": "wt_resolve_api_1",
+	}); err != nil {
+		t.Fatalf("RecordTaskBusAlert dlq: %v", err)
+	}
+	if badCode, _ := env.doAPI(t, http.MethodPost, "/api/v1/bus/alerts/resolve", protocol.ResolveBusAlertRequest{}, nil); badCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on empty /api/v1/bus/alerts/resolve, got %d", badCode)
+	}
+	rCode, rRaw := env.doAPI(t, http.MethodPost, "/api/v1/bus/alerts/resolve", protocol.ResolveBusAlertRequest{
+		AlertKey: "dlq:wt_resolve_api_1",
+	}, nil)
+	var resolveResp protocol.ResolveBusAlertResponse
+	if rCode != http.StatusOK || json.Unmarshal(rRaw, &resolveResp) != nil || resolveResp.ResolvedCount != 1 {
+		t.Fatalf("POST /api/v1/bus/alerts/resolve = %d: %s", rCode, string(rRaw))
+	}
+	ibCode, ibRaw = env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
+	var ibAfterResolve protocol.Hebi8InboxResponse
+	_ = json.Unmarshal(ibRaw, &ibAfterResolve)
+	for _, a := range ibAfterResolve.Alerts {
+		if a.AlertKey == "dlq:wt_resolve_api_1" {
+			t.Fatalf("expected resolved DLQ alert absent from /api/hebi8/inbox alerts, got %+v", a)
+		}
 	}
 
 	// 3. Human intervention resets Task A's auto_hop_count back to 0!
@@ -220,13 +280,38 @@ func TestHopTTLCircuitBreakerAndClaimCheckTruncation(t *testing.T) {
 		if bgAlertCnt == 0 {
 			t.Fatalf("expected open task_blocked inbox alert on 9th bg wake")
 		}
+		// bg_wake_circuit_breaker MUST appear in /api/v1/bus/backplane and /api/hebi8/inbox!
+		bpC, bpR := env.doAPI(t, http.MethodGet, "/api/v1/bus/backplane", nil, nil)
+		var bpBG protocol.BusBackplaneResponse
+		_ = json.Unmarshal(bpR, &bpBG)
+		ibC, ibR := env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
+		var ibBG protocol.Hebi8InboxResponse
+		_ = json.Unmarshal(ibR, &ibBG)
+		foundBGBackplane, foundBGInbox := false, false
+		for _, a := range bpBG.RecentAlerts {
+			if a.TaskID == taskC && a.Reason == "bg_wake_circuit_breaker" && a.Open {
+				foundBGBackplane = true
+			}
+		}
+		for _, a := range ibBG.Alerts {
+			if a.TaskID == taskC && a.Reason == "bg_wake_circuit_breaker" && a.Open {
+				foundBGInbox = true
+			}
+		}
+		if bpC != http.StatusOK || ibC != http.StatusOK || !foundBGBackplane || !foundBGInbox {
+			t.Fatalf("expected open bg_wake_circuit_breaker in backplane (%v) and inbox (%v)", foundBGBackplane, foundBGInbox)
+		}
 
-		// Human followup resets bg wake counter -> Task C runs and returns idle; Job #10 wakes cleanly!
+		// Human followup resets bg wake counter AND auto-resolves the open bg_wake_circuit_breaker alert!
 		code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskC+"/followup", protocol.FollowupTaskRequest{
 			Message: "Human resets bg wake budget",
 		}, nil)
 		if code != http.StatusCreated {
 			t.Fatalf("human followup C = %d: %s", code, string(raw))
+		}
+		_ = env.st.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_items WHERE task_id = ? AND inbox_id GLOB 'inb:bus:*' AND state = 'open'`, taskC).Scan(&bgAlertCnt)
+		if bgAlertCnt != 0 {
+			t.Fatalf("expected human followup to auto-resolve bg_wake_circuit_breaker alert, got open=%d", bgAlertCnt)
 		}
 		dfReset := env.waitDispatchForTask(t, taskC, 5*time.Second)
 
@@ -469,7 +554,12 @@ func TestMixedHopWakeSubsetAckDeferOnlyAndClaimCheckMsgID(t *testing.T) {
 		t.Fatalf("expected exact full body for msg_id=%s beyond 100-msg window, got len=%d", longResp.Message.MsgID, len(exactRead.Messages))
 	}
 
-	// Also verify blocked hop=5 message is still retrievable by exact msg_id!
+	// Also verify blocked hop=5 message is still retrievable by exact msg_id AND resolves the open Hop-TTL alert!
+	var hopOpenBefore int
+	_ = env.st.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_items WHERE task_id = ? AND inbox_id GLOB 'inb:bus:hop:*' AND state = 'open'`, taskB.Task.TaskID).Scan(&hopOpenBefore)
+	if hopOpenBefore == 0 {
+		t.Fatalf("expected open hop alert on taskB before bus_read(msg_id)")
+	}
 	code, raw = env.doRunnerDelegate(t, "bus-read", map[string]any{
 		"callerTaskId":    taskB.Task.TaskID,
 		"callerAttemptId": dfB3.AttemptID,
@@ -477,6 +567,11 @@ func TestMixedHopWakeSubsetAckDeferOnlyAndClaimCheckMsgID(t *testing.T) {
 	})
 	if code != http.StatusOK || !strings.Contains(string(raw), "BLOCKED_HOP5_MESSAGE") {
 		t.Fatalf("expected manual bus_read(msg_id) to inspect blocked hop5 message, got %d: %s", code, string(raw))
+	}
+	var hopOpenAfter int
+	_ = env.st.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_items WHERE task_id = ? AND inbox_id GLOB 'inb:bus:hop:*' AND state = 'open'`, taskB.Task.TaskID).Scan(&hopOpenAfter)
+	if hopOpenAfter != 0 {
+		t.Fatalf("expected runner delegate bus_read(msg_id) to auto-resolve Hop-TTL alert on taskB, got open=%d", hopOpenAfter)
 	}
 
 	// Fix #5: Finish Task B into AttemptNeedsVerification -> send urgent message -> WakeClaimLoop defers with defer_only=true

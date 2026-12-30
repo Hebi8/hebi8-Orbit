@@ -469,3 +469,50 @@ func TestStore_WakeGateFailureShortCircuitInvariants(t *testing.T) {
 		t.Fatalf("expected EvaluateArmedWakeGatesForPresence to trigger deferred short-circuit gate, got %+v err=%v", woken, err)
 	}
 }
+
+func TestStore_CountOtherPendingDelegationEdges(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := openTestStore(t)
+
+	hebi8, _, err := st.EnsureHebi8MainTask(ctx, protocol.AdapterAgy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkWatched := func(title string) string {
+		t.Helper()
+		cr, err := st.CreateTask(ctx, store.CreateTaskParams{
+			ProjectID: "proj-a", Title: title, Goal: title, MachineID: "hub-node", Adapter: protocol.AdapterAgy,
+			DelegatedByTaskID: hebi8.TaskID, NotifyUpstream: true, ActorKind: protocol.ActorPA, CreatedBy: protocol.TaskCreatedByPA,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cr.Task.TaskID
+	}
+	t1, t2, t3, t4 := mkWatched("W1"), mkWatched("W2"), mkWatched("W3"), mkWatched("W4")
+	var e1, e2 string
+	_ = st.ReadDB().QueryRowContext(ctx, `SELECT edge_id FROM wakeup_edges WHERE from_task_id = ? AND kind = 'delegation'`, t1).Scan(&e1)
+	_ = st.ReadDB().QueryRowContext(ctx, `SELECT edge_id FROM wakeup_edges WHERE from_task_id = ? AND kind = 'delegation'`, t2).Scan(&e2)
+
+	// Mark t2 fired & undelivered (still pending), archive t3 (excluded), idle-cancel t4 (excluded).
+	if _, err := st.WriteDB().ExecContext(ctx, `UPDATE wakeup_edges SET state = 'fired', bus_delivered = 0 WHERE edge_id = ?`, e2); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.ArchiveTask(ctx, t3, "human"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CancelIdleTaskWithGuard(ctx, t4, "human", "cancel", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := st.CountOtherPendingDelegationEdges(ctx, hebi8.TaskID, e1); err != nil || got != 1 {
+		t.Fatalf("CountOtherPendingDelegationEdges(exclude e1) = (%d, %v), want 1 (only t2)", got, err)
+	}
+	if err := st.MarkWakeupEdgeBusDelivered(ctx, e2); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.CountOtherPendingDelegationEdges(ctx, hebi8.TaskID, e1); err != nil || got != 0 {
+		t.Fatalf("CountOtherPendingDelegationEdges after e2 delivered = (%d, %v), want 0", got, err)
+	}
+}

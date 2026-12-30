@@ -43,6 +43,8 @@ export function TaskSubscriptionBell({
     try {
       const res = await api.updateTaskSubscription(task.taskId, next);
       patchHumanNotifyAcrossCaches(qc, res);
+      void qc.invalidateQueries({ queryKey: ['hebi8-inbox'] });
+      void qc.invalidateQueries({ queryKey: ['hebi8-main'] });
       if (res.humanAckSeq > 0) {
         humanNotifications.markNotified(task.taskId, res.humanAckSeq);
       }

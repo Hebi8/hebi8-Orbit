@@ -70,22 +70,17 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-test('Hebi8 appends a quick brief once and direct sending leaves the current draft intact', async () => {
+test('Hebi8 removes dynamic prompt/inbox bars above composer and opens right-dock mailbox without mutating draft', async () => {
   const send = vi.spyOn(api, 'followup');
   await draw(h(PAPage, { boot }));
+  expect(get('.h8-prompt-bar')).toBeNull();
+  expect(get('.h8-inbox-bar')).toBeNull();
+  expect(get('.h8-inbox-badge')?.textContent).toBe('6');
   await input('保留这段文字');
-  await click(get('.h8-prompt-chip'));
-  const combined = get('textarea').value;
-  expect(combined).toMatch(/^保留这段文字\n请帮我快速汇总/);
-  expect(document.activeElement).toBe(get('textarea'));
-  await click(get('.h8-prompt-chip'));
-  expect(get('textarea').value).toBe(combined);
+  await click(get('[aria-label="信箱"]'));
+  expect(get('.h8-mailbox-drawer')).not.toBeNull();
+  expect(get('textarea').value).toBe('保留这段文字');
   expect(send).not.toHaveBeenCalled();
-  await input('发送后保留');
-  await click(get('.h8-prompt-send'));
-  await tick();
-  expect(send).toHaveBeenCalledWith('hebi8', { mode: 'queue', message: combined.split('\n')[1] });
-  expect(get('textarea').value).toBe('发送后保留');
 });
 
 test('Hebi8 starts main, timeline and raw in parallel with display-only prose and composer before responses', async () => {
@@ -145,6 +140,7 @@ test('uncached child page and drawer use cached title, breadcrumb, status and th
   const parent = boot.activeTasks.find((t) => t.taskId === 'lunar');
   const tl = await api.getTaskTimeline(child.taskId);
   boot.activeTasks = boot.activeTasks.filter((t) => t.taskId !== child.taskId);
+  boot.openInboxItems = boot.openInboxItems.filter((i) => i.taskId !== child.taskId);
   qc.setQueryData(['task-children', 'lunar', 'active'], children);
   const pending = delay('getTaskTimeline');
   await draw(h(SessionPage, { taskId: child.taskId, boot }));
@@ -250,7 +246,7 @@ test.each(['success', 'failure', 'consumed'])('approval stays honest while submi
     await tick();
     expect(read.spy).toHaveBeenCalledOnce();
     expect(qc.getQueryData(recent)[0].state).toBe('approved_pending_delivery');
-    expect(qc.getQueryData(['bootstrap']).openInboxItems).toEqual([]);
+    expect(qc.getQueryData(['bootstrap']).openInboxItems.some((i) => i.refId === approval.approvalId)).toBe(false);
     expect(get('.nt.ap .receipt-stage2')).not.toBeNull();
   } else {
     if (outcome === 'consumed') {
@@ -262,7 +258,7 @@ test.each(['success', 'failure', 'consumed'])('approval stays honest while submi
     expect(store.getState().toast.tone).toBe('err');
     if (outcome === 'consumed') {
       expect(qc.getQueryData(key).approvals[0].state).toBe('consumed_allowed');
-      expect(qc.getQueryData(['bootstrap']).openInboxItems).toEqual([]);
+      expect(qc.getQueryData(['bootstrap']).openInboxItems.some((i) => i.refId === approval.approvalId)).toBe(false);
       expect(get('.nt.ap')).toBeNull();
     } else {
       expect(qc.getQueryData(key)).toEqual(tl);
@@ -509,7 +505,7 @@ test('a consumed approval stays out of the inbox after timeline eviction and a l
   qc.removeQueries({ queryKey: timelineKey('tides') });
   applyAuthoritativeApproval(qc, { ...approval, state: 'consumed_allowed' });
   rollback();
-  expect(qc.getQueryData(['bootstrap']).openInboxItems).toEqual([]);
+  expect(qc.getQueryData(['bootstrap']).openInboxItems.some((i) => i.refId === approval.approvalId)).toBe(false);
   expect(qc.getQueryData(['approvals', 'recent'])[0].state).toBe('consumed_allowed');
 });
 

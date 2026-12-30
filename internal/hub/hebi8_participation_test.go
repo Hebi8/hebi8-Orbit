@@ -150,7 +150,7 @@ func TestHebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
 	// 4. Verify ZERO empty wakes on Hebi8!
 	col.assertNoTask(t, hebi8TaskID, 400*time.Millisecond)
 
-	// 5. Verify GET /api/hebi8/inbox contains ONLY [T_urgent, T_top, C1] (in priority order) and NEVER C2!
+	// 5. Verify GET /api/hebi8/inbox contains ONLY top-level subscribed [T_urgent, T_top] (filtering out child C1 & C2)!
 	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
 	if code != http.StatusOK {
 		t.Fatalf("GET /api/hebi8/inbox = %d: %s", code, string(raw))
@@ -159,8 +159,8 @@ func TestHebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
 	if err := json.Unmarshal(raw, &inboxResp); err != nil {
 		t.Fatalf("decode /api/hebi8/inbox: %v", err)
 	}
-	if inboxResp.UnreadCount != 3 || len(inboxResp.Items) != 3 {
-		t.Fatalf("expected 3 unread participated items (T_urgent, T_top, C1; excluding C2), got %+v", inboxResp)
+	if inboxResp.UnreadCount != 2 || len(inboxResp.Items) != 2 {
+		t.Fatalf("expected 2 unread top-level subscribed items (T_urgent, T_top; excluding child C1 and C2), got %+v", inboxResp)
 	}
 	if inboxResp.Items[0].TaskID != tUrgent.Task.TaskID {
 		t.Fatalf("expected waiting_approval task %s ranked first, got %+v", tUrgent.Task.TaskID, inboxResp.Items)
@@ -175,15 +175,47 @@ func TestHebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
 			}
 		case childC1.Task.TaskID:
 			foundC1 = true
-			if !it.IsChild || it.ParentTaskID != tTop.Task.TaskID {
-				t.Fatalf("expected C1 isChild=true parentTaskId=%s, got %+v", tTop.Task.TaskID, it)
-			}
 		case childC2.Task.TaskID:
 			foundC2 = true
 		}
 	}
-	if !foundTop || !foundC1 || foundC2 {
-		t.Fatalf("unexpected inbox membership: top=%v c1=%v c2=%v", foundTop, foundC1, foundC2)
+	if !foundTop || foundC1 || foundC2 {
+		t.Fatalf("unexpected inbox membership (children must be filtered out): top=%v c1=%v c2=%v", foundTop, foundC1, foundC2)
+	}
+	// Verify child C1 is STILL tracked in human_participated_tasks for child TaskSubscriptionBell OS notifications.
+	var c1Sub int
+	if err := env.st.ReadDB().QueryRowContext(ctx, `SELECT human_subscribed FROM human_participated_tasks WHERE task_id = ?`, childC1.Task.TaskID).Scan(&c1Sub); err != nil || c1Sub != 1 {
+		t.Fatalf("expected child C1 retained in human_participated_tasks with human_subscribed=1, got %d err=%v", c1Sub, err)
+	}
+
+	// Muting top-level T_top removes it from /api/hebi8/inbox — even when T_top holds an active external
+	// Bus subscription — keeping /api/hebi8/inbox, /api/hebi8/main, and /api/hebi8/inbox/ack consistent.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/subscribe", map[string]any{
+		"action":     "subscribe",
+		"mailbox_id": "task:" + tTop.Task.TaskID,
+		"topic_id":   "custom:external-watch",
+		"wake_mode":  "never",
+	}, nil)
+	if code != http.StatusOK && code != http.StatusCreated {
+		t.Fatalf("subscribe T_top external topic = %d: %s", code, string(raw))
+	}
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+tTop.Task.TaskID+"/subscription", protocol.UpdateTaskSubscriptionRequest{Subscribed: false}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("mute T_top = %d: %s", code, string(raw))
+	}
+	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
+	var mutedInbox protocol.Hebi8InboxResponse
+	_ = json.Unmarshal(raw, &mutedInbox)
+	codeMain, rawMain := env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
+	var mutedMain protocol.Hebi8MainResponse
+	_ = json.Unmarshal(rawMain, &mutedMain)
+	if codeMain != http.StatusOK || mutedInbox.UnreadCount != 1 || len(mutedInbox.Items) != 1 ||
+		mutedInbox.Items[0].TaskID != tUrgent.Task.TaskID || mutedMain.UpdatedTopLevelTaskCount != 1 {
+		t.Fatalf("expected muted T_top with external bus sub filtered consistently across inbox (%+v) and main (%d)", mutedInbox, mutedMain.UpdatedTopLevelTaskCount)
+	}
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+tTop.Task.TaskID+"/subscription", protocol.UpdateTaskSubscriptionRequest{Subscribed: true}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("resubscribe T_top = %d: %s", code, string(raw))
 	}
 
 	// Verify GET /api/hebi8/main count matches seamlessly (drives existing frontend suggestion bar).
@@ -193,8 +225,8 @@ func TestHebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
 	}
 	var mainBefore protocol.Hebi8MainResponse
 	_ = json.Unmarshal(raw, &mainBefore)
-	if mainBefore.UpdatedTopLevelTaskCount != 3 {
-		t.Fatalf("expected updatedTopLevelTaskCount=3, got %d", mainBefore.UpdatedTopLevelTaskCount)
+	if mainBefore.UpdatedTopLevelTaskCount != 2 {
+		t.Fatalf("expected updatedTopLevelTaskCount=2, got %d", mainBefore.UpdatedTopLevelTaskCount)
 	}
 
 	// Verify busd hebi8:inbox subscription stays wake_mode="never" with empty wake_filter,
@@ -276,19 +308,19 @@ func TestHebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
 	if rLen := utf8.RuneCountInString(inboxBlock); rLen > 2400 {
 		t.Fatalf("expected <hebi8_participated_inbox> <= 2400 runes, got %d", rLen)
 	}
-	if !strings.Contains(inboxBlock, tUrgent.Task.TaskID) || !strings.Contains(inboxBlock, tTop.Task.TaskID) || !strings.Contains(inboxBlock, childC1.Task.TaskID) {
-		t.Fatalf("expected T_urgent, T_top, C1 inside <hebi8_participated_inbox>, got:\n%s", inboxBlock)
+	if !strings.Contains(inboxBlock, tUrgent.Task.TaskID) || !strings.Contains(inboxBlock, tTop.Task.TaskID) {
+		t.Fatalf("expected T_urgent and T_top inside <hebi8_participated_inbox>, got:\n%s", inboxBlock)
 	}
-	if strings.Contains(inboxBlock, childC2.Task.TaskID) {
-		t.Fatalf("untouched background child C2 leaked into <hebi8_participated_inbox>:\n%s", inboxBlock)
+	if strings.Contains(inboxBlock, childC1.Task.TaskID) || strings.Contains(inboxBlock, childC2.Task.TaskID) {
+		t.Fatalf("child sessions C1/C2 must not leak into <hebi8_participated_inbox>:\n%s", inboxBlock)
 	}
 
-	// Before Hebi8 enters running: unreadCount is STILL 3.
+	// Before Hebi8 enters running: unreadCount is STILL 2.
 	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
 	var inboxBeforeRunning protocol.Hebi8InboxResponse
 	_ = json.Unmarshal(raw, &inboxBeforeRunning)
-	if inboxBeforeRunning.UnreadCount != 3 {
-		t.Fatalf("expected unreadCount=3 before Hebi8 enters running, got %d", inboxBeforeRunning.UnreadCount)
+	if inboxBeforeRunning.UnreadCount != 2 {
+		t.Fatalf("expected unreadCount=2 before Hebi8 enters running, got %d", inboxBeforeRunning.UnreadCount)
 	}
 
 	// Simulate a CONCURRENT H+1 event on T_top BEFORE Hebi8 enters running!
@@ -308,8 +340,8 @@ func TestHebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
 	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
 	var inboxAfterBareRunning protocol.Hebi8InboxResponse
 	_ = json.Unmarshal(raw, &inboxAfterBareRunning)
-	if inboxAfterBareRunning.UnreadCount != 3 {
-		t.Fatalf("bare pre-prompt running frame MUST NOT ack inbox early; got unread=%d want=3", inboxAfterBareRunning.UnreadCount)
+	if inboxAfterBareRunning.UnreadCount != 2 {
+		t.Fatalf("bare pre-prompt running frame MUST NOT ack inbox early; got unread=%d want=2", inboxAfterBareRunning.UnreadCount)
 	}
 
 	// Once the driver actually observes the prompt (ACP output event), Hub atomically acks up to H
@@ -459,7 +491,8 @@ func TestHebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
 	assertMirroredUrgentFailed(humanFailRun.Task.TaskID)
 	col.assertNoTask(t, hebi8TaskID, 400*time.Millisecond)
 
-	// 7c. Hebi8-created top-level task WITHOUT NotifyUpstream (--watch omitted) failing -> ZERO Hebi8 wake!
+	// 7c. Hebi8-created top-level task WITHOUT NotifyUpstream (--watch omitted) failing ->
+	//     NOT auto-enrolled in /api/hebi8/inbox and ZERO Hebi8 wake!
 	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
 		Title:           "Hebi8 Unwatched Top-Level Fail",
 		Goal:            "User-driven task without --watch",
@@ -475,7 +508,14 @@ func TestHebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
 		tk, err := env.st.GetTask(ctx, paUnwatched.Task.TaskID)
 		return err == nil && tk.State == protocol.TaskStateFailed
 	})
-	assertMirroredUrgentFailed(paUnwatched.Task.TaskID)
+	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/inbox?all=1", nil, nil)
+	var inboxAfterUnwatched protocol.Hebi8InboxResponse
+	_ = json.Unmarshal(raw, &inboxAfterUnwatched)
+	for _, it := range inboxAfterUnwatched.Items {
+		if it.TaskID == paUnwatched.Task.TaskID {
+			t.Fatalf("unwatched PA errand %s MUST NOT appear in /api/hebi8/inbox, got %+v", paUnwatched.Task.TaskID, inboxAfterUnwatched.Items)
+		}
+	}
 	col.assertNoTask(t, hebi8TaskID, 400*time.Millisecond)
 
 	// 8. POSITIVE CASES: explicitly watched top-level delegation (DelegatedByTaskID + NotifyUpstream=true)
@@ -501,6 +541,19 @@ func TestHebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
 	dfWatched1 := col.waitTask(t, hebi8TaskID, 8*time.Second)
 	if !strings.Contains(dfWatched1.Prompt, "ERR_INPUT_DELIVERY") || !strings.Contains(dfWatched1.Prompt, "dlv_missing_watched_undisp") {
 		t.Fatalf("expected ERR_INPUT_DELIVERY and missing delivery detail in delegation wake prompt, got:\n%s", dfWatched1.Prompt)
+	}
+	// Explicitly watched delegation task MUST appear in /api/hebi8/inbox even with human_subscribed=0.
+	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
+	var inboxWithWatched protocol.Hebi8InboxResponse
+	_ = json.Unmarshal(raw, &inboxWithWatched)
+	foundWatched1 := false
+	for _, it := range inboxWithWatched.Items {
+		if it.TaskID == paWatchedUndisp.Task.TaskID {
+			foundWatched1 = true
+		}
+	}
+	if !foundWatched1 {
+		t.Fatalf("expected watched delegation %s in /api/hebi8/inbox, got %+v", paWatchedUndisp.Task.TaskID, inboxWithWatched.Items)
 	}
 	finishAttemptWithReply(t, env, dfWatched1, "prov-hebi8-watched-1", "Noted watched pre-dispatch failure.", protocol.AttemptSucceeded)
 	col.assertNoTask(t, hebi8TaskID, 400*time.Millisecond)

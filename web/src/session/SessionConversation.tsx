@@ -267,7 +267,6 @@ export function SessionConversation({
   activeChildId,
   activeNativeMember,
   emptySlot,
-  composerTopSlot,
   onOpenReview,
   onOpenFoldNode,
   onOpenChild,
@@ -290,7 +289,6 @@ export function SessionConversation({
   activeChildId?: string;
   activeNativeMember?: string;
   emptySlot?: ReactNode;
-  composerTopSlot?: SessionComposerProps['topSlot'];
   onOpenReview?: () => void;
   onOpenFoldNode?: (nodeId: string) => void;
   onOpenChild?: (childTaskId: string) => void;
@@ -373,21 +371,11 @@ export function SessionConversation({
   }, [taskId, inDrawer, compact, worker]);
 
   const effectiveComposerTopSlot = useCallback<NonNullable<SessionComposerProps['topSlot']>>(
-    (appendDraft) => {
-      const existing = composerTopSlot?.(appendDraft);
-      const selBar =
-        !inDrawer && !compact && !worker ? (
-          <HtmlSurfaceSelectionBar taskId={taskId} appendDraft={appendDraft} />
-        ) : null;
-      if (!existing && !selBar) return null;
-      return (
-        <>
-          {existing}
-          {selBar}
-        </>
-      );
-    },
-    [composerTopSlot, inDrawer, compact, worker, taskId],
+    (appendDraft) =>
+      !inDrawer && !compact && !worker ? (
+        <HtmlSurfaceSelectionBar taskId={taskId} appendDraft={appendDraft} />
+      ) : null,
+    [inDrawer, compact, worker, taskId],
   );
 
   const restoreMut = useMutation({
