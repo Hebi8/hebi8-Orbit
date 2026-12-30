@@ -26,12 +26,14 @@ var (
 	reANSICSI = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
 	reANSIEsc = regexp.MustCompile(`\x1b[@-Z\\-_]`)
 
-	reCandidateURL   = regexp.MustCompile(`https?://[^\s"'<>]+`)
-	reDeviceUserCode = regexp.MustCompile(`\b[A-Z0-9]{4}-[A-Z0-9]{4,8}\b`)
-	reStrictUserCode = regexp.MustCompile(`^[A-Za-z0-9]{3,8}(?:-[A-Za-z0-9]{3,8})+$`)
-	reExpiresSeconds = regexp.MustCompile(`(?i)\bexpires in (\d+)\s*(?:s|sec|secs|seconds?)\b`)
-	reExpiresMinutes = regexp.MustCompile(`(?i)\bexpires in (\d+)\s*(?:m|min|mins|minutes?)\b`)
-	reCodePromptHint = regexp.MustCompile(`(?i)\b(paste (?:the )?(?:authorization )?code|enter (?:the )?authorization code|authorization code here|paste code)\b`)
+	reCandidateURL      = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	reDeviceUserCode    = regexp.MustCompile(`\b[A-Z0-9]{4,8}(?:-[A-Z0-9]{4,8})+\b`)
+	reStrictUserCode    = regexp.MustCompile(`^[A-Za-z0-9]{3,8}(?:-[A-Za-z0-9]{3,8})+$`)
+	reExpiresSeconds    = regexp.MustCompile(`(?i)\bexpires in (\d+)\s*(?:s|sec|secs|seconds?)\b`)
+	reExpiresMinutes    = regexp.MustCompile(`(?i)\bexpires in (\d+)\s*(?:m|min|mins|minutes?)\b`)
+	reCodePromptHint    = regexp.MustCompile(`(?i)\b(paste (?:the )?(?:authorization )?code|enter (?:the )?authorization code|authorization code here|paste code)\b`)
+	reGenericSignInName = regexp.MustCompile(`(?i)^(?:sign\s+in\s+(?:to|with)|log\s*in\s+(?:to|with)|continue\s+with)\s+(.+)$`)
+	reGenericAPIKeyName = regexp.MustCompile(`(?i)^(.+?)\s+api\s+key$`)
 )
 
 // StripANSI removes terminal VT/ANSI escape sequences and normalizes carriage returns.
@@ -66,7 +68,7 @@ type AgentAuthOutputParser struct {
 	requireDelimiter   bool
 
 	mu     sync.Mutex
-	buf    string
+	rawBuf string
 	lastFP string
 }
 
@@ -80,16 +82,17 @@ func NewAgentAuthOutputParser(adp protocol.Adapter, methodID string, defaultAcce
 	}
 }
 
-// Push appends a new output chunk and returns updated parsed authorization info when new fields appear.
+// Push appends a new output chunk to the bounded raw buffer, then strips ANSI globally
+// so escape sequences split across chunks cannot corrupt URLs or device-code word boundaries.
 func (p *AgentAuthOutputParser) Push(chunk string) (*ParsedAgentAuthorization, bool) {
 	if chunk == "" {
 		return nil, false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.buf += StripANSI(chunk)
-	if len(p.buf) > maxAgentAuthOutputBufferBytes {
-		p.buf = p.buf[len(p.buf)-maxAgentAuthOutputBufferBytes:]
+	p.rawBuf += chunk
+	if len(p.rawBuf) > maxAgentAuthOutputBufferBytes {
+		p.rawBuf = p.rawBuf[len(p.rawBuf)-maxAgentAuthOutputBufferBytes:]
 	}
 	return p.parseLocked(false)
 }
@@ -98,19 +101,20 @@ func (p *AgentAuthOutputParser) Push(chunk string) (*ParsedAgentAuthorization, b
 func (p *AgentAuthOutputParser) Flush() (*ParsedAgentAuthorization, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.buf == "" {
+	if p.rawBuf == "" {
 		return nil, false
 	}
 	return p.parseLocked(true)
 }
 
 func (p *AgentAuthOutputParser) parseLocked(flushing bool) (*ParsedAgentAuthorization, bool) {
+	clean := StripANSI(p.rawBuf)
 	var authURL string
-	for _, span := range reCandidateURL.FindAllStringIndex(p.buf, -1) {
-		if p.requireDelimiter && !flushing && span[1] == len(p.buf) {
+	for _, span := range reCandidateURL.FindAllStringIndex(clean, -1) {
+		if p.requireDelimiter && !flushing && span[1] == len(clean) {
 			continue
 		}
-		if valid, ok := protocol.ValidateAgentAuthURL(p.adapter, p.methodID, p.buf[span[0]:span[1]]); ok {
+		if valid, ok := protocol.ValidateAgentAuthURL(p.adapter, p.methodID, clean[span[0]:span[1]]); ok {
 			authURL = valid
 			break
 		}
@@ -121,7 +125,7 @@ func (p *AgentAuthOutputParser) parseLocked(flushing bool) (*ParsedAgentAuthoriz
 
 	parsed := ParsedAgentAuthorization{
 		AuthorizationURL: authURL,
-		AcceptsCode:      p.defaultAcceptsCode || reCodePromptHint.MatchString(p.buf),
+		AcceptsCode:      p.defaultAcceptsCode || reCodePromptHint.MatchString(clean),
 	}
 	if u, err := url.Parse(authURL); err == nil {
 		if uc := strings.TrimSpace(u.Query().Get("user_code")); uc != "" && reStrictUserCode.MatchString(uc) {
@@ -129,12 +133,16 @@ func (p *AgentAuthOutputParser) parseLocked(flushing bool) (*ParsedAgentAuthoriz
 		}
 	}
 	if parsed.UserCode == "" && !parsed.AcceptsCode {
-		nonURLBuf := reCandidateURL.ReplaceAllString(p.buf, " ")
-		if m := reDeviceUserCode.FindString(nonURLBuf); m != "" {
-			parsed.UserCode = m
+		nonURLBuf := reCandidateURL.ReplaceAllString(clean, " ")
+		for _, span := range reDeviceUserCode.FindAllStringIndex(nonURLBuf, -1) {
+			if !flushing && span[1] == len(nonURLBuf) {
+				continue
+			}
+			parsed.UserCode = nonURLBuf[span[0]:span[1]]
+			break
 		}
 	}
-	parsed.ExpiresInSeconds = extractExpiresInFromText(p.buf)
+	parsed.ExpiresInSeconds = extractExpiresInFromText(clean)
 
 	fpBytes, _ := json.Marshal(parsed)
 	fp := string(fpBytes)
@@ -245,6 +253,109 @@ type ACPAuthHandle interface {
 	Close() error
 }
 
+func isAgyWebLoginMethodID(methodID string) bool {
+	switch strings.ToLower(strings.TrimSpace(methodID)) {
+	case "terminal-login", "oauth-personal", "agy_login":
+		return true
+	}
+	return false
+}
+
+func isCodexDeviceMethodID(methodID string) bool {
+	switch strings.ToLower(strings.TrimSpace(methodID)) {
+	case "chat-gpt-device-code", "chat-gpt", "chatgpt", "codex_device_auth":
+		return true
+	}
+	return false
+}
+
+func localizeGenericAuthMethodName(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if m := reGenericSignInName.FindStringSubmatch(trimmed); len(m) == 2 && strings.TrimSpace(m[1]) != "" {
+		return strings.TrimSpace(m[1]) + " 账号登录"
+	}
+	if m := reGenericAPIKeyName.FindStringSubmatch(trimmed); len(m) == 2 && strings.TrimSpace(m[1]) != "" {
+		return strings.TrimSpace(m[1]) + " API Key"
+	}
+	return trimmed
+}
+
+func localizeACPAuthMethod(adp protocol.Adapter, opt protocol.AgentAuthMethod) protocol.AgentAuthMethod {
+	low := strings.ToLower(strings.TrimSpace(opt.ID))
+	switch adp {
+	case protocol.AdapterAgy:
+		if isAgyWebLoginMethodID(low) {
+			opt.Kind, opt.Name, opt.Description = "terminal", "Google 账号登录", "打开 Google 授权页，完成后粘贴授权码或回调链接"
+			return opt
+		}
+		if low == "gemini-api-key" {
+			opt.Kind, opt.Name, opt.Description = "api_key", "Gemini API Key", "直接输入 Gemini API Key 完成认证"
+			return opt
+		}
+	case protocol.AdapterCodex:
+		if isCodexDeviceMethodID(low) {
+			opt.Kind, opt.Name, opt.Description = "device_code", "ChatGPT 账号登录（设备码）", "获取一次性设备码，在浏览器或手机上完成授权"
+			return opt
+		}
+		if opt.Kind == "api_key" || isCodexAPIKeyMethod(low) {
+			opt.Kind, opt.Name, opt.Description = "api_key", "OpenAI API Key", "直接输入 OpenAI API Key 完成认证"
+			return opt
+		}
+	case protocol.AdapterClaude:
+		if low == "claude-ai-login" {
+			opt.Name, opt.Description = "Claude 订阅账号（Pro / Max / Team）", "打开浏览器完成授权并粘贴授权码（也可在下方环境变量配置 ANTHROPIC_API_KEY）"
+			return opt
+		}
+		if low == "console-login" {
+			opt.Name, opt.Description = "Anthropic Console 账号", "使用 Anthropic Console 账号授权登录（也可在下方环境变量配置 ANTHROPIC_API_KEY）"
+			return opt
+		}
+	}
+	opt.Name = localizeGenericAuthMethodName(opt.Name)
+	return opt
+}
+
+func normalizeACPAuthMethods(adp protocol.Adapter, rawMethods []protocol.AgentAuthMethod, handle ACPAuthHandle) []protocol.AgentAuthMethod {
+	hasAgyTerminal := adp == protocol.AdapterAgy && slices.ContainsFunc(rawMethods, func(o protocol.AgentAuthMethod) bool {
+		return strings.EqualFold(strings.TrimSpace(o.ID), "terminal-login")
+	})
+	hasCodexDevice := adp == protocol.AdapterCodex && slices.ContainsFunc(rawMethods, func(o protocol.AgentAuthMethod) bool {
+		return strings.EqualFold(strings.TrimSpace(o.ID), "chat-gpt-device-code")
+	})
+	var primary, rest []protocol.AgentAuthMethod
+	addedCodexChatGPT := false
+	for _, opt := range rawMethods {
+		low := strings.ToLower(strings.TrimSpace(opt.ID))
+		if (adp == protocol.AdapterCodex && isCodexAPIKeyMethod(opt.ID)) || (handle != nil && handle.UsesAPIKeyMeta(opt.ID)) {
+			opt.Kind = "api_key"
+		}
+		switch adp {
+		case protocol.AdapterAgy:
+			if low == "agent-platform" || (low == "oauth-personal" && hasAgyTerminal) {
+				continue
+			}
+		case protocol.AdapterCodex:
+			if low == "chat-gpt" || low == "chatgpt" || low == "chat-gpt-device-code" {
+				if (low != "chat-gpt-device-code" && hasCodexDevice) || addedCodexChatGPT {
+					continue
+				}
+				addedCodexChatGPT = true
+			}
+		case protocol.AdapterPi, protocol.AdapterOpenCode:
+			if low == "pi-terminal-login" || strings.EqualFold(strings.TrimSpace(opt.Kind), "terminal") {
+				continue
+			}
+		}
+		opt = localizeACPAuthMethod(adp, opt)
+		if (adp == protocol.AdapterAgy && isAgyWebLoginMethodID(low)) || (adp == protocol.AdapterCodex && isCodexDeviceMethodID(low)) {
+			primary = append(primary, opt)
+		} else {
+			rest = append(rest, opt)
+		}
+	}
+	return append(primary, rest...)
+}
+
 func (m *AgentAuthManager) tryACPAuth(sess *agentAuthSession, requestedMethod string) bool {
 	probeFn := m.cfg.ProbeACPFn
 	if probeFn == nil {
@@ -263,16 +374,9 @@ func (m *AgentAuthManager) tryACPAuth(sess *agentAuthSession, requestedMethod st
 		_ = handle.Close()
 	}()
 
-	rawMethods := handle.Methods()
-	if len(rawMethods) == 0 {
+	methods := normalizeACPAuthMethods(sess.adapter, handle.Methods(), handle)
+	if len(methods) == 0 {
 		return false
-	}
-	methods := make([]protocol.AgentAuthMethod, 0, len(rawMethods))
-	for _, opt := range rawMethods {
-		if (sess.adapter == protocol.AdapterCodex && isCodexAPIKeyMethod(opt.ID)) || handle.UsesAPIKeyMeta(opt.ID) {
-			opt.Kind = "api_key"
-		}
-		methods = append(methods, opt)
 	}
 
 	var selected protocol.AgentAuthMethod
@@ -313,6 +417,31 @@ func (m *AgentAuthManager) tryACPAuth(sess *agentAuthSession, requestedMethod st
 		return true
 	}
 
+	// Antigravity Google login always routes through the web-completable terminal/CLI auth-code flow.
+	if sess.adapter == protocol.AdapterAgy && isAgyWebLoginMethodID(selected.ID) {
+		for _, tid := range []string{selected.ID, "terminal-login"} {
+			if spec, ok := handle.TerminalLaunch(tid); ok {
+				sess.detachACPHandle()
+				_ = handle.Close()
+				if spec.MethodID == "" {
+					spec.MethodID = tid
+				}
+				m.runCLISpec(sess, spec)
+				return true
+			}
+		}
+		sess.detachACPHandle()
+		_ = handle.Close()
+		m.runCLILogin(sess, "agy_login")
+		return true
+	}
+	// Codex ChatGPT login routes through managed `codex login --device-auth`, bypassing black-box ACP auth.
+	if sess.adapter == protocol.AdapterCodex && isCodexDeviceMethodID(selected.ID) {
+		sess.detachACPHandle()
+		_ = handle.Close()
+		m.runCLILogin(sess, "codex_device_auth")
+		return true
+	}
 	// Legacy env-only Codex API Key options (without ACP _meta["api-key"]) route to managed `codex login --with-api-key`.
 	if sess.adapter == protocol.AdapterCodex && !handle.UsesAPIKeyMeta(selected.ID) &&
 		(selected.Kind == "api_key" || isCodexAPIKeyMethod(selected.ID)) {
@@ -486,7 +615,10 @@ func (h *realACPAuthHandle) Authenticate(
 }
 
 func buildAPIKeyAuthMeta(secret string) (acp.Meta, error) {
-	return acp.NewMeta(map[string]any{"api-key": map[string]any{"apiKey": secret}})
+	return acp.NewMeta(map[string]any{
+		"apiKey":  secret,
+		"api-key": map[string]any{"apiKey": secret},
+	})
 }
 
 func (h *realACPAuthHandle) Close() error {
@@ -834,7 +966,8 @@ func isACPAPIKeyMetaMethod(am *acp.AuthMethodAgent) bool {
 		return false
 	}
 	id := strings.ToLower(strings.TrimSpace(string(am.Id)))
-	if id == "api-key" || strings.HasPrefix(id, "api-key:") {
+	if id == "api-key" || strings.HasPrefix(id, "api-key:") || id == "gemini-api-key" ||
+		(strings.HasSuffix(id, "-api-key") && id != "openai-api-key" && id != "codex-api-key") {
 		return true
 	}
 	if am.Meta != nil {
@@ -966,13 +1099,15 @@ func (m *AgentAuthManager) defaultProbeACP(ctx context.Context, adp protocol.Ada
 				continue
 			}
 			name, desc, kind := safeAuthMethodLabel(am.Agent.Name, id, 80), safeAuthMethodDesc(am.Agent.Description, 160), "acp"
-			if isACPAPIKeyMetaMethod(am.Agent) {
-				kind = "api_key"
-				h.apiKeyMethods[id] = acpAPIKeyMethodInfo{Name: name, Description: desc}
-			} else if adp == protocol.AdapterCodex && isCodexAPIKeyMethod(id) {
+			usesMeta := isACPAPIKeyMetaMethod(am.Agent)
+			if usesMeta || (adp == protocol.AdapterCodex && isCodexAPIKeyMethod(id)) {
 				kind = "api_key"
 			}
-			methods = append(methods, protocol.AgentAuthMethod{ID: id, Name: name, Description: desc, Kind: kind})
+			opt := localizeACPAuthMethod(adp, protocol.AgentAuthMethod{ID: id, Name: name, Description: desc, Kind: kind})
+			if usesMeta {
+				h.apiKeyMethods[id] = acpAPIKeyMethodInfo{Name: opt.Name, Description: opt.Description}
+			}
+			methods = append(methods, opt)
 
 		case am.Terminal != nil:
 			if !supportsControlledTerminalAuth(adp) {

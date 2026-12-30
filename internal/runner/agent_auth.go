@@ -687,8 +687,8 @@ func (m *AgentAuthManager) runSession(sess *agentAuthSession, requestedMethod st
 	if m.checkInterrupted(sess) {
 		return
 	}
-	if isExplicitCLIMethod(requestedMethod) {
-		m.runCLILogin(sess, requestedMethod)
+	if isExplicitCLIMethod(sess.adapter, requestedMethod) {
+		m.runCLILogin(sess, explicitCLILoginMethod(sess.adapter, requestedMethod))
 		return
 	}
 	if m.tryACPAuth(sess, requestedMethod) || m.checkInterrupted(sess) {
@@ -697,15 +697,36 @@ func (m *AgentAuthManager) runSession(sess *agentAuthSession, requestedMethod st
 	m.runCLILogin(sess, requestedMethod)
 }
 
-func isExplicitCLIMethod(methodID string) bool {
-	switch strings.ToLower(strings.TrimSpace(methodID)) {
+func isExplicitCLIMethod(adp protocol.Adapter, methodID string) bool {
+	low := strings.ToLower(strings.TrimSpace(methodID))
+	switch low {
 	case "cli_oauth", "cli_device_auth", "cli_api_key", "api_key",
 		"codex_device_auth", "codex_oauth", "codex_api_key",
 		"claude_oauth", "claude-ai-login", "console-login", "agy_login":
 		return true
+	}
+	switch adp {
+	case protocol.AdapterAgy:
+		return isAgyWebLoginMethodID(low)
+	case protocol.AdapterCodex:
+		return isCodexDeviceMethodID(low)
 	default:
 		return false
 	}
+}
+
+func explicitCLILoginMethod(adp protocol.Adapter, methodID string) string {
+	switch adp {
+	case protocol.AdapterAgy:
+		if isAgyWebLoginMethodID(methodID) {
+			return "agy_login"
+		}
+	case protocol.AdapterCodex:
+		if isCodexDeviceMethodID(methodID) {
+			return "codex_device_auth"
+		}
+	}
+	return methodID
 }
 
 func resetTransientAuthFields(v *protocol.AgentAuthSessionView) {
@@ -811,7 +832,7 @@ func (m *AgentAuthManager) runCLILogin(sess *agentAuthSession, requestedMethod s
 			}
 			return
 		}
-		m.finishControlledError(sess, AuthErrCLINotFound, "未在目标机器找到对应的 CLI 或私有桥接程序，请先安装后再登录")
+		m.finishControlledError(sess, AuthErrCLINotFound, "未在该机器检测到对应 Agent CLI，请先点击「一键安装」或检查路径")
 		return
 	}
 	if spec.MethodID == "" {

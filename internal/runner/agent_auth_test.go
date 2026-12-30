@@ -46,6 +46,15 @@ func TestAgentAuthOutputParserAndStrictURLValidation(t *testing.T) {
 	if _, dup := parser.Push("still waiting...\n"); dup {
 		t.Fatalf("expected duplicate parsed state to be deduplicated")
 	}
+	splitCodeParser := NewAgentAuthOutputParser(protocol.AdapterCodex, "codex_device_auth", false)
+	partial, ok := splitCodeParser.Push("https://auth.openai.com/codex/device\nCode: UP2U-L3JB")
+	if !ok || partial.UserCode != "" {
+		t.Fatalf("expected URL without truncated mid-chunk device code, got ok=%v parsed=%+v", ok, partial)
+	}
+	fullCode, ok := splitCodeParser.Push("J\n")
+	if !ok || fullCode.UserCode != "UP2U-L3JBJ" {
+		t.Fatalf("expected complete device code UP2U-L3JBJ after delimiter, got ok=%v parsed=%+v", ok, fullCode)
+	}
 
 	// 2. Realistic credential-free URL fixtures across all 4 flows (Blocker #2)
 	validCases := []struct {
@@ -54,72 +63,18 @@ func TestAgentAuthOutputParserAndStrictURLValidation(t *testing.T) {
 		methodID string
 		raw      string
 	}{
-		{
-			name:     "claude_subscription",
-			adp:      protocol.AdapterClaude,
-			methodID: "claude-ai-login",
-			raw:      "https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=state_demo_123",
-		},
-		{
-			name:     "claude_subscription_opaque_query",
-			adp:      protocol.AdapterClaude,
-			methodID: "claude-ai-login",
-			raw:      "https://claude.ai/oauth/authorize?ABCD-1234_syntheticOpaqueTokenValue_9876543210",
-		},
-		{
-			name:     "claude_cai_subscription",
-			adp:      protocol.AdapterClaude,
-			methodID: "claude-ai-login",
-			raw:      "https://claude.com/cai/oauth/authorize?code=true&client_id=demo_client&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&state=demo_state",
-		},
-		{
-			name:     "claude_console",
-			adp:      protocol.AdapterClaude,
-			methodID: "console-login",
-			raw:      "https://platform.claude.com/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=console_state_456",
-		},
-		{
-			name:     "claude_console_opaque_query",
-			adp:      protocol.AdapterClaude,
-			methodID: "console-login",
-			raw:      "https://platform.claude.com/oauth/authorize?SyntheticConsoleOpaqueQueryToken_0123456789ab",
-		},
-		{
-			name:     "codex_device",
-			adp:      protocol.AdapterCodex,
-			methodID: "codex_device_auth",
-			raw:      "https://auth.openai.com/codex/device",
-		},
-		{
-			name:     "codex_oauth",
-			adp:      protocol.AdapterCodex,
-			methodID: "codex_oauth",
-			raw:      "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_demo&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid+profile+email&code_challenge=abc123&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&state=codex_state&originator=codex_cli_rs",
-		},
-		{
-			name:     "agy_google_oauth_loopback",
-			adp:      protocol.AdapterAgy,
-			methodID: "agy_login",
-			raw:      "https://accounts.google.com/o/oauth2/auth?client_id=demo.apps.googleusercontent.com&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Foauth2callback&response_type=code&scope=openid+email&access_type=offline&state=agy_state_789",
-		},
-		{
-			name:     "agy_google_oauth_official_callback",
-			adp:      protocol.AdapterAgy,
-			methodID: "agy_login",
-			raw:      "https://accounts.google.com/o/oauth2/auth?client_id=demo.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=openid+email&access_type=offline&state=agy_state_official",
-		},
-		{
-			name:     "claude_subscription_extra_upstream_query_param",
-			adp:      protocol.AdapterClaude,
-			methodID: "claude-ai-login",
-			raw:      "https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a&response_type=code&new_upstream_flag=cli_v2&state=state_demo_999",
-		},
-		{
-			name:     "loopback_oauth",
-			adp:      protocol.AdapterAgy,
-			methodID: "agy_login",
-			raw:      "http://127.0.0.1:43210/oauth/callback?state=abc",
-		},
+		{"claude_subscription", protocol.AdapterClaude, "claude-ai-login", "https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=state_demo_123"},
+		{"claude_subscription_opaque_query", protocol.AdapterClaude, "claude-ai-login", "https://claude.ai/oauth/authorize?ABCD-1234_syntheticOpaqueTokenValue_9876543210"},
+		{"claude_cai_subscription", protocol.AdapterClaude, "claude-ai-login", "https://claude.com/cai/oauth/authorize?code=true&client_id=demo_client&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&state=demo_state"},
+		{"claude_console", protocol.AdapterClaude, "console-login", "https://platform.claude.com/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=console_state_456"},
+		{"claude_console_opaque_query", protocol.AdapterClaude, "console-login", "https://platform.claude.com/oauth/authorize?SyntheticConsoleOpaqueQueryToken_0123456789ab"},
+		{"codex_device", protocol.AdapterCodex, "codex_device_auth", "https://auth.openai.com/codex/device"},
+		{"codex_oauth", protocol.AdapterCodex, "codex_oauth", "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_demo&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid+profile+email&code_challenge=abc123&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&state=codex_state&originator=codex_cli_rs"},
+		{"agy_google_oauth_loopback", protocol.AdapterAgy, "agy_login", "https://accounts.google.com/o/oauth2/auth?client_id=demo.apps.googleusercontent.com&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Foauth2callback&response_type=code&scope=openid+email&access_type=offline&state=agy_state_789"},
+		{"agy_google_oauth_loopback_oauth_callback", protocol.AdapterAgy, "agy_login", "https://accounts.google.com/o/oauth2/auth?client_id=demo.apps.googleusercontent.com&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Foauth-callback&response_type=code&scope=openid+email&state=agy_cb"},
+		{"agy_google_oauth_official_callback", protocol.AdapterAgy, "agy_login", "https://accounts.google.com/o/oauth2/auth?client_id=demo.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=openid+email&access_type=offline&state=agy_state_official"},
+		{"claude_subscription_extra_upstream_query_param", protocol.AdapterClaude, "claude-ai-login", "https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a&response_type=code&new_upstream_flag=cli_v2&state=state_demo_999"},
+		{"loopback_oauth", protocol.AdapterAgy, "agy_login", "http://127.0.0.1:43210/oauth/callback?state=abc"},
 	}
 	for _, tc := range validCases {
 		if _, ok := ValidateAuthorizationURL(tc.adp, tc.methodID, tc.raw); !ok {
@@ -206,6 +161,15 @@ func TestAgentAuthOutputParserAndStrictURLValidation(t *testing.T) {
 	eofParsed, ok := eofParser.Flush()
 	if !ok || !strings.HasSuffix(eofParsed.AuthorizationURL, "&state=eof_only") {
 		t.Fatalf("expected Flush() to emit buffered URL at EOF, got %+v ok=%v", eofParsed, ok)
+	}
+
+	// 6. Cross-chunk split ANSI escapes must not corrupt URLs or device-code boundaries (4..8 char segments).
+	splitParser := NewAgentAuthOutputParser(protocol.AdapterCodex, "codex_device_auth", false)
+	_, _ = splitParser.Push("\x1b[32mhttps://auth.openai.com/codex/device\x1b[")
+	_, _ = splitParser.Push("0m\nEnter code: \x1b[1")
+	splitParsed, ok := splitParser.Push("mUP2U-L3JBJ\x1b[0m\n")
+	if !ok || splitParsed.AuthorizationURL != "https://auth.openai.com/codex/device" || splitParsed.UserCode != "UP2U-L3JBJ" {
+		t.Fatalf("expected cross-chunk ANSI parse to recover URL and UP2U-L3JBJ, got ok=%v parsed=%+v", ok, splitParsed)
 	}
 }
 
@@ -1192,12 +1156,15 @@ func TestAgentAuth5AdapterElicitationAndTerminalFailFast(t *testing.T) {
 		}
 	}
 
-	// 4. ACP _meta["api-key"] detection and builder for Codex api-key and Pi api-key:<provider>.
+	// 4. ACP _meta["api-key"] detection and dual-key builder for Agy, Codex api-key, and Pi api-key:<provider>.
 	metaAPIKey, _ := acp.NewMeta(map[string]any{"api-key": map[string]any{}})
 	if !isACPAPIKeyMetaMethod(&acp.AuthMethodAgent{Id: "api-key"}) ||
 		!isACPAPIKeyMetaMethod(&acp.AuthMethodAgent{Id: "api-key:anthropic"}) ||
+		!isACPAPIKeyMetaMethod(&acp.AuthMethodAgent{Id: "gemini-api-key"}) ||
+		!isACPAPIKeyMetaMethod(&acp.AuthMethodAgent{Id: "custom-api-key"}) ||
 		!isACPAPIKeyMetaMethod(&acp.AuthMethodAgent{Id: "custom-key", Meta: metaAPIKey}) ||
-		isACPAPIKeyMetaMethod(&acp.AuthMethodAgent{Id: "openai-api-key"}) {
+		isACPAPIKeyMetaMethod(&acp.AuthMethodAgent{Id: "openai-api-key"}) ||
+		isACPAPIKeyMetaMethod(&acp.AuthMethodAgent{Id: "codex-api-key"}) {
 		t.Fatalf("unexpected isACPAPIKeyMetaMethod classification")
 	}
 	builtMeta, err := buildAPIKeyAuthMeta("sk-test-123")
@@ -1205,8 +1172,125 @@ func TestAgentAuth5AdapterElicitationAndTerminalFailFast(t *testing.T) {
 		t.Fatalf("buildAPIKeyAuthMeta: %v", err)
 	}
 	var payload map[string]string
+	var topAPIKey string
 	if err := builtMeta.Get("api-key", &payload); err != nil || payload["apiKey"] != "sk-test-123" {
 		t.Fatalf("unexpected _meta['api-key'] payload: %+v err=%v", payload, err)
+	}
+	if err := builtMeta.Get("apiKey", &topAPIKey); err != nil || topAPIKey != "sk-test-123" {
+		t.Fatalf("unexpected top-level _meta['apiKey']: %q err=%v", topAPIKey, err)
+	}
+}
+
+func TestAgentAuthWebClosureNormalizationAndRouting(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test requires unix")
+	}
+
+	// 1. Per-adapter filtering, dedup, ordering, and localization invariants.
+	agyBoth := normalizeACPAuthMethods(protocol.AdapterAgy, []protocol.AgentAuthMethod{
+		{ID: "agent-platform", Name: "Agent Platform", Kind: "acp"},
+		{ID: "gemini-api-key", Name: "Gemini API Key", Kind: "api_key"},
+		{ID: "oauth-personal", Name: "OAuth Personal", Kind: "acp"},
+		{ID: "terminal-login", Name: "Terminal Login", Kind: "terminal"},
+	}, nil)
+	if len(agyBoth) != 2 || agyBoth[0].ID != "terminal-login" || agyBoth[0].Name != "Google 账号登录" ||
+		agyBoth[1].ID != "gemini-api-key" || agyBoth[1].Name != "Gemini API Key" {
+		t.Fatalf("unexpected agy normalized methods: %+v", agyBoth)
+	}
+	agyOnlyOAuth := normalizeACPAuthMethods(protocol.AdapterAgy, []protocol.AgentAuthMethod{
+		{ID: "gemini-api-key", Name: "Gemini API Key", Kind: "api_key"},
+		{ID: "oauth-personal", Name: "OAuth Personal", Kind: "acp"},
+	}, nil)
+	if len(agyOnlyOAuth) != 2 || agyOnlyOAuth[0].ID != "oauth-personal" || agyOnlyOAuth[0].Kind != "terminal" {
+		t.Fatalf("unexpected agy oauth-personal-only methods: %+v", agyOnlyOAuth)
+	}
+	codexNorm := normalizeACPAuthMethods(protocol.AdapterCodex, []protocol.AgentAuthMethod{
+		{ID: "api-key", Name: "API Key", Kind: "api_key"},
+		{ID: "chat-gpt", Name: "ChatGPT", Kind: "acp"},
+		{ID: "chat-gpt-device-code", Name: "Device Code", Kind: "acp"},
+	}, nil)
+	if len(codexNorm) != 2 || codexNorm[0].ID != "chat-gpt-device-code" || codexNorm[0].Kind != "device_code" ||
+		codexNorm[0].Name != "ChatGPT 账号登录（设备码）" || codexNorm[1].Name != "OpenAI API Key" {
+		t.Fatalf("unexpected codex normalized methods: %+v", codexNorm)
+	}
+	claudeNorm := normalizeACPAuthMethods(protocol.AdapterClaude, []protocol.AgentAuthMethod{
+		{ID: "claude-ai-login", Name: "Claude", Kind: "terminal"},
+		{ID: "console-login", Name: "Console", Kind: "terminal"},
+	}, nil)
+	if claudeNorm[0].Name != "Claude 订阅账号（Pro / Max / Team）" || claudeNorm[1].Name != "Anthropic Console 账号" {
+		t.Fatalf("unexpected claude localized methods: %+v", claudeNorm)
+	}
+	piNorm := normalizeACPAuthMethods(protocol.AdapterPi, []protocol.AgentAuthMethod{
+		{ID: "pi-terminal-login", Name: "Terminal", Kind: "acp"},
+		{ID: "term-only", Name: "TUI", Kind: "terminal"},
+		{ID: "oauth:anthropic", Name: "Sign in with Anthropic", Kind: "acp"},
+		{ID: "api-key:openai", Name: "OpenAI API key", Kind: "api_key"},
+		{ID: "custom", Name: "OAuth Browser", Kind: "acp"},
+	}, nil)
+	if len(piNorm) != 3 || piNorm[0].Name != "Anthropic 账号登录" || piNorm[1].Name != "OpenAI API Key" || piNorm[2].Name != "OAuth Browser" {
+		t.Fatalf("unexpected pi normalized methods: %+v", piNorm)
+	}
+
+	// 2. Routing: Agy oauth-personal and Codex chat-gpt-device-code/chat-gpt never invoke ACP Authenticate.
+	noopBin := filepath.Join(t.TempDir(), "noop.sh")
+	if err := os.WriteFile(noopBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, reqMethod, wantCLI string
+		adp                      protocol.Adapter
+		methods                  []protocol.AgentAuthMethod
+	}{
+		{"agy_try_oauth_personal", "", "agy_login", protocol.AdapterAgy, []protocol.AgentAuthMethod{{ID: "oauth-personal", Name: "OAuth", Kind: "acp"}}},
+		{"agy_direct_oauth_personal", "oauth-personal", "agy_login", protocol.AdapterAgy, nil},
+		{"codex_try_device_code", "", "codex_device_auth", protocol.AdapterCodex, []protocol.AgentAuthMethod{{ID: "chat-gpt-device-code", Name: "Device", Kind: "acp"}}},
+		{"codex_direct_chatgpt", "chat-gpt", "codex_device_auth", protocol.AdapterCodex, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			acpCalled := false
+			var gotCLIMethod string
+			mgr := NewAgentAuthManager(AgentAuthManagerConfig{
+				MachineID: "dev-node", Timeout: 10 * time.Second, OnAuthenticated: readyReprobeFn,
+				ProbeACPFn: func(context.Context, protocol.Adapter) (ACPAuthHandle, error) {
+					return &fakeACPAuthHandle{
+						methods: tc.methods,
+						authFn: func(context.Context, string, func(ParsedAgentAuthorization), func(*protocol.AgentAuthForm, string) (map[string]string, error)) error {
+							acpCalled = true
+							return errors.New("must not call ACP Authenticate")
+						},
+					}, nil
+				},
+				ResolveCLILoginFn: func(_ protocol.Adapter, m string) (CLIAuthLaunchSpec, error) {
+					gotCLIMethod = m
+					return CLIAuthLaunchSpec{Bin: noopBin, MethodID: m}, nil
+				},
+			})
+			defer mgr.Close()
+			s, err := mgr.Start(context.Background(), tc.adp, tc.reqMethod)
+			if err != nil {
+				t.Fatalf("Start failed: %v", err)
+			}
+			waitAuthStatus(t, mgr, s.SessionID, tc.adp, protocol.AgentAuthAuthenticated, 5*time.Second)
+			if acpCalled || gotCLIMethod != tc.wantCLI {
+				t.Fatalf("acpCalled=%v gotCLIMethod=%q want=%q", acpCalled, gotCLIMethod, tc.wantCLI)
+			}
+		})
+	}
+
+	// 3. Pi exposing only pi-terminal-login falls through to auth_terminal_required.
+	am := NewAgentManager(AgentManagerConfig{DataDir: t.TempDir()})
+	piMgr := NewAgentAuthManager(AgentAuthManagerConfig{
+		MachineID: "dev-node", AgentMgr: am, Timeout: 5 * time.Second, OnAuthenticated: readyReprobeFn,
+		ProbeACPFn: func(context.Context, protocol.Adapter) (ACPAuthHandle, error) {
+			return &fakeACPAuthHandle{methods: []protocol.AgentAuthMethod{{ID: "pi-terminal-login", Name: "Terminal", Kind: "acp"}}}, nil
+		},
+	})
+	defer piMgr.Close()
+	if s, err := piMgr.Start(context.Background(), protocol.AdapterPi, ""); err != nil {
+		t.Fatalf("Start(pi) failed: %v", err)
+	} else if v := waitAuthStatus(t, piMgr, s.SessionID, protocol.AdapterPi, protocol.AgentAuthError, 3*time.Second); v.ErrorCode != AuthErrTerminalRequired {
+		t.Fatalf("expected %s for pi-terminal-login only, got %+v", AuthErrTerminalRequired, v)
 	}
 }
 

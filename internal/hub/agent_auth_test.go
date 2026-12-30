@@ -187,10 +187,7 @@ func openTestClientWS(t *testing.T, ts *httptest.Server, devHdrs map[string]stri
 func TestHubAgentAuthGuardsAndValidation(t *testing.T) {
 	t.Parallel()
 	_, ts, _, runnerToken := newAgentAuthTestHub(t)
-	devHdrs := map[string]string{
-		"X-Orbit-Dev-Token": "test-dev-token-secret",
-		"X-Orbit-Request":   "1",
-	}
+	devHdrs := map[string]string{"X-Orbit-Dev-Token": "test-dev-token-secret", "X-Orbit-Request": "1"}
 
 	// 1. Unauthenticated & Runner bearer token (ort_) -> 401
 	resp := doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/primary-box/agents/claude/auth/start", map[string]any{}, map[string]string{
@@ -287,10 +284,7 @@ func TestHubAgentAuthGuardsAndValidation(t *testing.T) {
 func TestHubAgentAuthGETReadOnlyAndSerializedOrdering(t *testing.T) {
 	t.Parallel()
 	_, ts, st, runnerToken := newAgentAuthTestHub(t)
-	devHdrs := map[string]string{
-		"X-Orbit-Dev-Token": "test-dev-token-secret",
-		"X-Orbit-Request":   "1",
-	}
+	devHdrs := map[string]string{"X-Orbit-Dev-Token": "test-dev-token-secret", "X-Orbit-Request": "1"}
 
 	runnerConn, _ := connectMockRunnerWS(t, ts, "primary-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
 	wsMsgs, closeWS := openTestClientWS(t, ts, devHdrs)
@@ -310,22 +304,12 @@ func TestHubAgentAuthGETReadOnlyAndSerializedOrdering(t *testing.T) {
 		}
 		// GET returns v2 authorization BEFORE the runner pushes v2 over WS!
 		res := protocol.RunnerRPCResultFrame{
-			Type:      protocol.RunnerMsgRPCResult,
-			RequestID: req.RequestID,
-			OK:        true,
-			Data: map[string]any{
-				"session": protocol.AgentAuthSessionView{
-					SessionID:        sessID,
-					MachineID:        "primary-box",
-					Adapter:          protocol.AdapterCodex,
-					Status:           protocol.AgentAuthAuthorization,
-					Version:          2,
-					SelectedMethodID: "codex_device_auth",
-					AuthorizationURL: "https://auth.openai.com/codex/device",
-					UserCode:         "GETR-2222",
-					UpdatedAt:        time.Now().UnixMilli(),
-				},
-			},
+			Type: protocol.RunnerMsgRPCResult, RequestID: req.RequestID, OK: true,
+			Data: map[string]any{"session": protocol.AgentAuthSessionView{
+				SessionID: sessID, MachineID: "primary-box", Adapter: protocol.AdapterCodex,
+				Status: protocol.AgentAuthAuthorization, Version: 2, SelectedMethodID: "codex_device_auth",
+				AuthorizationURL: "https://auth.openai.com/codex/device", UserCode: "GETR-2222", UpdatedAt: time.Now().UnixMilli(),
+			}},
 		}
 		b, _ := json.Marshal(res)
 		_ = runnerConn.Write(context.Background(), websocket.MessageText, b)
@@ -340,33 +324,10 @@ func TestHubAgentAuthGETReadOnlyAndSerializedOrdering(t *testing.T) {
 
 	// Now Runner pushes v2 (authorization) and v3 (authenticated) — neither may be swallowed by the earlier GET!
 	for _, view := range []protocol.AgentAuthSessionView{
-		{
-			SessionID:        sessID,
-			MachineID:        "primary-box",
-			Adapter:          protocol.AdapterCodex,
-			Status:           protocol.AgentAuthAuthorization,
-			Version:          2,
-			SelectedMethodID: "codex_device_auth",
-			AuthorizationURL: "https://auth.openai.com/codex/device",
-			UserCode:         "GETR-2222",
-			UpdatedAt:        time.Now().UnixMilli(),
-		},
-		{
-			SessionID:        sessID,
-			MachineID:        "primary-box",
-			Adapter:          protocol.AdapterCodex,
-			Status:           protocol.AgentAuthAuthenticated,
-			Version:          3,
-			SelectedMethodID: "codex_device_auth",
-			UpdatedAt:        time.Now().UnixMilli() + 1,
-		},
+		{SessionID: sessID, MachineID: "primary-box", Adapter: protocol.AdapterCodex, Status: protocol.AgentAuthAuthorization, Version: 2, SelectedMethodID: "codex_device_auth", AuthorizationURL: "https://auth.openai.com/codex/device", UserCode: "GETR-2222", UpdatedAt: time.Now().UnixMilli()},
+		{SessionID: sessID, MachineID: "primary-box", Adapter: protocol.AdapterCodex, Status: protocol.AgentAuthAuthenticated, Version: 3, SelectedMethodID: "codex_device_auth", UpdatedAt: time.Now().UnixMilli() + 1},
 	} {
-		upd := protocol.RunnerAgentAuthUpdateFrame{
-			Type:      protocol.RunnerMsgAgentAuthUpdate,
-			MachineID: "primary-box",
-			Session:   view,
-		}
-		b, _ := json.Marshal(upd)
+		b, _ := json.Marshal(protocol.RunnerAgentAuthUpdateFrame{Type: protocol.RunnerMsgAgentAuthUpdate, MachineID: "primary-box", Session: view})
 		if err := runnerConn.Write(context.Background(), websocket.MessageText, b); err != nil {
 			t.Fatalf("write runner update: %v", err)
 		}
@@ -410,10 +371,7 @@ func TestHubAgentAuthGETReadOnlyAndSerializedOrdering(t *testing.T) {
 func TestHubAgentAuthCrossMachineIsolationAndRPCIdentityCheck(t *testing.T) {
 	t.Parallel()
 	_, ts, _, runnerToken := newAgentAuthTestHub(t)
-	devHdrs := map[string]string{
-		"X-Orbit-Dev-Token": "test-dev-token-secret",
-		"X-Orbit-Request":   "1",
-	}
+	devHdrs := map[string]string{"X-Orbit-Dev-Token": "test-dev-token-secret", "X-Orbit-Request": "1"}
 
 	connA, _ := connectMockRunnerWS(t, ts, "primary-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
 	connB, _ := connectMockRunnerWS(t, ts, "legacy-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
@@ -505,44 +463,20 @@ func TestHubAgentAuthCrossMachineIsolationAndRPCIdentityCheck(t *testing.T) {
 func TestHubAgentAuthEnforcesSelectedMethodURLAllowlist(t *testing.T) {
 	t.Parallel()
 	_, ts, _, runnerToken := newAgentAuthTestHub(t)
-	devHdrs := map[string]string{
-		"X-Orbit-Dev-Token": "test-dev-token-secret",
-		"X-Orbit-Request":   "1",
-	}
+	devHdrs := map[string]string{"X-Orbit-Dev-Token": "test-dev-token-secret", "X-Orbit-Request": "1"}
 
 	conn, _ := connectMockRunnerWS(t, ts, "primary-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
 	wsMsgs, closeWS := openTestClientWS(t, ts, devHdrs)
 	defer closeWS()
 
-	// 1. console-login with platform.claude.com -> preserved!
-	// 2. console-login with claude.ai (wrong host for console-login) -> stripped!
+	// 1. console-login with platform.claude.com -> preserved; claude.ai -> stripped; agy loopback /oauth-callback -> preserved.
+	nowMs := time.Now().UnixMilli()
 	for _, view := range []protocol.AgentAuthSessionView{
-		{
-			SessionID:        "auth_method_01",
-			MachineID:        "primary-box",
-			Adapter:          protocol.AdapterClaude,
-			Status:           protocol.AgentAuthAuthorization,
-			Version:          2,
-			SelectedMethodID: "console-login",
-			AuthorizationURL: "https://platform.claude.com/oauth/authorize?code=true&client_id=demo&response_type=code&state=s1",
-			UpdatedAt:        time.Now().UnixMilli(),
-		},
-		{
-			SessionID:        "auth_method_02",
-			MachineID:        "primary-box",
-			Adapter:          protocol.AdapterClaude,
-			Status:           protocol.AgentAuthAuthorization,
-			Version:          2,
-			SelectedMethodID: "console-login",
-			AuthorizationURL: "https://claude.ai/oauth/authorize?code=true&client_id=demo&response_type=code&state=s2",
-			UpdatedAt:        time.Now().UnixMilli(),
-		},
+		{SessionID: "auth_method_01", MachineID: "primary-box", Adapter: protocol.AdapterClaude, Status: protocol.AgentAuthAuthorization, Version: 2, SelectedMethodID: "console-login", AuthorizationURL: "https://platform.claude.com/oauth/authorize?code=true&client_id=demo&response_type=code&state=s1", UpdatedAt: nowMs},
+		{SessionID: "auth_method_02", MachineID: "primary-box", Adapter: protocol.AdapterClaude, Status: protocol.AgentAuthAuthorization, Version: 2, SelectedMethodID: "console-login", AuthorizationURL: "https://claude.ai/oauth/authorize?code=true&client_id=demo&response_type=code&state=s2", UpdatedAt: nowMs},
+		{SessionID: "auth_method_03", MachineID: "primary-box", Adapter: protocol.AdapterAgy, Status: protocol.AgentAuthAuthorization, Version: 2, SelectedMethodID: "agy_login", AuthorizationURL: "https://accounts.google.com/o/oauth2/auth?client_id=demo&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Foauth-callback&response_type=code&state=s3", UpdatedAt: nowMs},
 	} {
-		b, _ := json.Marshal(protocol.RunnerAgentAuthUpdateFrame{
-			Type:      protocol.RunnerMsgAgentAuthUpdate,
-			MachineID: "primary-box",
-			Session:   view,
-		})
+		b, _ := json.Marshal(protocol.RunnerAgentAuthUpdateFrame{Type: protocol.RunnerMsgAgentAuthUpdate, MachineID: "primary-box", Session: view})
 		if err := conn.Write(context.Background(), websocket.MessageText, b); err != nil {
 			t.Fatalf("write update: %v", err)
 		}
@@ -551,7 +485,7 @@ func TestHubAgentAuthEnforcesSelectedMethodURLAllowlist(t *testing.T) {
 	got := map[string]string{}
 	timer := time.NewTimer(3 * time.Second)
 	defer timer.Stop()
-	for len(got) < 2 {
+	for len(got) < 3 {
 		select {
 		case msg := <-wsMsgs:
 			if msg.Type == protocol.WSMessageAgentAuth && msg.AgentAuth != nil {
@@ -567,6 +501,9 @@ func TestHubAgentAuthEnforcesSelectedMethodURLAllowlist(t *testing.T) {
 	if got["auth_method_02"] != "" {
 		t.Fatalf("expected console-login claude.ai URL stripped, got %q", got["auth_method_02"])
 	}
+	if !strings.HasPrefix(got["auth_method_03"], "https://accounts.google.com/o/oauth2/auth?") {
+		t.Fatalf("expected agy loopback /oauth-callback URL accepted, got %q", got["auth_method_03"])
+	}
 }
 
 func TestHubAgentAuthEndToEndFlowAndMinimalSQLiteHistory(t *testing.T) {
@@ -576,10 +513,7 @@ func TestHubAgentAuthEndToEndFlowAndMinimalSQLiteHistory(t *testing.T) {
 	}
 
 	srv, ts, st, runnerToken := newAgentAuthTestHub(t)
-	devHdrs := map[string]string{
-		"X-Orbit-Dev-Token": "test-dev-token-secret",
-		"X-Orbit-Request":   "1",
-	}
+	devHdrs := map[string]string{"X-Orbit-Dev-Token": "test-dev-token-secret", "X-Orbit-Request": "1"}
 
 	// The runner appends a directory and its machine-specific Unix socket name.
 	tmp := shortTestDir(t, "h8oauth")
@@ -622,7 +556,7 @@ exit 0
 		BearerToken:       runnerToken,
 		DataDir:           filepath.Join(tmp, "runner-data"),
 		SupportedAdapters: []protocol.Adapter{protocol.AdapterClaude},
-		AgentManager: runner.NewAgentManager(runner.AgentManagerConfig{DataDir: filepath.Join(tmp, "runner-data")}),
+		AgentManager:      runner.NewAgentManager(runner.AgentManagerConfig{DataDir: filepath.Join(tmp, "runner-data")}),
 		QuotaCollector: runner.NewQuotaCollector(runner.QuotaCollectorConfig{
 			ResolveMainCLI: func(protocol.Adapter) string { return "" },
 			ClaudeTokenFn:  func(context.Context) string { return "" },
@@ -740,10 +674,7 @@ exit 0
 func TestHubAgentAuthMonotonicVersionPreventsStartingRegression(t *testing.T) {
 	t.Parallel()
 	_, ts, st, runnerToken := newAgentAuthTestHub(t)
-	devHdrs := map[string]string{
-		"X-Orbit-Dev-Token": "test-dev-token-secret",
-		"X-Orbit-Request":   "1",
-	}
+	devHdrs := map[string]string{"X-Orbit-Dev-Token": "test-dev-token-secret", "X-Orbit-Request": "1"}
 
 	runnerConn, _ := connectMockRunnerWS(t, ts, "primary-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
 	_, closeWS := openTestClientWS(t, ts, devHdrs)
@@ -827,10 +758,7 @@ func TestHubAgentAuthMonotonicVersionPreventsStartingRegression(t *testing.T) {
 func TestHubAgentAuthDefenseInDepthSanitizesRunnerPush(t *testing.T) {
 	t.Parallel()
 	_, ts, st, runnerToken := newAgentAuthTestHub(t)
-	devHdrs := map[string]string{
-		"X-Orbit-Dev-Token": "test-dev-token-secret",
-		"X-Orbit-Request":   "1",
-	}
+	devHdrs := map[string]string{"X-Orbit-Dev-Token": "test-dev-token-secret", "X-Orbit-Request": "1"}
 
 	conn, _ := connectMockRunnerWS(t, ts, "primary-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
 	wsMsgs, closeWS := openTestClientWS(t, ts, devHdrs)
@@ -889,10 +817,7 @@ func TestHubAgentAuthDefenseInDepthSanitizesRunnerPush(t *testing.T) {
 func TestHubAgentAuthPersistFailureDoesNotSwallowRetryAndDetachesRequestContext(t *testing.T) {
 	t.Parallel()
 	srv, ts, st, runnerToken := newAgentAuthTestHub(t)
-	devHdrs := map[string]string{
-		"X-Orbit-Dev-Token": "test-dev-token-secret",
-		"X-Orbit-Request":   "1",
-	}
+	devHdrs := map[string]string{"X-Orbit-Dev-Token": "test-dev-token-secret", "X-Orbit-Request": "1"}
 
 	runnerConn, _ := connectMockRunnerWS(t, ts, "primary-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
 	wsMsgs, closeWS := openTestClientWS(t, ts, devHdrs)
@@ -1061,10 +986,7 @@ func TestHubAgentAuthPersistFailureDoesNotSwallowRetryAndDetachesRequestContext(
 func TestMachineAgentsAPI_MaskedEnvMainCLIBinAndUpgrade(t *testing.T) {
 	t.Parallel()
 	_, ts, _, _ := newOnboardingTestServer(t, false)
-	devHdrs := map[string]string{
-		"X-Orbit-Dev-Token": "test-dev-token-secret",
-		"X-Orbit-Request":   "1",
-	}
+	devHdrs := map[string]string{"X-Orbit-Dev-Token": "test-dev-token-secret", "X-Orbit-Request": "1"}
 
 	// Pair a dynamic runner machine so we can capture pushed RunnerConfigFrame and install_bridge RPCs.
 	codeResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/pairing/codes", protocol.CreatePairingCodeRequest{
@@ -1313,7 +1235,10 @@ func TestMachineAgentsAPI_MaskedEnvMainCLIBinAndUpgrade(t *testing.T) {
 	if reloadResp.StatusCode != http.StatusOK {
 		t.Fatalf("reload-config failed: %d", reloadResp.StatusCode)
 	}
-	for _, tc := range []struct{ path string; body map[string]any }{
+	for _, tc := range []struct {
+		path string
+		body map[string]any
+	}{
 		{"/api/machines/primary-box/agents/pi", map[string]any{"mainCliBin": "/opt/other/bin/pi"}},
 		{"/api/machines/primary-box/agents/opencode", map[string]any{"mainCliBin": "/opt/other/bin/opencode"}},
 	} {
@@ -1354,10 +1279,7 @@ func TestMachineAgentsAPI_MaskedEnvMainCLIBinAndUpgrade(t *testing.T) {
 func TestHubAgentAuthFormPreservesURLAndForwardsContent(t *testing.T) {
 	t.Parallel()
 	_, ts, _, runnerToken := newAgentAuthTestHub(t)
-	devHdrs := map[string]string{
-		"X-Orbit-Dev-Token": "test-dev-token-secret",
-		"X-Orbit-Request":   "1",
-	}
+	devHdrs := map[string]string{"X-Orbit-Dev-Token": "test-dev-token-secret", "X-Orbit-Request": "1"}
 
 	conn, _ := connectMockRunnerWS(t, ts, "primary-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
 	wsMsgs, closeWS := openTestClientWS(t, ts, devHdrs)
@@ -1458,35 +1380,35 @@ func TestHubAgentAuthFormPreservesURLAndForwardsContent(t *testing.T) {
 		t.Fatal("timed out waiting for forwarded RPC content")
 	}
 
-	// 3. Push OpenCode auth_terminal_required error and verify exact controlled message.
-	ocFrame, _ := json.Marshal(protocol.RunnerAgentAuthUpdateFrame{
-		Type:      protocol.RunnerMsgAgentAuthUpdate,
-		MachineID: "primary-box",
-		Session: protocol.AgentAuthSessionView{
-			SessionID: "auth_oc_term_01",
-			MachineID: "primary-box",
-			Adapter:   protocol.AdapterOpenCode,
-			Status:    protocol.AgentAuthError,
-			Version:   2,
-			ErrorCode: "auth_terminal_required",
-			UpdatedAt: time.Now().UnixMilli(),
-		},
-	})
-	if err := conn.Write(context.Background(), websocket.MessageText, ocFrame); err != nil {
-		t.Fatal(err)
-	}
-	timer.Reset(3 * time.Second)
-	for {
-		select {
-		case msg := <-wsMsgs:
-			if msg.Type == protocol.WSMessageAgentAuth && msg.AgentAuth != nil && msg.AgentAuth.SessionID == "auth_oc_term_01" {
-				if msg.AgentAuth.ErrorCode != "auth_terminal_required" || !strings.Contains(msg.AgentAuth.Error, "opencode auth login") {
-					t.Fatalf("unexpected OpenCode auth_terminal_required view: %+v", msg.AgentAuth)
-				}
-				return
-			}
-		case <-timer.C:
-			t.Fatal("timed out waiting for OpenCode auth_terminal_required WS frame")
+	// 3. Push OpenCode auth_terminal_required and Codex auth_cli_not_found errors and verify controlled messages.
+	for _, tc := range []struct {
+		id, code, wantSub string
+		adp               protocol.Adapter
+	}{
+		{"auth_oc_term_01", "auth_terminal_required", "opencode auth login", protocol.AdapterOpenCode},
+		{"auth_cli_miss_01", "auth_cli_not_found", "未在该机器检测到对应 Agent CLI，请先点击「一键安装」或检查路径", protocol.AdapterCodex},
+	} {
+		frame, _ := json.Marshal(protocol.RunnerAgentAuthUpdateFrame{
+			Type: protocol.RunnerMsgAgentAuthUpdate, MachineID: "primary-box",
+			Session: protocol.AgentAuthSessionView{SessionID: tc.id, MachineID: "primary-box", Adapter: tc.adp, Status: protocol.AgentAuthError, Version: 2, ErrorCode: tc.code, UpdatedAt: time.Now().UnixMilli()},
+		})
+		if err := conn.Write(context.Background(), websocket.MessageText, frame); err != nil {
+			t.Fatal(err)
 		}
+		timer.Reset(3 * time.Second)
+		for {
+			select {
+			case msg := <-wsMsgs:
+				if msg.Type == protocol.WSMessageAgentAuth && msg.AgentAuth != nil && msg.AgentAuth.SessionID == tc.id {
+					if msg.AgentAuth.ErrorCode != tc.code || !strings.Contains(msg.AgentAuth.Error, tc.wantSub) {
+						t.Fatalf("unexpected %s view: %+v", tc.code, msg.AgentAuth)
+					}
+					goto nextErrCase
+				}
+			case <-timer.C:
+				t.Fatalf("timed out waiting for %s WS frame", tc.code)
+			}
+		}
+	nextErrCase:
 	}
 }

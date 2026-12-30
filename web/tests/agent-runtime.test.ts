@@ -265,6 +265,7 @@ test('opencode and pi labels, login commands, permission mode classification, an
   expect(ADAPTER_LABELS.pi).toBe('Pi');
   expect(agentDisplayName('opencode')).toBe('OpenCode');
   expect(agentDisplayName('pi')).toBe('Pi');
+  expect(loginCommandFor('agy')).toBe('agy acp --login');
   expect(loginCommandFor('opencode')).toBe('opencode auth login');
   expect(loginCommandFor('pi')).toBe('pi-acp --terminal-login');
   expect(isSingleTrackAdapter('agy')).toBe(true);
@@ -510,7 +511,7 @@ test('AgentAuthCard renders OAuth URL + device code simultaneously with multi-fi
       await flush(20);
     });
 
-    await clickEl(container.querySelector<HTMLButtonElement>('.ag-rail-item[data-adapter="pi"]')!, 15);
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="pi"]')!, 15);
     const reloginBtn = findButton(container, '重新登录 / 切换凭据', true);
     expect(reloginBtn).toBeDefined();
     await clickEl(reloginBtn!, 20);
@@ -525,6 +526,279 @@ test('AgentAuthCard renders OAuth URL + device code simultaneously with multi-fi
     expect(container.querySelector('.ag-auth-card')).toBeNull();
     expect(fetchSpy).not.toHaveBeenCalled();
   } finally {
+    act(() => root.unmount());
+    container.remove();
+    globalThis.fetch = origFetch;
+    window.localStorage.clear();
+    vi.restoreAllMocks();
+  }
+});
+
+test('AgentAuthCard handles auth_terminal_required guidance, live-WS polling with in-flight mutex, and 12s starting escape hatch', async () => {
+  (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const origFetch = globalThis.fetch;
+  const fetchSpy = forbidLiveFetch();
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  useWorkbenchStore.setState({ agentAuthSessionsById: {}, wsStatus: 'live' });
+
+  const machine: MachineView = {
+    machineId: 'hub-node',
+    displayName: 'Hub Node',
+    role: 'full',
+    os: 'linux',
+    transportMode: 'local_ws',
+    status: 'online',
+    capabilities: ['code'],
+    runnerCapabilities: ['agents.v1', 'agent_auth.v1'],
+    adapters: ['opencode', 'claude'],
+    resources: {},
+    updatedAt: Date.now(),
+  };
+  const ocProbe: AgentProbe = { adapter: 'opencode', state: 'needs_login', enabled: true };
+  const claudeProbe: AgentProbe = { adapter: 'claude', state: 'needs_login', enabled: true };
+
+  try {
+    // 1. auth_terminal_required renders non-error guidance (no .is-bad) and triggers recheck via testMachineAgent.
+    const testSpy = vi.spyOn(api, 'testMachineAgent').mockResolvedValue({
+      machineId: 'hub-node',
+      adapter: 'opencode',
+      probe: { ...ocProbe, state: 'ready', lastTest: { ok: true, testedAt: Date.now() } },
+      agents: [],
+    });
+    const onRefreshDone = vi.fn();
+    await act(async () => {
+      root.render(
+        createElement(AgentAuthCard, {
+          machine,
+          probe: ocProbe,
+          session: {
+            sessionId: 'auth_oc_1',
+            machineId: 'hub-node',
+            adapter: 'opencode',
+            status: 'error',
+            errorCode: 'auth_terminal_required',
+            error: 'OpenCode 交互式登录需在目标设备终端运行 opencode auth login',
+            version: 2,
+            updatedAt: Date.now(),
+          },
+          legacyFallback: false,
+          starting: false,
+          onStart: async () => {},
+          onCancel: async () => {},
+          onRefreshDone,
+        }),
+      );
+      await flush(15);
+    });
+    const card = container.querySelector('.ag-auth-card');
+    expect(card).not.toBeNull();
+    expect(card?.classList.contains('is-bad')).toBe(false);
+    expect(container.textContent).toContain('ANTHROPIC_API_KEY');
+    expect(container.textContent).toContain('OLLAMA_HOST');
+    await clickEl(findButton(container, '重新检测', true)!, 15);
+    expect(testSpy).toHaveBeenCalledWith('hub-node', 'opencode');
+    expect(onRefreshDone).toHaveBeenCalledTimes(1);
+
+    // 2. Live-WS polling (2s starting with in-flight mutex, 4s authorization), Claude ANTHROPIC_API_KEY hint, and 12s escape hatch.
+    vi.useFakeTimers();
+    let resolvePoll!: (v: { session: AgentAuthSessionView }) => void;
+    const statusSpy = vi.spyOn(api, 'getAgentAuthStatus').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvePoll = resolve;
+        }),
+    );
+    const onStartSpy = vi.fn(async () => {});
+    const startingSess: AgentAuthSessionView = {
+      sessionId: 'auth_slow_1',
+      machineId: 'hub-node',
+      adapter: 'claude',
+      status: 'starting',
+      version: 1,
+      updatedAt: Date.now(),
+    };
+
+    await act(async () => {
+      root.render(
+        createElement(AgentAuthCard, {
+          machine,
+          probe: claudeProbe,
+          session: startingSess,
+          legacyFallback: false,
+          starting: false,
+          onStart: onStartSpy,
+          onCancel: async () => {},
+          onRefreshDone,
+        }),
+      );
+    });
+    // Must not poll synchronously at 0ms; Claude footer mentions ANTHROPIC_API_KEY.
+    expect(statusSpy).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('ANTHROPIC_API_KEY');
+    expect(container.textContent).toContain('正在获取登录授权信息');
+
+    // First poll fires at 2000ms; second tick at 4000ms is skipped while first request is still in flight.
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(statusSpy).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(statusSpy).toHaveBeenCalledTimes(1);
+
+    // Resolve in-flight request and let subsequent polls resolve; advance to 12_000ms total -> slow starting escape hatch appears.
+    statusSpy.mockResolvedValue({ session: startingSess });
+    await act(async () => {
+      resolvePoll({ session: startingSess });
+      await Promise.resolve();
+      await Promise.resolve();
+      vi.advanceTimersByTime(8000);
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('复制终端备用命令');
+    const retryBtn = findButton(container, '重试', true)!;
+    expect(retryBtn).toBeDefined();
+    await act(async () => {
+      retryBtn.click();
+    });
+    expect(onStartSpy).toHaveBeenCalledTimes(1);
+
+    // Transitioning to authorization clears escape hatch and polls at 4000ms under live WS.
+    statusSpy.mockClear();
+    statusSpy.mockResolvedValue({
+      session: {
+        ...startingSess,
+        status: 'authorization',
+        version: 2,
+        authorizationUrl: 'https://claude.ai/oauth/authorize?code=true&client_id=demo',
+      },
+    });
+    await act(async () => {
+      root.render(
+        createElement(AgentAuthCard, {
+          machine,
+          probe: claudeProbe,
+          session: {
+            ...startingSess,
+            status: 'authorization',
+            version: 2,
+            authorizationUrl: 'https://claude.ai/oauth/authorize?code=true&client_id=demo',
+          },
+          legacyFallback: false,
+          starting: false,
+          onStart: onStartSpy,
+          onCancel: async () => {},
+          onRefreshDone,
+        }),
+      );
+    });
+    expect(container.textContent).not.toContain('复制终端备用命令');
+    await act(async () => {
+      vi.advanceTimersByTime(3999);
+    });
+    expect(statusSpy).not.toHaveBeenCalled();
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(statusSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Initial hung startAgentAuth (`starting=true`, `session=null`) > 12s MUST allow clicking Retry!
+    onStartSpy.mockClear();
+    await act(async () => {
+      root.render(
+        createElement(AgentAuthCard, {
+          machine,
+          probe: claudeProbe,
+          session: null,
+          legacyFallback: false,
+          starting: true,
+          onStart: onStartSpy,
+          onCancel: async () => {},
+          onRefreshDone,
+        }),
+      );
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(12_000);
+    });
+    const hungRetryBtn = findButton(container, '重试', true) as HTMLButtonElement;
+    expect(hungRetryBtn).toBeDefined();
+    expect(hungRetryBtn.disabled).toBe(false);
+    await act(async () => {
+      hungRetryBtn.click();
+    });
+    expect(onStartSpy).toHaveBeenCalledTimes(1);
+    expect(container.textContent).not.toContain('复制终端备用命令');
+
+    // 4. Switching sessionId resets in-flight `submitting` and typed `codeInput` so the new session is never stuck or leaked.
+    vi.useRealTimers();
+    let resolveSubmitC!: (v: { session: AgentAuthSessionView }) => void;
+    vi.spyOn(api, 'submitAgentAuthInput').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSubmitC = resolve;
+        }),
+    );
+    const sessC: AgentAuthSessionView = {
+      sessionId: 'auth_sess_c',
+      machineId: 'hub-node',
+      adapter: 'claude',
+      status: 'authorization',
+      version: 2,
+      authorizationUrl: 'https://claude.ai/oauth/authorize?code=true&client_id=demo',
+      acceptsCode: true,
+      updatedAt: Date.now(),
+    };
+    await act(async () => {
+      root.render(
+        createElement(AgentAuthCard, {
+          machine,
+          probe: claudeProbe,
+          session: sessC,
+          legacyFallback: false,
+          starting: false,
+          onStart: onStartSpy,
+          onCancel: async () => {},
+          onRefreshDone,
+        }),
+      );
+      await flush(10);
+    });
+    const codeInputC = container.querySelector<HTMLInputElement>('input.ag-auth-input')!;
+    await setInputValue(codeInputC, 'code-from-sess-c');
+    await clickEl(findButton(container, '提交授权码', true)!, 5);
+    expect((findButton(container, '取消', true) as HTMLButtonElement).disabled).toBe(true);
+
+    // Retry replaces session C with fresh session D while C's submit is still pending.
+    const sessD: AgentAuthSessionView = {
+      ...sessC,
+      sessionId: 'auth_sess_d',
+    };
+    await act(async () => {
+      root.render(
+        createElement(AgentAuthCard, {
+          machine,
+          probe: claudeProbe,
+          session: sessD,
+          legacyFallback: false,
+          starting: false,
+          onStart: onStartSpy,
+          onCancel: async () => {},
+          onRefreshDone,
+        }),
+      );
+      await flush(10);
+    });
+    const codeInputD = container.querySelector<HTMLInputElement>('input.ag-auth-input')!;
+    expect(codeInputD.value).toBe('');
+    expect((findButton(container, '取消', true) as HTMLButtonElement).disabled).toBe(false);
+    resolveSubmitC({ session: { ...sessC, status: 'authenticated', version: 3 } });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
     act(() => root.unmount());
     container.remove();
     globalThis.fetch = origFetch;

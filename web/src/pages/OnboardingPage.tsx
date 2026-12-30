@@ -223,7 +223,7 @@ export function OnboardingPage({ boot }: { boot: BootstrapResponse }) {
               )}
             </div>
             <p className="muted" style={{ fontSize: 12.5, margin: '6px 0 14px', lineHeight: 1.55 }}>
-              自动检测本机已就绪的 Agent；未安装项可直接单步一键安装，隔离安装在 Orbit 私有目录，不影响系统原 CLI。
+              自动检测本机已就绪的 Agent；未安装项可直接一键安装，由 Orbit 独立安装（不改动系统原有 CLI）。
             </p>
             {execMachines.length === 0 ? (
               <div className="onb-empty">

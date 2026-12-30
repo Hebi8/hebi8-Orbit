@@ -844,8 +844,8 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
   return finalSay ?? finalText ?? (live ? undefined : prose ?? say ?? fallback);
 }
 
-/** Keep human inputs, intentional Say bubbles and the answer in the transcript.
- * Retain all other prose inside the single chronological process disclosure. */
+/** Keep human inputs, intentional Say bubbles, prior-epoch formal replies, and the live/final answer
+ * in the transcript. Retain all other prose inside chronological process disclosures. */
 export function projectTurnMessages(
   segs: readonly Segment[],
   reply: Reply | undefined,
@@ -867,31 +867,180 @@ export function projectTurnMessages(
     };
   };
 
-  const isClearedLiveMsg = (s: Extract<Segment, { kind: 'msg' }>, idx: number): boolean => {
+  const isEligibleMsg = (s: Segment): s is Extract<Segment, { kind: 'msg' }> =>
+    s.kind === 'msg' &&
+    !s.late &&
+    !s.unsolicited &&
+    s.phase !== 'commentary' &&
+    !isSilentTurnCloseText(s.text);
+
+  const isClearedLiveMsg = (
+    s: Extract<Segment, { kind: 'msg' }>,
+    idx: number,
+    epochStartIdx: number,
+    epochEndIdx: number,
+    epochEndSeq: number,
+  ): boolean => {
     if (s.boundaryAfterSeq !== undefined) return true;
-    let lastEpochStartSeq = -Infinity;
-    for (let i = idx - 1; i >= 0; i--) {
-      const prev = segs[i];
-      if (prev.kind === 'input') {
-        lastEpochStartSeq = prev.input.seq;
-        break;
-      }
-    }
     const msgSeq = segmentSeq(s, idx);
-    return segs.some(
-      (seg) =>
+    for (let i = epochStartIdx; i <= epochEndIdx; i++) {
+      const seg = segs[i];
+      if (
         seg.kind === 'busReply' &&
         !seg.late &&
-        seg.seq >= lastEpochStartSeq &&
-        Boolean(seg.edits?.some((ed) => !ed.crossAttempt && ed.seq > msgSeq)),
-    );
+        seg.edits?.some((ed) => !ed.crossAttempt && ed.seq > msgSeq && ed.seq < epochEndSeq)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const inputIndices: number[] = [];
+  for (let i = 0; i < segs.length; i++) {
+    if (segs[i].kind === 'input') inputIndices.push(i);
+  }
+  const lastEpochStart = inputIndices.length === 0 ? 0 : inputIndices[inputIndices.length - 1] + 1;
+
+  // Retain each prior epoch's formal reply (`finalSay > finalText > prose`), clearing earlier
+  // transition prose on any subsequent work, compact, or in-epoch busReply / non-crossAttempt edit.
+  const keptPriorMsgs = new Set<Extract<Segment, { kind: 'msg' }>>();
+  if (!silentBackgroundWakeup && inputIndices.length > 0) {
+    for (let e = 0; e < inputIndices.length; e++) {
+      const startIdx = e === 0 ? 0 : inputIndices[e - 1] + 1;
+      const nextInputIdx = inputIndices[e];
+      const endIdx = nextInputIdx - 1;
+      if (startIdx > endIdx) continue;
+      const nextInputSeg = segs[nextInputIdx];
+      const epochEndSeq =
+        nextInputSeg.kind === 'input' && Number.isFinite(nextInputSeg.input.seq)
+          ? nextInputSeg.input.seq
+          : Infinity;
+
+      let hasInEpochSay = false;
+      let hasFinalSay = false;
+      let finalText: Extract<Segment, { kind: 'msg' }> | undefined;
+      let prose: Extract<Segment, { kind: 'msg' }> | undefined;
+
+      let hasInEpochEdits = false;
+      for (let i = startIdx; i <= endIdx; i++) {
+        const seg = segs[i];
+        if (
+          seg.kind === 'busReply' &&
+          !seg.late &&
+          seg.edits?.some((ed) => !ed.crossAttempt && ed.seq < epochEndSeq)
+        ) {
+          hasInEpochEdits = true;
+          break;
+        }
+      }
+
+      const clearCandidates = () => {
+        finalText = undefined;
+        prose = undefined;
+      };
+
+      const visitPriorSeg = (seg: Segment) => {
+        if (seg.kind === 'work') {
+          clearCandidates();
+          return;
+        }
+        if (seg.kind === 'compact') {
+          if (hasInEpochSay) clearCandidates();
+          else prose = undefined;
+          return;
+        }
+        if (seg.kind === 'busReply' && !seg.late) {
+          hasInEpochSay = true;
+          clearCandidates();
+          const createdPhase = seg.initialPhase !== undefined ? (seg.initialPhase ?? undefined) : seg.phase;
+          if (createdPhase === 'final_answer') hasFinalSay = true;
+          return;
+        }
+        if (seg.kind === 'msg' && !seg.late) {
+          if (seg.boundaryAfterSeq !== undefined) {
+            clearCandidates();
+            return;
+          }
+          if (isEligibleMsg(seg)) {
+            if (seg.phase === 'final_answer') finalText = seg;
+            else prose = seg;
+          }
+        }
+      };
+
+      if (!hasInEpochEdits) {
+        for (let i = startIdx; i <= endIdx; i++) {
+          visitPriorSeg(segs[i]);
+        }
+      } else {
+        type EpochStep =
+          | { seq: number; order: number; seg: Segment; editPhase?: undefined }
+          | { seq: number; order: number; seg?: undefined; editPhase?: AssistantPhase };
+        const steps: EpochStep[] = [];
+        let order = 0;
+        for (let i = startIdx; i <= endIdx; i++) {
+          const seg = segs[i];
+          if (seg.kind === 'work' || seg.kind === 'compact' || seg.kind === 'busReply' || seg.kind === 'msg') {
+            steps.push({ seq: segmentSeq(seg, i), order: order++, seg });
+          }
+          if (seg.kind === 'busReply' && !seg.late && seg.edits?.length) {
+            for (const ed of seg.edits) {
+              if (!ed.crossAttempt && ed.seq < epochEndSeq) {
+                steps.push({ seq: ed.seq, order: order++, editPhase: ed.phase });
+              }
+            }
+          }
+        }
+        steps.sort((a, b) => a.seq - b.seq || a.order - b.order);
+        for (const step of steps) {
+          if (step.seg === undefined) {
+            hasInEpochSay = true;
+            if (step.editPhase === 'final_answer') hasFinalSay = true;
+            clearCandidates();
+            continue;
+          }
+          visitPriorSeg(step.seg);
+        }
+      }
+
+      if (!hasFinalSay) {
+        const winner = finalText ?? prose;
+        if (winner) keptPriorMsgs.add(winner);
+      }
+    }
+  }
+
+  const isTailLiveMsg = (idx: number): boolean => {
+    for (let j = idx + 1; j < segs.length; j++) {
+      const after = segs[j];
+      if (
+        after.kind === 'work' ||
+        after.kind === 'compact' ||
+        (after.kind === 'busReply' && !after.late) ||
+        (after.kind === 'msg' && !after.late && after.boundaryAfterSeq !== undefined) ||
+        isEligibleMsg(after)
+      ) {
+        return false;
+      }
+    }
+    return true;
   };
 
   return segs.map((s, idx) => {
     if (s.kind !== 'msg' || s.late) return s;
     if (silentBackgroundWakeup || isSilentTurnCloseText(s.text)) return foldMsg(s);
-    if (s === reply) return s;
-    if (live && !reply && idx === segs.length - 1 && s.phase !== 'commentary' && !s.unsolicited && !isClearedLiveMsg(s, idx)) return s;
+    if (s === reply || keptPriorMsgs.has(s)) return s;
+    if (
+      live &&
+      !reply &&
+      idx >= lastEpochStart &&
+      isEligibleMsg(s) &&
+      isTailLiveMsg(idx) &&
+      !isClearedLiveMsg(s, idx, lastEpochStart, segs.length - 1, Infinity)
+    ) {
+      return s;
+    }
     return foldMsg(s);
   });
 }

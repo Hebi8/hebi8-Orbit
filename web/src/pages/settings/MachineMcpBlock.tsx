@@ -156,7 +156,7 @@ export function MachineMcpBlock({ machine, isWorker }: MachineMcpBlockProps) {
     (catalogQ.error.status === 503 || catalogQ.error.code === 'ERR_MACHINE_OFFLINE');
 
   const readOnlyState = isWorker
-    ? { attr: 'worker', note: '受限节点仅只读展示本机已启用项' }
+    ? { attr: 'worker', note: '仅执行机器只读展示本机已启用项' }
     : !online || isOfflineErr
       ? { attr: 'unavailable', note: '设备离线，仅只读展示上次同步的已启用项' }
       : !supportsCatalog || isUnsupportedErr

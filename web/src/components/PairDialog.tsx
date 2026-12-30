@@ -232,8 +232,8 @@ export function PairDialog({
               >
                 <WorkbenchIcon name="Laptop" size={14} />
                 <div>
-                  <div className="pair-role-t">完整设备</div>
-                  <div className="pair-role-d">同步配置，可接管主控</div>
+                  <div className="pair-role-t">常规机器</div>
+                  <div className="pair-role-d">可承载日常会话、全局默认配置与记忆同步</div>
                 </div>
               </button>
               <button
@@ -251,8 +251,8 @@ export function PairDialog({
               >
                 <WorkbenchIcon name="Server" size={14} />
                 <div>
-                  <div className="pair-role-t">受限节点</div>
-                  <div className="pair-role-d">仅执行任务</div>
+                  <div className="pair-role-t">仅执行机器</div>
+                  <div className="pair-role-d">仅运行显式派发的任务，仅访问白名单目录</div>
                 </div>
               </button>
             </div>
@@ -358,7 +358,7 @@ export function PairDialog({
                   </label>
                 ) : (
                   <span className="muted">
-                    {bindMachineId ? `将为 ${bindMachineId} 签发连接凭据` : '受限执行节点凭据'}
+                    {bindMachineId ? `将为 ${bindMachineId} 签发连接凭据` : '仅执行机器连接凭据'}
                   </span>
                 )}
                 <span className="mono faint">

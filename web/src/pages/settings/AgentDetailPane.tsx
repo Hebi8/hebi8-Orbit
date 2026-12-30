@@ -247,14 +247,14 @@ export function AgentDetailPane({
           probeState: res.probe?.state,
         })
       ) {
-        toast(`${name} 已安装至 Orbit 私有目录，请完成登录`);
+        toast(`${name} 已安装，请完成登录`);
         await auth.startAuthFlow();
       } else if (!auth.mountedRef.current || machineIdRef.current !== installMachineId) {
         return;
       } else if (upgrade) {
         toast(res.probe?.state === 'needs_login' ? `${name} 已更新，请完成登录` : `${name} 已更新`);
       } else if (res.probe?.state === 'ready') {
-        toast(`${name} 已隔离安装并就绪`);
+        toast(`${name} 已安装并就绪`);
       } else {
         toast(`${name} 安装已完成`);
       }
@@ -751,7 +751,7 @@ export function AgentDetailPane({
             {!isGlobal && versionLine && <span className="mono faint ag-detail-ver">{versionLine}</span>}
           </div>
           {isGlobal ? (
-            <p className="ag-detail-sub">完整设备自动继承以下通用标准；受限节点仅继承非密钥项与公开端点地址。</p>
+            <p className="ag-detail-sub">常规机器自动继承以下通用配置；仅执行机器仅继承非密钥项与公开端点地址。</p>
           ) : (
             <p className="ag-detail-sub ell" title={probe?.detail || pathSummary}>
               {probe?.state === 'error' && probe.detail
@@ -779,7 +779,7 @@ export function AgentDetailPane({
                   type="button"
                   className="btn pri sm"
                   disabled={!online || !canControl || isDisabled}
-                  title={!online ? '设备离线' : '隔离安装至 Orbit 私有目录，不影响系统原 CLI'}
+                  title={!online ? '设备离线' : '由 Orbit 独立安装（不改动系统原有 CLI）'}
                   onClick={() => void runInstall(false)}
                 >
                   一键安装
@@ -823,10 +823,10 @@ export function AgentDetailPane({
                   type="button"
                   className="btn ghost sm"
                   disabled={!online || !canControl || isDisabled}
-                  title={!online ? '设备离线' : '按需更新 Orbit 私有目录中的受管适配器'}
+                  title={!online ? '设备离线' : '更新 Orbit 独立安装的连接组件'}
                   onClick={() => void runInstall(true)}
                 >
-                  按需更新
+                  更新组件
                 </button>
               )}
 
@@ -915,12 +915,12 @@ export function AgentDetailPane({
       )}
 
       <div className="ag-form">
-        <div className="ag-form-row">
-          <div className="ag-form-k">
+        <div className="set-row ag-form-row">
+          <div className="set-k ag-form-k">
             <label htmlFor={`${modelListId}-in`}>默认模型</label>
             {renderFieldOrigin('defaultModel', modelDirty, true)}
           </div>
-          <div className="ag-form-v">
+          <div className="set-v ag-form-v">
             <input
               id={`${modelListId}-in`}
               list={discoveredModels.length > 0 ? modelListId : undefined}
@@ -943,18 +943,18 @@ export function AgentDetailPane({
           </div>
         </div>
 
-        <div className="ag-form-row">
-          <div className="ag-form-k">
+        <div className="set-row ag-form-row">
+          <div className="set-k ag-form-k">
             <span>默认思考档位</span>
             {renderFieldOrigin('defaultEffort', effortDirty, true)}
           </div>
-          <div className="ag-form-v">
-            <div className="ag-effort-seg" role="radiogroup" aria-label={`${name} 默认思考档位`}>
+          <div className="set-v ag-form-v">
+            <div className="seg set-seg" role="radiogroup" aria-label={`${name} 默认思考档位`}>
               <button
                 type="button"
                 role="radio"
                 aria-checked={!resetFields.has('defaultEffort') && effortDraft === ''}
-                className={`ag-effort-opt ${!resetFields.has('defaultEffort') && effortDraft === '' ? 'on' : ''}`}
+                className={!resetFields.has('defaultEffort') && effortDraft === '' ? 'on' : ''}
                 disabled={isDisabled}
                 onClick={() => { clearResetField('defaultEffort'); setEffortDraft(''); setEffortDirty(true); }}
               >
@@ -968,7 +968,7 @@ export function AgentDetailPane({
                     type="button"
                     role="radio"
                     aria-checked={active}
-                    className={`ag-effort-opt ${active ? 'on' : ''}`}
+                    className={active ? 'on' : ''}
                     disabled={isDisabled}
                     onClick={() => { clearResetField('defaultEffort'); setEffortDraft(eff); setEffortDirty(true); }}
                   >
@@ -980,12 +980,12 @@ export function AgentDetailPane({
           </div>
         </div>
 
-        <div className="ag-form-row is-top">
-          <div className="ag-form-k">
+        <div className="set-row ag-form-row is-top">
+          <div className="set-k ag-form-k">
             <label htmlFor={`${modelListId}-prompt`}>Agent 附加提示词</label>
             {renderFieldOrigin('systemPrompt', promptDirty, true)}
           </div>
-          <div className="ag-form-v">
+          <div className="set-v ag-form-v">
             <textarea
               id={`${modelListId}-prompt`}
               className="field ag-prompt-area"
@@ -999,8 +999,8 @@ export function AgentDetailPane({
           </div>
         </div>
 
-        <div className="ag-form-row">
-          <div className="ag-form-k">
+        <div className="set-row ag-form-row">
+          <div className="set-k ag-form-k">
             <span className="ag-form-k-inline">
               <span>并发上限</span>
               {!isGlobal && locked.has('maxLiveWorkers') && (
@@ -1009,7 +1009,7 @@ export function AgentDetailPane({
             </span>
             {renderFieldOrigin('maxLiveWorkers', workersDirty, !locked.has('maxLiveWorkers'))}
           </div>
-          <div className="ag-form-v">
+          <div className="set-v ag-form-v">
             <input
               type="number"
               min={0}
@@ -1025,11 +1025,11 @@ export function AgentDetailPane({
           </div>
         </div>
 
-        <div className="ag-form-row is-top">
-          <div className="ag-form-k">
+        <div className="set-row ag-form-row is-top">
+          <div className="set-k ag-form-k">
             <span>{isGlobal ? '通用环境变量' : '环境变量'}</span>
           </div>
-          <div className="ag-form-v">
+          <div className="set-v ag-form-v">
             <AgentEnvSection
               adapterLabel={name}
               isGlobal={isGlobal}
@@ -1069,14 +1069,14 @@ export function AgentDetailPane({
 
         {!isGlobal && probe && (
           singleTrack ? (
-            <div className="ag-form-row">
-              <div className="ag-form-k">
+            <div className="set-row ag-form-row">
+              <div className="set-k ag-form-k">
                 <span className="ag-form-k-inline">
                   <span>可执行路径</span>
                   {singleTrackLocked && <span className="ag-lock" title="在配置文件中设定"><Lock size={11} /></span>}
                 </span>
               </div>
-              <div className="ag-form-v">
+              <div className="set-v ag-form-v">
                 <input
                   className="field mono"
                   aria-label={`${name} 可执行路径`}
@@ -1089,17 +1089,17 @@ export function AgentDetailPane({
             </div>
           ) : (
             <>
-              <div className="ag-form-row">
-                <div className="ag-form-k">
+              <div className="set-row ag-form-row">
+                <div className="set-k ag-form-k">
                   <span className="ag-form-k-inline">
-                    <span>主 CLI 路径</span>
+                    <span>CLI 路径</span>
                     {locked.has('mainCliBin') && <span className="ag-lock" title="在配置文件中设定"><Lock size={11} /></span>}
                   </span>
                 </div>
-                <div className="ag-form-v">
+                <div className="set-v ag-form-v">
                   <input
                     className="field mono"
-                    aria-label={`${name} 主 CLI 路径`}
+                    aria-label={`${name} CLI 路径`}
                     value={mainCliDraft}
                     disabled={locked.has('mainCliBin') || isDisabled}
                     placeholder={probe.mainCli || '自动探测'}
@@ -1107,17 +1107,17 @@ export function AgentDetailPane({
                   />
                 </div>
               </div>
-              <div className="ag-form-row">
-                <div className="ag-form-k">
+              <div className="set-row ag-form-row">
+                <div className="set-k ag-form-k">
                   <span className="ag-form-k-inline">
-                    <span>ACP Bridge 路径</span>
+                    <span>协议桥接路径</span>
                     {locked.has('bin') && <span className="ag-lock" title="在配置文件中设定"><Lock size={11} /></span>}
                   </span>
                 </div>
-                <div className="ag-form-v">
+                <div className="set-v ag-form-v">
                   <input
                     className="field mono"
-                    aria-label={`${name} ACP Bridge 路径`}
+                    aria-label={`${name} 协议桥接路径`}
                     value={binDraft}
                     disabled={locked.has('bin') || isDisabled}
                     placeholder={probe.bridgeBin || '自动探测'}

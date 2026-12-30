@@ -425,14 +425,14 @@ test('AgentList supports single/dual-track versions & paths, managed install/upg
     // 3. Dual-track Pi: locked mainCliBin + editable bin + on-demand upgrade ({ upgrade: true }).
     const piRow = rowByName('Pi');
     await clickEl(piRow.querySelector('button[aria-label="展开 Pi 配置"]')!, 15);
-    const piMainInput = piRow.querySelector<HTMLInputElement>('input[aria-label="Pi 主 CLI 路径"]')!;
-    const piBridgeInput = piRow.querySelector<HTMLInputElement>('input[aria-label="Pi ACP Bridge 路径"]')!;
+    const piMainInput = piRow.querySelector<HTMLInputElement>('input[aria-label="Pi CLI 路径"]')!;
+    const piBridgeInput = piRow.querySelector<HTMLInputElement>('input[aria-label="Pi 协议桥接路径"]')!;
     expect(piMainInput.disabled).toBe(true);
     expect(piMainInput.placeholder).toBe('/usr/local/bin/pi');
     expect(piBridgeInput.disabled).toBe(false);
     expect(piBridgeInput.placeholder).toBe('/home/orbit/.local/share/hebi8-orbit/acp-adapters/node_modules/.bin/pi-acp');
 
-    const piUpgradeBtn = findButton(piRow, '按需更新', true);
+    const piUpgradeBtn = findButton(piRow, '更新组件', true);
     expect(piUpgradeBtn).toBeDefined();
     await clickEl(piUpgradeBtn!, 15);
     expect(installSpy).toHaveBeenLastCalledWith('hub-node', 'pi', { upgrade: true });
@@ -446,7 +446,7 @@ test('AgentList supports single/dual-track versions & paths, managed install/upg
     await clickEl(ocRow.querySelector('button[aria-label="展开 OpenCode 配置"]')!, 15);
     const ocBinInput = ocRow.querySelector<HTMLInputElement>('input[aria-label="OpenCode 可执行路径"]')!;
     expect(ocBinInput.placeholder).toBe('/home/orbit/.local/share/hebi8-orbit/acp-adapters/node_modules/.bin/opencode');
-    expect(ocRow.querySelector('input[aria-label="OpenCode 主 CLI 路径"]')).toBeNull();
+    expect(ocRow.querySelector('input[aria-label="OpenCode CLI 路径"]')).toBeNull();
     expect(ocRow.textContent).toContain('KEEP_ME');
     expect(ocRow.textContent).toContain('OLLAMA_HOST');
     expect(ocRow.textContent).toContain('REMOVE_ME');
@@ -802,6 +802,10 @@ test('SettingsPage 5-section nav, SettingsMachinesSection Agent jump link, and S
     const navLabels = [...container.querySelectorAll('.set-nav-item .set-nav-lbl')].map((el) => el.textContent?.trim());
     expect(navLabels).toEqual(['常规与外观', '主线助手', '音频与语音', '网络与主控', 'Agent', '机器与目录', '版本与更新']);
     expect(container.querySelector('.set-hd h2')?.textContent).toBe('机器与目录');
+    expect(container.textContent).toContain('常规机器');
+    expect(container.textContent).toContain('仅执行机器');
+    expect(container.textContent).not.toContain('完整设备');
+    expect(container.textContent).not.toContain('受限节点');
     expect(container.querySelector('.ag-row')).toBeNull();
     const manageAgentsBtn = findButton(container, '管理 Agent →', true);
     expect(manageAgentsBtn).toBeDefined();
@@ -821,6 +825,17 @@ test('SettingsPage 5-section nav, SettingsMachinesSection Agent jump link, and S
     });
 
     expect(container.querySelector('.ag-scope-pill[data-scope="mac-node"]')?.getAttribute('aria-selected')).toBe('true');
+    // A1 visual contract: single-axis 760px .set-wrap (no .is-agents jump), no .ag-rail second sidebar,
+    // no traffic-light latency pills, flat horizontal Agent tablist with StatusMark, and native .seg effort selector.
+    expect(container.querySelector('.set-wrap.is-agents')).toBeNull();
+    expect(container.querySelector('.set-pane.is-agents')).toBeNull();
+    expect(container.querySelector('.ag-rail')).toBeNull();
+    expect(container.querySelector('.ag-scope-lat')).toBeNull();
+    expect(container.querySelector('.ag-effort-seg')).toBeNull();
+    expect(container.querySelector('[role="tablist"][aria-label="Agent"]')).not.toBeNull();
+    expect(container.querySelector('[role="tab"][data-adapter="agy"] [data-status-mark="ready"]')).not.toBeNull();
+    expect(container.querySelector('[role="tab"][data-adapter="pi"] [data-status-mark]')).toBeNull();
+    expect(container.querySelector('.seg.set-seg[role="radiogroup"][aria-label="Antigravity 默认思考档位"]')).not.toBeNull();
 
     // 2a. Prefill full undo (`撤销预填`): prefill mac-node agy from 通用默认 (`gemini-4-carbon`),
     // then undo -> model MUST revert to `gemini-4-neon` and Save sends zero PATCH!
@@ -848,7 +863,7 @@ test('SettingsPage 5-section nav, SettingsMachinesSection Agent jump link, and S
     // 2c. Existing same-name inherited secret key (`ANTHROPIC_API_KEY` on Claude Code):
     // unchecking copySecrets MUST render an empty manual password input; re-checking MUST wipe it
     // and submit copyEnvFrom/copyEnvKeys without leaking the typed manual value into setEnv!
-    await clickEl(container.querySelector<HTMLButtonElement>('.ag-rail-item[data-adapter="claude"]')!, 15);
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="claude"]')!, 15);
     await clickEl(findButton(container, '从其他配置预填')!, 15);
     const hubClaudeItem = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) =>
       el.textContent?.includes('Hub Node'),
@@ -892,9 +907,9 @@ test('SettingsPage 5-section nav, SettingsMachinesSection Agent jump link, and S
     expect(cancelledOverridePayload?.copyEnvKeys).toEqual(['ANTHROPIC_API_KEY']);
     expect(cancelledOverridePayload?.setEnv?.ANTHROPIC_API_KEY).toBeUndefined();
 
-    // 3. Dual-axis invariant: select `OpenCode` on left rail, switch `mac-node` -> `_global` -> `hub-node` -> `mac-node`,
+    // 3. Flat horizontal tab invariant: select `OpenCode`, switch `mac-node` -> `_global` -> `hub-node` -> `mac-node`,
     // selected adapter MUST stay `opencode` with zero accordion chevrons.
-    const opencodeTab = container.querySelector<HTMLButtonElement>('.ag-rail-item[data-adapter="opencode"]')!;
+    const opencodeTab = container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="opencode"]')!;
     await clickEl(opencodeTab, 15);
     expect(opencodeTab.getAttribute('aria-selected')).toBe('true');
     expect(container.querySelector('.ag-expand')).toBeNull();
@@ -906,7 +921,7 @@ test('SettingsPage 5-section nav, SettingsMachinesSection Agent jump link, and S
     await setInputValue(valInputBeforeSwitch, 'ephemeral-top-secret');
 
     await clickEl(container.querySelector<HTMLButtonElement>('.ag-scope-pill[data-scope="_global"]')!, 15);
-    expect(container.querySelector('.ag-rail-item[data-adapter="opencode"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(container.querySelector('[role="tab"][data-adapter="opencode"]')?.getAttribute('aria-selected')).toBe('true');
     expect(container.textContent).toContain('http://127.0.0.1:11434');
     expect(JSON.stringify(window.localStorage)).not.toContain('ephemeral-top-secret');
 
@@ -922,7 +937,7 @@ test('SettingsPage 5-section nav, SettingsMachinesSection Agent jump link, and S
 
     // Switch back to `mac-node` -> ephemeral secret is wiped and `opencode` stays selected.
     await clickEl(container.querySelector<HTMLButtonElement>('.ag-scope-pill[data-scope="mac-node"]')!, 15);
-    expect(container.querySelector('.ag-rail-item[data-adapter="opencode"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(container.querySelector('[role="tab"][data-adapter="opencode"]')?.getAttribute('aria-selected')).toBe('true');
     expect(container.querySelector<HTMLInputElement>('input[aria-label="OpenCode 新增环境变量值"]')!.value).toBe('');
 
     // 4. Cross-machine prefill (`hub-node` linux -> `mac-node` darwin):

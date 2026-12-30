@@ -485,6 +485,7 @@ func isAllowedLoopbackCallbackPath(lowerPath string) bool {
 		lowerPath == "/" ||
 		lowerPath == "/callback" ||
 		lowerPath == "/oauth/callback" ||
+		lowerPath == "/oauth-callback" ||
 		lowerPath == "/auth/callback" ||
 		lowerPath == "/oauth2callback"
 }

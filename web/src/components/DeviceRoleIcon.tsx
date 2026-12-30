@@ -19,7 +19,7 @@ export function DeviceRoleIcon({
   const toneClass =
     machine.status === 'offline' ? 'off' : machine.status === 'degraded' ? 'mid' : 'good';
 
-  const roleHint = isActiveDuty ? '当前主控' : isWorker ? '受限节点' : '完整设备';
+  const roleHint = isActiveDuty ? '当前主控' : isWorker ? '仅执行机器' : '常规机器';
   const statusHint = machine.status === 'offline' ? '离线' : machine.status === 'degraded' ? '不稳定' : '在线';
   const title = `${roleHint} · ${statusHint}${isCurrentDevice ? ' · 当前设备' : ''}`;
 

@@ -712,7 +712,7 @@ func controlledHubAuthError(adp protocol.Adapter, code string) (string, string) 
 	case "auth_timeout":
 		return "auth_timeout", "登录认证超时，请重试"
 	case "auth_cli_not_found":
-		return "auth_cli_not_found", "未在目标机器找到对应的 CLI 或私有桥接程序，请先安装后再登录"
+		return "auth_cli_not_found", "未在该机器检测到对应 Agent CLI，请先点击「一键安装」或检查路径"
 	case "auth_start_failed":
 		return "auth_start_failed", "无法启动认证进程，请检查目标机器环境"
 	case "auth_process_failed":

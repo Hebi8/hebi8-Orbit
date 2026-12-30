@@ -345,7 +345,8 @@ test('mid-turn human input starts a fresh reply epoch and falls back only when n
     ['busReply', 'input', 'busReply', 'work'],
   );
 
-  // Subsequent second human input without another edit/bus_say opens a fresh epoch where real prose wins again.
+  // Subsequent second human input without another edit/bus_say opens a fresh epoch where real prose wins again;
+  // epoch 1's standalone reply (ev(5)) stays visible as 'msg', whereas a same-epoch tool call after ev(5) folds it into 'work'.
   const input2 = { seq: 6, inputId: 'inp-2', attemptId: 'a1', createdAt: 6000, body: 'Also check light mode' };
   const secondEpochAfterEdit = buildSegments(
     [
@@ -359,12 +360,31 @@ test('mid-turn human input starts a fresh reply epoch and falls back only when n
   assert.equal(selectTurnReply(secondEpochAfterEdit, false), secondEpochAfterEdit[4]);
   assert.deepEqual(
     projectTurnMessages(secondEpochAfterEdit, selectTurnReply(secondEpochAfterEdit, false), false, { isPA: false }).map((s) => s.kind),
-    ['busReply', 'input', 'work', 'input', 'msg'],
+    ['busReply', 'input', 'msg', 'input', 'msg'],
   );
   assert.deepEqual(
     projectTurnMessages(secondEpochAfterEdit, selectTurnReply(secondEpochAfterEdit, true), true, { isPA: false }).map((s) => s.kind),
-    ['busReply', 'input', 'work', 'input', 'msg'],
+    ['busReply', 'input', 'msg', 'input', 'msg'],
   );
+
+  const input2AfterTool = { seq: 7, inputId: 'inp-2-tool', attemptId: 'a1', createdAt: 7000, body: 'Also check light mode' };
+  const secondEpochPreToolFold = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Initial wrap-up' }),
+      ev(4, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', text: '~~Initial~~ Corrected', phase: 'final_answer' }),
+      ev(5, 'acp.message_batch', { text: 'Pre-tool transition note before second input.' }),
+      ev(6, 'acp.tool_call', { toolCallId: 'tc_mid', name: 'read', title: 'theme.css', status: 'completed' }),
+      ev(8, 'acp.message_batch', { text: 'Light mode verified too.' }),
+    ],
+    [input, input2AfterTool],
+  );
+  assert.equal(selectTurnReply(secondEpochPreToolFold, false), secondEpochPreToolFold[5]);
+  for (const live of [false, true]) {
+    assert.deepEqual(
+      projectTurnMessages(secondEpochPreToolFold, selectTurnReply(secondEpochPreToolFold, live), live, { isPA: false }).map((s) => s.kind),
+      ['busReply', 'input', 'work', 'work', 'input', 'msg'],
+    );
+  }
 
   // Voice interrupt (interrupted=true) on a pre-input bubble after input must NOT claim the post-input epoch.
   const interruptedCrossInput = buildSegments(
@@ -815,4 +835,248 @@ test('buildSegments merges structured tool call detail fields in place and extra
   assert.equal(histStep?.verb, '读取');
   assert.deepEqual(histStep?.locations, [{ path: 'src/main.ts' }]);
   assert.deepEqual(patchStep?.locations, [{ path: '/repo/src/main.ts', line: 9, endLine: 19 }]);
+});
+
+test('in-flight streaming msg stays visible when mid-turn human inputs or non-blocking segments arrive', () => {
+  const input1 = { seq: 4, inputId: 'inp-stream-1', attemptId: 'a1', createdAt: 4000, body: 'Also include latency numbers' };
+  const input2 = { seq: 5, inputId: 'inp-stream-2', attemptId: 'a1', createdAt: 5000, body: 'And compare cold start' };
+  const baseEvents = [
+    ev(1, 'acp.message_batch', { text: 'Let me scan the logs first.' }),
+    ev(2, 'acp.tool_call', { toolCallId: 'tc_stream', name: 'read', title: 'metrics.log', status: 'completed' }),
+    ev(3, 'acp.message_batch', { messageId: 'detail-1', text: '## Streaming Report\n\n- Throughput: 1200 req/s' }),
+  ];
+
+  // Appending 1 or 2 human inputs while streaming must NOT fold the in-flight Detail msg into work.
+  for (const inputs of [[], [input1], [input1, input2]]) {
+    const segs = buildSegments(baseEvents, inputs);
+    for (const isPA of [false, true]) {
+      const projected = projectTurnMessages(segs, selectTurnReply(segs, true), true, { isPA });
+      const expected = ['work', 'work', 'msg', ...inputs.map(() => 'input')];
+      assert.deepEqual(projected.map((s) => s.kind), expected, `inputs=${inputs.length} isPA=${isPA}`);
+      assert.equal(projected[2].kind === 'msg' && projected[2].text, '## Streaming Report\n\n- Throughput: 1200 req/s');
+    }
+  }
+
+  // Non-blocking trailing segments in the current epoch (commentary, note, late busReply) keep the tail live msg open.
+  const withTrailingNonBlocking = buildSegments([
+    ev(1, 'acp.message_batch', { messageId: 'detail-live', text: '## Live Draft\n\nStill writing...' }),
+    ev(2, 'acp.message_batch', { messageId: 'note-c', phase: 'commentary', text: 'internal trace' }),
+    ev(3, 'board.member_updated', { state: 'working', currentStep: 'drafting' }),
+    ev(4, 'acp.message_batch', { source: 'bus_say', late_arrival: true, text: 'Late note' }),
+  ]);
+  assert.deepEqual(
+    projectTurnMessages(withTrailingNonBlocking, selectTurnReply(withTrailingNonBlocking, true), true, { isPA: false }).map((s) => s.kind),
+    ['msg', 'work', 'note', 'busReply'],
+  );
+
+  // Newer eligible msg or work in the same epoch still folds the earlier draft, and cleared live msgs stay folded.
+  const supersededDraft = buildSegments([
+    ev(1, 'acp.message_batch', { messageId: 'draft-a', text: 'First draft' }),
+    ev(2, 'acp.message_batch', { messageId: 'draft-b', text: 'Second draft' }),
+  ]);
+  assert.deepEqual(
+    projectTurnMessages(supersededDraft, selectTurnReply(supersededDraft, true), true, { isPA: false }).map((s) => s.kind),
+    ['work', 'msg'],
+  );
+
+  const boundaryCleared = buildSegments([
+    ev(1, 'acp.message_batch', { text: 'Cleared before empty thought' }),
+    ev(2, 'acp.thought_batch', { text: '' }),
+  ]);
+  assert.deepEqual(
+    projectTurnMessages(boundaryCleared, selectTurnReply(boundaryCleared, true), true, { isPA: false }).map((s) => s.kind),
+    ['work'],
+  );
+});
+
+test('multi-epoch turns retain prior-epoch formal replies while folding pre-tool chatter, pre-say prose, finalSay epilogues, and Done.', () => {
+  const input1 = { seq: 5, inputId: 'inp-e1', attemptId: 'a1', createdAt: 5000, body: 'Now verify the fallback path too' };
+
+  // 1. Two native Detail replies across two epochs (live & terminal): pre-tool transition prose folds, both Details stay visible.
+  const dualNative = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { messageId: 'pre-0', text: 'Checking primary config...' }),
+      ev(2, 'acp.tool_call', { toolCallId: 'tc_0', name: 'read', title: 'config.yaml', status: 'completed' }),
+      ev(3, 'acp.message_batch', { messageId: 'det-0', text: '## Epoch 0 Detail\n\nPrimary config looks healthy.' }),
+      ev(6, 'acp.message_batch', { messageId: 'pre-1', text: 'Inspecting fallback handler...' }),
+      ev(7, 'acp.tool_call', { toolCallId: 'tc_1', name: 'read', title: 'fallback.go', status: 'completed' }),
+      ev(8, 'acp.message_batch', { messageId: 'det-1', text: '## Epoch 1 Detail\n\nFallback path verified.' }),
+    ],
+    [input1],
+  );
+  for (const live of [true, false]) {
+    const projected = projectTurnMessages(dualNative, selectTurnReply(dualNative, live), live, { isPA: false });
+    assert.deepEqual(projected.map((s) => s.kind), ['work', 'work', 'msg', 'input', 'work', 'work', 'msg'], `dualNative live=${live}`);
+    assert.equal(projected[2].kind === 'msg' && projected[2].text, '## Epoch 0 Detail\n\nPrimary config looks healthy.');
+    assert.equal(projected[6].kind === 'msg' && projected[6].text, '## Epoch 1 Detail\n\nFallback path verified.');
+  }
+
+  // 2. Epoch 0 native Detail + Epoch 1 bus_say(end=true) + Done.: Epoch 0 Detail & Epoch 1 busReply stay visible; pre-tool & Done. fold.
+  const detailThenFinalSayDone = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { messageId: 'pre-0', text: 'Scanning logs...' }),
+      ev(2, 'acp.tool_call', { toolCallId: 'tc_0', name: 'read', title: 'app.log', status: 'completed' }),
+      ev(3, 'acp.message_batch', { messageId: 'det-0', text: '## First Pass\n\nNo errors in app.log.' }),
+      ev(6, 'acp.tool_call', { toolCallId: 'tc_1', name: 'read', title: 'fallback.log', status: 'completed' }),
+      ev(7, 'acp.message_batch', { source: 'bus_say', phase: 'final_answer', text: 'Fallback logs are clean as well.' }),
+      ev(8, 'acp.message_batch', { messageId: 'close-1', text: 'Done.' }),
+    ],
+    [input1],
+  );
+  for (const live of [true, false]) {
+    const projected = projectTurnMessages(detailThenFinalSayDone, selectTurnReply(detailThenFinalSayDone, live), live, { isPA: false });
+    assert.deepEqual(projected.map((s) => s.kind), ['work', 'work', 'msg', 'input', 'work', 'busReply', 'work'], `detailThenFinalSayDone live=${live}`);
+    assert.equal(projected[2].kind === 'msg' && projected[2].text, '## First Pass\n\nNo errors in app.log.');
+  }
+
+  // 3. Prior epoch invariants: finalSay (created or edited in-epoch), pre-busSay prose, compact, and in-epoch edit clearing stale draft.
+  const priorFinalSayCreated = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { source: 'bus_say', phase: 'final_answer', text: 'Epoch 0 done via Say.' }),
+      ev(2, 'acp.message_batch', { text: 'Trailing epilogue after final Say.' }),
+      ev(6, 'acp.message_batch', { text: 'Epoch 1 formal reply.' }),
+    ],
+    [input1],
+  );
+  assert.deepEqual(
+    projectTurnMessages(priorFinalSayCreated, selectTurnReply(priorFinalSayCreated, false), false, { isPA: false }).map((s) => s.kind),
+    ['busReply', 'work', 'input', 'msg'],
+  );
+
+  const priorFinalSayEditedInEpoch = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Checking epoch 0...' }),
+      ev(2, 'acp.message_batch', { text: 'Stale draft before final edit.' }),
+      ev(3, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', phase: 'final_answer', text: 'Epoch 0 finalized.' }),
+      ev(4, 'acp.message_batch', { text: 'Trailing epilogue after final edit.' }),
+      ev(6, 'acp.message_batch', { text: 'Epoch 1 reply.' }),
+    ],
+    [input1],
+  );
+  assert.deepEqual(
+    projectTurnMessages(priorFinalSayEditedInEpoch, selectTurnReply(priorFinalSayEditedInEpoch, false), false, { isPA: false }).map((s) => s.kind),
+    ['busReply', 'work', 'work', 'input', 'msg'],
+  );
+
+  const priorInEpochEditThenDetail = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Working...' }),
+      ev(2, 'acp.message_batch', { text: 'Stale draft cleared by edit.' }),
+      ev(3, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', text: 'Updated progress.' }),
+      ev(4, 'acp.message_batch', { text: '## Fresh Epoch 0 Detail' }),
+      ev(6, 'acp.message_batch', { text: '## Epoch 1 Detail' }),
+    ],
+    [input1],
+  );
+  assert.deepEqual(
+    projectTurnMessages(priorInEpochEditThenDetail, selectTurnReply(priorInEpochEditThenDetail, false), false, { isPA: false }).map((s) => s.kind),
+    ['busReply', 'work', 'msg', 'input', 'msg'],
+  );
+
+  // Cross-epoch edit of Epoch 0's non-final bus_say arriving AFTER input1 must NOT retroactively swallow Epoch 0's Detail.
+  const crossEpochEditPreservesPriorDetail = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Starting check...' }),
+      ev(2, 'acp.message_batch', { text: '## Epoch 0 Settled Detail' }),
+      ev(6, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', phase: 'final_answer', text: '~~Starting check...~~ Corrected note' }),
+      ev(7, 'acp.message_batch', { text: '## Epoch 1 Settled Detail' }),
+    ],
+    [input1],
+  );
+  for (const live of [true, false]) {
+    assert.deepEqual(
+      projectTurnMessages(crossEpochEditPreservesPriorDetail, selectTurnReply(crossEpochEditPreservesPriorDetail, live), live, { isPA: false }).map((s) => s.kind),
+      ['busReply', 'msg', 'input', 'msg'],
+      `crossEpochEditPreservesPriorDetail live=${live}`,
+    );
+  }
+
+  // Pre-compact and pre-busSay transition prose in a prior epoch fold cleanly, while an explicit
+  // `final_answer` msg before `compact` (with or without a post-compact epilogue) stays visible across inputs.
+  const priorCompactFold = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { text: 'Pre-compact note' }),
+      ev(2, 'acp.compact_done', { status: 'completed', summary: 'Compacted' }),
+      ev(6, 'acp.message_batch', { text: 'Epoch 1 answer' }),
+    ],
+    [input1],
+  );
+  assert.deepEqual(
+    projectTurnMessages(priorCompactFold, selectTurnReply(priorCompactFold, false), false, { isPA: false }).map((s) => s.kind),
+    ['work', 'compact', 'input', 'msg'],
+  );
+
+  const priorFinalAnswerBeforeCompact = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { messageId: 'fa-0', phase: 'final_answer', text: '## Epoch 0 Formal Answer' }),
+      ev(2, 'acp.compact_done', { status: 'completed', summary: 'Compacted' }),
+      ev(3, 'acp.message_batch', { messageId: 'ep-0', text: 'Post-compact routine epilogue.' }),
+    ],
+    [input1],
+  );
+  for (const live of [true, false]) {
+    const proj = projectTurnMessages(priorFinalAnswerBeforeCompact, selectTurnReply(priorFinalAnswerBeforeCompact, live), live, { isPA: false });
+    assert.deepEqual(proj.map((s) => s.kind), ['msg', 'compact', 'work', 'input'], `priorFinalAnswerBeforeCompact pre-reply live=${live}`);
+  }
+  const priorFinalAnswerBeforeCompactWithNextReply = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { messageId: 'fa-0', phase: 'final_answer', text: '## Epoch 0 Formal Answer' }),
+      ev(2, 'acp.compact_done', { status: 'completed', summary: 'Compacted' }),
+      ev(3, 'acp.message_batch', { messageId: 'ep-0', text: 'Post-compact routine epilogue.' }),
+      ev(6, 'acp.message_batch', { messageId: 'fa-1', text: '## Epoch 1 Answer' }),
+    ],
+    [input1],
+  );
+  for (const live of [true, false]) {
+    const proj = projectTurnMessages(
+      priorFinalAnswerBeforeCompactWithNextReply,
+      selectTurnReply(priorFinalAnswerBeforeCompactWithNextReply, live),
+      live,
+      { isPA: false },
+    );
+    assert.deepEqual(proj.map((s) => s.kind), ['msg', 'compact', 'work', 'input', 'msg'], `priorFinalAnswerBeforeCompact post-reply live=${live}`);
+  }
+
+  const priorPreSayFold = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { text: 'About to notify user' }),
+      ev(2, 'acp.message_batch', { source: 'bus_say', text: 'Quick update' }),
+      ev(6, 'acp.message_batch', { text: 'Epoch 1 answer' }),
+    ],
+    [input1],
+  );
+  assert.deepEqual(
+    projectTurnMessages(priorPreSayFold, selectTurnReply(priorPreSayFold, false), false, { isPA: false }).map((s) => s.kind),
+    ['work', 'busReply', 'input', 'msg'],
+  );
+
+  // Silent background wakeups (isPA / isSubscribedWakeup + isNonHumanWakeup without bus_say or human input)
+  // and Done. silent closes maintain zero regression across live and terminal modes.
+  const silentWakeSegs = buildSegments([
+    ev(1, 'acp.thought_batch', { text: 'Checking feed' }),
+    ev(2, 'acp.message_batch', { text: 'Everything quiet, staying silent.' }),
+  ]);
+  for (const opts of [
+    { isPA: true, isNonHumanWakeup: true },
+    { isSubscribedWakeup: true, isNonHumanWakeup: true },
+  ]) {
+    for (const live of [true, false]) {
+      const projected = projectTurnMessages(silentWakeSegs, selectTurnReply(silentWakeSegs, live), live, opts);
+      assert.deepEqual(projected.map((s) => s.kind), ['work', 'work']);
+    }
+  }
+
+  const priorDoneFold = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { text: 'Done.' }),
+      ev(6, 'acp.message_batch', { text: 'Followup answer.' }),
+    ],
+    [input1],
+  );
+  for (const live of [true, false]) {
+    assert.deepEqual(
+      projectTurnMessages(priorDoneFold, selectTurnReply(priorDoneFold, live), live, { isPA: false }).map((s) => s.kind),
+      ['work', 'input', 'msg'],
+    );
+  }
 });

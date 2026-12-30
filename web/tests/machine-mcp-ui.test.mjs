@@ -66,7 +66,7 @@ describe('SettingsMachinesSection MachineMcpBlock UI', () => {
     });
 
     expect(container.textContent).toContain('按需 MCP（@mcp:）');
-    expect(container.textContent).toContain('受限节点仅只读展示本机已启用项');
+    expect(container.textContent).toContain('仅执行机器只读展示本机已启用项');
     expect(container.textContent).toContain('postgres-ro');
     expect(container.textContent).not.toContain('添加 / 粘贴 JSON');
     expect(getCatalogSpy).not.toHaveBeenCalled();

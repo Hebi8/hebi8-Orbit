@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Bot,
@@ -296,19 +296,19 @@ export function SettingsPage({
     }
   }, [section, check, checkUpdates]);
 
-  const refreshAgents = () => {
+  const refreshAgents = useCallback(() => {
     void qc.invalidateQueries({ queryKey: ['bootstrap'] });
     void qc.invalidateQueries({ queryKey: ['machines'] });
     void qc.invalidateQueries({ queryKey: ['agent-defaults'] });
-  };
+  }, [qc]);
 
-  const refreshAll = () => {
+  const refreshAll = useCallback(() => {
     refreshAgents();
     void qc.invalidateQueries({ queryKey: ['network-settings'] });
     void qc.invalidateQueries({ queryKey: ['voice-settings'] });
     void qc.invalidateQueries({ queryKey: ['companion-settings'] });
     void qc.invalidateQueries({ queryKey: ['client-devices'] });
-  };
+  }, [qc, refreshAgents]);
 
   const copyValue = async (val: string, label: string) => {
     try {
@@ -430,8 +430,8 @@ export function SettingsPage({
             </div>
           </nav>
 
-          <div className={`set-pane ${activeSection === 'agents' ? 'is-agents' : ''}`}>
-            <div className={`set-wrap ${activeSection === 'agents' ? 'is-agents' : ''}`}>
+          <div className="set-pane">
+            <div className="set-wrap">
               {activeSection === 'general' && (
                 <SettingsGeneralSection
                   workspaceName={workspaceName}
@@ -480,6 +480,9 @@ export function SettingsPage({
               {activeSection === 'agents' && (
                 <SettingsAgentsSection
                   machines={boot.machines}
+                  hubHost={hubHost}
+                  actualHubMachineId={actualHubMachineId}
+                  effectiveLocalId={effectiveLocalId}
                   initialAgentDefaults={boot.agentDefaults}
                   scope={agentScope}
                   onScopeChange={handleAgentScopeChange}

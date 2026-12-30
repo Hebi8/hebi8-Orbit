@@ -214,7 +214,7 @@
         return;
       }
       $('title').textContent = '批准临时跨机提权';
-      $('desc').textContent = '受限节点请求临时访问完整设备，确认后将立即唤醒等待中的 CLI。';
+      $('desc').textContent = '仅执行机器请求临时访问常规机器，确认后将立即唤醒等待中的 CLI。';
       $('approveBox').hidden = false;
       $('enrollBox').hidden = true;
       $('doneBox').hidden = true;
@@ -286,7 +286,7 @@
       });
       if (setupToken) history.replaceState(null, '', '/arm');
       $('title').textContent = 'Passkey 已注册';
-      $('desc').textContent = '现在可以使用该 Passkey 批准受限节点的临时提权请求。';
+      $('desc').textContent = '现在可以使用该 Passkey 批准仅执行机器的临时提权请求。';
       $('enrollBox').hidden = true;
       $('doneBox').hidden = false;
       setStatus('注册成功', 'ok');

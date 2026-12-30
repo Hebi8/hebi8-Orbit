@@ -50,7 +50,7 @@ export function loginCommandFor(adapter: string): string {
     case 'pi':
       return 'pi-acp --terminal-login';
     case 'agy':
-      return 'agy login';
+      return 'agy acp --login';
     default:
       return `${adapter} login`;
   }
@@ -58,6 +58,8 @@ export function loginCommandFor(adapter: string): string {
 
 function apiKeyPlaceholderFor(adapter: string): string {
   switch (adapter) {
+    case 'agy':
+      return '输入 Gemini API Key';
     case 'claude':
       return '输入 Anthropic API Key（sk-ant-...）';
     case 'codex':
@@ -156,6 +158,8 @@ export function AgentAuthCard({
   const [localError, setLocalError] = useState('');
   const [sessionExpiredError, setSessionExpiredError] = useState('');
   const [syncWarning, setSyncWarning] = useState('');
+  const [startingSlow, setStartingSlow] = useState(false);
+  const [retrySeq, setRetrySeq] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const sessionId = session?.sessionId ?? '';
@@ -163,21 +167,34 @@ export function AgentAuthCard({
   const sessionExpiresSec = session?.expiresInSeconds ?? 0;
   const sessionUpdatedAt = session?.updatedAt ?? 0;
   const isTerminal = sessionStatus ? isAgentAuthTerminal(sessionStatus) : false;
+  const isTerminalRequired = session?.errorCode === 'auth_terminal_required';
   const formFields = session?.form?.fields ?? [];
   const formStructKey = formFields.length > 0
     ? `${sessionId}::${session?.form?.title ?? ''}::${formFields
         .map((f) => `${f.id}:${f.type}:${f.defaultValue ?? ''}:${(f.options ?? []).map((o) => o.value).join(',')}`)
         .join('|')}`
     : '';
+  const safeAuthUrl =
+    session && isSafeAuthAuthorizationUrl(session.authorizationUrl) ? session.authorizationUrl!.trim() : '';
+  const hasOAuthBlock = Boolean(session && !isTerminal && (safeAuthUrl || session.userCode));
+  const hasForm = Boolean(session && !isTerminal && formFields.length > 0);
+  const isStartingWithoutUI =
+    !legacyFallback &&
+    !sessionExpiredError &&
+    !hasOAuthBlock &&
+    !hasForm &&
+    (starting || !session || session.status === 'starting');
 
   const activeSessionIdRef = useRef(sessionId);
   activeSessionIdRef.current = sessionId;
+  const syncInFlightSessionRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      syncInFlightSessionRef.current = null;
       setCodeInput('');
       setApiKeyInput('');
       setFormValues({});
@@ -185,10 +202,24 @@ export function AgentAuthCard({
   }, []);
 
   useEffect(() => {
+    syncInFlightSessionRef.current = null;
+    setSubmitting(false);
+    setSyncingStatus(false);
+    setCodeInput('');
+    setApiKeyInput('');
     setLocalError('');
     setSessionExpiredError('');
     setSyncWarning('');
   }, [sessionId]);
+
+  useEffect(() => {
+    setStartingSlow(false);
+    if (!isStartingWithoutUI) return;
+    const timer = window.setTimeout(() => {
+      if (mountedRef.current) setStartingSlow(true);
+    }, 12_000);
+    return () => window.clearTimeout(timer);
+  }, [isStartingWithoutUI, sessionId, retrySeq]);
 
   useEffect(() => {
     if (!formStructKey) {
@@ -210,7 +241,8 @@ export function AgentAuthCard({
 
   const refreshSessionStatus = useCallback(
     async (targetSessionId: string) => {
-      if (!targetSessionId) return;
+      if (!targetSessionId || syncInFlightSessionRef.current === targetSessionId) return;
+      syncInFlightSessionRef.current = targetSessionId;
       setSyncingStatus(true);
       try {
         const res = await api.getAgentAuthStatus(machine.machineId, probe.adapter, targetSessionId);
@@ -230,6 +262,9 @@ export function AgentAuthCard({
           setSyncWarning(`状态同步失败：${errMsg(e)}`);
         }
       } finally {
+        if (syncInFlightSessionRef.current === targetSessionId) {
+          syncInFlightSessionRef.current = null;
+        }
         if (mountedRef.current && activeSessionIdRef.current === targetSessionId) {
           setSyncingStatus(false);
         }
@@ -253,15 +288,26 @@ export function AgentAuthCard({
     void refreshSessionStatus(sessionId);
   }, [wsReconnectSeq, sessionId, isTerminal, sessionExpiredError, refreshSessionStatus]);
 
+  const pollIntervalMs =
+    !sessionId || isTerminal || sessionExpiredError
+      ? null
+      : sessionStatus === 'starting'
+        ? 2000
+        : sessionStatus === 'authorization'
+          ? 4000
+          : wsStatus !== 'live'
+            ? 3000
+            : null;
+
   useEffect(() => {
-    if (!sessionId || isTerminal || sessionExpiredError || wsStatus === 'live') return;
+    if (!sessionId || pollIntervalMs === null) return;
     const timer = window.setInterval(() => {
       void refreshSessionStatus(sessionId);
-    }, 3000);
+    }, pollIntervalMs);
     return () => {
       window.clearInterval(timer);
     };
-  }, [sessionId, isTerminal, sessionExpiredError, wsStatus, refreshSessionStatus]);
+  }, [sessionId, pollIntervalMs, refreshSessionStatus]);
 
   const submitMethod = async (method: AgentAuthMethod) => {
     if (!session || submitting) return;
@@ -412,10 +458,6 @@ export function AgentAuthCard({
       ? Math.max(0, Math.ceil((sessionUpdatedAt + session.expiresInSeconds * 1000 - nowMs) / 1000))
       : null;
 
-  const safeAuthUrl =
-    session && isSafeAuthAuthorizationUrl(session.authorizationUrl) ? session.authorizationUrl!.trim() : '';
-  const hasOAuthBlock = Boolean(session && !isTerminal && (safeAuthUrl || session.userCode));
-  const hasForm = Boolean(session && !isTerminal && formFields.length > 0);
   const isFormValid = formFields.every((field) => {
     if (!field.required) return true;
     const raw = formValues[field.id] ?? '';
@@ -557,7 +599,7 @@ export function AgentAuthCard({
     ? 'is-bad'
     : session?.status === 'authenticated'
       ? 'is-ok'
-      : session?.status === 'error'
+      : session?.status === 'error' && !isTerminalRequired
         ? 'is-bad'
         : session?.status === 'cancelled'
           ? 'is-muted'
@@ -568,7 +610,7 @@ export function AgentAuthCard({
       {legacyFallback ? (
         <>
           <div className="ag-auth-top">
-            <span className="ag-auth-title">当前节点版本暂不支持内置登录流</span>
+            <span className="ag-auth-title">当前机器上的 Runner 版本较旧，暂不支持网页端直接登录</span>
             <button type="button" className="btn ghost sm" onClick={() => void onCancel()}>
               收起
             </button>
@@ -614,15 +656,42 @@ export function AgentAuthCard({
           </div>
         </div>
       ) : starting || !session || session.status === 'starting' ? (
-        <div className="ag-auth-top">
-          <span className="ag-auth-wait">
-            <StatusMark mark="running" />
-            <span>{session?.message || '正在准备应用内登录流程…'}</span>
-          </span>
-          <button type="button" className="btn ghost sm" onClick={() => void onCancel()}>
-            取消
-          </button>
-        </div>
+        <>
+          <div className="ag-auth-top">
+            <span className="ag-auth-wait">
+              <StatusMark mark="running" />
+              <span>{session?.message || '正在获取登录授权信息…'}</span>
+            </span>
+            <button type="button" className="btn ghost sm" onClick={() => void onCancel()}>
+              取消
+            </button>
+          </div>
+          {startingSlow && (
+            <div className="ag-auth-slow-escape">
+              <div className="ag-auth-desc">等待授权信息时间较长，可直接重试或复制终端备用命令登录。</div>
+              <div className="ag-auth-oauth-row">
+                <button
+                  type="button"
+                  className="btn pri sm"
+                  disabled={machine.status !== 'online'}
+                  onClick={() => {
+                    setRetrySeq((n) => n + 1);
+                    void onStart();
+                  }}
+                >
+                  重试
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  onClick={() => void copyText(loginCommandFor(probe.adapter), '登录命令')}
+                >
+                  <Copy size={11.5} strokeWidth={1.7} /> 复制终端备用命令
+                </button>
+              </div>
+            </div>
+          )}
+        </>
       ) : session.status === 'auth_methods' ? (
         <div className="ag-auth-top">
           <span className="ag-auth-title">{session.message || '选择登录方式'}</span>
@@ -673,6 +742,42 @@ export function AgentAuthCard({
             完成
           </button>
         </div>
+      ) : isTerminalRequired ? (
+        <>
+          <div className="ag-auth-top">
+            <span className="ag-auth-title">
+              通过环境变量或终端完成 {agentDisplayName(probe.adapter)} 配置
+            </span>
+            <button type="button" className="btn ghost sm" onClick={() => void onCancel()}>
+              关闭
+            </button>
+          </div>
+          <div className="ag-auth-desc">
+            可直接在下方「环境变量」配置对应 Provider API Key 或本地端点（如{' '}
+            <code className="mono">ANTHROPIC_API_KEY</code>、
+            <code className="mono">OPENAI_API_KEY</code>、
+            <code className="mono">GEMINI_API_KEY</code>、
+            <code className="mono">OLLAMA_HOST</code>
+            ）后保存；也可复制终端命令在目标机器完成后点击「重新检测」。
+          </div>
+          <div className="ag-auth-oauth-row">
+            <button
+              type="button"
+              className="btn ghost sm"
+              onClick={() => void copyText(loginCommandFor(probe.adapter), '登录命令')}
+            >
+              <Copy size={11.5} strokeWidth={1.7} /> 复制终端命令
+            </button>
+            <button
+              type="button"
+              className="btn pri sm"
+              disabled={testingFallback || machine.status !== 'online'}
+              onClick={() => void recheckFallback()}
+            >
+              {testingFallback ? '检测中…' : '重新检测'}
+            </button>
+          </div>
+        </>
       ) : (
         <div className="ag-auth-top">
           <span className={session.status === 'error' ? 'bad-t' : 'muted'} style={{ fontSize: 12 }}>
@@ -833,9 +938,13 @@ export function AgentAuthCard({
         </div>
       )}
 
-      {!legacyFallback && session?.status !== 'authenticated' && (
+      {!legacyFallback && !isTerminalRequired && session?.status !== 'authenticated' && (
         <div className="ag-auth-foot">
-          <span>授权完成后自动就绪，凭据仅保存于目标设备</span>
+          <span>
+            {probe.adapter === 'claude'
+              ? '授权完成后自动就绪，凭据仅保存于目标设备（也可在下方「环境变量」配置 ANTHROPIC_API_KEY）'
+              : '授权完成后自动就绪，凭据仅保存于目标设备'}
+          </span>
           <button
             type="button"
             className="ag-auth-cli-fallback"

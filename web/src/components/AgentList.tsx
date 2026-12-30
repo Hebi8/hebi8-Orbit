@@ -316,14 +316,14 @@ function AgentRow({
           probeState: res.probe?.state,
         })
       ) {
-        toast(`${name} 已安装至 Orbit 私有目录，请完成登录`);
+        toast(`${name} 已安装，请完成登录`);
         await startAuthFlow();
       } else if (!mountedRef.current || machineIdRef.current !== installMachineId) {
         return;
       } else if (upgrade) {
         toast(res.probe?.state === 'needs_login' ? `${name} 已更新，请完成登录` : `${name} 已更新`);
       } else if (res.probe?.state === 'ready') {
-        toast(`${name} 已隔离安装并就绪`);
+        toast(`${name} 已安装并就绪`);
       } else {
         toast(`${name} 安装已完成`);
       }
@@ -588,9 +588,9 @@ function AgentRow({
   let statusNote = '';
   let noteTone = '';
   if (busy === 'upgrade') {
-    statusNote = '正在更新受管适配器…';
+    statusNote = '正在更新组件…';
   } else if (isInstalling) {
-    statusNote = '隔离安装至 Orbit 私有目录…';
+    statusNote = '正在安装连接组件…';
   } else if (busy === 'test' || probe.state === 'checking') {
     statusNote = '验证连通性中…';
   } else if (probe.state === 'ready') {
@@ -599,7 +599,7 @@ function AgentRow({
     statusNote = '已安装，未登录';
     noteTone = 'is-warn';
   } else if (probe.state === 'missing_bridge') {
-    statusNote = probe.hintCode === 'missing_npm' ? '需先安装 Node.js / npm' : '缺少适配器';
+    statusNote = probe.hintCode === 'missing_npm' ? '需先安装 Node.js / npm' : '待安装连接组件';
   } else if (probe.state === 'disabled') {
     statusNote = '已停用';
   } else if (probe.state === 'error') {
@@ -644,7 +644,7 @@ function AgentRow({
               type="button"
               className="btn ghost sm"
               disabled={!online || !canControl || busy !== null}
-              title={!online ? '设备离线' : '隔离安装至 Orbit 私有目录，不影响系统原 CLI'}
+              title={!online ? '设备离线' : '由 Orbit 独立安装（不改动系统原有 CLI）'}
               onClick={() => void runInstall(false)}
             >
               一键安装
@@ -751,7 +751,7 @@ function AgentRow({
             <>
               <div className="ag-adv-row">
                 <span className="ag-adv-lbl">
-                  主 CLI 路径
+                  CLI 路径
                   {locked.has('mainCliBin') && (
                     <span className="ag-lock" title="在配置文件中设定">
                       <Lock size={11} />
@@ -760,7 +760,7 @@ function AgentRow({
                 </span>
                 <input
                   className="field mono"
-                  aria-label={`${name} 主 CLI 路径`}
+                  aria-label={`${name} CLI 路径`}
                   value={mainCliDraft}
                   disabled={locked.has('mainCliBin') || busy !== null}
                   placeholder={probe.mainCli || '自动探测'}
@@ -772,7 +772,7 @@ function AgentRow({
               </div>
               <div className="ag-adv-row">
                 <span className="ag-adv-lbl">
-                  ACP Bridge 路径
+                  协议桥接路径
                   {locked.has('bin') && (
                     <span className="ag-lock" title="在配置文件中设定">
                       <Lock size={11} />
@@ -781,7 +781,7 @@ function AgentRow({
                 </span>
                 <input
                   className="field mono"
-                  aria-label={`${name} ACP Bridge 路径`}
+                  aria-label={`${name} 协议桥接路径`}
                   value={binDraft}
                   disabled={locked.has('bin') || busy !== null}
                   placeholder={probe.bridgeBin || '自动探测'}
@@ -1008,10 +1008,10 @@ function AgentRow({
                 type="button"
                 className="btn ghost sm"
                 disabled={!online || !canControl || busy !== null}
-                title={!online ? '设备离线' : '按需更新 Orbit 私有目录中的受管适配器'}
+                title={!online ? '设备离线' : '更新 Orbit 独立安装的连接组件'}
                 onClick={() => void runInstall(true)}
               >
-                {!online ? '按需更新（离线）' : '按需更新'}
+                {!online ? '更新组件（离线）' : '更新组件'}
               </button>
             )}
             {(online ? canControl : true) && (
@@ -1074,7 +1074,7 @@ export function AgentList({
       <div className="ag-block-hd">
         <div className="ag-block-title-wrap">
           <span className="ag-block-lbl">Agent</span>
-          <span className="ag-sub-note">隔离安装在 Orbit 私有目录，不影响原 CLI</span>
+          <span className="ag-sub-note">由 Orbit 独立安装（不改动系统原有 CLI）</span>
         </div>
         <div className="ag-block-acts">
           {!online && <span className="ag-offline-hint">设备离线</span>}

@@ -1,58 +1,35 @@
 import { useMemo, useState } from 'react';
-import { Check, Plus, SlidersHorizontal, XCircle } from 'lucide-react';
+import { Plus, SlidersHorizontal } from 'lucide-react';
 import {
   SessionAdapterValues,
   type AgentProbe,
   type GlobalAgentDefaultView,
+  type HubHostView,
   type MachineView,
   type SessionAdapter,
 } from '../../generated/protocol';
 import { agentDisplayName } from '../../components/AgentAuthCard';
+import { DeviceRoleIcon } from '../../components/DeviceRoleIcon';
 import { StatusMark } from '../../components/StatusMark';
 import { useGlobalAgentDefaults, useVisibleMachines } from '../../hooks/queries';
-import { effortLabel, formatAgentVersionLine, isReadableAgentEnvKey, isReadableAgentEnvValue, validateAgentEnvKey } from '../../lib/agentCaps';
-import { cleanMachineName } from '../../lib/format';
-import { resolveMachineLatency } from '../../lib/v41';
+import { isReadableAgentEnvKey, isReadableAgentEnvValue, validateAgentEnvKey } from '../../lib/agentCaps';
+import { cleanMachineName, type SessionMark } from '../../lib/format';
 import { AgentDetailPane } from './AgentDetailPane';
 import { GLOBAL_AGENT_SCOPE } from './settingsHelpers';
 
-function formatRailSubtitle(
-  scope: string,
-  probe: AgentProbe | undefined,
-  globalDefault: GlobalAgentDefaultView | undefined,
-): string {
-  if (scope === GLOBAL_AGENT_SCOPE) {
-    if (globalDefault?.defaultModel) return globalDefault.defaultModel;
-    const parts: string[] = [];
-    if (globalDefault?.defaultEffort) parts.push(effortLabel(globalDefault.defaultEffort));
-    if (globalDefault?.systemPrompt) parts.push('提示词');
-    const envCount = globalDefault?.envKeys?.length ?? 0;
-    if (envCount > 0) parts.push(`${envCount} 项变量`);
-    return parts.length > 0 ? parts.join(' · ') : '未配置';
-  }
-  if (!probe) return '未安装';
-  switch (probe.state) {
-    case 'installing':
-      return '安装中…';
-    case 'checking':
-      return '检查中…';
-    case 'ready':
-      return formatAgentVersionLine(probe) || (probe.defaultModel ?? '已配置');
-    case 'needs_login':
-      return '未登录';
-    case 'missing_bridge':
-      return probe.hintCode === 'missing_npm' ? '缺少 npm' : '缺少适配器';
-    case 'disabled':
-      return '已停用';
-    case 'error':
-      return '检查异常';
-    default:
-      return '未安装';
-  }
+function agentTabMark(scope: string, probe: AgentProbe | undefined): SessionMark {
+  if (scope === GLOBAL_AGENT_SCOPE || !probe) return null;
+  if (probe.state === 'ready') return 'ready';
+  if (probe.state === 'error') return 'failed';
+  if (probe.state === 'installing' || probe.state === 'checking') return 'running';
+  return null;
 }
 
 export interface SettingsAgentsSectionProps {
   machines: MachineView[];
+  hubHost?: HubHostView | null;
+  actualHubMachineId?: string;
+  effectiveLocalId?: string;
   initialAgentDefaults?: Record<string, GlobalAgentDefaultView>;
   scope: string;
   onScopeChange: (nextScope: string) => void;
@@ -62,6 +39,9 @@ export interface SettingsAgentsSectionProps {
 
 export function SettingsAgentsSection({
   machines: initialMachines,
+  hubHost,
+  actualHubMachineId,
+  effectiveLocalId,
   initialAgentDefaults,
   scope,
   onScopeChange,
@@ -94,64 +74,64 @@ export function SettingsAgentsSection({
   const [selectedAdapter, setSelectedAdapter] = useState<SessionAdapter>('agy');
 
   return (
-    <div className="ag-wb">
-      <div className="ag-scope-bar" role="tablist" aria-label="Agent 配置范围">
-        <button
-          type="button"
-          role="tab"
-          data-scope={GLOBAL_AGENT_SCOPE}
-          aria-selected={activeScope === GLOBAL_AGENT_SCOPE}
-          className={`ag-scope-pill ${activeScope === GLOBAL_AGENT_SCOPE ? 'on' : ''}`}
-          onClick={() => onScopeChange(GLOBAL_AGENT_SCOPE)}
-        >
-          <SlidersHorizontal size={12} strokeWidth={1.7} />
-          <span>通用默认</span>
-        </button>
+    <div className="set-stack">
+      <section className="set-sec">
+        <div className="set-hd">
+          <h2>Agent</h2>
+          <button type="button" className="btn ghost sm" onClick={onOpenPair}>
+            <Plus size={12} strokeWidth={1.8} />
+            <span>添加机器</span>
+          </button>
+        </div>
 
-        {execMachines.map((m) => {
-          const selected = activeScope === m.machineId;
-          const label = m.displayAlias || cleanMachineName(m);
-          const lat = resolveMachineLatency(m, { offlineRelative: false });
-          const latToneClass = lat.hasLatency ? lat.tone : lat.tone === 'off' ? 'off' : 'faint';
-          return (
-            <button
-              key={m.machineId}
-              type="button"
-              role="tab"
-              data-scope={m.machineId}
-              aria-selected={selected}
-              className={`ag-scope-pill ${selected ? 'on' : ''}`}
-              onClick={() => onScopeChange(m.machineId)}
-            >
-              <span className="ell">{label}</span>
-              <span className={`ag-scope-lat mono ${latToneClass}`}>{lat.label}</span>
-            </button>
-          );
-        })}
+        <div className="ag-scope-bar" role="tablist" aria-label="Agent 配置范围">
+          <button
+            type="button"
+            role="tab"
+            data-scope={GLOBAL_AGENT_SCOPE}
+            aria-selected={activeScope === GLOBAL_AGENT_SCOPE}
+            className={`ag-scope-pill ${activeScope === GLOBAL_AGENT_SCOPE ? 'on' : ''}`}
+            onClick={() => onScopeChange(GLOBAL_AGENT_SCOPE)}
+          >
+            <SlidersHorizontal size={12.5} strokeWidth={1.35} />
+            <span>通用默认</span>
+          </button>
 
-        <button type="button" className="btn ghost sm ag-scope-add" onClick={onOpenPair}>
-          <Plus size={12} strokeWidth={1.8} />
-          <span>添加机器</span>
-        </button>
-      </div>
+          {execMachines.map((m) => {
+            const selected = activeScope === m.machineId;
+            const label = m.displayAlias || cleanMachineName(m);
+            const isDuty =
+              hubHost?.mode !== 'pure_hub' &&
+              Boolean(actualHubMachineId) &&
+              m.machineId === actualHubMachineId;
+            const isCurrent = Boolean(effectiveLocalId) && m.machineId === effectiveLocalId;
+            return (
+              <button
+                key={m.machineId}
+                type="button"
+                role="tab"
+                data-scope={m.machineId}
+                aria-selected={selected}
+                className={`ag-scope-pill ${selected ? 'on' : ''}`}
+                onClick={() => onScopeChange(m.machineId)}
+              >
+                <DeviceRoleIcon
+                  machine={m}
+                  isActiveDuty={isDuty}
+                  isCurrentDevice={isCurrent}
+                  size={13}
+                />
+                <span className="ell">{label}</span>
+              </button>
+            );
+          })}
+        </div>
 
-      <div className="ag-wb-body">
-        <div className="ag-rail" role="tablist" aria-label="Agent 适配器">
+        <div className="ag-tabs" role="tablist" aria-label="Agent">
           {SessionAdapterValues.map((adp) => {
             const active = selectedAdapter === adp;
             const probe = activeMachine?.agents?.find((a) => a.adapter === adp);
-            const subtitle = formatRailSubtitle(activeScope, probe, globalDefaults[adp]);
-            const showMark =
-              activeScope !== GLOBAL_AGENT_SCOPE && probe
-                ? probe.state === 'ready'
-                  ? 'ready'
-                  : probe.state === 'error'
-                    ? 'error'
-                    : probe.state === 'installing' || probe.state === 'checking'
-                      ? 'running'
-                      : null
-                : null;
-
+            const mark = agentTabMark(activeScope, probe);
             return (
               <button
                 key={adp}
@@ -159,22 +139,11 @@ export function SettingsAgentsSection({
                 role="tab"
                 data-adapter={adp}
                 aria-selected={active}
-                className={`ag-rail-item ${active ? 'on' : ''}`}
+                className={`ag-tab ${active ? 'on' : ''}`}
                 onClick={() => setSelectedAdapter(adp)}
               >
-                <span className="ag-rail-copy">
-                  <span className="ag-rail-name">{agentDisplayName(adp)}</span>
-                  <span className="ag-rail-sub ell">{subtitle}</span>
-                </span>
-                <span className="ag-rail-mark" aria-hidden="true">
-                  {showMark === 'ready' ? (
-                    <Check size={13.5} strokeWidth={2.2} className="ok-t" />
-                  ) : showMark === 'error' ? (
-                    <XCircle size={13.5} strokeWidth={2} className="bad-t" />
-                  ) : showMark === 'running' ? (
-                    <StatusMark mark="running" />
-                  ) : null}
-                </span>
+                <span>{agentDisplayName(adp)}</span>
+                {mark && <StatusMark mark={mark} />}
               </button>
             );
           })}
@@ -189,7 +158,7 @@ export function SettingsAgentsSection({
           globalDefaults={globalDefaults}
           onRefreshAgents={onRefreshAgents}
         />
-      </div>
+      </section>
     </div>
   );
 }
@@ -440,7 +409,7 @@ export function AgentEnvSection({
       )}
 
       {!isGlobal && isWorker && globalSecretCount > 0 && (
-        <div className="ag-field-note">受限节点不自动继承通用密钥；如需复用，可通过上方「从其他配置预填」显式导入。</div>
+        <div className="ag-field-note">仅执行机器不自动继承通用密钥；如需复用，可通过上方「从其他配置预填」显式导入。</div>
       )}
 
       <div className="ag-env-add">

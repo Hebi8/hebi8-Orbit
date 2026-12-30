@@ -335,7 +335,7 @@ export function SettingsMachinesSection({
     try {
       await api.updateMachine(m.machineId, { role: nextRole });
       onRefreshAll();
-      toast(nextRole === 'full' ? '已设为完整设备' : '已设为受限节点');
+      toast(nextRole === 'full' ? '已设为常规机器' : '已设为仅执行机器');
     } catch (e) {
       toast(errMsg(e), 'err');
     }
@@ -535,7 +535,7 @@ export function SettingsMachinesSection({
                       <div className="worker-scope-note" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
                         <WorkbenchIcon name="Server" size={13.5} className="muted" />
                         <span style={{ flex: '1 1 220px' }}>
-                          <strong>受限节点权限</strong> · 仅执行显式派发任务，不保存全局历史，且仅限访问下方白名单目录。
+                          <strong>仅执行机器权限</strong> · 仅运行显式派发的任务，不自动同步通用密钥与全局历史，仅访问下方白名单目录。
                         </span>
                         {pendingReq ? (
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -617,19 +617,19 @@ export function SettingsMachinesSection({
                             className={curRole === 'full' ? 'on' : ''}
                             onClick={() => curRole !== 'full' && void updateMachineRole(m, 'full')}
                           >
-                            完整设备
+                            常规机器
                           </button>
                           <button
                             type="button"
                             className={curRole === 'worker' ? 'on' : ''}
                             onClick={() => curRole !== 'worker' && void updateMachineRole(m, 'worker')}
                           >
-                            受限节点
+                            仅执行机器
                           </button>
                         </div>
                       ) : (
                         <span className="faint" style={{ marginLeft: 'auto', fontSize: 11.5 }}>
-                          受限节点（SSH 目标）
+                          仅执行机器（SSH 目标）
                         </span>
                       )}
                     </div>

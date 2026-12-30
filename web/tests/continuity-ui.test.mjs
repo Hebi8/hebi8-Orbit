@@ -15,6 +15,7 @@ import { ChildSessionRow } from '../src/session/ChildSessionRow';
 import { RightCard } from '../src/session/RightCard';
 import { SessionPage } from '../src/session/SessionPage';
 import { TaskSubscriptionBell } from '../src/session/TaskSubscriptionBell';
+import { Turn } from '../src/session/Turn';
 import { useWorkbenchStore as store } from '../src/store/useWorkbenchStore';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -642,4 +643,202 @@ test('companion wakeBatchThreshold, subscription bell invalidation, and WS compa
   expect(JSON.parse(http.mock.calls.at(-1)[1].body)).toEqual({ alertKey: 'hop-1' });
   http.mockClear();
   vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Unexpected request outside the preview'); }));
+});
+
+test('Turn preserves streaming Detail on mid-turn input, renders multi-epoch formal replies in order, and keeps silent wakeups folded', async () => {
+  const mkEv = (attemptId, seq, kind, payload, createdAt = seq * 1000) => ({
+    seq,
+    eventId: `${attemptId}-e${seq}`,
+    streamId: attemptId,
+    taskId: 'tsk-epoch-dom',
+    attemptId,
+    projectId: 'orbit',
+    actorKind: 'agent',
+    actorId: 'agy',
+    kind,
+    visibility: 'raw_acp',
+    payload,
+    createdAt,
+  });
+
+  const makeTimeline = (attempt, rawEvents, inTurnInputs = [], replyEventIds = {}) => ({
+    snapshotSeq: 50,
+    task: {
+      taskId: 'tsk-epoch-dom',
+      projectId: 'orbit',
+      title: 'Multi-epoch streaming test',
+      goal: 'Inspect runtime metrics',
+      state: attempt.state === 'running' ? 'running' : 'done',
+      activeAttemptId: attempt.state === 'running' ? attempt.attemptId : undefined,
+      deliveryCount: 0,
+      attemptCount: 1,
+      openApprovalCount: 0,
+      version: 1,
+      readyVersion: 1,
+      seenReadyVersion: 1,
+      createdAt: 1000,
+      updatedAt: 9000,
+    },
+    attempts: [attempt],
+    events: [],
+    deliveries: [],
+    approvals: [],
+    annotations: [],
+    pendingInputs: [],
+    inTurnInputs,
+    recentAttemptRaw: { [attempt.attemptId]: rawEvents },
+    attemptRawComplete: { [attempt.attemptId]: attempt.state !== 'running' },
+    replyEventIds,
+    runtimeConfig: {},
+  });
+
+  // 1. Live streaming Detail stays open (never collapsing into .proc-details) when 1 or 2 mid-turn human inputs are appended.
+  const liveAttempt = {
+    attemptId: 'att-live-stream',
+    taskId: 'tsk-epoch-dom',
+    projectId: 'orbit',
+    attemptNo: 1,
+    triggerKind: 'initial',
+    initiatorActorKind: 'human',
+    state: 'running',
+    promptText: 'Summarize latency trends',
+    startedAt: 1000,
+  };
+  const liveRaw = [
+    mkEv('att-live-stream', 1, 'acp.message_batch', { messageId: 'pre', text: 'Reading metrics file...' }),
+    mkEv('att-live-stream', 2, 'acp.tool_call', { toolCallId: 'tc-live-1', name: 'read', title: 'metrics.log', status: 'completed' }),
+    mkEv('att-live-stream', 3, 'acp.message_batch', {
+      messageId: 'live-detail',
+      text: '## Live Latency Summary\n\nP50 is 12ms and P99 is 41ms across the last window.',
+    }),
+  ];
+  vi.spyOn(api, 'getAttemptRaw').mockImplementation(async (aid) => ({
+    events: qc.getQueryData(['attempt-raw', aid]) ?? [],
+    nextCursor: 99,
+    hasMore: false,
+  }));
+  qc.setQueryData(['attempt-raw', 'att-live-stream'], liveRaw);
+
+  const inp1 = { seq: 4, inputId: 'inp-live-1', attemptId: 'att-live-stream', createdAt: 4000, body: 'Also check cold start' };
+  const inp2 = { seq: 5, inputId: 'inp-live-2', attemptId: 'att-live-stream', createdAt: 5000, body: 'And note peak memory' };
+
+  for (const inputs of [[], [inp1], [inp1, inp2]]) {
+    const tl = makeTimeline(liveAttempt, liveRaw, inputs);
+    await render(h(Turn, { key: liveAttempt.attemptId, attempt: liveAttempt, index: 0, isLast: true, tl, displayOnly: true }));
+    const cards = all('.turn-detail-card[data-detail-surface="true"]');
+    expect(cards).toHaveLength(1);
+    expect(cards[0].textContent).toContain('Live Latency Summary');
+    expect(cards[0].textContent).toContain('P50 is 12ms');
+    const procGroups = all('.proc-details');
+    expect(procGroups).toHaveLength(1);
+    expect(procGroups[0].textContent).not.toContain('Live Latency Summary');
+    const injected = all('.it.u.u-injected');
+    expect(injected).toHaveLength(inputs.length);
+    for (const bubble of injected) {
+      expect(cards[0].compareDocumentPosition(bubble) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+  }
+
+  // 2a. Completed multi-epoch turn with two native Detail replies: pre-tool transition folds, both Details + input render in order.
+  const dualAttempt = {
+    attemptId: 'att-dual-detail',
+    taskId: 'tsk-epoch-dom',
+    projectId: 'orbit',
+    attemptNo: 1,
+    triggerKind: 'initial',
+    initiatorActorKind: 'human',
+    state: 'succeeded',
+    promptText: 'Audit primary and fallback paths',
+    startedAt: 1000,
+    finishedAt: 9000,
+  };
+  const dualRaw = [
+    mkEv('att-dual-detail', 1, 'acp.message_batch', { messageId: 'pre-0', text: 'Inspecting primary path first.' }),
+    mkEv('att-dual-detail', 2, 'acp.tool_call', { toolCallId: 'tc-d0', name: 'read', title: 'primary.ts', status: 'completed' }),
+    mkEv('att-dual-detail', 3, 'acp.message_batch', { messageId: 'det-0', text: '## Primary Path Report\n\nPrimary handler passes all checks.' }),
+    mkEv('att-dual-detail', 6, 'acp.tool_call', { toolCallId: 'tc-d1', name: 'read', title: 'fallback.ts', status: 'completed' }),
+    mkEv('att-dual-detail', 7, 'acp.message_batch', { messageId: 'det-1', text: '## Fallback Path Report\n\nFallback handler passes all checks.' }),
+  ];
+  const dualInput = { seq: 5, inputId: 'inp-dual-1', attemptId: 'att-dual-detail', createdAt: 5000, body: 'Now audit fallback.ts too' };
+  qc.setQueryData(['attempt-raw', 'att-dual-detail'], dualRaw);
+  const dualTl = makeTimeline(dualAttempt, dualRaw, [dualInput], { 'att-dual-detail': 'att-dual-detail-e7' });
+  await render(h(Turn, { key: dualAttempt.attemptId, attempt: dualAttempt, index: 0, isLast: true, tl: dualTl, displayOnly: true }));
+
+  const dualCards = all('.turn-detail-card[data-detail-surface="true"]');
+  const dualInjected = get('.it.u.u-injected');
+  expect(dualCards).toHaveLength(2);
+  expect(dualCards[0].textContent).toContain('Primary Path Report');
+  expect(dualCards[1].textContent).toContain('Fallback Path Report');
+  expect(dualInjected?.textContent).toContain('Now audit fallback.ts too');
+  expect(dualCards[0].compareDocumentPosition(dualInjected) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(dualInjected.compareDocumentPosition(dualCards[1]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  // Pre-tool transition prose is folded inside the collapsed process group until expanded.
+  expect(host.textContent).not.toContain('Inspecting primary path first.');
+  await click(get('.proc-details .proc-summary'));
+  expect(host.textContent).toContain('Inspecting primary path first.');
+
+  // 2b. Completed multi-epoch turn ending with bus_say(end=true) + Done.: Epoch 0 Detail, human input, and Epoch 1 Say stay visible while Done. folds.
+  const sayEndAttempt = {
+    attemptId: 'att-detail-then-say',
+    taskId: 'tsk-epoch-dom',
+    projectId: 'orbit',
+    attemptNo: 1,
+    triggerKind: 'initial',
+    initiatorActorKind: 'human',
+    state: 'succeeded',
+    promptText: 'Check stage 1 then stage 2',
+    startedAt: 1000,
+    finishedAt: 9000,
+  };
+  const sayEndRaw = [
+    mkEv('att-detail-then-say', 1, 'acp.message_batch', { messageId: 'pre-s0', text: 'Opening stage 1 logs...' }),
+    mkEv('att-detail-then-say', 2, 'acp.tool_call', { toolCallId: 'tc-s0', name: 'read', title: 'stage1.log', status: 'completed' }),
+    mkEv('att-detail-then-say', 3, 'acp.message_batch', { messageId: 'det-s0', text: '## Stage 1 Findings\n\nAll stage 1 checks passed.' }),
+    mkEv('att-detail-then-say', 6, 'acp.tool_call', { toolCallId: 'tc-s1', name: 'read', title: 'stage2.log', status: 'completed' }),
+    mkEv('att-detail-then-say', 7, 'acp.message_batch', { source: 'bus_say', phase: 'final_answer', text: 'Stage 2 checks passed too.' }),
+    mkEv('att-detail-then-say', 8, 'acp.message_batch', { messageId: 'done-s1', text: 'Done.' }),
+  ];
+  const sayEndInput = { seq: 5, inputId: 'inp-say-1', attemptId: 'att-detail-then-say', createdAt: 5000, body: 'Also confirm stage 2' };
+  qc.setQueryData(['attempt-raw', 'att-detail-then-say'], sayEndRaw);
+  const sayEndTl = makeTimeline(sayEndAttempt, sayEndRaw, [sayEndInput], { 'att-detail-then-say': 'att-detail-then-say-e7' });
+  await render(h(Turn, { key: sayEndAttempt.attemptId, attempt: sayEndAttempt, index: 0, isLast: true, tl: sayEndTl, displayOnly: true }));
+
+  const stage1Card = get('.turn-detail-card[data-detail-surface="true"]');
+  const stage2Input = get('.it.u.u-injected');
+  const stage2Say = get('.say-msg.bus-reply-seg .say-msg-body');
+  expect(stage1Card?.textContent).toContain('Stage 1 Findings');
+  expect(stage2Input?.textContent).toContain('Also confirm stage 2');
+  expect(stage2Say?.textContent).toContain('Stage 2 checks passed too.');
+  expect(stage1Card.compareDocumentPosition(stage2Input) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(stage2Input.compareDocumentPosition(stage2Say) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(host.textContent).not.toContain('Opening stage 1 logs...');
+  expect(host.textContent).not.toContain('Done.');
+
+  // 3. Silent subscribed background wakeup without bus_say or human input keeps internal prose folded inside .proc-details.
+  const silentAttempt = {
+    attemptId: 'att-silent-wake',
+    taskId: 'tsk-epoch-dom',
+    projectId: 'orbit',
+    attemptNo: 1,
+    triggerKind: 'bus_wakeup',
+    initiatorActorKind: 'system',
+    busWakeReason: 'feed_alert',
+    turnPresenceMode: 'subscribed_wakeup',
+    state: 'succeeded',
+    promptText: '[Bus Wakeup · feed_alert]\n\nSubscribed feed alerts:\n- [ci] green heartbeat',
+    startedAt: 1000,
+    finishedAt: 3000,
+  };
+  const silentRaw = [
+    mkEv('att-silent-wake', 1, 'acp.thought_batch', { text: 'Heartbeat is healthy, no alert needed.' }),
+    mkEv('att-silent-wake', 2, 'acp.message_batch', { text: 'No action needed, staying silent.' }),
+  ];
+  qc.setQueryData(['attempt-raw', 'att-silent-wake'], silentRaw);
+  const silentTl = makeTimeline(silentAttempt, silentRaw, []);
+  await render(h(Turn, { key: silentAttempt.attemptId, attempt: silentAttempt, index: 0, isLast: true, tl: silentTl, displayOnly: true }));
+
+  expect(all('.turn-detail-card[data-detail-surface="true"]')).toHaveLength(0);
+  expect(all('.say-msg')).toHaveLength(0);
+  expect(get('.proc-details')).not.toBeNull();
+  expect(host.textContent).not.toContain('No action needed, staying silent.');
 });
