@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { act, createElement as h } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createElement } from 'react';
+import { StrictMode, createElement } from 'react';
 import { expect, test, vi } from 'vitest';
 import type { AgentProbe, BootstrapResponse, GlobalAgentDefaultView, MachineView } from '../src/generated/protocol';
 import { App } from '../src/App';
@@ -1305,26 +1305,33 @@ test('AgentDetailPane cross-tab cache guards abandoned copy secrets, credentiale
     vi.spyOn(api, 'listMachines').mockResolvedValue([hubNode, macNode]);
     vi.spyOn(api, 'getGlobalAgentDefaults').mockResolvedValue({ agentDefaults: {} });
     let resolveFirstSave!: (v: Awaited<ReturnType<typeof api.updateMachineAgent>>) => void;
+    let resolveInFlightPrefillSave!: (v: Awaited<ReturnType<typeof api.updateMachineAgent>>) => void;
     const updateSpy = vi
       .spyOn(api, 'updateMachineAgent')
       .mockResolvedValueOnce({ machineId: 'mac-node', adapter: 'pi', agents: macNode.agents!, probe: macNode.agents![0] })
-      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirstSave = resolve; }));
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirstSave = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveInFlightPrefillSave = resolve; }))
+      .mockResolvedValueOnce({ machineId: 'mac-node', adapter: 'pi', agents: macNode.agents!, probe: macNode.agents![0] });
 
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     await act(async () => {
       root.render(
         createElement(
-          QueryClientProvider,
-          { client: qc },
-          createElement(SettingsAgentsSection, {
-            machines: [hubNode, macNode],
-            initialAgentDefaults: {},
-            scope: 'mac-node',
-            initialAdapter: 'pi',
-            onScopeChange: () => {},
-            onOpenPair: () => {},
-            onRefreshAgents: () => {},
-          }),
+          StrictMode,
+          null,
+          createElement(
+            QueryClientProvider,
+            { client: qc },
+            createElement(SettingsAgentsSection, {
+              machines: [hubNode, macNode],
+              initialAgentDefaults: {},
+              scope: 'mac-node',
+              initialAdapter: 'pi',
+              onScopeChange: () => {},
+              onOpenPair: () => {},
+              onRefreshAgents: () => {},
+            }),
+          ),
         ),
       );
       await flush(15);
@@ -1378,6 +1385,23 @@ test('AgentDetailPane cross-tab cache guards abandoned copy secrets, credentiale
     await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="claude"]')!, 10);
     await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="pi"]')!, 10);
     expect(modelIn().value).toBe('draft-v2-newer');
+
+    // 3. Prefill + Save -> switch away & back with NO new edit before save resolves -> settling clears prefill so next save does NOT resend copyEnvKeys.
+    await clickEl(findButton(container, '从其他配置预填')!, 10);
+    await clickEl([...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) => el.textContent?.includes('Hub Node'))!, 10);
+    await clickEl(findButton(container, '保存', true)!, 10); // starts 3rd mock (pending, with copyEnvKeys)
+    expect(updateSpy.mock.calls[2]?.[2]?.copyEnvKeys).toEqual(['MINIMAX_API_KEY']);
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="claude"]')!, 10);
+    await clickEl(container.querySelector<HTMLButtonElement>('[role="tab"][data-adapter="pi"]')!, 10);
+    await act(async () => {
+      resolveInFlightPrefillSave({ machineId: 'mac-node', adapter: 'pi', agents: macNode.agents!, probe: macNode.agents![0] });
+      await flush(15);
+    });
+    expect(findButton(container, '撤销预填', true)).toBeUndefined();
+    await setInputValue(modelIn(), 'post-prefill-model-only');
+    await clickEl(findButton(container, '保存', true)!, 15); // 4th mock
+    expect(updateSpy.mock.calls[3]?.[2]?.copyEnvFrom).toBeUndefined();
+    expect(updateSpy.mock.calls[3]?.[2]?.copyEnvKeys).toBeUndefined();
     expect(fetchSpy).not.toHaveBeenCalled();
   } finally {
     act(() => root.unmount());

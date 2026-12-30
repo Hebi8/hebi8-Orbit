@@ -121,7 +121,12 @@ export interface AgentDetailPaneProps {
   globalDefaults: Record<string, GlobalAgentDefaultView>;
   cachedDraft?: AgentFormDraftCache;
   cachedDraftRev?: number;
-  onDraftChange?: (cacheKey: string, draft: AgentFormDraftCache | null, expectedRev?: number) => number;
+  onDraftChange?: (
+    cacheKey: string,
+    draft: AgentFormDraftCache | null,
+    expectedRev?: number,
+    fromUnmountedSave?: boolean,
+  ) => number;
   onRefreshAgents: () => void;
 }
 
@@ -269,16 +274,6 @@ export function AgentDetailPane({
       return changed ? { values: nextValues, dirty: prev.dirty } : prev;
     });
   }, [currentValues]);
-
-  // Wipe ephemeral secret inputs on unmount / scope switch.
-  useEffect(() => {
-    return () => {
-      prefillUndoRef.current = null;
-      setNewEnvKey('');
-      setNewEnvVal('');
-      setEnvError('');
-    };
-  }, [machine?.machineId, adapter]);
 
   // Sync non-secret draft cache to parent SettingsAgentsSection so switching tabs never drops unsaved edits,
   // never re-enables abandoned source secrets, and never caches sensitive URLs or secrets.
@@ -743,8 +738,9 @@ export function AgentDetailPane({
       } else {
         await api.updateMachineAgent(machine.machineId, adapter, req);
       }
-      lastSyncedDraftRevRef.current = onDraftChange?.(cacheKey, null, submittedDraftRev) ?? 0;
-      if (auth.mountedRef.current) {
+      const stillMounted = auth.mountedRef.current;
+      lastSyncedDraftRevRef.current = onDraftChange?.(cacheKey, null, submittedDraftRev, !stillMounted) ?? 0;
+      if (stillMounted) {
         prefillUndoRef.current = null;
         setForm((prev) => ({ values: { ...prev.values }, dirty: { ...CLEAN_DIRTY } }));
         setDraftEnv(new Map());

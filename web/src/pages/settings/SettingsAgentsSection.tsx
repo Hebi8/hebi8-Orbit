@@ -91,18 +91,25 @@ export function SettingsAgentsSection({
 
   // Cache non-secret form drafts per `scope::adapter` with monotonic revisions so typing triggers zero parent
   // re-renders, tab/scope switches preserve drafts, and late saves never wipe newer edits.
-  const draftsRef = useRef<Record<string, { rev: number; draft: AgentFormDraftCache }>>({});
+  const draftsRef = useRef<Record<string, { rev: number; sig: string; draft: AgentFormDraftCache }>>({});
   const draftRevSeqRef = useRef(0);
+  const [settledEpochByKey, setSettledEpochByKey] = useState<Record<string, number>>({});
   const handleDraftChange = useCallback(
-    (cacheKey: string, next: AgentFormDraftCache | null, expectedRev?: number): number => {
+    (cacheKey: string, next: AgentFormDraftCache | null, expectedRev?: number, fromUnmountedSave?: boolean): number => {
+      const cur = draftsRef.current[cacheKey];
       if (!next) {
-        const cur = draftsRef.current[cacheKey];
         if (cur && expectedRev !== undefined && cur.rev !== expectedRev) return cur.rev;
+        const hadCached = Boolean(cur);
         delete draftsRef.current[cacheKey];
+        if (fromUnmountedSave && hadCached) {
+          setSettledEpochByKey((prev) => ({ ...prev, [cacheKey]: (prev[cacheKey] ?? 0) + 1 }));
+        }
         return 0;
       }
+      const sig = JSON.stringify(next);
+      if (cur && cur.sig === sig) return cur.rev;
       const rev = ++draftRevSeqRef.current;
-      draftsRef.current[cacheKey] = { rev, draft: next };
+      draftsRef.current[cacheKey] = { rev, sig, draft: next };
       return rev;
     },
     [],
@@ -190,7 +197,7 @@ export function SettingsAgentsSection({
         </div>
 
         <AgentDetailPane
-          key={`${activeScope}::${selectedAdapter}`}
+          key={`${activeScope}::${selectedAdapter}::${settledEpochByKey[`${activeScope}::${selectedAdapter}`] ?? 0}`}
           scope={activeScope}
           adapter={selectedAdapter}
           machine={activeMachine}
