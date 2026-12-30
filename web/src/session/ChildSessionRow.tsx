@@ -40,11 +40,12 @@ function reviewGateStateLabel(state: string): string {
   return REVIEW_GATE_STATE_LABELS[state] ?? state;
 }
 
-export function ChildSessionRow({ child, siblings, sample, mark, onOpen }: {
+export function ChildSessionRow({ child, siblings, sample, mark, projectLabel, onOpen }: {
   child: ChildTaskView;
   siblings: ChildTaskView[];
   sample?: BusBackplaneResponse;
   mark: SessionMark;
+  projectLabel?: string;
   onOpen: () => void;
 }) {
   const openReview = useWorkbenchStore((s) => s.openReview);
@@ -81,6 +82,7 @@ export function ChildSessionRow({ child, siblings, sample, mark, onOpen }: {
       <StatusMark mark={mergeSessionMarks(mark, attention ? 'needs-you' : null)} reserveSlot />
     </button>
     <div className="child-relations">
+      {projectLabel && <span className="child-rel-proj">{projectLabel}</span>}
       {hasCodeDiff && (
         <button
           type="button"

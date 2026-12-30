@@ -70,15 +70,19 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-test('Hebi8 removes dynamic prompt/inbox bars above composer and opens right-dock mailbox without mutating draft', async () => {
+test('Hebi8 removes dynamic prompt/inbox bars above composer and opens right-dock desk without mutating draft', async () => {
   const send = vi.spyOn(api, 'followup');
   await draw(h(PAPage, { boot }));
   expect(get('.h8-prompt-bar')).toBeNull();
   expect(get('.h8-inbox-bar')).toBeNull();
+  expect(get('[aria-label="信箱"]')).toBeNull();
+  expect(get('[aria-label="上下文节点树"]')).toBeNull();
+  expect(get('.h8-desk-drawer')).toBeNull();
   expect(get('.h8-inbox-badge')?.textContent).toBe('6');
   await input('保留这段文字');
-  await click(get('[aria-label="信箱"]'));
-  expect(get('.h8-mailbox-drawer')).not.toBeNull();
+  await click(get('[aria-label="书桌"]'));
+  expect(get('.h8-desk-drawer')).not.toBeNull();
+  expect(get('[data-mailbox-section="true"]')).not.toBeNull();
   expect(get('textarea').value).toBe('保留这段文字');
   expect(send).not.toHaveBeenCalled();
 });

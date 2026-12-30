@@ -48,6 +48,7 @@ test('Hebi8 renders the known main task while main-session discovery is pending'
   }));
   const getRaw = vi.spyOn(api, 'getAttemptRaw').mockResolvedValue({ events: [] });
   vi.spyOn(api, 'listAllTasks').mockResolvedValue([]);
+  vi.spyOn(api, 'listChildren').mockResolvedValue({ parentTaskId: 'tsk-pa-main', children: [] });
 
   const boot = hebi8Boot({
     hebi8MainTaskId: 'tsk-pa-main',
@@ -136,6 +137,7 @@ test('Hebi8 header omits the fold-suggestion nag button while manual fold stays 
     attempts: [],
   }));
   vi.spyOn(api, 'listAllTasks').mockResolvedValue([]);
+  vi.spyOn(api, 'listChildren').mockResolvedValue({ parentTaskId: 'tsk-pa-main', children: [] });
   const foldSpy = vi.spyOn(api, 'foldHebi8').mockReturnValue(foldDeferred.promise);
 
   const boot = hebi8Boot({
@@ -149,14 +151,18 @@ test('Hebi8 header omits the fold-suggestion nag button while manual fold stays 
 
   try {
     await act(async () => root.render(h(QueryClientProvider, { client }, h(PAPage, { boot }))));
-    await vi.waitFor(() => expect(host.querySelector('button[aria-label="上下文节点树"]')).not.toBeNull());
-    // Header stays clean with no automatic fold suggestion button even when shouldSuggestFold=true.
+    await vi.waitFor(() => expect(host.querySelector('button[aria-label="书桌"]')).not.toBeNull());
+    // Header stays clean with single desk toggle and no automatic fold suggestion button even when shouldSuggestFold=true.
     expect(host.querySelector('.h8-suggest-fold-btn')).toBeNull();
+    expect(host.querySelector('button[aria-label="上下文节点树"]')).toBeNull();
+    expect(host.querySelector('button[aria-label="信箱"]')).toBeNull();
 
-    // Explicit manual fold remains accessible inside the tree drawer.
-    await act(async () => host.querySelector('button[aria-label="上下文节点树"]').click());
-    await vi.waitFor(() => expect(host.querySelector('.h8-drawer-fold-btn')).not.toBeNull());
-    await act(async () => host.querySelector('.h8-drawer-fold-btn').click());
+    // Explicit manual fold remains accessible inside the desk drawer's tree tier.
+    await act(async () => host.querySelector('button[aria-label="书桌"]').click());
+    const findFoldBtn = () =>
+      [...host.querySelectorAll('.h8-drawer-fold-btn')].find((b) => b.textContent.includes('折叠当前段'));
+    await vi.waitFor(() => expect(findFoldBtn()).toBeDefined());
+    await act(async () => findFoldBtn().click());
     expect(foldSpy).toHaveBeenCalledExactlyOnceWith({});
 
     mainData.lineSummary = { ...mainData.lineSummary, totalNodes: 3, segmentCount: 3, pendingTurns: 0, shouldSuggestFold: false };
@@ -168,7 +174,7 @@ test('Hebi8 header omits the fold-suggestion nag button while manual fold stays 
       pendingTurnsSinceLastFold: 0, pendingCharsSinceLastFold: 0,
     });
     await act(async () => { await foldDeferred.promise; });
-    await vi.waitFor(() => expect(host.querySelector('.h8-drawer-fold-btn')?.disabled).toBe(true));
+    await vi.waitFor(() => expect(findFoldBtn()?.disabled).toBe(true));
   } finally {
     useWorkbenchStore.setState({ previewPhase: null });
     await act(async () => root.unmount());
@@ -245,6 +251,7 @@ test('Hebi8 keeps a pure C2C stream with explicit-link jump cards, hidden child_
   vi.spyOn(api, 'getTaskTimeline').mockResolvedValue(tl);
   vi.spyOn(api, 'getAttemptRaw').mockImplementation(async (aid) => ({ events: tl.recentAttemptRaw[aid] ?? [] }));
   vi.spyOn(api, 'listAllTasks').mockResolvedValue([linkedTop, bareIdTop, msgOnlyTop]);
+  vi.spyOn(api, 'listChildren').mockResolvedValue({ parentTaskId: 'tsk-pa-main', children: [hiddenBgChild] });
   const cancelSpy = vi.spyOn(api, 'cancelTask')
     .mockResolvedValueOnce({ immediateState: 'running' })
     .mockResolvedValueOnce({ immediateState: 'cancelled' });

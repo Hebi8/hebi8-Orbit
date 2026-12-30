@@ -1,19 +1,42 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, GitBranch, Inbox } from 'lucide-react';
-import type { BootstrapResponse, Hebi8MainResponse, TaskTimelineResponse } from '../generated/protocol';
+import { ArrowRight } from 'lucide-react';
+import type {
+  BootstrapResponse,
+  ChildTaskView,
+  Hebi8MainResponse,
+  TaskTimelineResponse,
+} from '../generated/protocol';
 import { applyHebi8FoldToTimelineCache } from '../lib/contextUsage';
 import { CompanionAvatar, useCompanionIdentity } from '../components/CompanionIdentity';
-import { Hebi8LineDrawer } from '../components/Hebi8LineDrawer';
-import { Hebi8Inbox } from '../components/Hebi8Inbox';
+import { Hebi8Desk } from '../components/Hebi8Desk';
 import { Hebi8RunInspector } from '../components/Hebi8RunInspector';
 import { HtmlSurfaceStage } from '../components/HtmlSurface';
+import { CardIcon } from '../components/Icons';
 import { MdLinkProvider } from '../components/Md';
 import { PageHeader } from '../components/PageHeader';
 import { StatusMark } from '../components/StatusMark';
-import { useAllTasks, useHebi8Inbox, useHebi8Main, useMdLinkRecommendedSshHost, useTimeline, useWorkReadOnly } from '../hooks/queries';
+import {
+  useAllTasks,
+  useBusBackplane,
+  useHebi8Inbox,
+  useHebi8Main,
+  useMdLinkRecommendedSshHost,
+  useTaskChildren,
+  useTimeline,
+  useWorkReadOnly,
+} from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
-import { PA_PROJECT_ID, renderedTimelineWatermark, indexInboxByTask, isTaskBusy, sessionMark } from '../lib/format';
+import {
+  PA_PROJECT_ID,
+  childSessionMark,
+  indexInboxByTask,
+  isTaskBusy,
+  mergeSessionMarks,
+  renderedTimelineWatermark,
+  sessionMark,
+  type SessionMark,
+} from '../lib/format';
 import {
   htmlSurfaceStore,
   useActiveRightSurface,
@@ -21,10 +44,14 @@ import {
 } from '../lib/htmlSurface';
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
+import { ChildSessionDrawer } from '../session/ChildSessionDrawer';
 import { LoadingConversation, SessionConversation } from '../session/SessionConversation';
 import { SessionPage } from '../session/SessionPage';
 import { resolveChildAnchorAttemptId } from '../session/Turn';
+import { SplitResizeHandle, useSplitDrawerGeometry } from '../session/useSplitDrawerGeometry';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+
+const EMPTY_CHILDREN: ChildTaskView[] = [];
 
 const HEBI8_STARTERS = [
   '帮我汇总当前工作区各项目的最新进展和待处理事项，按优先级排序',
@@ -84,36 +111,46 @@ function Hebi8MainView({
   const readOnly = useWorkReadOnly(displayOnly);
   const inboxQ = useHebi8Inbox();
   const recentNonPATasksQ = useAllTasks({ excludeProject: PA_PROJECT_ID, limit: 80, enabled: !!activeTaskId });
+  const childrenQ = useTaskChildren(activeTaskId, !!activeTaskId && !displayOnly);
+  const childrenList = childrenQ.data?.children ?? tlq.data?.children ?? EMPTY_CHILDREN;
 
   type RightDock =
     | null
-    | { kind: 'inbox' }
-    | { kind: 'tree' }
+    | { kind: 'desk'; revealTreeSeq?: number }
+    | { kind: 'child'; childTaskId: string; fromDesk?: boolean }
     | { kind: 'inspector'; attemptId: string }
     | { kind: 'surface'; surfaceKey: string };
   const [rightDock, setRightDock] = useState<RightDock>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const revealTreeSeqRef = useRef(0);
   const activeRightSurfaceKey = useActiveRightSurface(activeTaskId);
   const manualRightOpenSeq = useManualRightOpenSeq(activeTaskId);
   const lastManualRightSeqRef = useRef(manualRightOpenSeq);
+
+  const busProjection = useBusBackplane(
+    boot,
+    Boolean(boot.busEnabled) && (rightDock?.kind === 'desk' || childrenList.length > 0),
+    false,
+  );
 
   const inspectedAttempt = useMemo(() => {
     if (rightDock?.kind !== 'inspector' || !tlq.data) return null;
     return tlq.data.attempts.find((a) => a.attemptId === rightDock.attemptId) ?? null;
   }, [rightDock, tlq.data]);
   const inspectedChildren = useMemo(() => {
-    if (!inspectedAttempt || !tlq.data) return [];
-    const pool = tlq.data.children ?? [];
-    return pool.filter((c) => resolveChildAnchorAttemptId(c, tlq.data!.attempts) === inspectedAttempt.attemptId);
-  }, [inspectedAttempt, tlq.data]);
+    if (!inspectedAttempt || !tlq.data) return EMPTY_CHILDREN;
+    return childrenList.filter((c) => resolveChildAnchorAttemptId(c, tlq.data!.attempts) === inspectedAttempt.attemptId);
+  }, [inspectedAttempt, tlq.data, childrenList]);
+
+  const childSplitOpen = rightDock?.kind === 'child' && Boolean(activeTaskId);
   const otherRightDockOpen =
-    rightDock?.kind === 'inbox' ||
-    rightDock?.kind === 'tree' ||
+    rightDock?.kind === 'desk' ||
+    childSplitOpen ||
     (rightDock?.kind === 'inspector' && Boolean(inspectedAttempt));
   const dockOpen =
     otherRightDockOpen || (rightDock?.kind === 'surface' && Boolean(activeTaskId));
 
-  // Report inbox/tree/inspector occupancy to 6-gate auto-open tracker.
+  // Report desk/child/inspector occupancy to 6-gate auto-open tracker.
   useLayoutEffect(() => {
     if (!activeTaskId) return;
     htmlSurfaceStore.setRightSlotOccupied(activeTaskId, otherRightDockOpen);
@@ -129,7 +166,7 @@ function Hebi8MainView({
     if (activeRightSurfaceKey) {
       setRightDock((cur) => {
         if (cur?.kind === 'surface' && cur.surfaceKey === activeRightSurfaceKey) return cur;
-        if (!manualTriggered && (cur?.kind === 'inbox' || cur?.kind === 'tree' || cur?.kind === 'inspector')) return cur;
+        if (!manualTriggered && (cur?.kind === 'desk' || cur?.kind === 'child' || cur?.kind === 'inspector')) return cur;
         return { kind: 'surface', surfaceKey: activeRightSurfaceKey };
       });
     } else {
@@ -178,7 +215,7 @@ function Hebi8MainView({
   const hebi8SshHost = useMdLinkRecommendedSshHost(
     hebi8FileCtx.machineId,
     boot.machines,
-    dockOpen && !!hebi8FileCtx.machineId,
+    dockOpen && !childSplitOpen && !!hebi8FileCtx.machineId,
     boot.setup?.currentMachineId,
   );
 
@@ -268,6 +305,7 @@ function Hebi8MainView({
     document.addEventListener('visibilitychange', markVisible);
     return () => document.removeEventListener('visibilitychange', markVisible);
   }, [liveTaskId, liveReadyWatermark, reviewCovered, markTaskSeen]);
+
   const busy = liveTask ? isTaskBusy(liveTask) : false;
   const nodes = mainQ.data?.nodes ?? [];
   const lineSummary = mainQ.data?.lineSummary ?? {
@@ -283,6 +321,28 @@ function Hebi8MainView({
     [inboxQ.data?.alerts],
   );
   const inboxBadgeCount = (inboxQ.data?.unreadCount ?? 0) + openAlerts.length;
+  const openHopAlertTaskIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const a of openAlerts) {
+      if (a.reason === 'hop_ttl_circuit_breaker' && a.taskId) ids.add(a.taskId);
+    }
+    for (const a of busProjection.data?.recentAlerts ?? []) {
+      if (a.open && a.reason === 'hop_ttl_circuit_breaker' && a.taskId) ids.add(a.taskId);
+    }
+    return ids;
+  }, [openAlerts, busProjection.data?.recentAlerts]);
+  const deskSubMark = useMemo<SessionMark>(() => {
+    let best: SessionMark = null;
+    for (const c of childrenList) {
+      const m = mergeSessionMarks(
+        childSessionMark(c, inboxByTask.get(c.taskId), seenTasks),
+        openHopAlertTaskIds.has(c.taskId) ? 'needs-you' : null,
+      );
+      best = mergeSessionMarks(best, m);
+    }
+    return best;
+  }, [childrenList, inboxByTask, seenTasks, openHopAlertTaskIds]);
+
   const mailboxTasks = useMemo(() => {
     const byId = new Map<string, typeof boot.activeTasks[number]>();
     for (const t of boot.activeTasks) byId.set(t.taskId, t);
@@ -292,12 +352,21 @@ function Hebi8MainView({
 
   const resting = useResting();
 
+  const splitGeo = useSplitDrawerGeometry({
+    rightSplitOpen: childSplitOpen,
+    equalHeightDockOpen: childSplitOpen,
+    stageKey: activeTaskId ?? '',
+    syncKey: `${activeTaskId ?? ''}:${rightDock?.kind === 'child' ? rightDock.childTaskId : ''}`,
+    resting,
+  });
+
   const openFoldNode = (nodeId: string) => {
     if (rightDock?.kind === 'surface' && activeTaskId) {
       htmlSurfaceStore.closeRightStage(activeTaskId);
     }
     setSelectedNodeId(nodeId);
-    setRightDock({ kind: 'tree' });
+    revealTreeSeqRef.current += 1;
+    setRightDock({ kind: 'desk', revealTreeSeq: revealTreeSeqRef.current });
   };
 
   const handleInspectRun = (attemptId: string) => {
@@ -307,6 +376,20 @@ function Hebi8MainView({
       }
       return cur?.kind === 'inspector' && cur.attemptId === attemptId ? null : { kind: 'inspector', attemptId };
     });
+  };
+
+  const openChildFromDesk = (childTaskId: string) => {
+    if (rightDock?.kind === 'surface' && activeTaskId) {
+      htmlSurfaceStore.closeRightStage(activeTaskId);
+    }
+    setRightDock({ kind: 'child', childTaskId, fromDesk: true });
+  };
+
+  const openChildFromInspector = (childTaskId: string) => {
+    if (rightDock?.kind === 'surface' && activeTaskId) {
+      htmlSurfaceStore.closeRightStage(activeTaskId);
+    }
+    setRightDock({ kind: 'child', childTaskId, fromDesk: false });
   };
 
   const emptyWelcome = (
@@ -354,47 +437,30 @@ function Hebi8MainView({
       <PageHeader
         hideCmdK
         right={
-          <>
-            <button
-              type="button"
-              className={`ib h8-inbox-nav-btn ${rightDock?.kind === 'inbox' ? 'on' : ''}`}
-              title="信箱"
-              aria-label="信箱"
-              aria-pressed={rightDock?.kind === 'inbox'}
-              onClick={() =>
-                setRightDock((cur) => {
-                  if (cur?.kind === 'surface' && activeTaskId) {
-                    htmlSurfaceStore.closeRightStage(activeTaskId);
-                  }
-                  return cur?.kind === 'inbox' ? null : { kind: 'inbox' };
-                })
-              }
-            >
-              <Inbox size={15} strokeWidth={1.7} />
-              {inboxBadgeCount > 0 && (
-                <span className="h8-inbox-badge mono">
-                  {inboxBadgeCount > 99 ? '99+' : inboxBadgeCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              className={`ib ${rightDock?.kind === 'tree' ? 'on' : ''}`}
-              title="上下文节点树"
-              aria-label="上下文节点树"
-              aria-pressed={rightDock?.kind === 'tree'}
-              onClick={() =>
-                setRightDock((cur) => {
-                  if (cur?.kind === 'surface' && activeTaskId) {
-                    htmlSurfaceStore.closeRightStage(activeTaskId);
-                  }
-                  return cur?.kind === 'tree' ? null : { kind: 'tree' };
-                })
-              }
-            >
-              <GitBranch size={15} strokeWidth={1.7} />
-            </button>
-          </>
+          <button
+            type="button"
+            className={`ib h8-desk-nav-btn ${rightDock?.kind === 'desk' ? 'on' : ''}`}
+            title="书桌"
+            aria-label="书桌"
+            aria-pressed={rightDock?.kind === 'desk'}
+            onClick={() =>
+              setRightDock((cur) => {
+                if (cur?.kind === 'surface' && activeTaskId) {
+                  htmlSurfaceStore.closeRightStage(activeTaskId);
+                }
+                return cur?.kind === 'desk' ? null : { kind: 'desk' };
+              })
+            }
+          >
+            <CardIcon />
+            {inboxBadgeCount > 0 ? (
+              <span className="h8-inbox-badge mono">
+                {inboxBadgeCount > 99 ? '99+' : inboxBadgeCount}
+              </span>
+            ) : deskSubMark !== null ? (
+              <StatusMark mark={deskSubMark} />
+            ) : null}
+          </button>
         }
       >
         <div className="h8-head-title">
@@ -407,7 +473,11 @@ function Hebi8MainView({
       {mainQ.isLoadingError && !tlq.isLoading && !tlq.data ? (
         <div className="empty">载入 {companion.displayName} 主对话失败：{errMsg(mainQ.error)}</div>
       ) : mainTask && !tlq.data && !tlq.isLoadingError ? (
-        <div className="sess"><LoadingConversation task={mainTask} boot={boot} /></div>
+        <div className="sess">
+          <div className="session-main-col">
+            <LoadingConversation task={mainTask} boot={boot} />
+          </div>
+        </div>
       ) : (!activeTaskId && mainQ.isPending) || tlq.isLoading || (tlq.isLoadingError && mainQ.isLoading) ? (
         <div className="empty">载入 {companion.displayName} 主对话…</div>
       ) : !activeTaskId ? (
@@ -415,74 +485,112 @@ function Hebi8MainView({
       ) : tlq.isLoadingError || !tlq.data ? (
         <div className="empty">载入对话时间线失败：{errMsg(tlq.error)}</div>
       ) : (
-        <div className="sess">
-          <SessionConversation
-            taskId={activeTaskId}
-            tl={tlq.data}
-            displayOnly={displayOnly}
-            boot={boot}
-            extraTasks={recentNonPATasksQ.data}
-            emptySlot={emptyWelcome}
-            onOpenFoldNode={openFoldNode}
-            inspectedAttemptId={rightDock?.kind === 'inspector' ? rightDock.attemptId : null}
-            onInspectRun={handleInspectRun}
-          />
-          {dockOpen && (
-            <div
-              className={`dock has-card h8-dock ${rightDock?.kind === 'surface' ? 'h8-surface-dock' : ''} mobile-open`}
-              onClick={(e) => {
-                if (e.target === e.currentTarget) closeRightDock();
-              }}
-            >
-              <MdLinkProvider
-                machineId={hebi8FileCtx.machineId}
-                worktreePath={hebi8FileCtx.worktreePath}
-                machines={boot.machines}
-                hubCurrentMachineId={boot.setup?.currentMachineId}
-                ideScheme={hebi8FileCtx.ideScheme}
-                recommendedSshHost={hebi8SshHost}
+        <div ref={splitGeo.setSessNode} className={`sess ${childSplitOpen ? 'has-child-drawer' : ''}`}>
+          <div className="session-main-col">
+            <SessionConversation
+              taskId={activeTaskId}
+              tl={tlq.data}
+              displayOnly={displayOnly}
+              boot={boot}
+              extraTasks={recentNonPATasksQ.data}
+              emptySlot={emptyWelcome}
+              onOpenFoldNode={openFoldNode}
+              inspectedAttemptId={rightDock?.kind === 'inspector' ? rightDock.attemptId : null}
+              onInspectRun={handleInspectRun}
+            />
+          </div>
+
+          {childSplitOpen && rightDock?.kind === 'child' ? (
+            <>
+              <SplitResizeHandle
+                ariaLabel="拖拽调整子会话分屏宽度"
+                {...splitGeo.handleProps}
+              />
+              <ChildSessionDrawer
+                boot={boot}
+                parentTaskId={activeTaskId}
+                parentProjectId={PA_PROJECT_ID}
+                parentMachineId={hebi8FileCtx.machineId}
+                parentWorktreePath={hebi8FileCtx.worktreePath}
+                parentIdeScheme={hebi8FileCtx.ideScheme}
+                childTaskId={rightDock.childTaskId}
+                childrenList={childrenList}
+                width={splitGeo.effectiveDrawerWidth}
+                onBack={rightDock.fromDesk ? () => setRightDock({ kind: 'desk' }) : undefined}
+                backLabel="返回书桌"
+                onSelectChild={(cid) =>
+                  setRightDock((cur) => ({
+                    kind: 'child',
+                    childTaskId: cid,
+                    fromDesk: cur?.kind === 'child' ? cur.fromDesk : false,
+                  }))
+                }
+                onSelectNativeMember={() => {}}
+                onClose={closeRightDock}
+              />
+            </>
+          ) : (
+            dockOpen && (
+              <div
+                className={`dock has-card h8-dock ${rightDock?.kind === 'surface' ? 'h8-surface-dock' : ''} mobile-open`}
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) closeRightDock();
+                }}
               >
-                {rightDock?.kind === 'surface' ? (
-                  <HtmlSurfaceStage
-                    taskId={activeTaskId}
-                    surfaceKey={rightDock.surfaceKey}
-                    variant="dock"
-                    onClose={closeRightDock}
-                  />
-                ) : rightDock?.kind === 'inbox' ? (
-                  <Hebi8Inbox
-                    readOnly={readOnly}
-                    tasks={mailboxTasks}
-                    query={inboxQ}
-                    onClose={closeRightDock}
-                  />
-                ) : rightDock?.kind === 'inspector' && inspectedAttempt ? (
-                  <Hebi8RunInspector
-                    taskId={activeTaskId}
-                    attempt={inspectedAttempt}
-                    tl={tlq.data}
-                    dispatchedChildren={inspectedChildren}
-                    machines={boot.machines}
-                    readOnly={readOnly}
-                    onClose={closeRightDock}
-                  />
-                ) : (
-                  <Hebi8LineDrawer
-                    taskId={activeTaskId}
-                    displayOnly={displayOnly}
-                    nodes={nodes}
-                    summary={lineSummary}
-                    pendingTurns={pendingTurns}
-                    busy={displayOnly || busy}
-                    folding={foldMut.isPending}
-                    selectedNodeId={selectedNodeId}
-                    onSelectNode={setSelectedNodeId}
-                    onFold={() => foldMut.mutate()}
-                    onClose={closeRightDock}
-                  />
-                )}
-              </MdLinkProvider>
-            </div>
+                <MdLinkProvider
+                  machineId={hebi8FileCtx.machineId}
+                  worktreePath={hebi8FileCtx.worktreePath}
+                  machines={boot.machines}
+                  hubCurrentMachineId={boot.setup?.currentMachineId}
+                  ideScheme={hebi8FileCtx.ideScheme}
+                  recommendedSshHost={hebi8SshHost}
+                >
+                  {rightDock?.kind === 'surface' ? (
+                    <HtmlSurfaceStage
+                      taskId={activeTaskId}
+                      surfaceKey={rightDock.surfaceKey}
+                      variant="dock"
+                      onClose={closeRightDock}
+                    />
+                  ) : rightDock?.kind === 'inspector' && inspectedAttempt ? (
+                    <Hebi8RunInspector
+                      taskId={activeTaskId}
+                      attempt={inspectedAttempt}
+                      tl={tlq.data}
+                      dispatchedChildren={inspectedChildren}
+                      machines={boot.machines}
+                      readOnly={readOnly}
+                      onOpenChild={openChildFromInspector}
+                      onClose={closeRightDock}
+                    />
+                  ) : (
+                    <Hebi8Desk
+                      boot={boot}
+                      taskId={activeTaskId}
+                      displayOnly={displayOnly}
+                      readOnly={readOnly}
+                      archived={Boolean(liveTask?.archivedAt)}
+                      childrenList={childrenList}
+                      inboxByTask={inboxByTask}
+                      mailboxTasks={mailboxTasks}
+                      inboxQuery={inboxQ}
+                      sample={busProjection.data}
+                      nodes={nodes}
+                      summary={lineSummary}
+                      pendingTurns={pendingTurns}
+                      busy={displayOnly || busy}
+                      folding={foldMut.isPending}
+                      selectedNodeId={selectedNodeId}
+                      revealTreeSeq={rightDock?.kind === 'desk' ? rightDock.revealTreeSeq : undefined}
+                      onSelectNode={setSelectedNodeId}
+                      onFold={() => foldMut.mutate()}
+                      onOpenChild={openChildFromDesk}
+                      onClose={closeRightDock}
+                    />
+                  )}
+                </MdLinkProvider>
+              </div>
+            )
           )}
         </div>
       )}

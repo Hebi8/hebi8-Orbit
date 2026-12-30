@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { ChevronDown, Maximize2, X } from 'lucide-react';
+import { ArrowLeft, ChevronDown, Maximize2, X } from 'lucide-react';
 import type { BoardMemberCursor, BootstrapResponse, ChildTaskView, IDEScheme, InboxItemView } from '../generated/protocol';
 import { MdLinkProvider } from '../components/Md';
 import { StatusMark } from '../components/StatusMark';
@@ -202,6 +202,8 @@ export function ChildSessionDrawer({
   childrenList,
   nativeMembers = [],
   width = 468,
+  onBack,
+  backLabel = '返回',
   onSelectChild,
   onSelectNativeMember,
   onClose,
@@ -217,6 +219,8 @@ export function ChildSessionDrawer({
   childrenList: ChildTaskView[];
   nativeMembers?: BoardMemberCursor[];
   width?: number;
+  onBack?: () => void;
+  backLabel?: string;
   onSelectChild: (childTaskId: string) => void;
   onSelectNativeMember: (member: BoardMemberCursor) => void;
   onClose: () => void;
@@ -287,6 +291,17 @@ export function ChildSessionDrawer({
     return (
       <aside className="sub-drawer" style={{ width }} aria-label={`内置成员 @${nativeMember.memberName}`}>
         <div className="sub-hd">
+          {onBack && (
+            <button
+              type="button"
+              className="sub-hd-icon-btn sub-hd-back-btn"
+              title={backLabel}
+              aria-label={backLabel}
+              onClick={onBack}
+            >
+              <ArrowLeft size={14} strokeWidth={1.7} />
+            </button>
+          )}
           <SubsessionSwitcher
             activeTitle={`@${nativeMember.memberName}`}
             activeMark={nativeMemberMark(nativeMember)}
@@ -367,6 +382,17 @@ export function ChildSessionDrawer({
   return (
     <aside className="sub-drawer" style={{ width }} aria-label={`子会话 ${title}`}>
       <div className="sub-hd">
+        {onBack && (
+          <button
+            type="button"
+            className="sub-hd-icon-btn sub-hd-back-btn"
+            title={backLabel}
+            aria-label={backLabel}
+            onClick={onBack}
+          >
+            <ArrowLeft size={14} strokeWidth={1.7} />
+          </button>
+        )}
         <SubsessionSwitcher
           activeTitle={title}
           activeMark={mark}

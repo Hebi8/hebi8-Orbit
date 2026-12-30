@@ -9,6 +9,10 @@ export const deliveryId = 'lunar-pass';
 export const lateDeliveryId = 'lunar-late';
 export const mainId = 'lunar';
 
+export function isPreviewPAChild(task: Pick<TaskSummary, 'parentTaskId'>, paTaskId = 'hebi8'): boolean {
+  return task.parentTaskId === paTaskId;
+}
+
 function addUsage(acc: TokenUsage | null, next?: TokenUsage | null): TokenUsage | null {
   if (!next) return acc;
   return {
@@ -744,6 +748,33 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   const pa = addTask('hebi8', '_pa', 'Hebi8 主对话', '今天可以从哪里接着做？', 'in_review', 2);
   const paFirstAttempt = turn(pa, pa.task.goal, '两处工作可以接着看。\n\n[漫游设计稿](#/t/lunar) 里有最新的交互和代码差异。\n\n[沿岸手记](#/t/field) 已经整理好，原始潮位数据保留在目录中。',
     { startedAt: now - 25 * 3_600_000, finishedAt: now - 25 * 3_600_000 + 20_000, tokenUsage: { input: 12_400, cachedRead: 9_800, output: 340 } });
+  const paProbe = addTask(
+    'hebi8-probe',
+    'orbit',
+    '核对弱网缓存与分屏测试',
+    '只读核查弱网媒体缓存与分屏基线测试状态，汇总给 Hebi8。',
+    'done',
+    4,
+  );
+  paProbe.task.parentTaskId = pa.task.taskId;
+  paProbe.task.rootTaskId = pa.task.taskId;
+  paProbe.task.delegatedByAttemptId = paFirstAttempt.attemptId;
+  paProbe.task.delegatedRole = 'researcher';
+  paProbe.parentSummary = { ...pa.task, isHebi8Main: true };
+  paProbe.contextUsage!.used = 22_000;
+  turn(
+    paProbe,
+    paProbe.task.goal,
+    '## 只读核查结论\n\n- 弱网重连前后 `blob:` 对象地址保持不变\n- 主会话与分屏抽屉 Composer 维持等高基线\n- 15 项核心单测全部通过，无回归',
+    {
+      startedAt: paFirstAttempt.startedAt + 5_000,
+      finishedAt: paFirstAttempt.startedAt + 24_000,
+      tokenUsage: { input: 6_400, cachedRead: 4_100, output: 360, thought: 140 },
+    },
+    true,
+  );
+  pa.task.childCount = 1;
+  pa.task.activeChildCount = 0;
   const paFirstSayId = raw.get(paFirstAttempt.attemptId)?.find((ev) => ev.payload?.source === 'bus_say')?.eventId;
   // Consecutive silent background timer patrols (auto-folded into a single quiet disclosure)
   customTurn(

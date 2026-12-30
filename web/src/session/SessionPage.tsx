@@ -35,100 +35,16 @@ import {
 } from '../lib/format';
 import { resolveMachineSshAlias, resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths, replaceHash } from '../lib/router';
-import { workspaceKey } from '../preview/mode';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { ChildSessionDrawer } from './ChildSessionDrawer';
 import { RightCard } from './RightCard';
 import { LoadingConversation, SessionConversation } from './SessionConversation';
 import { TaskSubscriptionBell } from './TaskSubscriptionBell';
 import { resolveChildAnchorAttemptId } from './Turn';
+import { SplitResizeHandle, useSplitDrawerGeometry } from './useSplitDrawerGeometry';
 
 const CODE_KINDS = new Set(['code_diff', 'mixed', 'workspace_snapshot']);
 const EMPTY_CHILDREN: ChildTaskView[] = [];
-const SUB_DRAWER_WIDTH_KEY = workspaceKey('orbit.subDrawerWidth');
-const SUB_DRAWER_MIN = 340;
-const SUB_DRAWER_NARROW_MIN = 260;
-const SUB_DRAWER_MAIN_MIN = 280;
-const SUB_DRAWER_MAX = 680;
-const SUB_DRAWER_DEFAULT = 440;
-
-function measureNaturalDockHeight(cwrap: HTMLElement | null): number {
-  if (!cwrap) return 0;
-  const cs = getComputedStyle(cwrap);
-  const padBorder =
-    (parseFloat(cs.paddingTop) || 0) +
-    (parseFloat(cs.paddingBottom) || 0) +
-    (parseFloat(cs.borderTopWidth) || 0) +
-    (parseFloat(cs.borderBottomWidth) || 0);
-  let total = padBorder;
-  for (const child of Array.from(cwrap.children) as HTMLElement[]) {
-    if (child.classList.contains('composer') && !child.classList.contains('rest-rail')) {
-      const bcs = getComputedStyle(child);
-      const boxPadBorder =
-        (parseFloat(bcs.paddingTop) || 0) +
-        (parseFloat(bcs.paddingBottom) || 0) +
-        (parseFloat(bcs.borderTopWidth) || 0) +
-        (parseFloat(bcs.borderBottomWidth) || 0);
-      const gap = parseFloat(bcs.rowGap) || 0;
-      let kidsH = 0;
-      let visCount = 0;
-      for (const k of Array.from(child.children) as HTMLElement[]) {
-        const kh = k.getBoundingClientRect().height;
-        if (kh > 0) {
-          const kcs = getComputedStyle(k);
-          // Floating command menus do not contribute to the dock's flex layout.
-          if (kcs.position === 'absolute' || kcs.position === 'fixed') continue;
-          const marginExtra = k.classList.contains('composer-meta-bar')
-            ? parseFloat(kcs.marginBottom) || 0
-            : (parseFloat(kcs.marginTop) || 0) + (parseFloat(kcs.marginBottom) || 0);
-          kidsH += kh + marginExtra;
-          visCount += 1;
-        }
-      }
-      total += boxPadBorder + kidsH + Math.max(0, visCount - 1) * gap;
-    } else {
-      const ch = child.getBoundingClientRect().height;
-      if (ch > 0) {
-        const ccs = getComputedStyle(child);
-        total += ch + (parseFloat(ccs.marginTop) || 0) + (parseFloat(ccs.marginBottom) || 0);
-      }
-    }
-  }
-  return Math.ceil(total);
-}
-
-function hasSavedDrawerWidth(): boolean {
-  try {
-    const raw = localStorage.getItem(SUB_DRAWER_WIDTH_KEY);
-    if (raw == null || raw.trim() === '') return false;
-    const n = Number(raw);
-    return Number.isFinite(n) && n >= SUB_DRAWER_NARROW_MIN;
-  } catch {
-    return false;
-  }
-}
-
-function readDrawerWidth(): number {
-  try {
-    const raw = localStorage.getItem(SUB_DRAWER_WIDTH_KEY);
-    if (raw == null || raw.trim() === '') return SUB_DRAWER_DEFAULT;
-    const n = Number(raw);
-    if (Number.isFinite(n) && n >= SUB_DRAWER_NARROW_MIN) {
-      return Math.min(SUB_DRAWER_MAX, Math.max(SUB_DRAWER_MIN, Math.round(n)));
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return SUB_DRAWER_DEFAULT;
-}
-
-function writeDrawerWidth(w: number) {
-  try {
-    localStorage.setItem(SUB_DRAWER_WIDTH_KEY, String(Math.round(w)));
-  } catch {
-    // ignore storage errors
-  }
-}
 
 export function SessionPage({
   boot,
@@ -184,21 +100,8 @@ export function SessionPage({
     },
     [taskId],
   );
-  const [drawerWidth, setDrawerWidth] = useState<number>(readDrawerWidth);
-  const [hasExplicitDrawerWidth, setHasExplicitDrawerWidth] = useState<boolean>(hasSavedDrawerWidth);
-  const [stageWidth, setStageWidth] = useState<number>(0);
-  const [draggingSash, setDraggingSash] = useState(false);
-
   const artMenuRef = useRef<HTMLDivElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
-  const sessRef = useRef<HTMLDivElement | null>(null);
-  const [sessEl, setSessEl] = useState<HTMLDivElement | null>(null);
-  const setSessNode = useCallback((node: HTMLDivElement | null) => {
-    sessRef.current = node;
-    setSessEl(node);
-  }, []);
-  const drawerWidthRef = useRef(drawerWidth);
-  drawerWidthRef.current = drawerWidth;
 
   const parentSummary = tl?.parentSummary;
   const parentTaskId = parentSummary?.taskId || task?.parentTaskId || summary?.parentTaskId || '';
@@ -327,112 +230,13 @@ export function SessionPage({
     if (task && !isVirtual && expandedProjects[task.projectId] === undefined) setProjectExpanded(task.projectId, true);
   }, [task, isVirtual, expandedProjects, setProjectExpanded]);
 
-  // Observe stage width so split layout at narrow desktop viewports (e.g. 920px with 220px sidebar = 700px)
-  // stays cleanly side-by-side without the child drawer ever overlapping the main session.
-  // Depends on `sessEl` (callback ref state) so cold-start / direct reload of `#/t/parent?child=...` attaches
-  // immediately as soon as `tl` loads and `.sess` mounts.
-  useLayoutEffect(() => {
-    const root = sessEl;
-    if (!root) return;
-    const update = () => {
-      const w = Math.round(root.getBoundingClientRect().width);
-      if (w > 0) setStageWidth(w);
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(root);
-    return () => ro.disconnect();
-  }, [sessEl, taskId, rightSplitOpen]);
-
-  const clampDrawerWidth = (rawW: number, curStageW = stageWidth || (sessRef.current?.getBoundingClientRect().width ?? 0)) => {
-    const maxAllowed =
-      curStageW > 0
-        ? Math.min(SUB_DRAWER_MAX, Math.max(SUB_DRAWER_NARROW_MIN, curStageW - SUB_DRAWER_MAIN_MIN))
-        : SUB_DRAWER_MAX;
-    const minDrawer = Math.min(SUB_DRAWER_MIN, maxAllowed);
-    return Math.round(Math.min(maxAllowed, Math.max(minDrawer, rawW)));
-  };
-
-  // Keep v4 340px floor & 440px default on wide desktop; on narrow desktop (e.g. 920px => 700px stage)
-  // default balances ~350px/345px before explicit drag, while explicit drag reaches Math.min(680, stageWidth - 280) (420px at 920px).
-  const effectiveDrawerWidth =
-    !hasExplicitDrawerWidth && stageWidth > 0 && stageWidth < 900
-      ? clampDrawerWidth(Math.min(drawerWidth, Math.max(SUB_DRAWER_MIN, Math.floor(stageWidth * 0.5))), stageWidth)
-      : clampDrawerWidth(drawerWidth, stageWidth);
-
-  // Sync live right-split width (ChildSessionDrawer or HtmlSurfaceStage) onto .app-stage so TrymentClock parallax tracks sash drags smoothly.
-  useLayoutEffect(() => {
-    const stageEl = sessEl?.closest('.app-stage') as HTMLElement | null;
-    if (!stageEl || !rightSplitOpen) return;
-    stageEl.style.setProperty('--orbit-drawer-w', `${effectiveDrawerWidth}px`);
-    return () => {
-      stageEl.style.removeProperty('--orbit-drawer-w');
-    };
-  }, [sessEl, rightSplitOpen, effectiveDrawerWidth]);
-
-  // Keep `--composer-dock-h` synchronized to the MAX natural height of BOTH main & child Composer docks
-  // (accounting for multiline textarea growth, pending Review annotation rows, banners, and ref chips),
-  // guaranteeing Δtop = 0px and Δheight = 0px across every state and smooth snap-back to 113px when cleared.
-  useLayoutEffect(() => {
-    const root = sessEl;
-    if (!root || !childDrawerOpen) return;
-
-    let rafId = 0;
-    const observed = new Set<Element>();
-    const ro = new ResizeObserver(() => scheduleSync());
-
-    const attachTargets = () => {
-      const selectors = [
-        '.session-main-col .cwrap',
-        '.session-main-col .composer',
-        '.session-main-col .composer > *',
-        '.sub-drawer .cwrap',
-        '.sub-drawer .composer',
-        '.sub-drawer .composer > *',
-      ];
-      for (const el of root.querySelectorAll(selectors.join(', '))) {
-        if (!observed.has(el)) {
-          observed.add(el);
-          ro.observe(el);
-        }
-      }
-    };
-
-    const sync = () => {
-      attachTargets();
-      const mainDock = root.querySelector('.session-main-col .cwrap') as HTMLElement | null;
-      const childDock = root.querySelector('.sub-drawer .cwrap') as HTMLElement | null;
-      const mainH = measureNaturalDockHeight(mainDock);
-      const childH = measureNaturalDockHeight(childDock);
-      const nextVal = `${Math.max(resting ? 0 : 113, mainH, childH)}px`;
-      if (root.style.getPropertyValue('--composer-dock-h') !== nextVal) {
-        root.style.setProperty('--composer-dock-h', nextVal);
-      }
-    };
-
-    const scheduleSync = () => {
-      if (rafId) cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(() => {
-        rafId = 0;
-        sync();
-      });
-    };
-
-    sync();
-    scheduleSync();
-    const mo = new MutationObserver(() => {
-      attachTargets();
-      scheduleSync();
-    });
-    mo.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
-
-    return () => {
-      if (rafId) cancelAnimationFrame(rafId);
-      mo.disconnect();
-      ro.disconnect();
-      root.style.removeProperty('--composer-dock-h');
-    };
-  }, [sessEl, childDrawerOpen, taskId, effectiveChildId, activeNativeMember?.memberName, resting]);
+  const splitGeo = useSplitDrawerGeometry({
+    rightSplitOpen,
+    equalHeightDockOpen: childDrawerOpen,
+    stageKey: taskId,
+    syncKey: `${taskId}:${effectiveChildId ?? ''}:${activeNativeMember?.memberName ?? ''}`,
+    resting,
+  });
 
   useEffect(() => {
     if (!artMenuOpen && !moreMenuOpen) return;
@@ -1029,7 +833,7 @@ export function SessionPage({
       )}
 
       <div
-        ref={setSessNode}
+        ref={splitGeo.setSessNode}
         className={`sess ${childDrawerOpen ? 'has-child-drawer' : (surfaceStageOpen || runInspectorOpen) ? 'has-surface-stage' : ''}`}
       >
         <div className="session-main-col">
@@ -1059,49 +863,10 @@ export function SessionPage({
 
         {rightSplitOpen ? (
           <>
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              aria-label={childDrawerOpen ? '拖拽调整子会话分屏宽度' : surfaceStageOpen ? '拖拽调整交互画布分屏宽度' : '拖拽调整运行详情分屏宽度'}
-              aria-valuemin={SUB_DRAWER_MIN}
-              aria-valuemax={SUB_DRAWER_MAX}
-              aria-valuenow={effectiveDrawerWidth}
-              tabIndex={0}
-              className={`sub-resize-handle ${surfaceStageOpen || runInspectorOpen ? 'is-surface-sash' : ''} no-mobile ${draggingSash ? 'is-dragging' : ''}`}
-              title="拖拽调整分屏宽度"
-              onPointerDown={(e) => {
-                if (e.button !== 0) return;
-                e.preventDefault();
-                e.currentTarget.setPointerCapture(e.pointerId);
-                setDraggingSash(true);
-              }}
-              onPointerMove={(e) => {
-                if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
-                const rect = sessRef.current?.getBoundingClientRect();
-                if (!rect) return;
-                const next = clampDrawerWidth(rect.right - e.clientX, rect.width);
-                setHasExplicitDrawerWidth(true);
-                setDrawerWidth(next);
-                drawerWidthRef.current = next;
-              }}
-              onPointerUp={(e) => {
-                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-                  e.currentTarget.releasePointerCapture(e.pointerId);
-                }
-                setDraggingSash(false);
-                writeDrawerWidth(drawerWidthRef.current);
-              }}
-              onPointerCancel={() => setDraggingSash(false)}
-              onKeyDown={(e) => {
-                const delta = e.key === 'ArrowLeft' ? 24 : e.key === 'ArrowRight' ? -24 : 0;
-                if (delta === 0) return;
-                e.preventDefault();
-                const next = clampDrawerWidth(effectiveDrawerWidth + delta);
-                setHasExplicitDrawerWidth(true);
-                setDrawerWidth(next);
-                drawerWidthRef.current = next;
-                writeDrawerWidth(next);
-              }}
+            <SplitResizeHandle
+              ariaLabel={childDrawerOpen ? '拖拽调整子会话分屏宽度' : surfaceStageOpen ? '拖拽调整交互画布分屏宽度' : '拖拽调整运行详情分屏宽度'}
+              isSurfaceSash={surfaceStageOpen || runInspectorOpen}
+              {...splitGeo.handleProps}
             />
             {childDrawerOpen ? (
               <ChildSessionDrawer
@@ -1115,17 +880,17 @@ export function SessionPage({
                 nativeMember={activeNativeMember}
                 childrenList={childrenList}
                 nativeMembers={nativeMembers}
-                width={effectiveDrawerWidth}
+                width={splitGeo.effectiveDrawerWidth}
                 onSelectChild={openChildDrawer}
                 onSelectNativeMember={openNativeMemberDrawer}
                 onClose={closeChildDrawer}
               />
             ) : surfaceStageOpen && activeRightSurfaceKey ? (
-              <HtmlSurfaceStage taskId={taskId} surfaceKey={activeRightSurfaceKey} width={effectiveDrawerWidth} variant="split" onClose={() => htmlSurfaceStore.dismissRightStage(taskId, activeRightSurfaceKey)} />
+              <HtmlSurfaceStage taskId={taskId} surfaceKey={activeRightSurfaceKey} width={splitGeo.effectiveDrawerWidth} variant="split" onClose={() => htmlSurfaceStore.dismissRightStage(taskId, activeRightSurfaceKey)} />
             ) : inspectedAttempt && (
-              <div className="sub-drawer voice-inspector-split" style={{ width: effectiveDrawerWidth }}>
+              <div className="sub-drawer voice-inspector-split" style={{ width: splitGeo.effectiveDrawerWidth }}>
                 <MdLinkProvider taskId={taskId} attemptId={inspectedAttempt.attemptId} machineId={sessionFileCtx.machineId} worktreePath={sessionFileCtx.worktreePath} machines={boot.machines} hubCurrentMachineId={boot.setup?.currentMachineId} ideScheme={sessionFileCtx.ideScheme}>
-                  <Hebi8RunInspector taskId={taskId} attempt={inspectedAttempt} tl={tl} dispatchedChildren={inspectedChildren} machines={boot.machines} readOnly={isArchived || tlq.isPlaceholderData} onClose={() => setInspectedAttemptId(null)} />
+                  <Hebi8RunInspector taskId={taskId} attempt={inspectedAttempt} tl={tl} dispatchedChildren={inspectedChildren} machines={boot.machines} readOnly={isArchived || tlq.isPlaceholderData} onOpenChild={openChildDrawer} onClose={() => setInspectedAttemptId(null)} />
                 </MdLinkProvider>
               </div>
             )}

@@ -96,12 +96,12 @@ test('RightCard mounts GoalTrailPanel at top for top-level non-PA sessions only 
   expect(get('.goal-trail-panel')).toBeNull();
 });
 
-test('Hebi8 keeps GoalTrailPanel in tree drawer without decision ledger or working-view modal', async () => {
+test('Hebi8 keeps GoalTrailPanel in desk drawer without decision ledger or working-view modal', async () => {
   const send = vi.spyOn(api, 'followup');
   const fold = vi.spyOn(api, 'foldHebi8');
   await render(h(PAPage, { boot }));
-  await click(label('上下文节点树'));
-  expect(get('.h8-drawer .goal-trail-panel')).not.toBeNull();
+  await click(label('书桌'));
+  expect(get('.h8-desk-drawer .goal-trail-panel')).not.toBeNull();
   expect(get('.h8-git-scroll [role=treeitem]').textContent).toContain('HEAD');
   expect(host.textContent).not.toContain('生效决策与连续性');
   expect(host.textContent).not.toContain('查看工作视图');
@@ -109,7 +109,7 @@ test('Hebi8 keeps GoalTrailPanel in tree drawer without decision ledger or worki
   expect(fold).not.toHaveBeenCalled();
 });
 
-test('right-dock mailbox drawer handles badge, mutual exclusion, Escape, unread/read switch, row/batch ACK and alert resolve', async () => {
+test('right-dock desk mailbox tier handles badge, Escape, unread/read switch, row/batch ACK and alert resolve', async () => {
   const read = vi.spyOn(api, 'getHebi8Inbox');
   const main = vi.spyOn(api, 'getHebi8Main');
   const ack = vi.spyOn(api, 'ackHebi8Inbox');
@@ -118,92 +118,93 @@ test('right-dock mailbox drawer handles badge, mutual exclusion, Escape, unread/
   const brief = vi.spyOn(api, 'paBrief');
   await render(h(PAPage, { boot }));
 
-  // No dynamic prompt or inbox bar above composer; top-right mailbox icon shows flat unread + open alerts badge.
+  // No dynamic prompt/inbox bar above composer, zero legacy separate mailbox/tree buttons; single top-right desk toggle starts closed.
   expect(get('.h8-prompt-bar')).toBeNull();
   expect(get('.h8-inbox-bar')).toBeNull();
-  expect(get('.h8-mailbox-drawer')).toBeNull();
+  expect(get('.h8-desk-drawer')).toBeNull();
+  expect(label('信箱')).toBeNull();
+  expect(label('上下文节点树')).toBeNull();
   const before = await mock.getHebi8Inbox({ all: true });
   const initialUnread = before.items.filter((row) => row.lastEventSeq > row.hebi8AckSeq);
   const initialRead = before.items.filter((row) => row.lastEventSeq <= row.hebi8AckSeq);
   expect(initialUnread.map((r) => r.taskId)).toEqual(['tides', 'lunar', 'field']);
   expect(initialRead.map((r) => r.taskId)).toEqual(['context']);
-  expect(before.items.some((r) => r.taskId === 'cache')).toBe(false);
+  expect(before.items.some((r) => r.taskId === 'cache' || r.taskId === 'hebi8-probe')).toBe(false);
   expect(before.alerts?.filter((a) => a.open)).toHaveLength(3);
   expect(read).toHaveBeenCalledWith({ all: true });
 
-  const mailboxBtn = label('信箱');
-  expect(mailboxBtn.getAttribute('aria-pressed')).toBe('false');
-  expect(get('.h8-inbox-badge', mailboxBtn).textContent).toBe('6');
+  const deskBtn = label('书桌');
+  expect(deskBtn.getAttribute('aria-pressed')).toBe('false');
+  expect(get('.h8-inbox-badge', deskBtn).textContent).toBe('6');
 
-  // Open mailbox drawer, verify mutual exclusion with tree drawer and Escape close.
-  await click(mailboxBtn);
-  expect(mailboxBtn.getAttribute('aria-pressed')).toBe('true');
-  expect(get('.h8-mailbox-drawer')).not.toBeNull();
-  await click(label('上下文节点树'));
-  expect(get('.h8-mailbox-drawer')).toBeNull();
+  // Open desk drawer, verify mailbox + tree tiers co-exist cleanly and Escape closes it.
+  await click(deskBtn);
+  expect(deskBtn.getAttribute('aria-pressed')).toBe('true');
+  expect(get('.h8-desk-drawer')).not.toBeNull();
+  expect(get('[data-mailbox-section="true"]')).not.toBeNull();
   expect(get('.h8-git-scroll')).not.toBeNull();
-  expect(mailboxBtn.getAttribute('aria-pressed')).toBe('false');
-  await click(mailboxBtn);
-  expect(get('.h8-mailbox-drawer')).not.toBeNull();
-  expect(get('.h8-git-scroll')).toBeNull();
   await act(async () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
   });
   await tick();
-  expect(get('.h8-mailbox-drawer')).toBeNull();
-  await click(mailboxBtn);
+  expect(get('.h8-desk-drawer')).toBeNull();
+  expect(deskBtn.getAttribute('aria-pressed')).toBe('false');
+  await click(deskBtn);
 
-  // Verify unread server ordering, zero unsubscribed child sessions in mailbox list, and recent-read tab switch.
-  expect(all('.h8-inbox-item .h8-inbox-title').map((n) => n.textContent)).toEqual(initialUnread.map((row) => row.title));
-  expect(get('.h8-mailbox-list').textContent).not.toContain('Blob 不可变本地缓存');
-  const readTab = all('[role="tab"]', get('.h8-mailbox-drawer')).find((t) => t.textContent.includes('最近已读'));
-  const unreadTab = all('[role="tab"]', get('.h8-mailbox-drawer')).find((t) => t.textContent.includes('未读'));
+  // Verify unread server ordering, zero unsubscribed/PA child sessions in mailbox list, and recent-read tab switch.
+  const mailboxSec = () => get('[data-mailbox-section="true"]');
+  expect(all('.h8-inbox-item .h8-inbox-title', mailboxSec()).map((n) => n.textContent)).toEqual(initialUnread.map((row) => row.title));
+  expect(get('.h8-mailbox-list', mailboxSec()).textContent).not.toContain('Blob 不可变本地缓存');
+  expect(get('.h8-mailbox-list', mailboxSec()).textContent).not.toContain('核对弱网缓存与分屏测试');
+  const readTab = all('[role="tab"]', mailboxSec()).find((t) => t.textContent.includes('最近已读'));
+  const unreadTab = all('[role="tab"]', mailboxSec()).find((t) => t.textContent.includes('未读'));
   await click(readTab);
-  expect(all('.h8-inbox-item .h8-inbox-title').map((n) => n.textContent)).toEqual(initialRead.map((row) => row.title));
-  expect(get('.h8-mailbox-list').textContent).not.toContain('Blob 不可变本地缓存');
-  expect(all('.h8-inbox-item button')).toHaveLength(0);
+  expect(all('.h8-inbox-item .h8-inbox-title', mailboxSec()).map((n) => n.textContent)).toEqual(initialRead.map((row) => row.title));
+  expect(get('.h8-mailbox-list', mailboxSec()).textContent).not.toContain('Blob 不可变本地缓存');
+  expect(all('.h8-inbox-item button', mailboxSec())).toHaveLength(0);
   await click(unreadTab);
 
   // Title link navigates without implicit ACK.
-  await click(all('.h8-inbox-item .h8-inbox-title')[2]);
+  await click(all('.h8-inbox-item .h8-inbox-title', mailboxSec())[2]);
   expect(location.hash).toBe('#/t/field');
   expect(ack).not.toHaveBeenCalled();
 
   // Single-row ACK marks one item read and moves it to 最近已读.
   const middle = initialUnread[1];
-  await click(get('button', all('.h8-inbox-item')[1]));
+  await click(get('button', all('.h8-inbox-item', mailboxSec())[1]));
   expect(ack).toHaveBeenCalledExactlyOnceWith({ taskIds: [middle.taskId], upToSeq: middle.lastEventSeq });
-  expect(get('.h8-inbox-badge', mailboxBtn).textContent).toBe('5');
+  expect(get('.h8-inbox-badge', deskBtn).textContent).toBe('5');
   await click(readTab);
-  expect(all('.h8-inbox-item .h8-inbox-title').map((n) => n.textContent)).toContain(middle.title);
+  expect(all('.h8-inbox-item .h8-inbox-title', mailboxSec()).map((n) => n.textContent)).toContain(middle.title);
   await click(unreadTab);
 
-  // One-click 消除 resolves an open bus alert inside the mailbox drawer and syncs bootstrap.openInboxItems.
+  // One-click 消除 resolves an open bus alert inside the desk mailbox tier and syncs bootstrap.openInboxItems.
   expect(boot.openInboxItems.filter((i) => i.category === 'approval_pending')).toHaveLength(1);
   expect(boot.openInboxItems.filter((i) => i.category === 'task_blocked').map((i) => i.refId)).toEqual([
     'hop-spacing', 'hop-lunar', 'dead-cache',
   ]);
-  expect(all('.h8-mailbox-alert')).toHaveLength(3);
-  await click(get('button', all('.h8-mailbox-alert')[0]));
+  expect(all('.h8-mailbox-alert', mailboxSec())).toHaveLength(3);
+  await click(get('button', all('.h8-mailbox-alert', mailboxSec())[0]));
   expect(resolveAlert).toHaveBeenCalledExactlyOnceWith({ alertKey: 'hop-spacing' });
-  expect(all('.h8-mailbox-alert')).toHaveLength(2);
-  expect(get('.h8-inbox-badge', mailboxBtn).textContent).toBe('4');
+  expect(all('.h8-mailbox-alert', mailboxSec())).toHaveLength(2);
+  expect(get('.h8-inbox-badge', deskBtn).textContent).toBe('4');
   const afterFirstResolveBoot = await mock.bootstrap();
   expect(afterFirstResolveBoot.openInboxItems.filter((i) => i.category === 'approval_pending')).toHaveLength(1);
   expect(afterFirstResolveBoot.openInboxItems.filter((i) => i.category === 'task_blocked').map((i) => i.refId)).toEqual([
     'hop-lunar', 'dead-cache',
   ]);
 
-  // Batch ACK clears remaining unread items; resolving remaining alerts leaves the header badge pure blank.
+  // Batch ACK clears remaining unread items; resolving remaining alerts leaves the header button pure blank.
   await click(button('全部已阅'));
   expect(ack).toHaveBeenLastCalledWith({ upToSeq: before.maxEventSeq });
   expect(button('全部已阅').disabled).toBe(true);
-  expect(all('.h8-inbox-item')).toHaveLength(0);
-  expect(get('.h8-inbox-badge', mailboxBtn).textContent).toBe('2');
-  await click(get('button', all('.h8-mailbox-alert')[0]));
-  await click(get('button', all('.h8-mailbox-alert')[0]));
-  expect(all('.h8-mailbox-alert')).toHaveLength(0);
-  expect(get('.h8-inbox-badge', mailboxBtn)).toBeNull();
+  expect(all('.h8-inbox-item', mailboxSec())).toHaveLength(0);
+  expect(get('.h8-inbox-badge', deskBtn).textContent).toBe('2');
+  await click(get('button', all('.h8-mailbox-alert', mailboxSec())[0]));
+  await click(get('button', all('.h8-mailbox-alert', mailboxSec())[0]));
+  expect(all('.h8-mailbox-alert', mailboxSec())).toHaveLength(0);
+  expect(get('.h8-inbox-badge', deskBtn)).toBeNull();
+  expect(get('[data-status-mark]', deskBtn)).toBeNull();
   const afterAllResolveBoot = await mock.bootstrap();
   expect(afterAllResolveBoot.openInboxItems.filter((i) => i.category === 'approval_pending')).toHaveLength(1);
   expect(afterAllResolveBoot.openInboxItems.filter((i) => i.category === 'task_blocked')).toEqual([]);
@@ -213,7 +214,7 @@ test('right-dock mailbox drawer handles badge, mutual exclusion, Escape, unread/
   expect(brief).not.toHaveBeenCalled();
 });
 
-test.each(['umbra', 'coasting'])('mailbox drawer and context remain readable with all writes disabled in %s', async (mode) => {
+test.each(['umbra', 'coasting'])('desk drawer and context remain readable with all writes disabled in %s', async (mode) => {
   await phase(mode);
   await render(h(PAPage, { boot }));
   expect(get('.h8-prompt-bar')).toBeNull();
@@ -221,23 +222,154 @@ test.each(['umbra', 'coasting'])('mailbox drawer and context remain readable wit
   if (mode === 'umbra') {
     expect(get('.rest-rail')).not.toBeNull();
   }
-  await click(label('信箱'));
-  const drawer = get('.h8-mailbox-drawer');
-  expect(drawer).not.toBeNull();
-  expect(all('.h8-inbox-item', drawer)).toHaveLength(3);
-  expect(all('.h8-mailbox-alert', drawer)).toHaveLength(3);
-  expect(button('全部已阅', drawer).disabled).toBe(true);
-  expect(all('.h8-inbox-item button', drawer).every((b) => b.disabled)).toBe(true);
-  expect(all('.h8-mailbox-alert button', drawer).every((b) => b.disabled)).toBe(true);
-  expect(label('关闭信箱', drawer).disabled).toBe(false);
-  const readTab = all('[role="tab"]', drawer).find((t) => t.textContent.includes('最近已读'));
+  await click(label('书桌'));
+  const desk = get('.h8-desk-drawer');
+  expect(desk).not.toBeNull();
+  const mailbox = get('[data-mailbox-section="true"]', desk);
+  expect(mailbox).not.toBeNull();
+  expect(all('.h8-inbox-item', mailbox)).toHaveLength(3);
+  expect(all('.h8-mailbox-alert', mailbox)).toHaveLength(3);
+  expect(button('全部已阅', desk).disabled).toBe(true);
+  expect(all('.h8-inbox-item button', mailbox).every((b) => b.disabled)).toBe(true);
+  expect(all('.h8-mailbox-alert button', mailbox).every((b) => b.disabled)).toBe(true);
+  expect(label('关闭书桌', desk).disabled).toBe(false);
+  const readTab = all('[role="tab"]', mailbox).find((t) => t.textContent.includes('最近已读'));
   await click(readTab);
-  expect(all('.h8-inbox-item', drawer)).toHaveLength(1);
-  await click(label('上下文节点树'));
-  expect(button('新目标', get('.goal-trail-hd')).disabled).toBe(true);
+  expect(all('.h8-inbox-item', mailbox)).toHaveLength(1);
+  expect(button('新目标', get('.goal-trail-hd', desk)).disabled).toBe(true);
   await card('lunar');
   expect(button('新目标', get('.goal-trail-hd')).disabled).toBe(true);
   expect(label('新建协作子会话').disabled).toBe(true);
+});
+
+test('Hebi8 desk stays default-closed, isolates PA subs globally, conditionally shows wakeups, and opens subs into split drawer from desk and run inspector', async () => {
+  // 1. Global isolation: preview PA child `hebi8-probe` never leaks into bootstrap, listAllTasks, or project lists.
+  expect(boot.activeTasks.some((t) => t.taskId === 'hebi8-probe')).toBe(false);
+  expect((await mock.listAllTasks()).some((t) => t.taskId === 'hebi8-probe')).toBe(false);
+  expect((await mock.listProjectTasks('orbit')).some((t) => t.taskId === 'hebi8-probe')).toBe(false);
+
+  // 2. Cold mount: desk is closed by default with single top-right button.
+  await render(h(PAPage, { boot }));
+  expect(get('.h8-desk-drawer')).toBeNull();
+  expect(label('书桌')).not.toBeNull();
+  expect(label('信箱')).toBeNull();
+  expect(label('上下文节点树')).toBeNull();
+
+  // 3. Open desk: 手头委派, 信箱, and 脉络与节点树 are rendered; 定时与唤醒 is omitted when 0 non-system wakeups exist.
+  await click(label('书桌'));
+  const desk = get('.h8-desk-drawer');
+  expect(desk).not.toBeNull();
+  const tierTitles = () => all('.fsec-toggle', get('.h8-desk-drawer')).map((b) => b.textContent);
+  expect(tierTitles().some((t) => t.includes('手头委派'))).toBe(true);
+  expect(tierTitles().some((t) => t.includes('信箱'))).toBe(true);
+  expect(tierTitles().some((t) => t.includes('脉络与节点树'))).toBe(true);
+  expect(tierTitles().some((t) => t.includes('定时与唤醒'))).toBe(false);
+
+  // Verify PA sub row keeps strict 2-child .frow DOM contract and shows target project in .child-relations.
+  const subRow = get('.child-row', desk);
+  expect(subRow).not.toBeNull();
+  expect(get('.frow', subRow).children).toHaveLength(2);
+  expect(get('.frow', subRow).lastElementChild.matches('.smark')).toBe(true);
+  expect(get('.frow .ell', subRow).textContent).toBe('核对弱网缓存与分屏测试');
+  expect(get('.child-relations', subRow).textContent).toContain('hebi8-Orbit');
+
+  // 4. Clicking a sub in 书桌 opens ChildSessionDrawer split view with 返回书桌 button returning cleanly to 书桌.
+  await click(get('.frow', subRow));
+  expect(get('.sess.has-child-drawer')).not.toBeNull();
+  expect(get('.sub-drawer')).not.toBeNull();
+  expect(get('.sub-switcher-ttl').textContent).toBe('核对弱网缓存与分屏测试');
+  expect(get('.sub-drawer').textContent).toContain('只读核查结论');
+  expect(get('.sub-drawer .composer textarea')).not.toBeNull();
+  const backBtn = label('返回书桌');
+  expect(backBtn).not.toBeNull();
+  await click(backBtn);
+  expect(get('.h8-desk-drawer')).not.toBeNull();
+  expect(get('.sub-drawer')).toBeNull();
+
+  // 5. Collapse inner tier and remount PAPage: desk itself starts closed (never persisted open), inner collapse persists.
+  const inboxToggle = all('.fsec-toggle', get('.h8-desk-drawer')).find((b) => b.textContent.includes('信箱'));
+  await click(inboxToggle);
+  expect(inboxToggle.getAttribute('aria-expanded')).toBe('false');
+  await render(null);
+  await render(h(PAPage, { boot }));
+  expect(get('.h8-desk-drawer')).toBeNull();
+  await click(label('书桌'));
+  const persistedInboxToggle = all('.fsec-toggle', get('.h8-desk-drawer')).find((b) => b.textContent.includes('信箱'));
+  expect(persistedInboxToggle.getAttribute('aria-expanded')).toBe('false');
+  await click(label('关闭书桌'));
+  expect(get('.h8-desk-drawer')).toBeNull();
+
+  // 6. Clicking a sub inside Turn #1 查看运行 (Hebi8RunInspector) opens ChildSessionDrawer split view without 返回书桌.
+  await click(get('#turn-hebi8-a1 button.pa-run-btn'));
+  const inspector = get('.h8-run-inspector');
+  expect(inspector).not.toBeNull();
+  const inspChildBtn = get('button.h8-run-child-btn', inspector);
+  expect(inspChildBtn).not.toBeNull();
+  expect(inspChildBtn.textContent).toContain('核对弱网缓存与分屏测试');
+  await click(inspChildBtn);
+  expect(get('.sess.has-child-drawer')).not.toBeNull();
+  expect(get('.sub-drawer .sub-switcher-ttl').textContent).toBe('核对弱网缓存与分屏测试');
+  expect(label('返回书桌')).toBeNull();
+  await click(label('关闭分屏'));
+  expect(get('.sub-drawer')).toBeNull();
+
+  // 7. Conditional 定时与唤醒: ignores waking system topics (hebi8:inbox / workspace:presence) and appears for real schedules.
+  const baseBackplane = await mock.getBusBackplane();
+  vi.spyOn(api, 'getBusBackplane').mockResolvedValue({
+    ...baseBackplane,
+    subscriptions: [
+      ...baseBackplane.subscriptions,
+      { mailboxId: 'task:hebi8', topicId: 'hebi8:inbox', cursorSeq: 1, cursorLag: 0, wakeMode: 'always', wakeFilter: '' },
+      { mailboxId: 'task:hebi8', topicId: 'workspace:presence', cursorSeq: 1, cursorLag: 0, wakeMode: 'always', wakeFilter: '' },
+    ],
+  });
+  await qc.invalidateQueries({ queryKey: ['bus'] });
+  await tick();
+  await click(label('书桌'));
+  expect(tierTitles().some((t) => t.includes('定时与唤醒'))).toBe(false);
+
+  api.getBusBackplane.mockResolvedValue({
+    ...baseBackplane,
+    schedules: [
+      ...baseBackplane.schedules,
+      {
+        scheduleId: 'sc-hebi8-daily',
+        ownerMailboxId: 'task:hebi8',
+        targetKind: 'direct',
+        targetId: 'task:hebi8',
+        ruleKind: 'cron',
+        cronExpr: '0 9 * * *',
+        timezone: 'Asia/Tokyo',
+        priority: 'normal',
+        title: '每日晨间汇总',
+        body: '整理工作区待办',
+        state: 'active',
+        nextRunAt: Date.now() + 3_600_000,
+        runCount: 0,
+        maxRuns: 0,
+      },
+    ],
+  });
+  await qc.invalidateQueries({ queryKey: ['bus'] });
+  await tick();
+  expect(tierTitles().some((t) => t.includes('定时与唤醒'))).toBe(true);
+  expect(get('.h8-desk-drawer').textContent).toContain('每日晨间汇总');
+  expect(get('.h8-desk-drawer').textContent).not.toContain('hebi8:inbox');
+
+  // 8. When inbox badge is 0 and a Hebi8 sub is running, top-right 书桌 button displays StatusMark instead of numeric badge.
+  vi.spyOn(api, 'getHebi8Inbox').mockResolvedValue({ items: [], alerts: [], unreadCount: 0, maxEventSeq: 0 });
+  const liveSub = {
+    ...(await mock.listChildren('hebi8')).children[0],
+    state: 'running',
+    activeAttemptId: 'hebi8-probe-a2',
+  };
+  vi.spyOn(api, 'listChildren').mockResolvedValue({ parentTaskId: 'hebi8', children: [liveSub] });
+  await qc.invalidateQueries({ queryKey: ['hebi8-inbox'] });
+  await qc.invalidateQueries({ queryKey: ['task-children', 'hebi8'] });
+  await tick();
+  const deskBtn = label('书桌');
+  expect(get('.h8-inbox-badge', deskBtn)).toBeNull();
+  expect(get('[data-status-mark="running"]', deskBtn)).not.toBeNull();
 });
 
 test('first child uses the worker adapter by default, excludes unsupported roles and never offers a grandchild', async () => {
@@ -361,13 +493,13 @@ test('one trailing mark, durable and live edges, short circuit and exact hop pee
 test('offline submission fails immediately without resuming on reconnect', async () => {
   const ack = vi.spyOn(api, 'ackHebi8Inbox');
   await render(h(PAPage, { boot }));
-  await click(label('信箱'));
+  await click(label('书桌'));
   const network = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
   onlineManager.setOnline(false);
   await click(button('全部已阅'));
   expect(ack).toHaveBeenCalledOnce();
   expect(qc.getMutationCache().getAll().some((m) => m.state.isPaused)).toBe(false);
-  expect(get('.h8-mailbox-drawer [role=alert]').textContent).toContain('连接已中断');
+  expect(get('[data-mailbox-section="true"] [role=alert]').textContent).toContain('连接已中断');
   network.mockReturnValue(true);
   await act(async () => onlineManager.setOnline(true));
   await tick(1000);

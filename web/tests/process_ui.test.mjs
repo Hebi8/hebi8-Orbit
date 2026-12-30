@@ -12,7 +12,7 @@ import { buildSegments } from '../src/lib/segments';
 import { readTimeline, saveTimeline, setStoredClientToken } from '../src/lib/viewCache';
 import { Segments } from '../src/session/Segments';
 import { useWorkbenchStore } from '../src/store/useWorkbenchStore';
-import { makeTask } from './support/sessionFixtures.ts';
+import { makeChild, makeTask } from './support/sessionFixtures.ts';
 import { streamAttempt, streamMessage, streamTimeline } from './support/attemptStream.mjs';
 
 test('failed tool has no red error callout when collapsed or expanded', async () => {
@@ -571,5 +571,76 @@ test('Hebi8RunInspector uses concise step summary and wires MdLinkProvider for r
     await act(async () => root.unmount());
     qc.clear();
     useWorkbenchStore.setState({ filePreview: null });
+  }
+});
+
+test('Hebi8RunInspector opens child split view on row click while keeping sibling stop button isolated', async () => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const attempt = streamAttempt({
+    attemptId: 'att_pa_sub',
+    taskId: 'tsk_pa',
+    projectId: '_pa',
+    attemptNo: 1,
+    state: 'succeeded',
+  });
+  qc.setQueryData(['attempt-raw', 'att_pa_sub'], []);
+  const rawSpy = vi.spyOn(api, 'getAttemptRaw').mockResolvedValue({ attemptId: 'att_pa_sub', events: [] });
+  const cancelSpy = vi.spyOn(api, 'cancelTask').mockResolvedValue({ immediateState: 'cancelled' });
+  const onOpenChild = vi.fn();
+  const liveChild = makeChild({
+    taskId: 'tsk_pa_child_1',
+    parentTaskId: 'tsk_pa',
+    projectId: 'orbit',
+    title: '后台分支巡检',
+    state: 'running',
+    preferredAdapter: 'agy',
+    machineId: 'hub-node',
+    currentStep: '读取测试结果',
+  });
+  const tl = streamTimeline({
+    task: makeTask({ taskId: 'tsk_pa', projectId: '_pa', title: 'Hebi8' }),
+    attempts: [attempt],
+  });
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(Hebi8RunInspector, {
+            taskId: 'tsk_pa',
+            attempt,
+            tl,
+            dispatchedChildren: [liveChild],
+            onOpenChild,
+            onClose: () => {},
+          }),
+        ),
+      ),
+    );
+    const row = host.querySelector('.h8-run-child[data-bg-child-id="tsk_pa_child_1"]');
+    const openBtn = row?.querySelector('button.h8-run-child-btn');
+    const stopBtn = row?.querySelector('button[aria-label="停止后台任务 后台分支巡检"]');
+    expect(openBtn).not.toBeNull();
+    expect(stopBtn).not.toBeNull();
+    // Non-nested sibling buttons inside .h8-run-child.
+    expect(openBtn.contains(stopBtn)).toBe(false);
+    expect(stopBtn.contains(openBtn)).toBe(false);
+
+    await act(async () => openBtn.click());
+    expect(onOpenChild).toHaveBeenCalledExactlyOnceWith('tsk_pa_child_1');
+    expect(cancelSpy).not.toHaveBeenCalled();
+
+    await act(async () => stopBtn.click());
+    expect(cancelSpy).toHaveBeenCalledExactlyOnceWith('tsk_pa_child_1', 'stopped from run inspector');
+    expect(onOpenChild).toHaveBeenCalledTimes(1);
+  } finally {
+    rawSpy.mockRestore();
+    cancelSpy.mockRestore();
+    await act(async () => root.unmount());
+    qc.clear();
+    useWorkbenchStore.setState({ toast: null });
   }
 });

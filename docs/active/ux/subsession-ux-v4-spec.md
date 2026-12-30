@@ -197,22 +197,24 @@
 - **连续静默后台巡检自动折叠**：非人类唤醒且全程 `0` 条 `bus_say(to="user")`、无人类插话、无待处理审批/表单/交付物的已完成后台巡检或 `child_result` 轮次，其内部收尾文本自动归入过程块，且不被 `FoldDividerBar` 打断的连续 1 次或多次静默轮次自动聚合为单行低刺激折叠块（`后台巡检 · N 次无新动态` + 时间范围，点击展开查看内部各轮唤醒轨与过程）。
 - **Hidden Background Branches (`orbit_spawn_child`) vs Explicit Cross-Directory Jump Cards**: `Hebi8` (`_pa`) can dispatch depth-1 hidden background child sessions (`orbit_spawn_child`) that stay invisible across `Sidebar`, `HomePage`, `ProjectPage`, `ArchivedPage`, project `active_count`/`blocked_count`, `OpenInboxItems`, and jump cards; cross-directory jump cards render strictly for top-level non-PA sessions explicitly linked (`#/t/<taskId>`) in visible non-late `bus_say` (`body`/`detail`) or native `Detail` (`msg`) replies. Automatic Hebi8 turn/token fold and top-bar fold-suggestion nag are disabled (manual `POST /api/hebi8/fold` remains in the tree drawer).
 
-### 2. 顶栏邮箱化「信箱」与右侧抽屉收敛
-- **顶栏右上双克制图标（`信箱` + `上下文节点树`）**：永久移除输入框正上方的 `.h8-prompt-bar`（「快速汇总 N 个未读会话…」）与折叠 `.h8-inbox-bar`，彻底消除 `Composer` 顶边跳动；顶栏右上改为并列放置 **「信箱」**（`Inbox` 图标 + 紧凑扁平计数微标，计数 = 未读顶层会话数 + 未解除总线告警数，为 `0` 时纯留白、零发光 `box-shadow`）与 **「上下文节点树」**（`GitBranch` 图标）。
-- **右侧互斥邮箱抽屉（`Hebi8Inbox`）**：与 `上下文节点树`、`Hebi8RunInspector`、`HtmlSurfaceStage` 共享同一右侧停靠槽位（互斥展开、上报 `setRightSlotOccupied`，支持 `Escape` 与背景点击关闭）。
-  - 数据源为 `GET /api/hebi8/inbox?all=1`，仅展示用户已订阅/显式监听/入站流创建的顶层非 `_pa` 会话（严格过滤未订阅子会话），并在抽屉顶部展示未解除总线告警（`hop_ttl_circuit_breaker` / `wake_ticket_dead_letter` / `bg_wake_circuit_breaker`）及一键 **「消除」**（`POST /api/v1/bus/alerts/resolve`）；
-  - 抽屉内提供 **`未读` / `最近已读`** 分段切换：点击标题直达 `#/t/<taskId>` 且不隐式标读；未读行提供单行 **「已阅」**（`{taskIds:[taskId],upToSeq:lastEventSeq}`），抽屉顶栏提供 **「全部已阅」**（`{upToSeq:maxEventSeq}`）；休眠（`Umbra`）与断连（`Coasting`）下保持可读与跳转，禁用所有已阅与消除写操作。
+### 2. 日常关闭「书桌」（`Hebi8Desk`）与子分身可拖拽分屏收口
+- **顶栏右上单枚克制「书桌」图标**：永久移除输入框正上方的 `.h8-prompt-bar` / `.h8-inbox-bar`，同时收敛原有顶栏多枚工具图标为**单枚「书桌」开关**（`CardIcon`，冷启动始终默认关闭、不持久化开关态；仅持久化内部各层格的折叠偏好 `orbit.hebi8DeskCollapsed`）。图标旁仅保留单一静默提醒位：有未读会话或未解除总线告警时显示扁平计数微标（为 `0` 时隐去）；否则若有活跃/异常委派分身则展示单槽 `StatusMark`；全静息时纯留白、零发光 `box-shadow`。
+- **纵向层架式右侧「书桌」（`Hebi8Desk`）**：与可拖拽 `ChildSessionDrawer` 分屏、`Hebi8RunInspector`、`HtmlSurfaceStage` 共享同一右侧互斥槽位（上报 `setRightSlotOccupied`，支持 `Escape` 与背景点击关闭），内部分 4 档可折叠层格（`ContextSection`，默认全展开）：
+  1. **「手头委派」**：展示 Hebi8 派出的 depth-1 隐身子分身（沿用活跃/异常置顶 + 最近 3 个已完成 + `展开更早 N 个已完成` 规则；跨项目委派在 `.child-relations` 轻量展示目标项目名，`.frow` 严守 `[标题, StatusMark]` 双子元素与单槽微标）；点击任意子分身直接切入可拖拽分屏 `<ChildSessionDrawer>`（顶栏左侧附 `返回书桌` 返回键，保持主/子 Composer 严格等高与 `TrymenT` 视差联动），且**全局仍严格隐藏于 `Sidebar` / `HomePage` / `ProjectPage` / `ArchivedPage` / `信箱` 与主时间线 `↗/↵` 轨之外**；
+  2. **「信箱」**：数据源为 `GET /api/hebi8/inbox?all=1`，层格标题行提供 `全部已阅`，内部展示未解除总线告警（一键 `消除`）与 `未读 / 最近已读` 切换、单行 `已阅` 及直达 `#/t/<taskId>`（不隐式标读）；休眠（`Umbra`）与断连（`Coasting`）下保持可读与跳转，禁用所有写入操作；
+  3. **「定时与唤醒」**（按需显现）：复用 `TaskWakeBindingsSection`（`excludeSystemTopics` 自动过滤 `hebi8:inbox`、`workspace:presence` 系统主题），仅当 Hebi8 挂有活跃定时、非系统唤醒订阅或待触发门闩时显现，为 `0` 时完全隐去；
+  4. **「脉络与节点树」**：收敛 `GoalTrailPanel`、顶部 `HEAD · 当前活跃段` 的纵向 Git-Tree 及层格头手动 `折叠当前段`，点击节点或时间线 `FoldDividerBar`（自动展开书桌与树层格）在书桌底部弹出可关闭的 `.h8-detail-sheet` 详情面板。
+- **单轮「查看运行」子任务直达分屏**：在 `Hebi8RunInspector` 的「后台子任务」列表中，点击任意子任务本体即可切入可拖拽 `<ChildSessionDrawer>` 分屏查看其完整对话、推理与工具过程，同级独立的 `停止` 按钮保持原位可用且不嵌套。
 - **主线监听攒批阈值（设置 → 主线助手）**：在 `SettingsCompanionSection` 提供 `监听攒批阈值`（`wakeBatchThreshold`，默认 `3`，范围 `1–20`：`1` 表示每单即醒，`3` 表示默认攒满 3 单或在途监听归零时合并唤醒）。
 
-### 3. 纵向 Git-Tree 上下文节点树
-- 树入口内与普通会话右栏共用默认折叠的「生效决策与连续性」。确认和解除追加决策，工作视图按本会话的目标适配器只读展开。休眠和断连都不排队补发写入。
-- **标准 `git log --graph` 方向**：**`HEAD · 当前活跃段` 固定置顶，沿左侧主干轨道线越往下越旧**。
-- **默认全部折叠**：所有历史合并节点打开节点树时**默认全部折叠**。
-- **极简节点行**：彻底移除节点顶行冗余的「置顶」徽标与内部节点 ID（仅保留干净的类型标签与段/轮计数）；彻底移除节点树面板底部无意义的操作提示文字。
+### 3. 纵向 Git-Tree 上下文节点树（收于书桌「脉络与节点树」层格）
+- **标准 `git log --graph` 方向**：**`HEAD · 当前活跃段` 固定置顶，沿左侧主干轨道线越往下越旧**，上方伴随可展开的 `GoalTrailPanel` 目标链。
+- **默认全部折叠**：所有历史合并节点打开时**默认全部折叠**。
+- **极简节点行**：彻底移除节点顶行冗余的「置顶」徽标与内部节点 ID（仅保留干净的类型标签与段/轮计数）；彻底移除底部无意义的操作提示文字。
 - **两类交互清晰分离**：
   - 点击折叠节点旁专门的**展开图标 `› / ⌄`**，沿分支线展开/收起下层原始片段；
-  - 点击**节点本体**，在下方弹出可关闭（`×`）的节点详情面板。
-- **手动折叠收进面板顶部**：手动「折叠当前段」动作收进节点树面板顶部，且执行折叠后 `HEAD` 轮数归零，防止连续空折。
+  - 点击**节点本体**，在书桌下方弹出可关闭（`×`）的节点详情面板。
+- **手动折叠收进层格顶行**：手动「折叠当前段」动作收进「脉络与节点树」层格顶行，且执行折叠后 `HEAD` 轮数归零，防止连续空折。
 
 ---
 
@@ -297,7 +299,7 @@
   - `web/src/session/Composer.tsx` & `web/src/pages/NewThreadPage.tsx`：桌面端统一 `[媒体] · [Agent] · [Model] · [Effort] · [权限图标]` + 单一 `14px` Lody 圆环百分比微标与向上详情浮层（移动端 `< 768px` 收敛为单行紧凑胶囊输入条 + 底部半屏运行、媒体与引用配置面板）+ 粘贴/拖拽/选图多媒体上传与行内 `@` / `/ref` 对话引用触发 + 空态 `disabled` 发送键 + 无芯片态分屏严格等高同构 + 新建页 `Worktree` 固定文案与提交清芯片。
   - `web/src/session/SessionPage.tsx`, `RightCard.tsx`, `ChildSessionDrawer.tsx`, `Turn.tsx`, `Segments.tsx` and the IDE and folder controls preserve the clean session header, single-level tree, one process disclosure, permanent prose and directional communication rails.
   - `web/src/windows/ReviewOverlay.tsx` & `web/src/windows/CodeReviewPane.tsx`：统一/分栏 Diff + 高亮、`Checkpoint` 发送前撤销、`×` 关闭键、全宽行内批注卡片。
-  - `web/src/pages/PAPage.tsx`, `web/src/components/Hebi8RunInspector.tsx` & `web/src/components/Hebi8LineDrawer.tsx`: Pure C2C `Say` stream with `editOf` in-place revisions, on-demand `查看运行` right-dock inspector for tool steps and hidden background children, explicit-link cross-directory jump cards, single top-right tree icon, auto-hiding "快速汇总" bar, and top-`HEAD` Git-Tree.
+  - `web/src/pages/PAPage.tsx`, `web/src/components/Hebi8Desk.tsx`, `web/src/components/Hebi8Inbox.tsx`, `web/src/components/Hebi8RunInspector.tsx`, `web/src/components/Hebi8LineDrawer.tsx`, `web/src/components/TaskWakeBindingsSection.tsx` & `web/src/session/useSplitDrawerGeometry.ts`: Pure C2C `Say` + full-width `Detail` stream with `editOf` in-place revisions, single default-closed top-right `书桌` drawer (`手头委派` / `信箱` / conditional `定时与唤醒` / `脉络与节点树`), clickable sub-sessions into resizable split `ChildSessionDrawer` (from both `书桌` and single-turn `查看运行`), and explicit-link cross-directory jump cards.
   - `web/src/pages/ProjectPage.tsx`、`web/src/components/DirBrowseModal.tsx`、`web/src/pages/SettingsPage.tsx`：去冗余默认隔离策略、Part/路径独立编辑删除、Codex 风格目录选择器、主控顺位左侧简洁拖拽手柄调序 + **全节点真实 RTT + 主控交接五态受控面板（轻确认/活跃任务阻断/三步交接/失败回滚/完成落位）**、全量非本机离线/YAML/SSH 设备展开管理与两步删除、**底部极简「本机核心与 CLI」区块（后台常驻停启 + `h8o` 一键安装）**、故障横幅 `×` 关闭。
 - **Live review** — Exercise the production React tree at `?preview=1`. Change fixtures in `web/src/preview/` when the underlying contract changes. The historical external Ryugi mockups are retired.
 - **Window and ambient state** — `mygo.TitleBarHiddenInset` shares a continuous slate or paper surface with the app. A1 separates regions with fading filaments. The TrymenT dial shows a date, shifts to a dashed track during roaming and stops during local rest.

@@ -60,7 +60,7 @@ test('each preview shortcut resolves through the real router and a populated fix
   expect((await mock.getTaskTimeline('field')).attempts[0].folderChanges.files).toHaveLength(2);
   const pa = await mock.getHebi8Main();
   expect(pa.task.projectId).toBe('_pa');
-  expect((await mock.listChildren(pa.task.taskId)).children).toHaveLength(0);
+  expect((await mock.listChildren(pa.task.taskId)).children.map((c) => c.taskId)).toEqual(['hebi8-probe']);
   const paTl = await mock.getTaskTimeline(pa.task.taskId, { inlineRecentRaw: true });
   expect(paTl.attempts).toHaveLength(4);
   expect(paTl.attempts[1].busWakeReason).toBe('timer');

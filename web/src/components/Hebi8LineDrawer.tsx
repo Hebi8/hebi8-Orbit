@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { ChevronDown, ChevronRight, Eye, FoldVertical, GitBranch, Pin, PinOff, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Eye, FoldVertical, Pin, PinOff, X } from 'lucide-react';
 import type { Hebi8LineNode, Hebi8LineSummary } from '../generated/protocol';
 import { useHebi8Expand } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import { useResting, toast } from '../store/useWorkbenchStore';
 import { clampNodeTags } from '../session/milestonePreset';
+import { ContextSection } from './ContextSection';
 import { GoalTrailPanel } from './GoalTrailPanel';
 import { Md } from './Md';
 
@@ -23,6 +24,17 @@ function fmtShortRange(fromRFC?: string, toRFC?: string, fromMs?: number, toMs?:
     ? `${pad(t.getHours())}:${pad(t.getMinutes())}`
     : `${pad(t.getMonth() + 1)}-${pad(t.getDate())} ${pad(t.getHours())}:${pad(t.getMinutes())}`;
   return `${fd}~${td}`;
+}
+
+function resolveFoldState(pendingTurns: number, busy: boolean, folding: boolean, resting: boolean) {
+  const canFoldHead = !resting && pendingTurns > 0 && !busy && !folding;
+  const foldTitle =
+    pendingTurns <= 0
+      ? '当前活跃段暂无新增轮次可折叠'
+      : busy
+        ? '请等待当前轮回复完成后再折叠换代'
+        : `将当前活跃段 ${pendingTurns} 轮手动折叠归档为新节点`;
+  return { canFoldHead, foldTitle };
 }
 
 function BranchChildItem({
@@ -207,27 +219,7 @@ function TrunkGitNode({
   );
 }
 
-/**
- * Vertical Git-Tree context node drawer for Hebi8 (v4):
- * - Standard `git log --graph` order: `HEAD · 当前活跃段` fixed at top, older nodes descending below.
- * - All merged (fold) nodes collapsed by default.
- * - Minimalist node rows: no Pin badges, no internal node IDs, no footer hint copy.
- * - Clear interaction separation: expand chevron toggles child branch (stopPropagation); node body opens dismissible detail sheet.
- * - Manual fold button sits in drawer header; HEAD turn count resets to 0 immediately after fold.
- */
-export function Hebi8LineDrawer({
-  taskId,
-  displayOnly = false,
-  nodes,
-  summary,
-  pendingTurns,
-  busy = false,
-  folding = false,
-  selectedNodeId,
-  onSelectNode,
-  onFold,
-  onClose,
-}: {
+export interface Hebi8LineTreeSectionProps {
   taskId: string;
   displayOnly?: boolean;
   nodes: Hebi8LineNode[];
@@ -238,13 +230,30 @@ export function Hebi8LineDrawer({
   selectedNodeId: string | null;
   onSelectNode: (nodeId: string | null) => void;
   onFold: () => void;
-  onClose: () => void;
-}) {
-  const qc = useQueryClient();
-  // All merged fold nodes start collapsed by default
+  collapsed: boolean;
+  onToggle: (key: string) => void;
+}
+
+/**
+ * Embeddable `脉络与节点树` tier for Hebi8Desk:
+ * GoalTrailPanel + vertical Git-Tree (HEAD pinned at top, collapsed folds by default)
+ * with manual `折叠当前段` action in the section header.
+ */
+export function Hebi8LineTreeSection({
+  taskId,
+  displayOnly = false,
+  nodes,
+  summary,
+  pendingTurns,
+  busy = false,
+  folding = false,
+  selectedNodeId,
+  onSelectNode,
+  onFold,
+  collapsed,
+  onToggle,
+}: Hebi8LineTreeSectionProps) {
   const [expandedFoldIds, setExpandedFoldIds] = useState<Set<string>>(() => new Set());
-  const [turnOffset, setTurnOffset] = useState(0);
-  const [showRawTurns, setShowRawTurns] = useState(false);
 
   const nodeMap = useMemo(() => {
     const m = new Map<string, Hebi8LineNode>();
@@ -260,8 +269,6 @@ export function Hebi8LineDrawer({
   // When a specific nested node is selected externally (e.g. from timeline fold divider),
   // expand only its ancestor fold nodes so it becomes visible.
   useEffect(() => {
-    setTurnOffset(0);
-    setShowRawTurns(false);
     if (!selectedNodeId || selectedNodeId === HEBI8_HEAD_NODE_ID) return;
     const ancestors: string[] = [];
     let cur = nodeMap.get(selectedNodeId);
@@ -291,6 +298,140 @@ export function Hebi8LineDrawer({
   const isHeadSelected = selectedNodeId === HEBI8_HEAD_NODE_ID;
   const activeRealNodeId = !isHeadSelected && selectedNodeId && nodeMap.has(selectedNodeId) ? selectedNodeId : null;
 
+  const toggleFold = (id: string) => {
+    setExpandedFoldIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleSelectNode = (id: string) => {
+    onSelectNode(selectedNodeId === id ? null : id);
+  };
+
+  const resting = useResting();
+  const { canFoldHead, foldTitle } = resolveFoldState(pendingTurns, busy, folding, resting);
+  const totalCount = summary.totalNodes || nodes.length;
+
+  return (
+    <ContextSection
+      secKey="tree"
+      title="脉络与节点树"
+      count={totalCount > 0 ? totalCount : undefined}
+      collapsed={collapsed}
+      onToggle={onToggle}
+      action={
+        !collapsed && (
+          <button
+            type="button"
+            className="btn ghost sm h8-drawer-fold-btn"
+            disabled={!canFoldHead}
+            title={foldTitle}
+            onClick={onFold}
+          >
+            <FoldVertical size={12} strokeWidth={1.7} />
+            <span>{folding ? '折叠中…' : '折叠当前段'}</span>
+          </button>
+        )
+      }
+    >
+      <div className="h8-tree-sec">
+        <GoalTrailPanel key={`goals:${taskId}`} taskId={taskId} lineNodes={nodes} displayOnly={displayOnly} />
+        <div className="h8-git-scroll" role="tree" aria-label="上下文历史节点">
+          <div className="h8-git-group" role="treeitem" aria-selected={isHeadSelected}>
+            <div className="h8-git-item" data-h8-node-id={HEBI8_HEAD_NODE_ID}>
+              <div className="h8-git-rail" aria-hidden="true">
+                <span className="h8-git-line-top is-none" />
+                <span className="h8-git-dot is-head" />
+                <span className={`h8-git-line-bot ${roots.length > 0 ? 'is-active' : 'is-none'}`} />
+              </div>
+              <div className="h8-git-card-wrap">
+                <button
+                  type="button"
+                  className={`h8-git-card is-head ${isHeadSelected ? 'on' : ''}`}
+                  onClick={() => handleSelectNode(HEBI8_HEAD_NODE_ID)}
+                >
+                  <div className="h8-git-card-top">
+                    <span className="h8-head-badge">HEAD</span>
+                    <span className="h8-head-lbl">当前活跃段</span>
+                    <span className="h8-node-count mono">{pendingTurns} 轮</span>
+                  </div>
+                  <div className="h8-git-card-sub">
+                    {pendingTurns > 0
+                      ? '最新对话实时演进中 · 点击查看或归档折叠'
+                      : '暂无新增可折叠轮次'}
+                  </div>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {roots.length === 0 ? (
+            <div className="h8-git-empty">暂无已折叠的历史节点</div>
+          ) : (
+            roots.map((n, idx) => (
+              <TrunkGitNode
+                key={n.id}
+                node={n}
+                isLast={idx === roots.length - 1}
+                nodeMap={nodeMap}
+                selectedId={activeRealNodeId}
+                expandedFoldIds={expandedFoldIds}
+                onToggleFold={toggleFold}
+                onSelect={handleSelectNode}
+              />
+            ))
+          )}
+        </div>
+      </div>
+    </ContextSection>
+  );
+}
+
+export interface Hebi8LineDetailSheetProps {
+  nodes: Hebi8LineNode[];
+  pendingTurns: number;
+  busy?: boolean;
+  folding?: boolean;
+  selectedNodeId: string | null;
+  onSelectNode: (nodeId: string | null) => void;
+  onFold: () => void;
+}
+
+/**
+ * On-demand dismissible detail sheet docked at the bottom of Hebi8Desk whenever
+ * the user selects HEAD or a folded node (or clicks a timeline FoldDividerBar).
+ */
+export function Hebi8LineDetailSheet({
+  nodes,
+  pendingTurns,
+  busy = false,
+  folding = false,
+  selectedNodeId,
+  onSelectNode,
+  onFold,
+}: Hebi8LineDetailSheetProps) {
+  const qc = useQueryClient();
+  const resting = useResting();
+  const [turnOffset, setTurnOffset] = useState(0);
+  const [showRawTurns, setShowRawTurns] = useState(false);
+
+  const nodeMap = useMemo(() => {
+    const m = new Map<string, Hebi8LineNode>();
+    for (const n of nodes) m.set(n.id, n);
+    return m;
+  }, [nodes]);
+
+  useEffect(() => {
+    setTurnOffset(0);
+    setShowRawTurns(false);
+  }, [selectedNodeId]);
+
+  const isHeadSelected = selectedNodeId === HEBI8_HEAD_NODE_ID;
+  const activeRealNodeId = !isHeadSelected && selectedNodeId && nodeMap.has(selectedNodeId) ? selectedNodeId : null;
+
   const expandQ = useHebi8Expand(activeRealNodeId ?? undefined, {
     offset: turnOffset,
     limit: 10,
@@ -308,305 +449,207 @@ export function Hebi8LineDrawer({
     onError: (e) => toast(errMsg(e), 'err'),
   });
 
-  const toggleFold = (id: string) => {
-    setExpandedFoldIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const handleSelectNode = (id: string) => {
-    onSelectNode(selectedNodeId === id ? null : id);
-  };
-
-  const resting = useResting();
-  const canFoldHead = !resting && pendingTurns > 0 && !busy && !folding;
-  const foldTitle =
-    pendingTurns <= 0
-      ? '当前活跃段暂无新增轮次可折叠'
-      : busy
-        ? '请等待当前轮回复完成后再折叠换代'
-        : `将当前活跃段 ${pendingTurns} 轮手动折叠归档为新节点`;
-
+  const { canFoldHead, foldTitle } = resolveFoldState(pendingTurns, busy, folding, resting);
   const detail = expandQ.data;
   const detailNode = detail?.node ?? (activeRealNodeId ? nodeMap.get(activeRealNodeId) : undefined);
 
-  return (
-    <aside className="h8-drawer" aria-label="Hebi8 上下文节点树">
-      <div className="h8-drawer-hd">
-        <div className="h8-drawer-title">
-          <GitBranch size={13.5} strokeWidth={1.7} />
-          <span>上下文节点树</span>
-          <span className="h8-drawer-meta mono">{summary.totalNodes || nodes.length} 节点</span>
+  if (isHeadSelected) {
+    return (
+      <div className="h8-detail-sheet" role="region" aria-label="当前活跃段详情">
+        <div className="h8-detail-hd">
+          <div className="h8-detail-idrow">
+            <span className="h8-kind-tag fold">HEAD 活跃段</span>
+            <span className="faint mono" style={{ fontSize: 11 }}>
+              {pendingTurns} 轮
+            </span>
+          </div>
+          <div className="h8-detail-hd-acts">
+            <button
+              type="button"
+              className="btn ghost sm"
+              disabled={!canFoldHead}
+              title={foldTitle}
+              onClick={onFold}
+            >
+              <FoldVertical size={12} strokeWidth={1.7} />
+              <span>{folding ? '折叠中…' : '折叠当前段'}</span>
+            </button>
+            <button
+              type="button"
+              className="ib"
+              title="收起详情"
+              aria-label="收起详情"
+              onClick={() => onSelectNode(null)}
+            >
+              <X size={13.5} strokeWidth={1.7} />
+            </button>
+          </div>
         </div>
-        <div className="h8-drawer-hd-acts">
+        <div className="h8-detail-title">当前活跃段（正在进行）</div>
+        <div className="h8-detail-md">
+          {pendingTurns > 0
+            ? `当前活跃段已累积 ${pendingTurns} 轮对话。点击「折叠当前段」可将其封装为不可变摘要节点并开启全新底层会话上下文。`
+            : '刚刚完成折叠换代，当前活跃段暂无新增轮次；继续发起新对话后可再次折叠归档。'}
+        </div>
+      </div>
+    );
+  }
+
+  if (!detailNode) return null;
+
+  return (
+    <div className="h8-detail-sheet" role="region" aria-label="节点详情">
+      <div className="h8-detail-hd">
+        <div className="h8-detail-idrow">
+          <span className={`h8-kind-tag ${detailNode.kind === 'fold' ? 'fold' : 'seg'}`}>
+            {detailNode.kind === 'fold' ? `L${detailNode.level} 合并摘要` : '历史片段'}
+          </span>
+          <span className="faint" style={{ fontSize: 11 }}>
+            {detailNode.summaryQuality === 'written' ? '精写摘要' : '自动摘要'}
+          </span>
+        </div>
+        <div className="h8-detail-hd-acts">
           <button
             type="button"
-            className="btn ghost sm h8-drawer-fold-btn"
-            disabled={!canFoldHead}
-            title={foldTitle}
-            onClick={onFold}
+            className={`ib ${detailNode.pinned ? 'h8-pin-active' : ''}`}
+            disabled={resting || pinMut.isPending}
+            onClick={() => pinMut.mutate({ nodeId: detailNode.id, pinned: !detailNode.pinned })}
+            title={detailNode.pinned ? '取消钉住' : '钉住此节点（不会被自动合并，上限 8 个）'}
+            aria-label={detailNode.pinned ? '取消钉住' : '钉住此节点'}
           >
-            <FoldVertical size={12} strokeWidth={1.7} />
-            <span>{folding ? '折叠中…' : '折叠当前段'}</span>
+            {detailNode.pinned ? <PinOff size={13} strokeWidth={1.7} /> : <Pin size={13} strokeWidth={1.7} />}
           </button>
-          <button type="button" className="ib" title="关闭节点树" aria-label="关闭节点树" onClick={onClose}>
-            <X size={14} strokeWidth={1.7} />
+          <button
+            type="button"
+            className="ib"
+            title="收起详情"
+            aria-label="收起详情"
+            onClick={() => onSelectNode(null)}
+          >
+            <X size={13.5} strokeWidth={1.7} />
           </button>
         </div>
       </div>
 
-      <div className="h8-drawer-body">
-        <div className="h8-history-scroll">
-          <GoalTrailPanel key={`goals:${taskId}`} taskId={taskId} lineNodes={nodes} displayOnly={displayOnly} />
-          <div className="h8-git-scroll" role="tree" aria-label="上下文历史节点">
-            {/* The current HEAD stays first in tree order. */}
-            <div className="h8-git-group" role="treeitem" aria-selected={isHeadSelected}>
-              <div className="h8-git-item" data-h8-node-id={HEBI8_HEAD_NODE_ID}>
-                <div className="h8-git-rail" aria-hidden="true">
-                  <span className="h8-git-line-top is-none" />
-                  <span className="h8-git-dot is-head" />
-                  <span className={`h8-git-line-bot ${roots.length > 0 ? 'is-active' : 'is-none'}`} />
-                </div>
-                <div className="h8-git-card-wrap">
+      <div className="h8-detail-title">{detailNode.title}</div>
+      <div className="h8-detail-meta mono">
+        {fmtShortRange(detailNode.coversFrom, detailNode.coversTo, detailNode.coversFromMs, detailNode.coversToMs)}
+        {detailNode.attemptRange &&
+          ` · #${detailNode.attemptRange.startAttemptNo}–#${detailNode.attemptRange.endAttemptNo} (${detailNode.attemptRange.turnCount} 轮)`}
+        {detailNode.kind === 'fold' && ` · 覆盖 ${detailNode.covers?.length ?? 0} 段`}
+      </div>
+      {detailNode.tags && clampNodeTags(detailNode.tags).length > 0 && (
+        <div className="h8-tags">
+          {clampNodeTags(detailNode.tags).map((tg) => (
+            <span className="h8-tag" key={tg}>
+              #{tg}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {expandQ.isLoading ? (
+        <div className="muted" style={{ padding: '10px 0', fontSize: 12 }}>
+          载入节点摘要…
+        </div>
+      ) : expandQ.isError ? (
+        <div className="bad-t" style={{ padding: '10px 0', fontSize: 12 }}>
+          读取失败：{errMsg(expandQ.error)}
+        </div>
+      ) : detail ? (
+        <>
+          <div className="h8-detail-md">
+            <Md text={detail.summary || '（无摘要正文）'} />
+          </div>
+
+          {detail.node.kind === 'fold' && detail.children && detail.children.length > 0 && (
+            <div className="h8-subsec">
+              <div className="h8-subsec-hd">包含的下层片段</div>
+              <div className="h8-child-cards">
+                {detail.children.map((ch) => (
                   <button
+                    key={ch.id}
                     type="button"
-                    className={`h8-git-card is-head ${isHeadSelected ? 'on' : ''}`}
-                    onClick={() => handleSelectNode(HEBI8_HEAD_NODE_ID)}
+                    className="h8-child-card"
+                    onClick={() => onSelectNode(ch.id)}
                   >
                     <div className="h8-git-card-top">
-                      <span className="h8-head-badge">HEAD</span>
-                      <span className="h8-head-lbl">当前活跃段</span>
-                      <span className="h8-node-count mono">{pendingTurns} 轮</span>
+                      <span className={`h8-kind-tag ${ch.kind === 'fold' ? 'fold' : 'seg'}`}>
+                        {ch.kind === 'fold' ? `L${ch.level} 合并` : '片段'}
+                      </span>
+                      <span className="h8-node-count mono">
+                        {ch.kind === 'fold'
+                          ? `${ch.covers?.length ?? 0} 段`
+                          : `${ch.attemptRange?.turnCount ?? 0} 轮`}
+                      </span>
                     </div>
-                    <div className="h8-git-card-sub">
-                      {pendingTurns > 0
-                        ? '最新对话实时演进中 · 点击查看或归档折叠'
-                        : '暂无新增可折叠轮次'}
-                    </div>
+                    <div className="h8-child-ttl ell">{ch.title}</div>
                   </button>
-                </div>
+                ))}
               </div>
             </div>
+          )}
 
-            {roots.length === 0 ? (
-              <div className="h8-git-empty">暂无已折叠的历史节点</div>
-            ) : (
-              roots.map((n, idx) => (
-                <TrunkGitNode
-                  key={n.id}
-                  node={n}
-                  isLast={idx === roots.length - 1}
-                  nodeMap={nodeMap}
-                  selectedId={activeRealNodeId}
-                  expandedFoldIds={expandedFoldIds}
-                  onToggleFold={toggleFold}
-                  onSelect={handleSelectNode}
-                />
-              ))
-            )}
-          </div>
-        </div>
-
-        {/* On-demand dismissible detail sheet (ONLY rendered when user selects a node or HEAD) */}
-        {isHeadSelected && (
-          <div className="h8-detail-sheet" role="region" aria-label="当前活跃段详情">
-            <div className="h8-detail-hd">
-              <div className="h8-detail-idrow">
-                <span className="h8-kind-tag fold">HEAD 活跃段</span>
-                <span className="faint mono" style={{ fontSize: 11 }}>
-                  {pendingTurns} 轮
-                </span>
-              </div>
-              <div className="h8-detail-hd-acts">
+          {detail.node.kind === 'segment' && (
+            <div className="h8-subsec">
+              <div className="h8-subsec-hd">
                 <button
                   type="button"
                   className="btn ghost sm"
-                  disabled={!canFoldHead}
-                  title={foldTitle}
-                  onClick={onFold}
+                  onClick={() => setShowRawTurns((v) => !v)}
                 >
-                  <FoldVertical size={12} strokeWidth={1.7} />
-                  <span>{folding ? '折叠中…' : '折叠当前段'}</span>
-                </button>
-                <button
-                  type="button"
-                  className="ib"
-                  title="收起详情"
-                  aria-label="收起详情"
-                  onClick={() => onSelectNode(null)}
-                >
-                  <X size={13.5} strokeWidth={1.7} />
+                  <Eye size={12} strokeWidth={1.7} />
+                  <span>{showRawTurns ? '收起原文' : `预览原文 (${detail.totalTurns ?? 0} 轮)`}</span>
                 </button>
               </div>
-            </div>
-            <div className="h8-detail-title">当前活跃段（正在进行）</div>
-            <div className="h8-detail-md">
-              {pendingTurns > 0
-                ? `当前活跃段已累积 ${pendingTurns} 轮对话。点击「折叠当前段」可将其封装为不可变摘要节点并开启全新底层会话上下文。`
-                : '刚刚完成折叠换代，当前活跃段暂无新增轮次；继续发起新对话后可再次折叠归档。'}
-            </div>
-          </div>
-        )}
-
-        {!isHeadSelected && detailNode && (
-          <div className="h8-detail-sheet" role="region" aria-label="节点详情">
-            <div className="h8-detail-hd">
-              <div className="h8-detail-idrow">
-                <span className={`h8-kind-tag ${detailNode.kind === 'fold' ? 'fold' : 'seg'}`}>
-                  {detailNode.kind === 'fold' ? `L${detailNode.level} 合并摘要` : '历史片段'}
-                </span>
-                <span className="faint" style={{ fontSize: 11 }}>
-                  {detailNode.summaryQuality === 'written' ? '精写摘要' : '自动摘要'}
-                </span>
-              </div>
-              <div className="h8-detail-hd-acts">
-                <button
-                  type="button"
-                  className={`ib ${detailNode.pinned ? 'h8-pin-active' : ''}`}
-                  disabled={resting || pinMut.isPending}
-                  onClick={() => pinMut.mutate({ nodeId: detailNode.id, pinned: !detailNode.pinned })}
-                  title={detailNode.pinned ? '取消钉住' : '钉住此节点（不会被自动合并，上限 8 个）'}
-                  aria-label={detailNode.pinned ? '取消钉住' : '钉住此节点'}
-                >
-                  {detailNode.pinned ? <PinOff size={13} strokeWidth={1.7} /> : <Pin size={13} strokeWidth={1.7} />}
-                </button>
-                <button
-                  type="button"
-                  className="ib"
-                  title="收起详情"
-                  aria-label="收起详情"
-                  onClick={() => onSelectNode(null)}
-                >
-                  <X size={13.5} strokeWidth={1.7} />
-                </button>
-              </div>
-            </div>
-
-            <div className="h8-detail-title">{detailNode.title}</div>
-            <div className="h8-detail-meta mono">
-              {fmtShortRange(detailNode.coversFrom, detailNode.coversTo, detailNode.coversFromMs, detailNode.coversToMs)}
-              {detailNode.attemptRange &&
-                ` · #${detailNode.attemptRange.startAttemptNo}–#${detailNode.attemptRange.endAttemptNo} (${detailNode.attemptRange.turnCount} 轮)`}
-              {detailNode.kind === 'fold' && ` · 覆盖 ${detailNode.covers?.length ?? 0} 段`}
-            </div>
-            {detailNode.tags && clampNodeTags(detailNode.tags).length > 0 && (
-              <div className="h8-tags">
-                {clampNodeTags(detailNode.tags).map((tg) => (
-                  <span className="h8-tag" key={tg}>
-                    #{tg}
-                  </span>
-                ))}
-              </div>
-            )}
-
-            {expandQ.isLoading ? (
-              <div className="muted" style={{ padding: '10px 0', fontSize: 12 }}>
-                载入节点摘要…
-              </div>
-            ) : expandQ.isError ? (
-              <div className="bad-t" style={{ padding: '10px 0', fontSize: 12 }}>
-                读取失败：{errMsg(expandQ.error)}
-              </div>
-            ) : detail ? (
-              <>
-                <div className="h8-detail-md">
-                  <Md text={detail.summary || '（无摘要正文）'} />
-                </div>
-
-                {detail.node.kind === 'fold' && detail.children && detail.children.length > 0 && (
-                  <div className="h8-subsec">
-                    <div className="h8-subsec-hd">包含的下层片段</div>
-                    <div className="h8-child-cards">
-                      {detail.children.map((ch) => (
-                        <button
-                          key={ch.id}
-                          type="button"
-                          className="h8-child-card"
-                          onClick={() => onSelectNode(ch.id)}
-                        >
-                          <div className="h8-git-card-top">
-                            <span className={`h8-kind-tag ${ch.kind === 'fold' ? 'fold' : 'seg'}`}>
-                              {ch.kind === 'fold' ? `L${ch.level} 合并` : '片段'}
-                            </span>
-                            <span className="h8-node-count mono">
-                              {ch.kind === 'fold'
-                                ? `${ch.covers?.length ?? 0} 段`
-                                : `${ch.attemptRange?.turnCount ?? 0} 轮`}
-                            </span>
-                          </div>
-                          <div className="h8-child-ttl ell">{ch.title}</div>
-                        </button>
-                      ))}
+              {showRawTurns && (
+                <div className="h8-raw-turns">
+                  {(detail.turns ?? []).map((t) => (
+                    <div className="h8-raw-turn" key={t.attemptId}>
+                      <div className="h8-raw-turn-hd mono">第 #{t.attemptNo} 轮</div>
+                      {t.userPrompt && (
+                        <div className="h8-raw-u">
+                          <b>你：</b>
+                          <span>{t.userPrompt}</span>
+                        </div>
+                      )}
+                      {t.assistantReply && (
+                        <div className="h8-raw-a">
+                          <b>Hebi8：</b>
+                          <span>{t.assistantReply}</span>
+                        </div>
+                      )}
                     </div>
-                  </div>
-                )}
-
-                {detail.node.kind === 'segment' && (
-                  <div className="h8-subsec">
-                    <div className="h8-subsec-hd">
+                  ))}
+                  {(detail.totalTurns ?? 0) > (detail.limit ?? 10) && (
+                    <div className="h8-pager">
                       <button
                         type="button"
                         className="btn ghost sm"
-                        onClick={() => setShowRawTurns((v) => !v)}
+                        disabled={turnOffset === 0}
+                        onClick={() => setTurnOffset((o) => Math.max(0, o - 10))}
                       >
-                        <Eye size={12} strokeWidth={1.7} />
-                        <span>{showRawTurns ? '收起原文' : `预览原文 (${detail.totalTurns ?? 0} 轮)`}</span>
+                        上一页
+                      </button>
+                      <span className="faint mono" style={{ fontSize: 11 }}>
+                        {turnOffset + 1}–{Math.min(detail.totalTurns ?? 0, turnOffset + 10)} / {detail.totalTurns}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        disabled={turnOffset + 10 >= (detail.totalTurns ?? 0)}
+                        onClick={() => setTurnOffset((o) => o + 10)}
+                      >
+                        下一页
                       </button>
                     </div>
-                    {showRawTurns && (
-                      <div className="h8-raw-turns">
-                        {(detail.turns ?? []).map((t) => (
-                          <div className="h8-raw-turn" key={t.attemptId}>
-                            <div className="h8-raw-turn-hd mono">第 #{t.attemptNo} 轮</div>
-                            {t.userPrompt && (
-                              <div className="h8-raw-u">
-                                <b>你：</b>
-                                <span>{t.userPrompt}</span>
-                              </div>
-                            )}
-                            {t.assistantReply && (
-                              <div className="h8-raw-a">
-                                <b>Hebi8：</b>
-                                <span>{t.assistantReply}</span>
-                              </div>
-                            )}
-                          </div>
-                        ))}
-                        {(detail.totalTurns ?? 0) > (detail.limit ?? 10) && (
-                          <div className="h8-pager">
-                            <button
-                              type="button"
-                              className="btn ghost sm"
-                              disabled={turnOffset === 0}
-                              onClick={() => setTurnOffset((o) => Math.max(0, o - 10))}
-                            >
-                              上一页
-                            </button>
-                            <span className="faint mono" style={{ fontSize: 11 }}>
-                              {turnOffset + 1}–{Math.min(detail.totalTurns ?? 0, turnOffset + 10)} / {detail.totalTurns}
-                            </span>
-                            <button
-                              type="button"
-                              className="btn ghost sm"
-                              disabled={turnOffset + 10 >= (detail.totalTurns ?? 0)}
-                              onClick={() => setTurnOffset((o) => o + 10)}
-                            >
-                              下一页
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </>
-            ) : null}
-          </div>
-        )}
-      </div>
-    </aside>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </>
+      ) : null}
+    </div>
   );
 }

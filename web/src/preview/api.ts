@@ -7,7 +7,7 @@ import { collectSessionArtifacts } from '../lib/artifacts';
 import { saveBlob } from '../lib/blobCache';
 import { diffFile, diffText } from './diff';
 import { media } from './media';
-import { mainId, previewTimelines } from './timelines';
+import { isPreviewPAChild, mainId, previewTimelines } from './timelines';
 import { applyPreviewAgentInstall, createPreviewAgentState, listDirs, previewWorkspace } from './workspace';
 import { previewParticipation } from './participation';
 
@@ -32,7 +32,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     host.displayAlias = alias.trim();
     fleet.nodes.find((node) => node.isPrimaryHub)!.displayName = host.displayAlias || host.displayName;
   };
-  const allApprovals = () => Array.from(timelines.values()).flatMap((t) => t.approvals);
+  const allApprovals = () => Array.from(timelines.values()).filter((t) => !isPreviewPAChild(t.task, pa.task.taskId)).flatMap((t) => t.approvals);
   const mediaByHash = new Map(media.map((item) => [item.sha256, item.content]));
   let nextId = 0;
   let checkpoint = false;
@@ -188,7 +188,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     const projectCounts: Record<string, number> = {};
     const machineCounts: Record<string, number> = {};
     const latestMachine = (t: TaskSummary) => timelines.get(t.taskId)!.attempts.at(-1)?.machineId;
-    const all = allTasks().filter((t) => t.projectId !== opts.excludeProject &&
+    const all = allTasks().filter((t) => !isPreviewPAChild(t, pa.task.taskId) && t.projectId !== opts.excludeProject &&
       (opts.archived === 'all' || !!t.archivedAt === (opts.archived === 'only')));
     const archived = all.filter((t) => t.archivedAt && !t.parentTaskId);
     for (const t of archived) {
@@ -405,7 +405,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
   return {
     ...methods,
     async bootstrap() {
-      boot.activeTasks = allTasks().filter((t) => !t.archivedAt && t.state !== 'done');
+      boot.activeTasks = allTasks().filter((t) => !isPreviewPAChild(t, pa.task.taskId) && !t.archivedAt && t.state !== 'done');
       for (const project of boot.projects) {
         const tasks = boot.activeTasks.filter((t) => t.projectId === project.projectId);
         project.activeTaskCount = tasks.length;
@@ -414,7 +414,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       boot.openInboxItems = [...allApprovals().filter((a) => a.state === 'pending').map((a): InboxItemView => ({
         inboxId: a.approvalId, projectId: a.projectId, taskId: a.taskId, category: 'approval_pending',
         refId: a.approvalId, title: a.actionName, summary: '', priority: 1, state: 'open', createdAt: a.createdAt, updatedAt: a.createdAt,
-      })), ...openAlertInboxItems()];
+      })), ...openAlertInboxItems().filter((i) => !isPreviewPAChild(timelines.get(i.taskId ?? '')?.task ?? {}, pa.task.taskId))];
       boot.hebi8MainTaskId = pa.task.archivedAt ? undefined : pa.task.taskId;
       boot.seenTasks = { ...seenByTask };
       const snapshot = structuredClone(boot);

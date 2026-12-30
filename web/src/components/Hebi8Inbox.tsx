@@ -1,16 +1,17 @@
 import { useMemo, useRef, useState } from 'react';
-import { Inbox, X } from 'lucide-react';
 import type { TaskSummary } from '../generated/protocol';
 import { useAckHebi8Inbox, useHebi8Inbox, useResolveBusAlert } from '../hooks/queries';
 import { errMsg } from '../lib/api';
 import { STAGE2_LABELS } from '../lib/commandReceipts';
 import { paths } from '../lib/router';
+import { ContextSection } from './ContextSection';
 
-export interface Hebi8InboxProps {
+export interface Hebi8InboxSectionProps {
   readOnly: boolean;
   tasks?: TaskSummary[];
   query: ReturnType<typeof useHebi8Inbox>;
-  onClose: () => void;
+  collapsed: boolean;
+  onToggle: (key: string) => void;
 }
 
 interface PendingAckToken {
@@ -18,7 +19,18 @@ interface PendingAckToken {
   taskIds?: string[];
 }
 
-export function Hebi8Inbox({ readOnly, tasks, query, onClose }: Hebi8InboxProps) {
+/**
+ * Embeddable `信箱` tier for Hebi8Desk:
+ * shows open bus alerts with one-click resolve, `未读 / 最近已读` tabs,
+ * per-row `已阅` and section-header `全部已阅` controls.
+ */
+export function Hebi8InboxSection({
+  readOnly,
+  tasks,
+  query,
+  collapsed,
+  onToggle,
+}: Hebi8InboxSectionProps) {
   const inbox = query.data;
 
   const [tab, setTab] = useState<'unread' | 'read'>('unread');
@@ -113,6 +125,7 @@ export function Hebi8Inbox({ readOnly, tasks, query, onClose }: Hebi8InboxProps)
   }, [tasks, inbox?.items]);
 
   const unreadCount = inbox ? (inbox.items.length > 0 ? unreadItems.length : inbox.unreadCount) : 0;
+  const inboxBadgeCount = unreadCount + openAlerts.length;
   const maxEventSeq = inbox?.maxEventSeq ?? 0;
   const allAcking = pendingState.globalMaxSeq >= maxEventSeq && maxEventSeq > 0;
   const lockedAll = effectiveReadOnly || unreadCount === 0 || allAcking || maxEventSeq <= 0;
@@ -120,14 +133,14 @@ export function Hebi8Inbox({ readOnly, tasks, query, onClose }: Hebi8InboxProps)
   const activeError = ackError || resolveError;
 
   return (
-    <aside className="h8-drawer h8-mailbox-drawer" aria-label="信箱">
-      <div className="h8-drawer-hd">
-        <div className="h8-drawer-title">
-          <Inbox size={13.5} strokeWidth={1.7} />
-          <span>信箱</span>
-          <span className="h8-drawer-meta mono">{unreadCount} 未读</span>
-        </div>
-        <div className="h8-drawer-hd-acts">
+    <ContextSection
+      secKey="inbox"
+      title="信箱"
+      count={inboxBadgeCount > 0 ? inboxBadgeCount : undefined}
+      collapsed={collapsed}
+      onToggle={onToggle}
+      action={
+        !collapsed && (
           <button
             type="button"
             className="btn ghost sm h8-drawer-fold-btn"
@@ -136,137 +149,126 @@ export function Hebi8Inbox({ readOnly, tasks, query, onClose }: Hebi8InboxProps)
           >
             {allAcking ? STAGE2_LABELS.inboxAcking : '全部已阅'}
           </button>
-          <button
-            type="button"
-            className="ib"
-            title="关闭信箱"
-            aria-label="关闭信箱"
-            onClick={onClose}
-          >
-            <X size={14} strokeWidth={1.7} />
-          </button>
-        </div>
-      </div>
+        )
+      }
+    >
+      <div className="h8-mailbox-sec" data-mailbox-section="true">
+        {query.isError && (
+          <div className="h8-inbox-actions muted">
+            <span>信箱暂不可达</span>
+            <button type="button" className="btn ghost sm" onClick={() => void query.refetch()}>
+              重试
+            </button>
+          </div>
+        )}
 
-      <div className="h8-drawer-body">
-        <div className="h8-mailbox-scroll">
-          {query.isError && (
-            <div className="h8-inbox-actions muted">
-              <span>信箱暂不可达</span>
-              <button type="button" className="btn ghost sm" onClick={() => void query.refetch()}>
-                重试
-              </button>
+        {activeError && (
+          <p className="bad-t h8-mailbox-err" role="alert">
+            {activeError}
+          </p>
+        )}
+
+        {openAlerts.length > 0 && (
+          <section className="h8-mailbox-alerts" aria-label="总线告警">
+            <div className="h8-mailbox-sec-hd">
+              <span>总线告警</span>
+              <span className="mono">{openAlerts.length}</span>
             </div>
-          )}
-
-          {activeError && (
-            <p className="bad-t h8-mailbox-err" role="alert">
-              {activeError}
-            </p>
-          )}
-
-          {openAlerts.length > 0 && (
-            <section className="h8-mailbox-alerts" aria-label="总线告警">
-              <div className="h8-mailbox-sec-hd">
-                <span>总线告警</span>
-                <span className="mono">{openAlerts.length}</span>
-              </div>
-              {openAlerts.map((alert) => {
-                const resolving = resolvingKeys.has(alert.alertKey);
-                const targetTitle = taskTitleById.get(alert.taskId) || alert.taskId;
-                return (
-                  <article
-                    className={`h8-mailbox-alert ${resolving ? 'is-acking' : ''}`}
-                    key={alert.alertKey}
-                    style={resolving ? { opacity: 0.65 } : undefined}
+            {openAlerts.map((alert) => {
+              const resolving = resolvingKeys.has(alert.alertKey);
+              const targetTitle = taskTitleById.get(alert.taskId) || alert.taskId;
+              return (
+                <article
+                  className={`h8-mailbox-alert ${resolving ? 'is-acking' : ''}`}
+                  key={alert.alertKey}
+                  style={resolving ? { opacity: 0.65 } : undefined}
+                >
+                  <div className="grow">
+                    <div className="h8-mailbox-alert-ttl">{alert.title}</div>
+                    <a className="h8-inbox-title h8-mailbox-alert-link" href={paths.session(alert.taskId)}>
+                      {targetTitle}
+                    </a>
+                    {alert.summary && <p>{alert.summary}</p>}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    disabled={effectiveReadOnly || resolving}
+                    title={`消除告警 · ${alert.title}`}
+                    onClick={() => void handleResolveAlert(alert.alertKey)}
                   >
-                    <div className="grow">
-                      <div className="h8-mailbox-alert-ttl">{alert.title}</div>
-                      <a className="h8-inbox-title h8-mailbox-alert-link" href={paths.session(alert.taskId)}>
-                        {targetTitle}
-                      </a>
-                      {alert.summary && <p>{alert.summary}</p>}
-                    </div>
+                    {resolving ? '消除中…' : '消除'}
+                  </button>
+                </article>
+              );
+            })}
+          </section>
+        )}
+
+        <div className="h8-mailbox-tabs-bar">
+          <div className="h8-mailbox-tabs" role="tablist" aria-label="信箱分类">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'unread'}
+              onClick={() => setTab('unread')}
+            >
+              未读 <span className="mono">{unreadItems.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'read'}
+              onClick={() => setTab('read')}
+            >
+              最近已读 <span className="mono">{readItems.length}</span>
+            </button>
+          </div>
+        </div>
+
+        {query.isLoading && !inbox ? (
+          <div className="h8-mailbox-empty">载入信箱…</div>
+        ) : visibleRows.length === 0 ? (
+          <div className="h8-mailbox-empty">
+            {tab === 'unread' ? '暂无未读会话更新' : '暂无最近已读会话'}
+          </div>
+        ) : (
+          <section className="h8-mailbox-list" aria-label={tab === 'unread' ? '未读会话' : '最近已读会话'}>
+            {visibleRows.map((row) => {
+              const isUnread = row.lastEventSeq > row.hebi8AckSeq;
+              const globalCovers = isUnread && pendingState.globalMaxSeq > 0 && row.lastEventSeq <= pendingState.globalMaxSeq;
+              const taskSeq = pendingState.byTask[row.taskId] ?? 0;
+              const taskCovers = isUnread && taskSeq > 0 && row.lastEventSeq <= taskSeq;
+              const ackingRow = globalCovers || taskCovers;
+              return (
+                <article
+                  className={`h8-inbox-item ${ackingRow ? 'is-acking' : ''}`}
+                  key={row.taskId}
+                  style={ackingRow ? { opacity: 0.65 } : undefined}
+                >
+                  <div className="grow">
+                    <a className="h8-inbox-title" href={paths.session(row.taskId)}>
+                      {row.title}
+                    </a>
+                    {row.lastSummary && <p>{row.lastSummary}</p>}
+                  </div>
+                  {isUnread && (
                     <button
                       type="button"
                       className="btn ghost sm"
-                      disabled={effectiveReadOnly || resolving}
-                      title={`消除告警 · ${alert.title}`}
-                      onClick={() => void handleResolveAlert(alert.alertKey)}
+                      disabled={effectiveReadOnly || ackingRow}
+                      title={'标记已阅 · ' + row.title}
+                      onClick={() => void triggerAck({ taskIds: [row.taskId], upToSeq: row.lastEventSeq })}
                     >
-                      {resolving ? '消除中…' : '消除'}
+                      {ackingRow ? STAGE2_LABELS.inboxAcking : '已阅'}
                     </button>
-                  </article>
-                );
-              })}
-            </section>
-          )}
-
-          <div className="h8-mailbox-tabs-bar">
-            <div className="h8-mailbox-tabs" role="tablist" aria-label="信箱分类">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === 'unread'}
-                onClick={() => setTab('unread')}
-              >
-                未读 <span className="mono">{unreadItems.length}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === 'read'}
-                onClick={() => setTab('read')}
-              >
-                最近已读 <span className="mono">{readItems.length}</span>
-              </button>
-            </div>
-          </div>
-
-          {query.isLoading && !inbox ? (
-            <div className="h8-mailbox-empty">载入信箱…</div>
-          ) : visibleRows.length === 0 ? (
-            <div className="h8-mailbox-empty">
-              {tab === 'unread' ? '暂无未读会话更新' : '暂无最近已读会话'}
-            </div>
-          ) : (
-            <section className="h8-mailbox-list" aria-label={tab === 'unread' ? '未读会话' : '最近已读会话'}>
-              {visibleRows.map((row) => {
-                const isUnread = row.lastEventSeq > row.hebi8AckSeq;
-                const globalCovers = isUnread && pendingState.globalMaxSeq > 0 && row.lastEventSeq <= pendingState.globalMaxSeq;
-                const taskSeq = pendingState.byTask[row.taskId] ?? 0;
-                const taskCovers = isUnread && taskSeq > 0 && row.lastEventSeq <= taskSeq;
-                const ackingRow = globalCovers || taskCovers;
-                return (
-                  <article
-                    className={`h8-inbox-item ${ackingRow ? 'is-acking' : ''}`}
-                    key={row.taskId}
-                    style={ackingRow ? { opacity: 0.65 } : undefined}
-                  >
-                    <div className="grow">
-                      <a className="h8-inbox-title" href={paths.session(row.taskId)}>
-                        {row.title}
-                      </a>
-                      {row.lastSummary && <p>{row.lastSummary}</p>}
-                    </div>
-                    {isUnread && (
-                      <button
-                        type="button"
-                        className="btn ghost sm"
-                        disabled={effectiveReadOnly || ackingRow}
-                        title={'标记已阅 · ' + row.title}
-                        onClick={() => void triggerAck({ taskIds: [row.taskId], upToSeq: row.lastEventSeq })}
-                      >
-                        {ackingRow ? STAGE2_LABELS.inboxAcking : '已阅'}
-                      </button>
-                    )}
-                  </article>
-                );
-              })}
-            </section>
-          )}
-        </div>
+                  )}
+                </article>
+              );
+            })}
+          </section>
+        )}
       </div>
-    </aside>
+    </ContextSection>
   );
 }
