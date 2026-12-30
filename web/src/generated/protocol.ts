@@ -890,6 +890,7 @@ export interface AttemptView {
   busWakeReason?: string;
   busWakeTicketId?: string;
   promptText?: string;
+  inputIds?: string[];
   attachments?: PromptAttachment[];
   mcps?: string[];
   refTasks?: ReferencedTaskMeta[];

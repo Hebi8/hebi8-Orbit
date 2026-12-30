@@ -171,6 +171,97 @@ func isTimelineMessagePayloadNonSilent(p timelineMessageProbe) (isBusSay, hasVis
 	return false, strings.TrimSpace(direct) != "" && !isSilentTurnCloseToken(direct)
 }
 
+// populateTimelineAttemptInputIDsTx attaches leading input IDs (from task_context_inputs and
+// non-queued task_pending_inputs) to each AttemptView in chronological order while strictly
+// excluding mid-turn InTurnInputs so the frontend resolves inp_* reply anchors synchronously on Frame 1.
+func populateTimelineAttemptInputIDsTx(ctx context.Context, tx *sql.Tx, resp *protocol.TaskTimelineResponse) error {
+	if len(resp.Attempts) == 0 {
+		return nil
+	}
+	idxByAttemptID := make(map[string]int, len(resp.Attempts))
+	for i := range resp.Attempts {
+		idxByAttemptID[resp.Attempts[i].AttemptID] = i
+	}
+	excludedInTurn := make(map[string]struct{}, len(resp.InTurnInputs))
+	for _, inp := range resp.InTurnInputs {
+		if id := strings.TrimSpace(inp.InputID); id != "" {
+			excludedInTurn[id] = struct{}{}
+		}
+	}
+	seenPerAttempt := make(map[string]map[string]struct{}, len(resp.Attempts))
+	addID := func(attemptID, inputID string) {
+		aid := strings.TrimSpace(attemptID)
+		iid := strings.TrimSpace(inputID)
+		if aid == "" || iid == "" {
+			return
+		}
+		if _, excluded := excludedInTurn[iid]; excluded {
+			return
+		}
+		idx, ok := idxByAttemptID[aid]
+		if !ok {
+			return
+		}
+		seen := seenPerAttempt[aid]
+		if seen == nil {
+			seen = make(map[string]struct{}, 2)
+			seenPerAttempt[aid] = seen
+		}
+		if _, dup := seen[iid]; dup {
+			return
+		}
+		seen[iid] = struct{}{}
+		resp.Attempts[idx].InputIDs = append(resp.Attempts[idx].InputIDs, iid)
+	}
+
+	ctxRows, err := tx.QueryContext(ctx, `
+		SELECT attempt_id, input_id
+		FROM task_context_inputs
+		WHERE task_id = ? AND attempt_id != ''
+		ORDER BY turn_no ASC, created_at ASC
+	`, resp.Task.TaskID)
+	if err != nil {
+		return err
+	}
+	for ctxRows.Next() {
+		var aid, iid string
+		if scanErr := ctxRows.Scan(&aid, &iid); scanErr != nil {
+			ctxRows.Close()
+			return scanErr
+		}
+		addID(aid, iid)
+	}
+	if rowsErr := ctxRows.Err(); rowsErr != nil {
+		ctxRows.Close()
+		return rowsErr
+	}
+	ctxRows.Close()
+
+	piRows, err := tx.QueryContext(ctx, `
+		SELECT dispatched_attempt_id, input_id
+		FROM task_pending_inputs
+		WHERE task_id = ? AND state != 'queued' AND dispatched_attempt_id IS NOT NULL AND dispatched_attempt_id != ''
+		ORDER BY position ASC, created_at ASC
+	`, resp.Task.TaskID)
+	if err != nil {
+		return err
+	}
+	for piRows.Next() {
+		var aid, iid string
+		if scanErr := piRows.Scan(&aid, &iid); scanErr != nil {
+			piRows.Close()
+			return scanErr
+		}
+		addID(aid, iid)
+	}
+	if rowsErr := piRows.Err(); rowsErr != nil {
+		piRows.Close()
+		return rowsErr
+	}
+	piRows.Close()
+	return nil
+}
+
 // populateTimelineAttemptReplyKindsTx annotates terminal attempts with AttemptView.ReplyKind
 // ("bus_say" | "prose" | "none") so Frame-1 timeline mounts and persisted viewCache snapshots
 // fold silent background wakeups, hide empty voice_prewarm shells, and suppress fake child_result

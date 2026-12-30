@@ -3,6 +3,7 @@ import { createElement as h, act } from 'react';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { api } from '../src/lib/api';
 import { PAPage } from '../src/pages/PAPage';
+import { Segments } from '../src/session/Segments';
 import { SessionConversation } from '../src/session/SessionConversation';
 import { useWorkbenchStore } from '../src/store/useWorkbenchStore';
 import { makeChild, makeTask } from './support/sessionFixtures.ts';
@@ -492,5 +493,259 @@ test('Hebi8 folds Frame-1 replyKind="none" patrols without /raw deadlocks, keeps
     await act(async () => root.unmount());
     client.clear();
     host.remove();
+  }
+});
+
+test('resolves Frame-1 attempt.inputIds without getTaskContextInputs, prevents quote-bar flicker across batch raw hydration, and hides unresolvable bare ULID quote bars while preserving jumpFallback summaries', async () => {
+  // (a) Frame-1 attempt.inputIds resolves inp_* synchronously with 0 getTaskContextInputs calls,
+  //     suppresses adjacent quote bars, renders non-adjacent quotes & .it.u[data-input-id] immediately,
+  //     and keeps unhydrated intermediate turns from collapsing cross-turn smart_non_adjacent quotes.
+  {
+    const { client, host, root } = streamView();
+    document.body.appendChild(host);
+    const ctxSpy = vi.spyOn(api, 'getTaskContextInputs').mockResolvedValue({ taskId: 'tsk-frame1-inp', inputs: [] });
+    const oldRawDeferred = Promise.withResolvers();
+    vi.spyOn(api, 'getAttemptRaw').mockImplementation(async (aid) => {
+      if (aid === 'att-f1-1') return oldRawDeferred.promise;
+      return { events: [] };
+    });
+
+    const tl = streamTimeline({
+      snapshotSeq: 80,
+      task: makeTask({ taskId: 'tsk-frame1-inp', projectId: '_pa', title: 'Hebi8', state: 'succeeded' }),
+      attempts: [
+        streamAttempt({
+          attemptId: 'att-f1-1', taskId: 'tsk-frame1-inp', projectId: '_pa', attemptNo: 1,
+          triggerKind: 'initial', initiatorActorKind: 'human', promptText: '第一轮问题',
+          inputIds: ['inp_f1_1'], replyKind: 'bus_say', state: 'succeeded', startedAt: 1000, finishedAt: 1200,
+        }),
+        streamAttempt({
+          attemptId: 'att-f1-2', taskId: 'tsk-frame1-inp', projectId: '_pa', attemptNo: 2,
+          triggerKind: 'child_result', initiatorActorKind: 'system', promptText: '[Bus Wakeup · direct_message]\n子任务回传',
+          replyKind: 'bus_say', state: 'succeeded', startedAt: 2000, finishedAt: 2200,
+        }),
+        streamAttempt({
+          attemptId: 'att-f1-3', taskId: 'tsk-frame1-inp', projectId: '_pa', attemptNo: 3,
+          triggerKind: 'followup', initiatorActorKind: 'human', promptText: '第三轮追问详情',
+          inputIds: ['inp_f1_3', 'inp_mid_excl'], replyKind: 'bus_say', state: 'succeeded', startedAt: 3000, finishedAt: 3500,
+        }),
+      ],
+      inTurnInputs: [
+        { inputId: 'inp_mid_excl', attemptId: 'att-f1-3', seq: 31, body: '轮中补充不应绑到首气泡', createdAt: 3150, mechanism: 'bus_read' },
+      ],
+      recentAttemptRaw: {
+        'att-f1-2': [
+          streamMessage({
+            seq: 20, eventId: 'ev-f1-2-say', taskId: 'tsk-frame1-inp', attemptId: 'att-f1-2', projectId: '_pa',
+            payload: { source: 'bus_say', replyTo: 'inp_f1_1', text: '跨过未水合第一轮回复的补报', phase: 'final_answer' }, createdAt: 2100,
+          }),
+        ],
+        'att-f1-3': [
+          streamMessage({
+            seq: 30, eventId: 'ev-f1-3-adj', taskId: 'tsk-frame1-inp', attemptId: 'att-f1-3', projectId: '_pa',
+            payload: { source: 'bus_say', replyTo: 'inp_f1_3', text: '紧邻回应第三轮' }, createdAt: 3100,
+          }),
+          streamMessage({
+            seq: 32, eventId: 'ev-f1-3-nonadj', taskId: 'tsk-frame1-inp', attemptId: 'att-f1-3', projectId: '_pa',
+            payload: { source: 'bus_say', replyTo: 'inp_f1_3', text: '跨条回引第三轮', phase: 'final_answer' }, createdAt: 3300,
+          }),
+        ],
+      },
+      attemptRawComplete: { 'att-f1-2': true, 'att-f1-3': true },
+    });
+    client.setQueryData(['attempt-raw', 'att-f1-2'], tl.recentAttemptRaw['att-f1-2']);
+    client.setQueryData(['attempt-raw', 'att-f1-3'], tl.recentAttemptRaw['att-f1-3']);
+
+    try {
+      await act(async () => {
+        root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-frame1-inp', tl, boot: hebi8Boot({ snapshotSeq: 80 }), displayOnly: false })));
+      });
+
+      // Synchronous Frame-1 checks: zero HTTP fallback, leading data-input-id excludes inTurnInputs,
+      // adjacent quote bar suppressed, non-adjacent & cross-unhydrated-turn quote bars rendered immediately.
+      expect(ctxSpy).not.toHaveBeenCalled();
+      const head3 = host.querySelector('#turn-att-f1-3 .it.u:not(.u-injected)');
+      expect(head3?.getAttribute('data-input-id')).toBe('inp_f1_3');
+      expect(head3?.getAttribute('data-input-ids')).toBeNull();
+      expect(host.querySelector('[data-event-id="ev-f1-3-adj"] .bubble-quote-bar')).toBeNull();
+      expect(host.querySelector('[data-event-id="ev-f1-3-nonadj"] .bubble-quote-bar .bubble-quote-excerpt')?.textContent).toContain('第三轮追问详情');
+      expect(host.querySelector('[data-event-id="ev-f1-2-say"] .bubble-quote-bar .bubble-quote-excerpt')?.textContent).toContain('第一轮问题');
+
+      // Hydrating att-f1-1 keeps cross-turn quote stable without flashing.
+      oldRawDeferred.resolve({
+        events: [
+          streamMessage({
+            seq: 10, eventId: 'ev-f1-1-say', taskId: 'tsk-frame1-inp', attemptId: 'att-f1-1', projectId: '_pa',
+            payload: { source: 'bus_say', replyTo: 'inp_f1_1', text: '第一轮紧邻回复', phase: 'final_answer' }, createdAt: 1100,
+          }),
+        ],
+      });
+      await vi.waitFor(() => expect(host.textContent).toContain('第一轮紧邻回复'));
+      expect(ctxSpy).not.toHaveBeenCalled();
+      expect(host.querySelector('[data-event-id="ev-f1-1-say"] .bubble-quote-bar')).toBeNull();
+      expect(host.querySelector('[data-event-id="ev-f1-2-say"] .bubble-quote-bar .bubble-quote-excerpt')?.textContent).toContain('第一轮问题');
+    } finally {
+      ctxSpy.mockRestore();
+      await act(async () => root.unmount());
+      client.clear();
+      host.remove();
+    }
+  }
+
+  // (b) Legacy/mocked timelines without attempt.inputIds: batch-by-batch historical /raw hydration
+  //     discovering new inp_* replyTo refs fetches getTaskContextInputs at most ONCE, never drops
+  //     contextInputsQ.data, and never flashes .bubble-quote-bar on mounted adjacent turns.
+  {
+    const { client, host, root } = streamView();
+    document.body.appendChild(host);
+    const taskId = 'tsk-legacy-batch';
+    const raw1Deferred = Promise.withResolvers();
+    const raw2Deferred = Promise.withResolvers();
+    const ctxSpy = vi.spyOn(api, 'getTaskContextInputs').mockResolvedValue({
+      taskId,
+      inputs: [
+        { inputId: 'inp_leg_1', taskId, attemptId: 'att-leg-1', turnNo: 1, actorKind: 'human', actorId: 'user', provenance: 'human_direct', rawBody: '旧提问 1', rawSha256: '1'.repeat(64), parts: [], hasVerifiedHuman: true, createdAt: 1000 },
+        { inputId: 'inp_leg_2', taskId, attemptId: 'att-leg-2', turnNo: 2, actorKind: 'human', actorId: 'user', provenance: 'human_direct', rawBody: '旧提问 2', rawSha256: '2'.repeat(64), parts: [], hasVerifiedHuman: true, createdAt: 2000 },
+        { inputId: 'inp_leg_3', taskId, attemptId: 'att-leg-3', turnNo: 3, actorKind: 'human', actorId: 'user', provenance: 'human_direct', rawBody: '当前提问 3', rawSha256: '3'.repeat(64), parts: [], hasVerifiedHuman: true, createdAt: 3000 },
+      ],
+    });
+    vi.spyOn(api, 'getAttemptRaw').mockImplementation(async (aid) => {
+      if (aid === 'att-leg-1') return raw1Deferred.promise;
+      if (aid === 'att-leg-2') return raw2Deferred.promise;
+      return { events: [] };
+    });
+
+    const tl = streamTimeline({
+      snapshotSeq: 90,
+      task: makeTask({ taskId, projectId: '_pa', title: 'Hebi8', state: 'succeeded' }),
+      attempts: [
+        streamAttempt({ attemptId: 'att-leg-1', taskId, projectId: '_pa', attemptNo: 1, triggerKind: 'initial', initiatorActorKind: 'human', promptText: '旧提问 1', replyKind: 'bus_say', state: 'succeeded', startedAt: 1000, finishedAt: 1200 }),
+        streamAttempt({ attemptId: 'att-leg-2', taskId, projectId: '_pa', attemptNo: 2, triggerKind: 'followup', initiatorActorKind: 'human', promptText: '旧提问 2', replyKind: 'bus_say', state: 'succeeded', startedAt: 2000, finishedAt: 2200 }),
+        streamAttempt({ attemptId: 'att-leg-3', taskId, projectId: '_pa', attemptNo: 3, triggerKind: 'followup', initiatorActorKind: 'human', promptText: '当前提问 3', replyKind: 'bus_say', state: 'succeeded', startedAt: 3000, finishedAt: 3500 }),
+      ],
+      recentAttemptRaw: {
+        'att-leg-3': [
+          streamMessage({ seq: 31, eventId: 'ev-leg-3-adj', taskId, attemptId: 'att-leg-3', projectId: '_pa', payload: { source: 'bus_say', replyTo: 'inp_leg_3', text: '紧邻回复三' }, createdAt: 3100 }),
+          streamMessage({ seq: 32, eventId: 'ev-leg-3-nonadj', taskId, attemptId: 'att-leg-3', projectId: '_pa', payload: { source: 'bus_say', replyTo: 'inp_leg_3', text: '跨条回复三', phase: 'final_answer' }, createdAt: 3200 }),
+        ],
+      },
+      attemptRawComplete: { 'att-leg-3': true },
+    });
+    client.setQueryData(['attempt-raw', 'att-leg-3'], tl.recentAttemptRaw['att-leg-3']);
+
+    let adjQuoteFlashCount = 0;
+    const observer = new MutationObserver(() => {
+      if (host.querySelector('[data-event-id="ev-leg-3-adj"] .bubble-quote-bar')) {
+        adjQuoteFlashCount++;
+      }
+    });
+    observer.observe(host, { childList: true, subtree: true });
+
+    try {
+      await act(async () => {
+        root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId, tl, boot: hebi8Boot({ snapshotSeq: 90 }), displayOnly: false })));
+      });
+      // Even before getTaskContextInputs resolves, adjacent turn never flashes raw-ID quote bar.
+      expect(host.querySelector('[data-event-id="ev-leg-3-adj"] .bubble-quote-bar')).toBeNull();
+      await vi.waitFor(() => {
+        expect(ctxSpy).toHaveBeenCalledTimes(1);
+        expect(host.querySelector('[data-event-id="ev-leg-3-nonadj"] .bubble-quote-bar .bubble-quote-excerpt')?.textContent).toContain('当前提问 3');
+      });
+
+      // Hydrate att-leg-2 discovering inp_leg_2, then att-leg-1 discovering inp_leg_1:
+      // contextInputsQ must NOT refetch or drop data, and att-leg-3 adjacent bubble must never flash.
+      raw2Deferred.resolve({
+        events: [
+          streamMessage({ seq: 21, eventId: 'ev-leg-2-adj', taskId, attemptId: 'att-leg-2', projectId: '_pa', payload: { source: 'bus_say', replyTo: 'inp_leg_2', text: '紧邻回复二', phase: 'final_answer' }, createdAt: 2100 }),
+        ],
+      });
+      await vi.waitFor(() => expect(host.textContent).toContain('紧邻回复二'));
+      expect(ctxSpy).toHaveBeenCalledTimes(1);
+      expect(client.getQueryData(['task-context-inputs', taskId])?.inputs).toHaveLength(3);
+      expect(host.querySelector('[data-event-id="ev-leg-2-adj"] .bubble-quote-bar')).toBeNull();
+      expect(host.querySelector('[data-event-id="ev-leg-3-nonadj"] .bubble-quote-bar .bubble-quote-excerpt')?.textContent).toContain('当前提问 3');
+
+      raw1Deferred.resolve({
+        events: [
+          streamMessage({ seq: 11, eventId: 'ev-leg-1-adj', taskId, attemptId: 'att-leg-1', projectId: '_pa', payload: { source: 'bus_say', replyTo: 'inp_leg_1', text: '紧邻回复一', phase: 'final_answer' }, createdAt: 1100 }),
+        ],
+      });
+      await vi.waitFor(() => expect(host.textContent).toContain('紧邻回复一'));
+      expect(ctxSpy).toHaveBeenCalledTimes(1);
+      expect(client.getQueryData(['task-context-inputs', taskId])?.inputs).toHaveLength(3);
+      expect(host.querySelector('[data-event-id="ev-leg-1-adj"] .bubble-quote-bar')).toBeNull();
+      expect(adjQuoteFlashCount).toBe(0);
+    } finally {
+      observer.disconnect();
+      ctxSpy.mockRestore();
+      await act(async () => root.unmount());
+      client.clear();
+      host.remove();
+    }
+  }
+
+  // (c) Unresolvable bare ULID replyTo without quoteEntry or fallbackSummary renders zero broken
+  //     .bubble-quote-bar, while explicit jumpFallbackByEventId still renders .bubble-quote-bar.
+  {
+    const { client, host, root } = streamView();
+    document.body.appendChild(host);
+    const bareUlid = '01MB39A1755R53TPVAZ1S8TWN2';
+    const tl = streamTimeline({
+      snapshotSeq: 40,
+      task: makeTask({ taskId: 'tsk-bare-ulid', projectId: '_pa', title: 'Hebi8', state: 'succeeded' }),
+      attempts: [
+        streamAttempt({
+          attemptId: 'att-ulid-1', taskId: 'tsk-bare-ulid', projectId: '_pa', attemptNo: 1,
+          triggerKind: 'followup', initiatorActorKind: 'human', promptText: '查看状态',
+          inputIds: ['inp_ulid_1'], replyKind: 'bus_say', state: 'succeeded', startedAt: 1000, finishedAt: 1200,
+        }),
+      ],
+      recentAttemptRaw: {
+        'att-ulid-1': [
+          streamMessage({
+            seq: 11, eventId: 'ev-ulid-say', taskId: 'tsk-bare-ulid', attemptId: 'att-ulid-1', projectId: '_pa',
+            payload: { source: 'bus_say', replyTo: bareUlid, text: '收到裸 ULID 消息，正常显示正文', phase: 'final_answer' }, createdAt: 1100,
+          }),
+        ],
+      },
+      attemptRawComplete: { 'att-ulid-1': true },
+    });
+    client.setQueryData(['attempt-raw', 'att-ulid-1'], tl.recentAttemptRaw['att-ulid-1']);
+
+    try {
+      await act(async () => {
+        root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-bare-ulid', tl, boot: hebi8Boot({ snapshotSeq: 40 }), displayOnly: true })));
+      });
+      expect(host.textContent).toContain('收到裸 ULID 消息，正常显示正文');
+      expect(host.querySelector('.bubble-quote-bar')).toBeNull();
+      expect(host.textContent).not.toContain(bareUlid);
+
+      // Explicit fallbackSummary via jumpFallbackByEventId still mounts .bubble-quote-bar.
+      await act(async () => {
+        root.render(
+          h(QueryClientProvider, { client }, h(Segments, {
+            segs: [{
+              kind: 'busReply',
+              key: 'br-ulid-fb',
+              eventId: 'ev-ulid-fb',
+              seq: 12,
+              text: '附带回退摘要的回复',
+              replyTo: bareUlid,
+              createdAt: 1200,
+            }],
+            taskId: 'tsk-bare-ulid',
+            isPA: true,
+            jumpFallbackByEventId: { 'ev-ulid-fb': 'worker: 远端回退摘要' },
+          })),
+        );
+      });
+      const fbBar = host.querySelector('.bubble-quote-bar');
+      expect(fbBar).not.toBeNull();
+      expect(fbBar?.querySelector('.bubble-quote-excerpt')?.textContent).toBe('worker: 远端回退摘要');
+    } finally {
+      await act(async () => root.unmount());
+      client.clear();
+      host.remove();
+    }
   }
 });

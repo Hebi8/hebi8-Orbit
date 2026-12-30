@@ -370,13 +370,14 @@ export function formatDateDividerLabel(ts: number, nowTs = Date.now()): string {
 /**
  * Collects turn-spawning followup `inp_*` / `msg_*` IDs bound to an attempt's head bubble,
  * explicitly excluding mid-turn consumed inputs (`consumedInTurn`, `bus_read`, or `inTurnInputs`)
- * while merging optional `task_context_inputs` records for idle direct followups.
+ * while seeding optional server-provided `attempt.inputIds` first and merging `task_context_inputs` fallback records.
  */
 export function resolveAttemptInputIds(
   attemptId: string,
   events: readonly EventRecord[],
   inTurnInputs?: readonly InTurnInput[],
   contextInputs?: readonly ContextInputRecord[],
+  attemptInputIds?: readonly string[],
 ): string[] {
   if (!attemptId) return [];
   const excludedInTurn = new Set<string>();
@@ -398,6 +399,9 @@ export function resolveAttemptInputIds(
     const clean = val.trim();
     if (clean && !excludedInTurn.has(clean) && !ids.includes(clean)) ids.push(clean);
   };
+  for (const id of attemptInputIds ?? []) {
+    push(id);
+  }
   for (const ev of events) {
     const p = ev.payload;
     if (!p) continue;

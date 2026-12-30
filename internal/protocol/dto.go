@@ -495,6 +495,7 @@ type AttemptView struct {
 	BusWakeReason        string                      `json:"busWakeReason,omitempty"`
 	BusWakeTicketID      string                      `json:"busWakeTicketId,omitempty"`
 	PromptText           string                      `json:"promptText,omitempty"`
+	InputIDs             []string                    `json:"inputIds,omitempty"`
 	Attachments          []PromptAttachment          `json:"attachments,omitempty"`
 	MCPs                 []string                    `json:"mcps,omitempty"`
 	RefTasks             []ReferencedTaskMeta        `json:"refTasks,omitempty"`

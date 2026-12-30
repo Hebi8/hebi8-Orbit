@@ -1020,9 +1020,10 @@ export function SessionConversation({
     [replyRefs, baseQuoteIndex],
   );
   const contextInputsQ = useQuery({
-    queryKey: ['task-context-inputs', taskId, unresolvedInpKey],
+    queryKey: ['task-context-inputs', taskId],
     queryFn: () => api.getTaskContextInputs(taskId, 200),
     enabled: Boolean(unresolvedInpKey) && !isPreview,
+    placeholderData: (prev, prevQuery) => (prevQuery?.queryKey?.[1] === taskId ? prev : undefined),
     staleTime: 60_000,
     retry: false,
   });

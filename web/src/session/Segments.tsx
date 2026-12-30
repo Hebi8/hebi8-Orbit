@@ -429,7 +429,7 @@ function BusReplyRow({
   const showQuote = shouldShowQuoteBar(segment.replyTo, segment.eventId, quoteIndex);
   const quoteEntry = segment.replyTo ? quoteIndex?.byRef.get(segment.replyTo) : undefined;
   const quoteEl =
-    showQuote && segment.replyTo ? (
+    showQuote && segment.replyTo && (Boolean(quoteEntry) || Boolean(fallbackSummary)) ? (
       <BubbleQuoteBar
         replyTo={segment.replyTo}
         fromEventId={segment.eventId}

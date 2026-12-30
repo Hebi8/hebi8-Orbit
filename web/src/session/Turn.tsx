@@ -612,8 +612,8 @@ export const Turn = memo(function Turn({
   const hideInlineProcess = isPA || isVoiceC2C;
   const renderMsgAsSay = isNativeVoice && !isNonHumanWakeup;
   const attemptInputIds = useMemo(
-    () => resolveAttemptInputIds(attempt.attemptId, tl.events, tl.inTurnInputs, contextInputs),
-    [attempt.attemptId, tl.events, tl.inTurnInputs, contextInputs],
+    () => resolveAttemptInputIds(attempt.attemptId, tl.events, tl.inTurnInputs, contextInputs, attempt.inputIds),
+    [attempt.attemptId, attempt.inputIds, tl.events, tl.inTurnInputs, contextInputs],
   );
   const initialReceiptState: 'sent' | 'read' = isAttemptQueuedUndispatched(attempt) ? 'sent' : 'read';
   const pureUiInitial =

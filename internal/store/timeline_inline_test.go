@@ -397,3 +397,158 @@ func TestGetTaskTimeline_PopulatesReplyKindsAndSkipsFoldedPatrolsInInlineBudget(
 		}
 	}
 }
+
+func TestGetTaskTimeline_PopulatesAttemptInputIDsExcludingInTurnInputsAndSupportsHighContextInputLimit(t *testing.T) {
+	t.Parallel()
+	s := openTestStore(t)
+	ctx := context.Background()
+	seedTask(t, s, "tsk_inp_ids", "proj-a")
+	now := time.Now().UnixMilli()
+
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		insertAttempt := func(id string, no int, trig protocol.TriggerKind) error {
+			_, e := tx.ExecContext(ctx, `
+				INSERT INTO attempts (
+					attempt_id, task_id, project_id, attempt_no, machine_id, adapter,
+					trigger_kind, trigger_payload_json, state,
+					lease_token, lease_expires_at, started_at
+				) VALUES (?, 'tsk_inp_ids', 'proj-a', ?, 'hub-node', 'agy', ?, '{}', 'succeeded', ?, ?, ?)
+			`, id, no, string(trig), "lease_"+id, now+60_000, now+int64(no)*100)
+			return e
+		}
+		if e := insertAttempt("att_i1", 1, protocol.TriggerInitial); e != nil {
+			return e
+		}
+		if e := insertAttempt("att_i2", 2, protocol.TriggerFollowup); e != nil {
+			return e
+		}
+		if e := insertAttempt("att_i3", 3, protocol.TriggerFollowup); e != nil {
+			return e
+		}
+
+		// att_i1: leading context input inp_lead_1 + mid-turn injected inp_mid_1 (present in task_context_inputs,
+		// task_pending_inputs, and attempt.input_injected -> MUST be in InTurnInputs and EXCLUDED from att_i1.InputIDs).
+		if _, e := tx.ExecContext(ctx, `
+			INSERT INTO task_context_inputs (
+				input_id, task_id, attempt_id, turn_no, actor_kind, actor_id, provenance,
+				raw_body, raw_sha256, parts_json, has_verified_human, created_at
+			) VALUES
+				('inp_lead_1', 'tsk_inp_ids', 'att_i1', 1, 'human', 'user', 'human_direct', 'first msg', 'h1', '[]', 1, ?),
+				('inp_mid_1',  'tsk_inp_ids', 'att_i1', 2, 'human', 'user', 'human_direct', 'mid msg',   'h2', '[]', 1, ?),
+				('inp_lead_2', 'tsk_inp_ids', 'att_i2', 3, 'human', 'user', 'human_direct', 'second msg','h3', '[]', 1, ?)
+		`, now+1, now+2, now+3); e != nil {
+			return e
+		}
+
+		// Pending inputs:
+		// - inp_mid_1: dispatched mid-turn into att_i1 (via attempt.input_injected) -> excluded from att_i1.InputIDs
+		// - inp_lead_2: also dispatched into att_i2 (duplicate of task_context_inputs) -> deduplicated
+		// - inp_pending_2b: second dispatched leading input on att_i2 -> appended after inp_lead_2
+		// - inp_pending_3: dispatched leading input on att_i3 (only in task_pending_inputs) -> included
+		// - inp_queued_4: still queued -> excluded
+		if _, e := tx.ExecContext(ctx, `
+			INSERT INTO task_pending_inputs (
+				input_id, task_id, project_id, kind, source, body, payload_json, position, state, created_at, updated_at, dispatched_attempt_id
+			) VALUES
+				('inp_mid_1',      'tsk_inp_ids', 'proj-a', 'followup', 'human', 'mid msg',   '{}', 1, 'dispatched', ?, ?, 'att_i1'),
+				('inp_lead_2',     'tsk_inp_ids', 'proj-a', 'followup', 'human', 'second msg','{}', 1, 'dispatched', ?, ?, 'att_i2'),
+				('inp_pending_2b', 'tsk_inp_ids', 'proj-a', 'followup', 'human', 'extra msg', '{}', 2, 'dispatched', ?, ?, 'att_i2'),
+				('inp_pending_3',  'tsk_inp_ids', 'proj-a', 'followup', 'human', 'third msg', '{}', 1, 'dispatched', ?, ?, 'att_i3'),
+				('inp_queued_4',   'tsk_inp_ids', 'proj-a', 'followup', 'human', 'queued msg','{}', 1, 'queued',     ?, ?, NULL)
+		`, now+2, now+2, now+3, now+3, now+4, now+4, now+5, now+5, now+6, now+6); e != nil {
+			return e
+		}
+
+		if _, e := tx.ExecContext(ctx, `
+			INSERT INTO events (
+				event_id, stream_id, project_id, task_id, attempt_id,
+				actor_kind, actor_id, kind, visibility, payload_json, created_at
+			) VALUES (
+				'ev_inj_mid_1', 'task:tsk_inp_ids', 'proj-a', 'tsk_inp_ids', 'att_i1',
+				'human', 'in_turn_inject', 'attempt.input_injected', 'timeline',
+				'{"inputId":"inp_mid_1","body":"mid msg","source":"human","mechanism":"hook"}', ?
+			)
+		`, now+2); e != nil {
+			return e
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed attempt input ids failed: %v", err)
+	}
+
+	tl, err := s.GetTaskTimeline(ctx, "tsk_inp_ids", 0, false)
+	if err != nil {
+		t.Fatalf("GetTaskTimeline failed: %v", err)
+	}
+	if len(tl.InTurnInputs) != 1 || tl.InTurnInputs[0].InputID != "inp_mid_1" {
+		t.Fatalf("expected inp_mid_1 in InTurnInputs, got %+v", tl.InTurnInputs)
+	}
+
+	gotByAttempt := make(map[string][]string, len(tl.Attempts))
+	for _, att := range tl.Attempts {
+		gotByAttempt[att.AttemptID] = att.InputIDs
+	}
+	wantByAttempt := map[string][]string{
+		"att_i1": {"inp_lead_1"},
+		"att_i2": {"inp_lead_2", "inp_pending_2b"},
+		"att_i3": {"inp_pending_3"},
+	}
+	for aid, want := range wantByAttempt {
+		got := gotByAttempt[aid]
+		if len(got) != len(want) {
+			t.Fatalf("attempt %s InputIDs=%v, want %v", aid, got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("attempt %s InputIDs[%d]=%q, want %q (full=%v)", aid, i, got[i], want[i], got)
+			}
+		}
+	}
+
+	// Verify ListTaskContextInputs supports limit > 200 (up to 1000) while defaulting limit <= 0 to 50.
+	seedTask(t, s, "tsk_ctx_limit", "proj-a")
+	err = s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		for i := 1; i <= 250; i++ {
+			if _, e := tx.ExecContext(ctx, `
+				INSERT INTO task_context_inputs (
+					input_id, task_id, attempt_id, turn_no, actor_kind, actor_id, provenance,
+					raw_body, raw_sha256, parts_json, has_verified_human, created_at
+				) VALUES (?, 'tsk_ctx_limit', '', ?, 'human', 'user', 'human_direct', ?, ?, '[]', 1, ?)
+			`, fmt.Sprintf("inp_bulk_%03d", i), i, fmt.Sprintf("msg %d", i), fmt.Sprintf("sha_%d", i), now+int64(i)); e != nil {
+				return e
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed 250 context inputs failed: %v", err)
+	}
+
+	defaultRecs, err := s.ListTaskContextInputs(ctx, "tsk_ctx_limit", 0)
+	if err != nil {
+		t.Fatalf("ListTaskContextInputs(0) failed: %v", err)
+	}
+	if len(defaultRecs) != 50 {
+		t.Fatalf("expected default limit=50 rows, got %d", len(defaultRecs))
+	}
+
+	highRecs, err := s.ListTaskContextInputs(ctx, "tsk_ctx_limit", 250)
+	if err != nil {
+		t.Fatalf("ListTaskContextInputs(250) failed: %v", err)
+	}
+	if len(highRecs) != 250 {
+		t.Fatalf("expected 250 rows when limit=250, got %d", len(highRecs))
+	}
+	if highRecs[0].InputID != "inp_bulk_001" || highRecs[249].InputID != "inp_bulk_250" {
+		t.Fatalf("expected chronological ordering inp_bulk_001..inp_bulk_250, got %q..%q", highRecs[0].InputID, highRecs[249].InputID)
+	}
+
+	clampedRecs, err := s.ListTaskContextInputs(ctx, "tsk_ctx_limit", 2000)
+	if err != nil {
+		t.Fatalf("ListTaskContextInputs(2000) failed: %v", err)
+	}
+	if len(clampedRecs) != 250 {
+		t.Fatalf("expected upper clamp=1000 to return all 250 seeded rows (not reset to 50), got %d", len(clampedRecs))
+	}
+}

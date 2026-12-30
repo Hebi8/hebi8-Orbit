@@ -539,8 +539,10 @@ func (s *Store) LookupAttemptHumanInputID(ctx context.Context, taskID, attemptID
 
 // ListTaskContextInputs returns attributed inputs for taskID ordered chronologically (turn_no ASC).
 func (s *Store) ListTaskContextInputs(ctx context.Context, taskID string, limit int) ([]protocol.ContextInputRecord, error) {
-	if limit <= 0 || limit > 200 {
+	if limit <= 0 {
 		limit = 50
+	} else if limit > 1000 {
+		limit = 1000
 	}
 	var out []protocol.ContextInputRecord
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {

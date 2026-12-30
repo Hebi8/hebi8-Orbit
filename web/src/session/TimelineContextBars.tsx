@@ -22,7 +22,7 @@ import type {
 } from '../generated/protocol';
 import { Md } from '../components/Md';
 import { ADAPTER_LABELS } from '../lib/agentCaps';
-import { hhmm } from '../lib/format';
+import { hhmm, isAttemptLive } from '../lib/format';
 import {
   formatDateDividerLabel,
   formatUiSubmissionSummary,
@@ -381,6 +381,7 @@ export function buildTimelineQuoteIndex(params: {
       tl.events,
       tl.inTurnInputs,
       contextInputs,
+      attempt.inputIds,
     );
 
     if (cls.hasInitialHumanBubble) {
@@ -433,13 +434,15 @@ export function buildTimelineQuoteIndex(params: {
       }
     }
 
+    const rawEvents = getRawEvents(attempt.attemptId);
     const { projectedSegs } = projectAttemptSegments(
       attempt,
       tl,
-      getRawEvents(attempt.attemptId),
+      rawEvents,
       cls,
     );
 
+    let assistantReplyCount = 0;
     for (const seg of projectedSegs) {
       if (seg.kind === 'input') {
         const orderIdx = nextOrder++;
@@ -453,6 +456,7 @@ export function buildTimelineQuoteIndex(params: {
         const hasText = seg.text.trim().length > 0;
         const hasDetail = (seg.detail?.trim() ?? '').length > 0;
         if (!hasText && !hasDetail) continue;
+        assistantReplyCount++;
         const orderIdx = nextOrder++;
         orderByEventId.set(seg.eventId, orderIdx);
         const excerpt = summarizeQuoteText(hasText ? seg.text : seg.detail ?? '');
@@ -471,6 +475,7 @@ export function buildTimelineQuoteIndex(params: {
           });
         }
       } else if (seg.kind === 'msg') {
+        assistantReplyCount++;
         const orderIdx = nextOrder++;
         const anchorId = seg.targetId || seg.eventIds?.[0] || seg.key;
         if (seg.targetId) orderByEventId.set(seg.targetId, orderIdx);
@@ -484,6 +489,15 @@ export function buildTimelineQuoteIndex(params: {
           orderIdx,
         });
       }
+    }
+
+    if (
+      !isAttemptLive(attempt.state) &&
+      attempt.replyKind !== 'none' &&
+      rawEvents === undefined &&
+      assistantReplyCount === 0
+    ) {
+      nextOrder++;
     }
   }
 
