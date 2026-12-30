@@ -81,6 +81,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   version             INTEGER NOT NULL DEFAULT 1,
   ready_version       INTEGER NOT NULL DEFAULT 1,
   seen_ready_version  INTEGER NOT NULL DEFAULT 0,
+  seen_event_seq      INTEGER NOT NULL DEFAULT 0,
+  seen_event_id       TEXT NOT NULL DEFAULT '',
   created_at          INTEGER NOT NULL,
   updated_at          INTEGER NOT NULL,
   archived_at         INTEGER,

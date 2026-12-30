@@ -147,3 +147,103 @@ func TestPresenceSurvivesSlashAndUndeliveredPrompts(t *testing.T) {
 		t.Fatalf("expected undelivered lease expiry NOT to advance watermark to %d, got %d", attExpRec.AttemptNo, syncedAfterExp)
 	}
 }
+
+func TestTurnPresenceIncludesUserReadStatus(t *testing.T) {
+	t.Parallel()
+	env := setupLightMultiProjectHub(t)
+	col := newDispatchCollector(env)
+	ctx := context.Background()
+
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:   "UserRead Presence Task",
+		Goal:    "Verify user_read attribute on turn_presence",
+		Adapter: protocol.AdapterAgy,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task = %d: %s", code, string(raw))
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &created)
+	taskID := created.Task.TaskID
+
+	// Turn 1: fresh task -> no user_read attribute on <turn_presence>.
+	df1 := col.waitTask(t, taskID, 5*time.Second)
+	if !strings.Contains(df1.Prompt, `<turn_presence mode="human_present">`) || strings.Contains(df1.Prompt, "user_read=") {
+		t.Fatalf("fresh turn 1 must omit user_read attribute, got:\n%s", df1.Prompt)
+	}
+
+	ev1, _, err := env.st.RecordBusSayToUserDetailAndNotify(ctx, taskID, df1.AttemptID, "agent:hub-node", "Progress 1", "", "", "ur-1", false)
+	if err != nil {
+		t.Fatalf("say 1: %v", err)
+	}
+	ev2, _, err := env.st.RecordBusSayToUserDetailAndNotify(ctx, taskID, df1.AttemptID, "agent:hub-node", "Final answer 1", "", "", "ur-2", true)
+	if err != nil {
+		t.Fatalf("say 2: %v", err)
+	}
+	finishAttemptWithReply(t, env, df1, "prov_ur_1", "", protocol.AttemptSucceeded)
+
+	// Mark ev1 seen -> 1 unread reply remains (ev2).
+	mCode, mRaw := env.doAPI(t, http.MethodPost, "/api/tasks/seen", protocol.MarkTasksSeenRequest{
+		Entries: []protocol.SeenTaskSyncEntry{{TaskID: taskID, SeenEventSeq: ev1.Seq, SeenEventID: ev1.EventID}},
+	}, nil)
+	if mCode != http.StatusOK {
+		t.Fatalf("mark seen ev1 = %d: %s", mCode, string(mRaw))
+	}
+
+	// Turn 2: <turn_presence mode="human_present" user_read="unread:1,last_seen:<ev1>">
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Follow-up while ev2 unread",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("followup 2 = %d: %s", code, string(raw))
+	}
+	df2 := col.waitTask(t, taskID, 5*time.Second)
+	wantTag2 := `<turn_presence mode="human_present" user_read="unread:1,last_seen:` + ev1.EventID + `">`
+	if !strings.Contains(df2.Prompt, wantTag2) {
+		t.Fatalf("expected %s in turn 2 prompt, got:\n%s", wantTag2, df2.Prompt)
+	}
+	if _, _, ok := protocol.FindTrailingTurnPresenceBounds(df2.Prompt); !ok {
+		t.Fatalf("turn 2 prompt with user_read failed FindTrailingTurnPresenceBounds:\n%s", df2.Prompt)
+	}
+	finishAttemptWithReply(t, env, df2, "prov_ur_1", "", protocol.AttemptSucceeded)
+
+	// Mark all seen up to ev2 -> Turn 3 receives user_read="all".
+	mCode, mRaw = env.doAPI(t, http.MethodPost, "/api/tasks/seen", protocol.MarkTasksSeenRequest{
+		Entries: []protocol.SeenTaskSyncEntry{{TaskID: taskID, SeenEventSeq: ev2.Seq, SeenEventID: ev2.EventID}},
+	}, nil)
+	if mCode != http.StatusOK {
+		t.Fatalf("mark seen ev2 = %d: %s", mCode, string(mRaw))
+	}
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Follow-up after reading all",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("followup 3 = %d: %s", code, string(raw))
+	}
+	df3 := col.waitTask(t, taskID, 5*time.Second)
+	wantTag3 := `<turn_presence mode="human_present" user_read="all">`
+	if !strings.Contains(df3.Prompt, wantTag3) {
+		t.Fatalf("expected %s in turn 3 prompt, got:\n%s", wantTag3, df3.Prompt)
+	}
+	finishAttemptWithReply(t, env, df3, "prov_ur_1", "", protocol.AttemptSucceeded)
+
+	// Turn 4: voice speculative prefix turn MUST preserve speculative wording AND carry user_read="all".
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message:   "帮我看看刚才的结果",
+		VoiceMode: true,
+		VoiceStream: &protocol.VoiceStreamNote{
+			UtteranceID: "utt_ur_spec",
+			Stage:       protocol.VoiceStreamPrefix,
+		},
+	}, nil)
+	if code != http.StatusCreated && code != http.StatusOK {
+		t.Fatalf("voice speculative followup = %d: %s", code, string(raw))
+	}
+	df4 := col.waitTask(t, taskID, 5*time.Second)
+	if !strings.Contains(df4.Prompt, wantTag3) ||
+		!strings.Contains(df4.Prompt, "speculative prefix turn") ||
+		strings.Count(df4.Prompt, "<turn_presence ") != 1 {
+		t.Fatalf("voice speculative turn must preserve speculative directive and include %s:\n%s", wantTag3, df4.Prompt)
+	}
+	finishAttemptWithReply(t, env, df4, "prov_ur_1", "", protocol.AttemptSucceeded)
+}

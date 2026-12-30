@@ -6,6 +6,8 @@ import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-quer
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../src/lib/api';
 import { composerDrafts } from '../src/lib/drafts';
+import { hhmm } from '../src/lib/format';
+import { formatReviewPointsBlock, reviewPointsStore } from '../src/lib/humanPromptBlocks';
 import {
   detectInlineRefTrigger,
   stripInlineRefToken,
@@ -20,6 +22,7 @@ import { mergePromptAttachments, sha256FallbackHex } from '../src/lib/mediaUploa
 import { NewThreadPage } from '../src/pages/NewThreadPage';
 import { createPreviewApi } from '../src/preview/api';
 import { Composer } from '../src/session/Composer';
+import { QueueBubbles } from '../src/session/QueueBubbles';
 import { RightCard } from '../src/session/RightCard';
 import { SessionConversation } from '../src/session/SessionConversation';
 import { useWorkbenchStore as store } from '../src/store/useWorkbenchStore';
@@ -173,8 +176,12 @@ describe('Composer multimedia upload, queue mode, and @ / /ref reference selecti
     await flush();
 
     const chips = host.querySelector('.media-chips');
-    expect(chips.textContent).toContain('shot.png');
-    expect(chips.textContent).toContain('notes.pdf');
+    const imgTile = chips.querySelector('.media-chip.is-image-tile');
+    expect(imgTile).not.toBeNull();
+    expect(imgTile.getAttribute('title')).toContain('shot.png');
+    expect(imgTile.querySelector('.media-chip-meta')).toBeNull();
+    expect(imgTile.querySelector('.media-chip-preview')?.getAttribute('aria-label')).toBe('预览 shot.png');
+    expect(chips.querySelector('.media-chip.is-file')?.textContent).toContain('notes.pdf');
 
     await act(async () => chips.querySelector('.media-chip-preview').click());
     await flush();
@@ -223,8 +230,22 @@ describe('Composer multimedia upload, queue mode, and @ / /ref reference selecti
     );
     await flush();
 
-    expect(host.querySelector('.it.u .prompt-media-thumb-btn')).not.toBeNull();
-    expect(host.querySelector('.qb .prompt-media-thumb-btn')).not.toBeNull();
+    expect(host.querySelector('.it.u .prompt-media-images.is-single .prompt-media-thumb-btn')).not.toBeNull();
+    expect(host.querySelector('.qb .prompt-media-images.is-single .prompt-media-thumb-btn')).not.toBeNull();
+
+    // Two or more image attachments render in a dedicated 2-up `.prompt-media-images.is-grid` container.
+    const att2 = { sha256: sha256FallbackHex(new Uint8Array([1, 9, 8, 7])), name: 'busy-2.png', mimeType: 'image/png', sizeBytes: 4 };
+    await api.uploadBlob(att2.sha256, new File([new Uint8Array([1, 9, 8, 7])], 'busy-2.png', { type: 'image/png' }));
+    const multiImgTl = {
+      ...busyTl,
+      attempts: [{ ...busyTl.attempts[0], attachments: [att, att2] }],
+    };
+    await act(async () =>
+      root.render(h(QueryClientProvider, { client: qc }, h(SessionConversation, { taskId: 'busy-task', tl: multiImgTl, boot }))),
+    );
+    await flush();
+    expect(host.querySelector('.it.u .prompt-media-images.is-grid')?.getAttribute('data-image-count')).toBe('2');
+    expect(host.querySelectorAll('.it.u .prompt-media-images.is-grid .prompt-media-thumb-btn')).toHaveLength(2);
 
     const sendBtn = host.querySelector('.composer .running-send-main');
     expect(sendBtn.getAttribute('data-running-send-mode')).toBe('queue');
@@ -701,5 +722,73 @@ describe('Composer multimedia upload, queue mode, and @ / /ref reference selecti
       mode: 'queue',
       adapter: 'codex',
     });
+  });
+
+  it('renders time and sent receipt tick on attachment-only pending QueueBubbles items', async () => {
+    const createdAt = Date.UTC(2026, 11, 28, 8, 15, 0);
+    const items = [
+      {
+        inputId: 'inp_media_q1',
+        taskId: 'lunar',
+        body: '',
+        position: 0,
+        createdAt,
+        payload: {
+          mode: 'queue',
+          attachments: [
+            { sha256: '1'.repeat(64), name: 'first.png', mimeType: 'image/png', sizeBytes: 1200 },
+            { sha256: '2'.repeat(64), name: 'second.png', mimeType: 'image/png', sizeBytes: 1800 },
+          ],
+        },
+      },
+    ];
+    await act(async () =>
+      root.render(
+        h(
+          QueryClientProvider,
+          { client: qc },
+          h(QueueBubbles, {
+            taskId: 'lunar',
+            items,
+            displayOnly: false,
+            busy: true,
+            editingId: null,
+            onEdit: () => {},
+          }),
+        ),
+      ),
+    );
+    await flush();
+
+    const qb = host.querySelector('.qb[data-pending-input-id="inp_media_q1"]');
+    expect(qb).not.toBeNull();
+    expect(qb.querySelector('.bub')).toBeNull();
+    expect(qb.querySelector('.prompt-media-images.is-grid')).not.toBeNull();
+    expect(qb.querySelectorAll('.prompt-media-thumb-btn')).toHaveLength(2);
+    const mediaMeta = qb.querySelector('.umeta.is-media-only-meta');
+    expect(mediaMeta).not.toBeNull();
+    expect(mediaMeta.querySelector('.umeta-time')?.textContent).toBe(hhmm(createdAt));
+    expect(mediaMeta.querySelector('[data-read-receipt="sent"]')).not.toBeNull();
+  });
+
+  it('preserves long review-point excerpts and >12 staged review points without silent truncation or eviction', () => {
+    reviewPointsStore.resetForTests();
+    const tid = 'tsk_rp_full';
+    const longExcerpt = '这是一段超长划词正文'.repeat(49) + 'Z'; // 491 chars
+    expect(longExcerpt.length).toBe(491);
+    reviewPointsStore.add(tid, { sourceEventId: 'ev_long', excerpt: longExcerpt });
+    for (let i = 1; i <= 15; i++) {
+      reviewPointsStore.add(tid, { sourceEventId: `ev_${i}`, excerpt: `要点条目 #${i}` });
+    }
+    const staged = reviewPointsStore.getStaged(tid);
+    expect(staged).toHaveLength(16);
+    expect(staged[0].excerpt).toBe(longExcerpt);
+    expect(staged[0].excerpt.length).toBe(491);
+    expect(staged[15]).toMatchObject({ sourceEventId: 'ev_15', excerpt: '要点条目 #15' });
+
+    const block = formatReviewPointsBlock(staged);
+    expect(block).toContain(`> ${longExcerpt} (ref: ev_long)`);
+    expect(block).toContain('> 要点条目 #15 (ref: ev_15)');
+    reviewPointsStore.resetForTests();
   });
 });

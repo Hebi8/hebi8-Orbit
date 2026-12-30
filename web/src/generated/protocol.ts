@@ -105,7 +105,7 @@ export type InboxState = (typeof InboxStateValues)[number];
 export const AssistantPhaseValues = ["commentary", "final_answer"] as const;
 export type AssistantPhase = (typeof AssistantPhaseValues)[number];
 
-export const EventKindValues = ["task.created", "task.updated", "task.state_changed", "task.blocked", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.input_injected", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "acp.commands_update", "acp.compact_done", "acp.compact_detected", "session.rollover", "context.decision", "context.goal", "bus.reaction", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.renamed", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "task.child_receipt", "task.seen_updated", "task.human_notify_updated", "delegation.sent", "agent.auth_updated", "hebi8.inbox_acked", "bus.state_changed", "voice.settings_changed"] as const;
+export const EventKindValues = ["task.created", "task.updated", "task.state_changed", "task.blocked", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.input_injected", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "acp.commands_update", "acp.compact_done", "acp.compact_detected", "session.rollover", "context.decision", "context.goal", "bus.reaction", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.renamed", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "task.child_receipt", "task.seen_updated", "task.human_notify_updated", "delegation.sent", "agent.auth_updated", "hebi8.inbox_acked", "bus.state_changed", "voice.settings_changed", "settings.companion_changed"] as const;
 export type EventKind = (typeof EventKindValues)[number];
 
 export const AgentSlashCommandSourceValues = ["acp", "orbit"] as const;
@@ -632,6 +632,7 @@ export interface BootstrapResponse {
   workspaceName?: string;
   setup?: SetupStatusView | null;
   voiceSettings?: VoiceSettingsView | null;
+  companionSettings?: CompanionSettingsView | null;
   hebi8MainTaskId?: string;
   projects: ProjectView[];
   machines: MachineView[];
@@ -639,6 +640,7 @@ export interface BootstrapResponse {
   openInboxItems: InboxItemView[];
   activeTasks: TaskSummary[];
   seenTasks?: Record<string, number>;
+  seenEvents?: Record<string, SeenEventCursor>;
   paThreads: PAThread[];
   paState: PAStateView;
   busEnabled?: boolean | null;
@@ -833,6 +835,8 @@ export interface ChildTaskView {
   version: number;
   readyVersion: number;
   seenReadyVersion?: number;
+  seenEventSeq?: number;
+  seenEventId?: string;
   humanSubscribed?: boolean;
   humanUnread?: boolean;
   humanNotifySeq?: number;
@@ -943,6 +947,8 @@ export interface TaskSummary {
   version: number;
   readyVersion: number;
   seenReadyVersion?: number;
+  seenEventSeq?: number;
+  seenEventId?: string;
   humanSubscribed?: boolean;
   humanUnread?: boolean;
   humanNotifySeq?: number;
@@ -2585,7 +2591,14 @@ export interface ChildReceiptTimelinePayload {
 
 export interface SeenTaskSyncEntry {
   taskId: string;
-  readyVersion: number;
+  readyVersion?: number;
+  seenEventSeq?: number;
+  seenEventId?: string;
+}
+
+export interface SeenEventCursor {
+  seq: number;
+  eventId?: string;
 }
 
 export interface MarkTasksSeenRequest {
@@ -2594,6 +2607,7 @@ export interface MarkTasksSeenRequest {
 
 export interface MarkTasksSeenResponse {
   seenTasks: Record<string, number>;
+  seenEvents?: Record<string, SeenEventCursor>;
   updated?: SeenTaskSyncEntry[];
 }
 
@@ -3124,6 +3138,16 @@ export interface ArmDisarmResponse {
 export interface ArmSetupLinkResponse {
   setupUrl: string;
   expiresAt: number;
+}
+
+export interface CompanionSettingsView {
+  displayName: string;
+  avatarSha256?: string;
+}
+
+export interface UpdateCompanionSettingsRequest {
+  displayName?: string | null;
+  avatarSha256?: string | null;
 }
 
 export interface VoiceSettingsView {

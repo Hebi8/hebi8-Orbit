@@ -242,11 +242,12 @@ test('human notification dispatcher suppresses bootstrap history, never pops in-
   expect(rMuted).toEqual({ notified: false });
 });
 
-test('session scroll memory store enforces 100-entry LRU eviction and round-trips through localStorage', () => {
+test('session scroll memory store enforces Top-10 LRU eviction and round-trips through localStorage', () => {
   const storage = createMemoryStorage();
+  expect(MAX_SCROLL_MEMORY_ENTRIES).toBe(10);
   const store1 = createSessionScrollStore(() => storage, 'test.scrollLRU', MAX_SCROLL_MEMORY_ENTRIES);
 
-  for (let i = 1; i <= 105; i++) {
+  for (let i = 1; i <= 15; i++) {
     store1.set(`tsk_${i}:`, {
       atBottom: false,
       anchorId: `att_${i}`,
@@ -256,14 +257,14 @@ test('session scroll memory store enforces 100-entry LRU eviction and round-trip
     });
   }
 
-  expect(store1.size()).toBe(100);
+  expect(store1.size()).toBe(10);
   expect(store1.get('tsk_1:')).toBeUndefined();
   expect(store1.get('tsk_5:')).toBeUndefined();
   expect(store1.get('tsk_6:')?.anchorId).toBe('att_6');
-  expect(store1.get('tsk_105:')?.scrollTop).toBe(1050);
+  expect(store1.get('tsk_15:')?.scrollTop).toBe(150);
 
   const store2 = createSessionScrollStore(() => storage, 'test.scrollLRU', MAX_SCROLL_MEMORY_ENTRIES);
-  expect(store2.size()).toBe(100);
+  expect(store2.size()).toBe(10);
   expect(store2.get('tsk_6:')).toEqual({
     atBottom: false,
     anchorId: 'att_6',

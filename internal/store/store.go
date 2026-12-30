@@ -592,6 +592,12 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if err := ensureColumnTx(ctx, tx, "tasks", "seen_ready_version", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "seen_event_seq", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "seen_event_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	if err := ensureColumnTx(ctx, tx, "tasks", "review_checkpoint_sha", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}

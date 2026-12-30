@@ -620,6 +620,8 @@ func (s *Server) buildRouter() http.Handler {
 		api.Post("/v1/updates/apply", s.handleUpdateApply)
 		api.Get("/settings/voice", s.handleGetVoiceSettings)
 		api.Patch("/settings/voice", s.handleUpdateVoiceSettings)
+		api.Get("/settings/companion", s.handleGetCompanionSettings)
+		api.Patch("/settings/companion", s.handleUpdateCompanionSettings)
 		api.Post("/audio/transcribe", s.handleAudioTranscribe)
 		api.Post("/audio/polish", s.handleAudioPolish)
 		api.Post("/audio/speech", s.handleAudioSpeech)
@@ -819,27 +821,6 @@ func (s *Server) handleListGlobalArtifacts(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, protocol.ListArtifactsResponse{Artifacts: arts})
-}
-
-func (s *Server) handleDeleteAnnotation(w http.ResponseWriter, r *http.Request) {
-	annID := chi.URLParam(r, "annotationId")
-	res, ev, err := s.store.DeleteOpenAnnotation(r.Context(), annID, actorFromContext(r.Context()))
-	if errors.Is(err, store.ErrNotFound) {
-		writeAPIError(w, http.StatusNotFound, "ERR_ANNOTATION_NOT_FOUND", err.Error())
-		return
-	}
-	if errors.Is(err, store.ErrConflict) {
-		writeAPIError(w, http.StatusConflict, "ERR_ANNOTATION_CONFLICT", err.Error())
-		return
-	}
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_ANNOTATION_DELETE", err.Error())
-		return
-	}
-	if ev != nil {
-		s.broker.Broadcast(*ev)
-	}
-	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleListAllTasks(w http.ResponseWriter, r *http.Request) {

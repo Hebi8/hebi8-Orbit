@@ -247,10 +247,13 @@ function MediaDraftChipItem({
   const { viewUrl, downloadUrl } = useAttachmentObjectUrls(blobQ.data, att.mimeType, att.name);
   const [lightboxOpen, setLightboxOpen] = useState(false);
 
-  return (
-    <>
-      <span className={`media-chip ${isImage ? 'is-image' : 'is-file'}`} title={`${att.name} · ${formatAttachmentBytes(att.sizeBytes)}`}>
-        {isImage ? (
+  if (isImage) {
+    return (
+      <>
+        <span
+          className="media-chip is-image is-image-tile"
+          title={`${att.name} · ${formatAttachmentBytes(att.sizeBytes)}`}
+        >
           <button
             type="button"
             className="media-chip-preview"
@@ -261,36 +264,48 @@ function MediaDraftChipItem({
               <img src={viewUrl} alt={att.name} className="media-chip-thumb" />
             ) : (
               <span className="media-chip-thumb-ph" aria-hidden="true">
-                <ImagePlus size={12} strokeWidth={1.6} />
+                <ImagePlus size={18} strokeWidth={1.5} />
               </span>
             )}
           </button>
-        ) : (
-          <span className="media-chip-ico" aria-hidden="true">
-            <AttachmentFileGlyph mimeType={att.mimeType} size={12.5} />
-          </span>
-        )}
-        <span className="media-chip-meta">
-          <span className="media-chip-name ell">{att.name}</span>
-          {att.sizeBytes > 0 && <span className="media-chip-size mono">{formatAttachmentBytes(att.sizeBytes)}</span>}
+          <button
+            type="button"
+            className="media-chip-rm"
+            aria-label={`移除附件 ${att.name}`}
+            onClick={() => onRemove(att.sha256)}
+          >
+            <X size={11} strokeWidth={2} />
+          </button>
         </span>
-        <button
-          type="button"
-          className="media-chip-rm"
-          aria-label={`移除附件 ${att.name}`}
-          onClick={() => onRemove(att.sha256)}
-        >
-          <X size={11} strokeWidth={1.8} />
-        </button>
+        <MediaLightbox
+          open={lightboxOpen}
+          name={att.name}
+          viewUrl={viewUrl}
+          downloadUrl={downloadUrl}
+          onClose={() => setLightboxOpen(false)}
+        />
+      </>
+    );
+  }
+
+  return (
+    <span className="media-chip is-file" title={`${att.name} · ${formatAttachmentBytes(att.sizeBytes)}`}>
+      <span className="media-chip-ico" aria-hidden="true">
+        <AttachmentFileGlyph mimeType={att.mimeType} size={12.5} />
       </span>
-      <MediaLightbox
-        open={lightboxOpen}
-        name={att.name}
-        viewUrl={viewUrl}
-        downloadUrl={downloadUrl}
-        onClose={() => setLightboxOpen(false)}
-      />
-    </>
+      <span className="media-chip-meta">
+        <span className="media-chip-name ell">{att.name}</span>
+        {att.sizeBytes > 0 && <span className="media-chip-size mono">{formatAttachmentBytes(att.sizeBytes)}</span>}
+      </span>
+      <button
+        type="button"
+        className="media-chip-rm"
+        aria-label={`移除附件 ${att.name}`}
+        onClick={() => onRemove(att.sha256)}
+      >
+        <X size={11} strokeWidth={1.8} />
+      </button>
+    </span>
   );
 }
 
@@ -658,11 +673,27 @@ export function PromptAttachmentList({
   align?: 'start' | 'end';
 }) {
   if (!attachments || attachments.length === 0) return null;
+  const images = attachments.filter((att) => isImageAttachment(att));
+  const others = attachments.filter((att) => !isImageAttachment(att));
   return (
     <div className={`prompt-media-list is-${align}`} aria-label="附件">
-      {attachments.map((att) => (
-        <PromptAttachmentCard key={`${att.sha256}:${att.name}`} att={att} />
-      ))}
+      {images.length > 0 && (
+        <div
+          className={`prompt-media-images ${images.length >= 2 ? 'is-grid' : 'is-single'}`}
+          data-image-count={images.length}
+        >
+          {images.map((att) => (
+            <PromptAttachmentCard key={`${att.sha256}:${att.name}`} att={att} />
+          ))}
+        </div>
+      )}
+      {others.length > 0 && (
+        <div className={`prompt-media-files is-${align}`}>
+          {others.map((att) => (
+            <PromptAttachmentCard key={`${att.sha256}:${att.name}`} att={att} />
+          ))}
+        </div>
+      )}
     </div>
   );
 }

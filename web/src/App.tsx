@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
+import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ArrowUpRight, X } from 'lucide-react';
 import type { Hebi8MainResponse } from './generated/protocol';
@@ -40,7 +40,7 @@ import {
 } from './lib/ide';
 import { hasPendingPreferredIDEWrite } from './lib/idePreference';
 import { useImeGuard } from './lib/ime';
-import { navigate, parseHash, paths, replaceHash, useRoute } from './lib/router';
+import { navigate, parseHash, paths, replaceHash, useRoute, type Route } from './lib/router';
 import { isSafeMigrationOrigin, resolveHebi8NavMark } from './lib/v41';
 import { ArchivedPage } from './pages/ArchivedPage';
 import { ArtifactsPage } from './pages/ArtifactsPage';
@@ -140,8 +140,8 @@ function Toast() {
   );
 }
 
-/** Esc walks back one layer at a time: ⌘K → popover → review overlay → child/worker drill → mobile dock. */
-function useGlobalKeys() {
+/** Esc walks back one layer at a time: ⌘K → popover → file preview → settings modal → review overlay → child/worker drill → mobile dock. */
+function useGlobalKeys(onCloseSettings: () => void) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const s = useWorkbenchStore.getState();
@@ -150,6 +150,15 @@ function useGlobalKeys() {
       if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         s.setCmdkOpen(!s.cmdkOpen);
+        return;
+      }
+      if (mod && !e.shiftKey && !e.altKey && e.key === ',') {
+        e.preventDefault();
+        if (s.settingsModal.open || route.name === 'settings') {
+          onCloseSettings();
+        } else {
+          s.openSettings();
+        }
         return;
       }
       if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'n') {
@@ -170,6 +179,8 @@ function useGlobalKeys() {
         s.setMachinesOpen(false);
       } else if (s.filePreview) {
         s.closeFilePreview();
+      } else if (s.settingsModal.open || route.name === 'settings') {
+        onCloseSettings();
       } else if (s.review) {
         s.closeReview();
       } else if (route.name === 'session' && route.childId) {
@@ -187,7 +198,7 @@ function useGlobalKeys() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [onCloseSettings]);
 }
 
 function BootError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
@@ -466,12 +477,97 @@ export function App() {
   const setMobileNavOpen = useWorkbenchStore((s) => s.setMobileNavOpen);
   const cmdkOpen = useWorkbenchStore((s) => s.cmdkOpen);
   const machinesOpen = useWorkbenchStore((s) => s.machinesOpen);
+  const settingsModal = useWorkbenchStore((s) => s.settingsModal);
   const reviewOpen = useWorkbenchStore((s) => s.review !== null);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
   const hubMigration = useWorkbenchStore((s) => s.hubMigration);
   const setHubMigration = useWorkbenchStore((s) => s.setHubMigration);
   const route = useRoute();
   const [addProjectOpen, setAddProjectOpen] = useState(false);
+
+  const isStandaloneRoute =
+    route.name === 'auth' ||
+    route.name === 'join' ||
+    route.name === 'onboarding' ||
+    route.name === 'surface';
+  const lastNonSettingsRouteRef = useRef<Route>(
+    route.name !== 'settings' && !isStandaloneRoute ? route : { name: 'home' },
+  );
+  const lastNonSettingsHashRef = useRef<string>(
+    route.name !== 'settings' && !isStandaloneRoute
+      ? (typeof window !== 'undefined' && window.location.hash ? window.location.hash : paths.home())
+      : paths.home(),
+  );
+  if (route.name !== 'settings' && !isStandaloneRoute) {
+    lastNonSettingsRouteRef.current = route;
+    if (typeof window !== 'undefined') {
+      lastNonSettingsHashRef.current = window.location.hash || paths.home();
+    }
+  }
+  const backgroundRoute = route.name === 'settings' ? lastNonSettingsRouteRef.current : route;
+
+  const closeSettingsOverlay = useCallback(() => {
+    useWorkbenchStore.getState().closeSettings();
+    if (typeof window !== 'undefined' && parseHash(window.location.hash).name === 'settings') {
+      replaceHash(lastNonSettingsHashRef.current || paths.home());
+    }
+  }, []);
+
+  const settingsOpen = settingsModal.open || route.name === 'settings';
+  const settingsReturnFocusRef = useRef<HTMLElement | null>(null);
+  const prevSettingsOpenRef = useRef<boolean>(false);
+  if (settingsOpen && !prevSettingsOpenRef.current && typeof document !== 'undefined') {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && !active.closest('.settings-modal-layer')) {
+      settingsReturnFocusRef.current = active;
+    }
+  }
+  useEffect(() => {
+    const wasOpen = prevSettingsOpenRef.current;
+    prevSettingsOpenRef.current = settingsOpen;
+    if (wasOpen && !settingsOpen) {
+      const target = settingsReturnFocusRef.current;
+      settingsReturnFocusRef.current = null;
+      const st = useWorkbenchStore.getState();
+      if (target && target.isConnected && !st.cmdkOpen && !st.machinesOpen && !st.filePreview && !st.review) {
+        try {
+          target.focus({ preventScroll: true });
+        } catch {
+          // ignore unfocusable element
+        }
+      }
+    }
+  }, [settingsOpen]);
+
+  const prevRouteRef = useRef<{ name: Route['name']; hash: string }>({
+    name: route.name,
+    hash: typeof window !== 'undefined' ? window.location.hash : '',
+  });
+  useEffect(() => {
+    const curHash = typeof window !== 'undefined' ? window.location.hash : '';
+    const store = useWorkbenchStore.getState();
+    if (route.name === 'settings') {
+      const cur = store.settingsModal;
+      if (
+        !cur.open ||
+        cur.section !== route.section ||
+        cur.machineId !== route.machineId ||
+        Boolean(cur.check) !== Boolean(route.check)
+      ) {
+        store.openSettings({
+          section: route.section,
+          machineId: route.machineId,
+          check: route.check,
+        });
+      }
+    } else if (
+      prevRouteRef.current.name === 'settings' ||
+      (prevRouteRef.current.hash !== curHash && store.settingsModal.open)
+    ) {
+      store.closeSettings();
+    }
+    prevRouteRef.current = { name: route.name, hash: curHash };
+  }, [route]);
 
   const isPublicRoute = route.name === 'auth' || route.name === 'join';
   const [readDenied, setReadDenied] = useState<ApiError>();
@@ -496,7 +592,7 @@ export function App() {
   useRealtimeSync(confirmedBoot?.snapshotSeq);
   useDesktopDownloads();
   useCoordinatedDesktopUpdate();
-  useGlobalKeys();
+  useGlobalKeys(closeSettingsOverlay);
   useMobileKeyboardState();
 
   useCurfew();
@@ -509,6 +605,11 @@ export function App() {
       useWorkbenchStore.getState().setVoiceSettings(bootQ.data.voiceSettings);
     }
   }, [bootQ.data?.voiceSettings]);
+  useEffect(() => {
+    if (bootQ.data?.companionSettings) {
+      useWorkbenchStore.getState().setCompanionSettings(bootQ.data.companionSettings);
+    }
+  }, [bootQ.data?.companionSettings]);
   useEffect(() => {
     const closeNav = () => setMobileNavOpen(false);
     window.addEventListener('hashchange', closeNav);
@@ -647,18 +748,15 @@ export function App() {
   }
 
   let page;
-  switch (route.name) {
-    case 'settings':
-      page = <SettingsPage boot={boot} initialMachineId={route.machineId} section={route.section} check={route.check && !!confirmedBoot} />;
-      break;
+  switch (backgroundRoute.name) {
     case 'pa':
-      page = <PAPage boot={boot} threadId={route.threadId} />;
+      page = <PAPage boot={boot} threadId={backgroundRoute.threadId} />;
       break;
     case 'artifacts':
       page = <ArtifactsPage projects={boot.projects} />;
       break;
     case 'pipelines':
-      page = <PipelinesPage boot={boot} view={route.view} />;
+      page = <PipelinesPage boot={boot} view={backgroundRoute.view} />;
       break;
     case 'archived':
       page = <ArchivedPage boot={boot} />;
@@ -667,26 +765,38 @@ export function App() {
       page = (
         <NewThreadPage
           boot={boot}
-          mode={route.mode}
-          projectId={route.projectId}
-          initialMachineId={route.machineId}
-          initialAdapter={route.adapter}
+          mode={backgroundRoute.mode}
+          projectId={backgroundRoute.projectId}
+          initialMachineId={backgroundRoute.machineId}
+          initialAdapter={backgroundRoute.adapter}
           onAddProject={() => setAddProjectOpen(true)}
         />
       );
       break;
     case 'project':
-      page = <ProjectPage key={route.projectId} boot={boot} projectId={route.projectId} tab={route.tab} />;
+      page = <ProjectPage key={backgroundRoute.projectId} boot={boot} projectId={backgroundRoute.projectId} tab={backgroundRoute.tab} />;
       break;
     case 'projects':
       page = <ProjectsListPage boot={boot} />;
       break;
     case 'session':
-      page = <SessionPage key={route.taskId} boot={boot} taskId={route.taskId} worker={route.worker} childId={route.childId} />;
+      page = (
+        <SessionPage
+          key={backgroundRoute.taskId}
+          boot={boot}
+          taskId={backgroundRoute.taskId}
+          worker={backgroundRoute.worker}
+          childId={backgroundRoute.childId}
+        />
+      );
       break;
     default:
       page = <HomePage boot={boot} />;
   }
+
+  const effectiveSettingsSection = route.name === 'settings' ? route.section : settingsModal.section;
+  const effectiveSettingsMachineId = route.name === 'settings' ? route.machineId : settingsModal.machineId;
+  const effectiveSettingsCheck = Boolean(route.name === 'settings' ? route.check : settingsModal.check) && !!confirmedBoot;
 
   const primaryDutyId = boot.setup?.dutyPriority?.[0] ?? '';
   const activeDutyId = boot.setup?.activeDutyMachineId ?? '';
@@ -715,7 +825,7 @@ export function App() {
   const cachedHebi8Task = qc.getQueryData<Hebi8MainResponse>(['hebi8-main'])?.task;
   const hebi8NavMark = resolveHebi8NavMark(boot, seenTasks, {
     hebi8MainTask: cachedHebi8Task,
-    isViewingHebi8: route.name === 'pa',
+    isViewingHebi8: backgroundRoute.name === 'pa',
   });
   const showMigrationBanner =
     !!hubMigration &&
@@ -727,20 +837,21 @@ export function App() {
     : '';
   const mainHebi8Id = cachedHebi8Task?.taskId || boot.hebi8MainTaskId;
   const isHistoricalPAThread =
-    route.name === 'pa' && !!route.threadId && !!mainHebi8Id && route.threadId !== mainHebi8Id;
+    backgroundRoute.name === 'pa' && !!backgroundRoute.threadId && !!mainHebi8Id && backgroundRoute.threadId !== mainHebi8Id;
   const isMobileSubpage =
-    route.name === 'session' ||
-    route.name === 'project' ||
-    route.name === 'projects' ||
-    route.name === 'pipelines' ||
-    route.name === 'archived' ||
-    route.name === 'settings' ||
+    backgroundRoute.name === 'session' ||
+    backgroundRoute.name === 'project' ||
+    backgroundRoute.name === 'projects' ||
+    backgroundRoute.name === 'pipelines' ||
+    backgroundRoute.name === 'archived' ||
     isHistoricalPAThread;
 
   return (
     <WorkspaceReady.Provider value={!!confirmedBoot}>
       <div
         className={`app ${collapsed ? 'side-collapsed' : ''} ${isMobileSubpage ? 'is-mobile-subpage' : ''} ${mobileNavOpen ? 'mobile-nav-open' : ''}`}
+        inert={settingsOpen}
+        aria-hidden={settingsOpen || undefined}
       >
         {mobileNavOpen && (
           <div
@@ -749,7 +860,7 @@ export function App() {
             onClick={() => setMobileNavOpen(false)}
           />
         )}
-        <Sidebar boot={boot} route={route} onAddProject={() => setAddProjectOpen(true)} />
+        <Sidebar boot={boot} route={backgroundRoute} onAddProject={() => setAddProjectOpen(true)} />
         <div className="app-stage">
           <TrymentClock />
           {showMigrationBanner && (
@@ -797,11 +908,11 @@ export function App() {
                 </span>
               </div>
               <div className="route-banner-acts">
-                {route.name !== 'settings' && (
+                {!settingsOpen && (
                   <button
                     type="button"
                     className="route-banner-link no-mobile"
-                    onClick={() => navigate(paths.settingsSection('network'))}
+                    onClick={() => useWorkbenchStore.getState().openSettings({ section: 'network' })}
                   >
                     查看网络
                   </button>
@@ -821,11 +932,21 @@ export function App() {
           {page}
         </div>
         <MobileTabs
-          route={route}
+          boot={boot}
+          route={backgroundRoute}
           hasUrgent={hasUrgentSession(boot.openInboxItems, boot.activeTasks, seenTasks)}
           hebi8Mark={hebi8NavMark}
         />
       </div>
+      {settingsOpen && (
+        <SettingsPage
+          boot={boot}
+          initialMachineId={effectiveSettingsMachineId}
+          section={effectiveSettingsSection}
+          check={effectiveSettingsCheck}
+          onClose={closeSettingsOverlay}
+        />
+      )}
       {reviewOpen && (
         <ReviewOverlayErrorBoundary>
           <Suspense fallback={null}><ReviewOverlay boot={boot} /></Suspense>

@@ -40,7 +40,8 @@ import { navigate, paths, type Route } from '../lib/router';
 import { saveProjectTasks } from '../lib/viewCache';
 import { resolveHebi8NavMark } from '../lib/v41';
 import { useResting, selectOrbitPhase, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
-import { BrandMark, BrandWordmark, CaretIcon, DirectLocalIcon, PAIcon } from './Icons';
+import { BrandMark, BrandWordmark, CaretIcon, DirectLocalIcon } from './Icons';
+import { CompanionAvatar, useCompanionIdentity } from './CompanionIdentity';
 import { StatusMark } from './StatusMark';
 
 const MAX_THREADS = 8;
@@ -587,7 +588,10 @@ export function Sidebar({
   const setMobileNavOpen = useWorkbenchStore((s) => s.setMobileNavOpen);
   const machinesOpen = useWorkbenchStore((s) => s.machinesOpen);
   const setMachinesOpen = useWorkbenchStore((s) => s.setMachinesOpen);
+  const settingsOpen = useWorkbenchStore((s) => s.settingsModal.open);
+  const openSettings = useWorkbenchStore((s) => s.openSettings);
   const setCmdkOpen = useWorkbenchStore((s) => s.setCmdkOpen);
+  const companion = useCompanionIdentity(boot);
   const workspaceNameOverride = useWorkbenchStore((s) => s.workspaceNameOverride);
   const collapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
   const mobile = useSyncExternalStore(watchMobileWidth, () => window.matchMedia(mobileWidth).matches, () => false);
@@ -812,8 +816,8 @@ export function Sidebar({
           </button>
           <button type="button" className={`qi ${route.name === 'pa' ? 'on' : ''}`} onClick={() => navigate(paths.hebi8())}
             onPointerEnter={() => prefetchHebi8(qc)} onFocus={() => prefetchHebi8(qc)}>
-            <PAIcon />
-            <span>Hebi8</span>
+            <CompanionAvatar sha256={companion.avatarSha256} name={companion.displayName} size={16} />
+            <span className="ell">{companion.displayName}</span>
             <StatusMark mark={hebi8Mark} reserveSlot />
           </button>
           <button type="button" className={`qi ${route.name === 'pipelines' ? 'on' : ''}`}
@@ -1047,10 +1051,10 @@ export function Sidebar({
           />
           <button
             type="button"
-            className={`ib ${route.name === 'settings' ? 'on' : ''}`}
-            title="设置"
+            className={`ib ${settingsOpen || route.name === 'settings' ? 'on' : ''}`}
+            title="设置 (⌘,)"
             aria-label="设置"
-            onClick={() => navigate(paths.settings())}
+            onClick={() => openSettings()}
           >
             <Settings size={14} strokeWidth={1.6} />
           </button>

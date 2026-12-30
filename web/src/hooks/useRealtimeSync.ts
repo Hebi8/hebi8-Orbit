@@ -187,14 +187,46 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
           if (snap) {
             patchHumanNotifyAcrossCaches(queryClient, snap);
           }
+        } else if (ev.kind === 'settings.companion_changed') {
+          const displayName = typeof ev.payload?.displayName === 'string' && ev.payload.displayName.trim()
+            ? ev.payload.displayName.trim()
+            : 'Hebi8';
+          const avatarSha256 = typeof ev.payload?.avatarSha256 === 'string' ? ev.payload.avatarSha256.trim() : '';
+          const updated = { displayName, ...(avatarSha256 ? { avatarSha256 } : {}) };
+          useWorkbenchStore.getState().setCompanionSettings(updated);
+          queryClient.setQueryData(['companion-settings'], updated);
+          queryClient.setQueryData<BootstrapResponse>(['bootstrap'], (prev) =>
+            prev ? { ...prev, companionSettings: updated } : prev,
+          );
         } else if (ev.kind === 'task.seen_updated') {
           const rawEntries = Array.isArray(ev.payload?.entries) ? ev.payload.entries : [];
-          const parsedEntries: Array<{ taskId: string; watermark: number }> = [];
+          const parsedEntries: Array<{
+            taskId: string;
+            watermark?: number;
+            seenEventSeq?: number;
+            seenEventId?: string;
+          }> = [];
           for (const item of rawEntries) {
             if (!item || typeof item !== 'object') continue;
-            const rec = item as { taskId?: unknown; readyVersion?: unknown };
-            if (typeof rec.taskId === 'string' && typeof rec.readyVersion === 'number' && rec.readyVersion > 0) {
-              parsedEntries.push({ taskId: rec.taskId, watermark: rec.readyVersion });
+            const rec = item as {
+              taskId?: unknown;
+              readyVersion?: unknown;
+              seenEventSeq?: unknown;
+              seenEventId?: unknown;
+            };
+            if (typeof rec.taskId !== 'string' || !rec.taskId) continue;
+            const watermark =
+              typeof rec.readyVersion === 'number' && rec.readyVersion > 0 ? rec.readyVersion : undefined;
+            const seenEventSeq =
+              typeof rec.seenEventSeq === 'number' && rec.seenEventSeq > 0 ? Math.trunc(rec.seenEventSeq) : undefined;
+            const seenEventId =
+              typeof rec.seenEventId === 'string' && rec.seenEventId.trim() ? rec.seenEventId.trim() : undefined;
+            if (watermark !== undefined || seenEventSeq !== undefined) {
+              parsedEntries.push({
+                taskId: rec.taskId,
+                ...(watermark !== undefined ? { watermark } : {}),
+                ...(seenEventSeq !== undefined ? { seenEventSeq, ...(seenEventId ? { seenEventId } : {}) } : {}),
+              });
             }
           }
           if (parsedEntries.length > 0) {

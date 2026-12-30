@@ -1164,7 +1164,23 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 			}
 		}
 		turnPresence = buildTurnPresenceDirectiveForVoiceModeWithPrewarm(turnMode, voiceHumanTurn, voiceSpokenLang, att.TriggerKind == protocol.TriggerVoicePrewarm)
-		if turnPresence != "" && !hasTurnPresenceDirective(prompt) {
+		userRead := ""
+		if ur, urErr := s.store.GetTaskHumanReadStatus(ctx, att.TaskID); urErr == nil {
+			userRead = ur
+		}
+		if userRead != "" && turnPresence != "" {
+			turnPresence = withTurnPresenceUserRead(turnPresence, userRead)
+		}
+		if hasTurnPresenceDirective(prompt) {
+			if userRead != "" {
+				prompt = injectTurnPresenceUserRead(prompt, userRead)
+			}
+			if _, trailing, ok := splitTrailingTurnPresence(prompt); ok {
+				if trimmed := strings.TrimSpace(trailing); trimmed != "" {
+					turnPresence = trimmed
+				}
+			}
+		} else if turnPresence != "" {
 			if strings.TrimSpace(prompt) == "" {
 				prompt = turnPresence
 			} else {

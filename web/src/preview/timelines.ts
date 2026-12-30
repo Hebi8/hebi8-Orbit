@@ -3,7 +3,7 @@ import type {
   TaskState, TaskSummary, TaskTimelineResponse, TaskTokenUsageSummary, TokenUsage,
 } from '../generated/protocol';
 import { diffFile } from './diff';
-import { blobs } from './media';
+import { blobs, media } from './media';
 
 export const deliveryId = 'lunar-pass';
 export const lateDeliveryId = 'lunar-late';
@@ -174,7 +174,6 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
       event('acp.message_batch', {
         text: '漫游前后的图片摘要已对齐，先给你报个平安。\n\n',
         source: 'bus_say',
-        replyTo: 'event-1',
       });
     }
     if (reply) {
@@ -241,13 +240,20 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
     { sourceId: 'transcript', projectId: 'orbit', taskId: mainId, kind: 'h8c', label: '双栏对齐讨论', uriOrRef: 'h8c://mac-node/agent:orbit:layout#id42', createdAt: now - 390_000 },
     { sourceId: 'legacy', projectId: 'orbit', taskId: mainId, kind: 'nmem', label: '早期设计笔记', uriOrRef: 'nmem://mem/design', createdAt: now - 360_000 },
   ];
-  // 1. Human-present turn: mid-turn Say + collapsed process + injected human input + unified Say carrying body + attached full-width Detail + folded Done.
+  // 1. Yesterday human-present turn: expanded 2-up image attachments + mid-turn Say + collapsed process + unmerged injected human input (✓✓) + unified Say carrying body + attached full-width Detail (with timestamp) + folded Done.
+  const yesterdayStart = now - 26 * 3_600_000;
   const first = customTurn(
     parent,
     parent.task.goal,
     {
       triggerKind: 'initial',
       initiatorActorKind: 'human',
+      startedAt: yesterdayStart,
+      finishedAt: yesterdayStart + 28_000,
+      attachments: [
+        { sha256: media[0].sha256, name: media[0].path, mimeType: 'image/svg+xml', sizeBytes: media[0].content.size },
+        { sha256: media[3].sha256, name: media[3].path, mimeType: 'image/png', sizeBytes: media[3].content.size },
+      ],
       tokenUsage: { input: 12_800, cachedWrite: 14_200, output: 640, thought: 180 },
     },
     (attempt, event, nextSeq) => {
@@ -316,6 +322,20 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   const layoutAttempt = turn(layout, layout.task.goal, '正在比对窄窗、多行输入和附带批注时的两侧高度。', { state: 'running', finishedAt: null });
   layout.task.activeAttemptId = layoutAttempt.attemptId;
   layout.task.activeAttemptState = 'running';
+  layout.pendingInputs.push({
+    inputId: 'inp-spacing-pending-1',
+    taskId: layout.task.taskId,
+    projectId: layout.task.projectId,
+    kind: 'followup',
+    source: 'human',
+    body: '顺便确认一下移动端宽屏抽屉收起后的底栏高度。',
+    payload: { mode: 'inject' },
+    position: 1,
+    state: 'queued',
+    createdAt: now - 15_000,
+    updatedAt: now - 15_000,
+  });
+  layout.task.queuedInputCount = 1;
   const reviewer = addTask('reviewer', 'orbit', '缓存交叉审查', '复核离线读取结果。', 'in_review', 4);
   const reviewerAttempt = turn(reviewer, reviewer.task.goal, '已核对图片缓存，等待最后一轮审查。',
     { sessionResetReason: 'resume_fallback', tokenUsage: { input: 24_600, cachedWrite: 19_000, output: 540 } });
@@ -419,6 +439,8 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
 
   const second = turn(parent, '', '## 月影下的连续画布\n\n插图和阅读笔记已放在下方。展开原图可以查看细节，设计稿和笔记可以并排审阅。', {
     triggerKind: 'child_result', outputDeliveryId: deliveryId,
+    startedAt: now - 160_000,
+    finishedAt: now - 140_000,
     tokenUsage: { input: 4_200, cachedRead: 14_200, output: 920, thought: 260 },
     childResult: {
       childTaskId: 'cache', childTitle: cache.task.title, childState: 'succeeded', childRole: 'cache',
@@ -443,6 +465,7 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   parent.task.deliveryCount = parent.deliveries.length;
 
   // 3. Unattended bus wakeup turn: WakeupRail + collapsed process + standard Response card (zero `.u` bubble, zero chatty Say)
+  let thirdResponseEventId = '';
   customTurn(
     parent,
     '[Bus Wakeup · timer]\n\nDirect messages:\n- from timer:ci-watch (msg_id=msg-lunar-ci): 核对漫游切换后的媒体缓存回归测试结果',
@@ -540,29 +563,45 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
           '```',
         phase: 'final_answer',
       });
+      thirdResponseEventId = responseEv.eventId;
       return responseEv.eventId;
     },
   );
 
-  // 4. Human voice follow-up closed purely via bilingual Duet Say(end=true) with trailing epilogue folded into process (no duplicate Response card)
+  // 4. Human follow-up carrying `[引用要点]` + `[界面交互调整]` collapsible `｜` bars, pure UI click rail, and a 2-Say left-avatar cluster with non-adjacent TG inline quote bar.
   customTurn(
     parent,
-    '深浅两套色板下，细边和对话节奏都确认过了吗？',
+    `深浅两套色板下，细边和对话节奏都确认过了吗？\n\n[引用要点]\n> 弱网重连前后 Blob 对象地址保持不变，无重复网络请求 (ref: ${thirdResponseEventId})\n\n[界面交互调整]\n- 并发: 4\n- 本地 Blob 缓存上限: 256 MB`,
     {
       triggerKind: 'followup',
       initiatorActorKind: 'human',
       voiceMode: true,
       startedAt: now - 65_000,
-      finishedAt: now - 51_000,
+      finishedAt: now - 48_000,
       tokenUsage: { input: 1_800, cachedRead: 12_800, output: 190 },
     },
-    (attempt, event) => {
+    (attempt, event, nextSeq) => {
       event('acp.thought_batch', { text: '核对暗色与浅色语义 token 下的卡片边界与 Say 间距。' });
       event('acp.tool_call', { toolCallId: `step-${attempt.attemptId}-1`, name: 'read', title: 'web/src/index.css', status: 'completed' });
+      parent.inTurnInputs = [
+        ...(parent.inTurnInputs ?? []),
+        {
+          inputId: 'input-ui-action-preview',
+          attemptId: attempt.attemptId,
+          seq: nextSeq(),
+          createdAt: attempt.startedAt + 4_000,
+          body: '[界面交互操作] 按此参数直接验证\n- 淘汰策略: 均衡（推荐）\n- 本地 Blob 缓存上限: 256 MB',
+        },
+      ];
+      event('acp.message_batch', {
+        text: '先同步一下：暗色与浅色下的 `1px` 细边和紧凑气泡间距已经全部核对完成。',
+        source: 'bus_say',
+      });
       const sayEv = event('acp.message_batch', {
         text: '都核对过了：暗色与浅色下的 `1px` 细边已经对齐，Say 对话流不再套多余卡片框。',
         spoken: 'はい、両方とも確認済みです。ダークもライトも細い枠線とカードのトーンがきれいに揃っているので、そのままレビューできますよ。',
         source: 'bus_say',
+        replyTo: thirdResponseEventId,
         phase: 'final_answer',
       });
       event('acp.message_batch', { text: '已通过 bus_say 向用户确认完毕。' });
@@ -700,8 +739,9 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   draft.task.archivedAt = now - 172_800_000;
 
   const pa = addTask('hebi8', '_pa', 'Hebi8 主对话', '今天可以从哪里接着做？', 'in_review', 2);
-  turn(pa, pa.task.goal, '两处工作可以接着看。\n\n[漫游设计稿](#/t/lunar) 里有最新的交互和代码差异。\n\n[沿岸手记](#/t/field) 已经整理好，原始潮位数据保留在目录中。',
-    { startedAt: now - 900_000, finishedAt: now - 880_000, tokenUsage: { input: 12_400, cachedRead: 9_800, output: 340 } });
+  const paFirstAttempt = turn(pa, pa.task.goal, '两处工作可以接着看。\n\n[漫游设计稿](#/t/lunar) 里有最新的交互和代码差异。\n\n[沿岸手记](#/t/field) 已经整理好，原始潮位数据保留在目录中。',
+    { startedAt: now - 25 * 3_600_000, finishedAt: now - 25 * 3_600_000 + 20_000, tokenUsage: { input: 12_400, cachedRead: 9_800, output: 340 } });
+  const paFirstSayId = raw.get(paFirstAttempt.attemptId)?.find((ev) => ev.payload?.source === 'bus_say')?.eventId;
   // Consecutive silent background timer patrols (auto-folded into a single quiet disclosure)
   customTurn(
     pa,
@@ -758,6 +798,7 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
       const sayEv = event('acp.message_batch', {
         text: '刚收到订阅通知，[漫游设计稿](#/t/lunar) 的全套测试和构建已经通过，可以直接过去看代码差异。',
         source: 'bus_say',
+        ...(paFirstSayId ? { replyTo: paFirstSayId } : {}),
         phase: 'final_answer',
       });
       event('acp.message_batch', { text: '已通过 bus_say 通知用户。' });

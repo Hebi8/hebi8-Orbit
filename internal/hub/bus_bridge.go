@@ -175,6 +175,7 @@ type busReadMessagesResponse struct {
 	MarkedReadIDs   []string                   `json:"marked_read_ids,omitempty"`
 	SkippedTickets  int                        `json:"skipped_tickets"`
 	RemainingUnread int                        `json:"remaining_unread"`
+	UserRead        string                     `json:"user_read,omitempty"`
 }
 
 type busAckMessagesRequest struct {

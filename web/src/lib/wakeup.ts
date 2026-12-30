@@ -223,3 +223,96 @@ export function resolveChildReceiptBody(
   if (cr?.errorDetail?.trim()) return cr.errorDetail.trim();
   return fallbackText;
 }
+
+export interface StandaloneChildReceiptItem {
+  key: string;
+  createdAt: number;
+  meta: ChildResultMeta;
+  fullBody: string;
+}
+
+/** Partitions standalone `task.child_receipt` events not covered by attempt-owned receipts into chronological slots. */
+export function partitionStandaloneChildReceipts(
+  projectId: string,
+  attempts: readonly AttemptView[],
+  events: readonly EventRecord[],
+): {
+  standaloneReceiptsBeforeAttemptId: Map<string, StandaloneChildReceiptItem[]>;
+  tailStandaloneReceipts: StandaloneChildReceiptItem[];
+} {
+  const before = new Map<string, StandaloneChildReceiptItem[]>();
+  const tail: StandaloneChildReceiptItem[] = [];
+  if (projectId === PA_PROJECT_ID) {
+    return { standaloneReceiptsBeforeAttemptId: before, tailStandaloneReceipts: tail };
+  }
+  const coveredAttemptIds = new Set<string>();
+  const coveredMsgTaskKeys = new Set<string>();
+  for (const att of attempts) {
+    const list =
+      att.childResults && att.childResults.length > 0
+        ? att.childResults
+        : att.childResult
+          ? [att.childResult]
+          : [];
+    for (const cr of list) {
+      if (cr.childAttemptId) coveredAttemptIds.add(cr.childAttemptId);
+      if (cr.msgId && cr.childTaskId) coveredMsgTaskKeys.add(`${cr.msgId}:${cr.childTaskId}`);
+    }
+  }
+  const items: StandaloneChildReceiptItem[] = [];
+  const seenKeys = new Set<string>();
+  for (const ev of events) {
+    if (ev.kind !== 'task.child_receipt') continue;
+    const p = (ev.payload ?? {}) as {
+      msgId?: string;
+      body?: string;
+      bodiesByAttemptId?: Record<string, string>;
+      bodiesByChildTaskId?: Record<string, string>;
+      childResult?: ChildResultMeta;
+      childResults?: ChildResultMeta[];
+    };
+    const metas =
+      Array.isArray(p.childResults) && p.childResults.length > 0
+        ? p.childResults
+        : p.childResult
+          ? [p.childResult]
+          : [];
+    const fallbackBody = typeof p.body === 'string' ? p.body.trim() : '';
+    for (let idx = 0; idx < metas.length; idx++) {
+      const cr = metas[idx];
+      if (!cr || !cr.childTaskId) continue;
+      const msgId = cr.msgId || p.msgId || '';
+      if (cr.childAttemptId && coveredAttemptIds.has(cr.childAttemptId)) continue;
+      if (msgId && coveredMsgTaskKeys.has(`${msgId}:${cr.childTaskId}`)) continue;
+      const dedupKey = cr.childAttemptId || `${ev.eventId}:${idx}`;
+      if (seenKeys.has(dedupKey)) continue;
+      seenKeys.add(dedupKey);
+      const byAtt = cr.childAttemptId ? p.bodiesByAttemptId?.[cr.childAttemptId]?.trim() : '';
+      const byTask = p.bodiesByChildTaskId?.[cr.childTaskId]?.trim() || '';
+      const fullBody =
+        byAtt ||
+        byTask ||
+        (metas.length === 1 && fallbackBody ? fallbackBody : '') ||
+        cr.summary?.trim() ||
+        cr.errorDetail?.trim() ||
+        fallbackBody;
+      items.push({
+        key: dedupKey,
+        createdAt: ev.createdAt,
+        meta: msgId && !cr.msgId ? { ...cr, msgId } : cr,
+        fullBody,
+      });
+    }
+  }
+  for (const item of items) {
+    const nextAtt = attempts.find((a) => a.startedAt > item.createdAt);
+    if (nextAtt) {
+      const list = before.get(nextAtt.attemptId) ?? [];
+      list.push(item);
+      before.set(nextAtt.attemptId, list);
+    } else {
+      tail.push(item);
+    }
+  }
+  return { standaloneReceiptsBeforeAttemptId: before, tailStandaloneReceipts: tail };
+}

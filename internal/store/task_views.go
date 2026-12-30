@@ -34,6 +34,7 @@ const taskSummarySelectSQL = `
 		       + (SELECT COUNT(*) FROM tasks ct WHERE ct.parent_task_id = t.task_id AND ct.archived_at IS NULL AND ct.state NOT IN ('done', 'cancelled')
 		          AND NOT EXISTS (SELECT 1 FROM board_members bm2 WHERE bm2.task_id = t.task_id AND bm2.worker_task_id = ct.task_id)) AS worker_count,
 		       t.version, t.ready_version, MIN(t.seen_ready_version, t.ready_version),
+		       t.seen_event_seq, t.seen_event_id,
 		       COALESCE(h.human_subscribed, 0), COALESCE(h.human_ack_seq, 0), COALESCE(h.human_notify_seq, 0),
 		       COALESCE(h.human_notify_kind, ''), COALESCE(h.human_notify_summary, ''),
 		       t.created_by, t.created_at, t.updated_at, t.archived_at
@@ -106,6 +107,7 @@ func scanTaskSummary(scanner interface{ Scan(...any) error }) (protocol.TaskSumm
 		&ts.OpenAnnotationCount, &ts.DeliveryCount,
 		&ts.QueuedInputCount, &ts.WorkerCount,
 		&ts.Version, &ts.ReadyVersion, &ts.SeenReadyVersion,
+		&ts.SeenEventSeq, &ts.SeenEventID,
 		&humanSubInt, &humanAckSeq, &humanNotifySeq, &humanNotifyKind, &humanNotifySummary,
 		&createdBy, &ts.CreatedAt, &ts.UpdatedAt, &archivedAt,
 	); err != nil {

@@ -286,3 +286,24 @@ func (s *Server) handleCreateTaskReviewAnnotation(w http.ResponseWriter, r *http
 		Created:    created,
 	})
 }
+
+func (s *Server) handleDeleteAnnotation(w http.ResponseWriter, r *http.Request) {
+	annID := chi.URLParam(r, "annotationId")
+	res, ev, err := s.store.DeleteOpenAnnotation(r.Context(), annID, actorFromContext(r.Context()))
+	if errors.Is(err, store.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "ERR_ANNOTATION_NOT_FOUND", err.Error())
+		return
+	}
+	if errors.Is(err, store.ErrConflict) {
+		writeAPIError(w, http.StatusConflict, "ERR_ANNOTATION_CONFLICT", err.Error())
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "ERR_ANNOTATION_DELETE", err.Error())
+		return
+	}
+	if ev != nil {
+		s.broker.Broadcast(*ev)
+	}
+	writeJSON(w, http.StatusOK, res)
+}

@@ -464,6 +464,20 @@ func (s *Store) Bootstrap(ctx context.Context, machineMeta map[string]protocol.M
 			resp.SeenTasks = seenMap
 		}
 
+		seenEventsMap, err := loadWorkspaceSeenEventsTx(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("query workspace seen events: %w", err)
+		}
+		if len(seenEventsMap) > 0 {
+			resp.SeenEvents = seenEventsMap
+		}
+
+		compSettings, err := loadCompanionSettingsTx(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("query companion settings: %w", err)
+		}
+		resp.CompanionSettings = &compSettings
+
 		// Existing Hebi8 main task ID (read-only lookup, zero write side effects)
 		hebi8MainID, _, err := resolveExistingHebi8MainTaskIDTx(ctx, tx)
 		if err != nil {

@@ -332,6 +332,7 @@ func ExportedDTOTypes() []reflect.Type {
 		// Wave 3C Lease, Child Mailbox Receipts & Cross-Device Seen Sync DTOs
 		reflect.TypeOf(ChildReceiptTimelinePayload{}),
 		reflect.TypeOf(SeenTaskSyncEntry{}),
+		reflect.TypeOf(SeenEventCursor{}),
 		reflect.TypeOf(MarkTasksSeenRequest{}),
 		reflect.TypeOf(MarkTasksSeenResponse{}),
 		reflect.TypeOf(TasksSeenUpdatedPayload{}),
@@ -397,6 +398,9 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(ArmDisarmRequest{}),
 		reflect.TypeOf(ArmDisarmResponse{}),
 		reflect.TypeOf(ArmSetupLinkResponse{}),
+		// Companion identity settings DTOs
+		reflect.TypeOf(CompanionSettingsView{}),
+		reflect.TypeOf(UpdateCompanionSettingsRequest{}),
 		// Voice dictation, ASR & TTS plugin DTOs
 		reflect.TypeOf(VoiceSettingsView{}),
 		reflect.TypeOf(UpdateVoiceSettingsRequest{}),

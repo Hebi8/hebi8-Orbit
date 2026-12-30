@@ -134,6 +134,7 @@ func listChildTasksTx(ctx context.Context, tx *sql.Tx, parentTaskID string, incl
 		          AND aa.state IN ('leased', 'preparing', 'waiting_resource', 'running', 'swarm_monitoring', 'waiting_approval')
 		          AND ap.state = 'pending') AS open_approvals,
 		       t.version, t.ready_version, MIN(t.seen_ready_version, t.ready_version),
+		       t.seen_event_seq, t.seen_event_id,
 		       COALESCE(h.human_subscribed, 0), COALESCE(h.human_ack_seq, 0), COALESCE(h.human_notify_seq, 0),
 		       COALESCE(h.human_notify_kind, ''), COALESCE(h.human_notify_summary, ''),
 		       t.created_at, t.updated_at, t.archived_at
@@ -164,6 +165,7 @@ func listChildTasksTx(ctx context.Context, tx *sql.Tx, parentTaskID string, incl
 			&cfgJSON, &activeAtt, &latestDlv,
 			&c.DeliveryCount, &c.AttemptCount, &c.OpenApprovalCount,
 			&c.Version, &c.ReadyVersion, &c.SeenReadyVersion,
+			&c.SeenEventSeq, &c.SeenEventID,
 			&humanSubInt, &humanAckSeq, &humanNotifySeq, &humanNotifyKind, &humanNotifySummary,
 			&c.CreatedAt, &c.UpdatedAt, &archivedAt,
 		); err != nil {

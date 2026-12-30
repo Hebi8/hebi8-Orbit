@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, GitBranch, Sparkles, X, Zap } from 'lucide-react';
+import { ArrowRight, GitBranch, X, Zap } from 'lucide-react';
 import type { BootstrapResponse, Hebi8MainResponse, TaskTimelineResponse } from '../generated/protocol';
 import { applyHebi8FoldToTimelineCache } from '../lib/contextUsage';
+import { CompanionAvatar, useCompanionIdentity } from '../components/CompanionIdentity';
 import { Hebi8LineDrawer } from '../components/Hebi8LineDrawer';
 import { Hebi8Inbox } from '../components/Hebi8Inbox';
 import { Hebi8RunInspector } from '../components/Hebi8RunInspector';
@@ -39,6 +40,7 @@ export function PAPage({
   threadId?: string;
 }) {
   const mainQ = useHebi8Main();
+  const companion = useCompanionIdentity(boot);
   const mainTaskId = mainQ.data?.task?.taskId || boot.hebi8MainTaskId;
 
   // Preserve historical _pa / Hebi8 task links (#/pa/<taskId> or #/hebi8/<taskId>):
@@ -49,7 +51,10 @@ export function PAPage({
       return (
         <main className="main">
           <PageHeader hideCmdK>
-            <span className="ttl">Hebi8</span>
+            <div className="h8-head-title">
+              <CompanionAvatar sha256={companion.avatarSha256} name={companion.displayName} size={18} />
+              <span className="ttl">{companion.displayName}</span>
+            </div>
           </PageHeader>
           <div className="empty">载入对话…</div>
         </main>
@@ -71,6 +76,7 @@ function Hebi8MainView({
   mainQ: ReturnType<typeof useHebi8Main>;
 }) {
   const qc = useQueryClient();
+  const companion = useCompanionIdentity(boot);
   const mainTask = mainQ.data?.task;
   const activeTaskId = mainTask?.taskId || boot.hebi8MainTaskId || undefined;
   const tlq = useTimeline(activeTaskId);
@@ -185,7 +191,7 @@ function Hebi8MainView({
 
   const quickSend = useMutation({
     mutationFn: async (message: string) => {
-      if (!activeTaskId) throw new Error('Hebi8 主对话尚未就绪');
+      if (!activeTaskId) throw new Error(`${companion.displayName} 主对话尚未就绪`);
       return api.followup(activeTaskId, {
         message,
         mode: 'queue',
@@ -340,8 +346,8 @@ function Hebi8MainView({
   const emptyWelcome = (
     <div className="h8-empty-stage">
       <div className="pa-badge">
-        <Sparkles size={13} strokeWidth={1.7} />
-        <span>Hebi8</span>
+        <CompanionAvatar sha256={companion.avatarSha256} name={companion.displayName} size={15} />
+        <span>{companion.displayName}</span>
       </div>
       <h1 className="nt-heading" style={{ marginBottom: 6 }}>
         工作区唯一主对话
@@ -351,7 +357,7 @@ function Hebi8MainView({
       </p>
       {!hasReadyAgent && (
         <div className="nt-no-agent" style={{ marginBottom: 16 }}>
-          <span>还没有可用的本地 Agent，无法启动 Hebi8 对话</span>
+          <span>还没有可用的本地 Agent，无法启动 {companion.displayName} 对话</span>
           <button type="button" className="nt-no-agent-link" onClick={() => navigate(paths.onboarding())}>
             去接入 Agent
           </button>
@@ -402,19 +408,20 @@ function Hebi8MainView({
         }
       >
         <div className="h8-head-title">
-          <span className="ttl">Hebi8</span>
+          <CompanionAvatar sha256={companion.avatarSha256} name={companion.displayName} size={18} />
+          <span className="ttl">{companion.displayName}</span>
           {currentMark && <StatusMark mark={currentMark} />}
         </div>
       </PageHeader>
 
       {mainQ.isLoadingError && !tlq.isLoading && !tlq.data ? (
-        <div className="empty">载入 Hebi8 主对话失败：{errMsg(mainQ.error)}</div>
+        <div className="empty">载入 {companion.displayName} 主对话失败：{errMsg(mainQ.error)}</div>
       ) : mainTask && !tlq.data && !tlq.isLoadingError ? (
         <div className="sess"><LoadingConversation task={mainTask} boot={boot} /></div>
       ) : (!activeTaskId && mainQ.isPending) || tlq.isLoading || (tlq.isLoadingError && mainQ.isLoading) ? (
-        <div className="empty">载入 Hebi8 主对话…</div>
+        <div className="empty">载入 {companion.displayName} 主对话…</div>
       ) : !activeTaskId ? (
-        <div className="empty">载入 Hebi8 主对话失败：{errMsg(mainQ.error || '主对话未就绪')}</div>
+        <div className="empty">载入 {companion.displayName} 主对话失败：{errMsg(mainQ.error || '主对话未就绪')}</div>
       ) : tlq.isLoadingError || !tlq.data ? (
         <div className="empty">载入对话时间线失败：{errMsg(tlq.error)}</div>
       ) : (

@@ -467,7 +467,7 @@ func allToolDefinitions(profile string) []mcpToolDef {
 		busSayDef,
 		{
 			Name:        "bus_read",
-			Description: "Read unread or recent direct messages from this session mailbox, or fetch one full message by msg_id. Human follow-ups come first; adapt without cancelling the turn.",
+			Description: "Read unread or recent direct messages from this session mailbox, or fetch one full message by msg_id. Human follow-ups come first; adapt without cancelling the turn. Response may include user_read reflecting the human's latest read status on prior replies.",
 			Annotations: readOnly(),
 			Meta:        alwaysLoadMeta(),
 			InputSchema: map[string]any{

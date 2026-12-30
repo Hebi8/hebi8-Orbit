@@ -307,6 +307,15 @@ export function useVoiceSettings(enabled = true) {
   });
 }
 
+export function useCompanionSettings(enabled = true) {
+  return useQuery({
+    queryKey: ['companion-settings'],
+    queryFn: api.getCompanionSettings,
+    enabled,
+    staleTime: 15_000,
+  });
+}
+
 export function useClientDevices(enabled = true) {
   return useQuery({
     queryKey: ['client-devices'],

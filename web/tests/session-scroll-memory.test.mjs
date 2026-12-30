@@ -1,11 +1,15 @@
 // @vitest-environment happy-dom
 import { createElement as h, act } from 'react';
+import { createRoot } from 'react-dom/client';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { api } from '../src/lib/api';
 import { Sidebar } from '../src/components/Sidebar';
+import { Minimap, clampDampedVirtualIndex, projectOrbitalNode } from '../src/session/Minimap';
 import { SessionConversation } from '../src/session/SessionConversation';
 import { TaskSubscriptionBell } from '../src/session/TaskSubscriptionBell';
+import { useWorkbenchStore } from '../src/store/useWorkbenchStore';
 import {
+  MAX_SCROLL_MEMORY_ENTRIES,
   resetSessionScrollMemory,
   saveSessionScrollSnapshot,
   loadSessionScrollSnapshot,
@@ -422,5 +426,494 @@ test('Sidebar shows unread dots for subscribed unread tasks (with action_require
     globalThis.Notification = origNotification;
     await act(async () => root.unmount());
     client.clear();
+  }
+});
+
+test('read-event anchor sync emits highest visible data-read-seq and cross-device seenEventId restores viewport when evicted or ahead of local Top-10 LRU', async () => {
+  vi.useFakeTimers();
+  resetSessionScrollMemory(true);
+  useWorkbenchStore.setState({ seenEvents: {}, review: null });
+  const { client, host, root } = streamView();
+  const rawMap = new Map();
+  vi.spyOn(api, 'getAttemptRaw').mockImplementation(async (aid) => ({
+    attemptId: aid,
+    events: rawMap.get(aid) ?? [],
+  }));
+  const seenCalls = [];
+  vi.spyOn(api, 'markTasksSeen').mockImplementation(async (req) => {
+    seenCalls.push(req.entries);
+    const seenEvents = {};
+    for (const e of req.entries ?? []) {
+      if (e.seenEventSeq) seenEvents[e.taskId] = { seq: e.seenEventSeq, eventId: e.seenEventId };
+    }
+    return { seenTasks: {}, seenEvents };
+  });
+
+  const hydrateRawFor = (tl) => {
+    for (const [aid, evs] of Object.entries(tl.recentAttemptRaw ?? {})) {
+      rawMap.set(aid, evs);
+      client.setQueryData(['attempt-raw', aid], evs);
+    }
+  };
+
+  const mockReadAnchorLayout = (stage, rowHeight = 300, clientHeight = 400) => {
+    const anchors = [...stage.querySelectorAll('[data-read-anchor]')];
+    const totalH = Math.max(anchors.length * rowHeight, clientHeight);
+    Object.defineProperty(stage, 'scrollHeight', { configurable: true, get: () => totalH });
+    Object.defineProperty(stage, 'clientHeight', { configurable: true, get: () => clientHeight });
+    stage.getBoundingClientRect = () => ({
+      top: 50, bottom: 50 + clientHeight, left: 0, right: 800, width: 800, height: clientHeight, x: 0, y: 50, toJSON() {},
+    });
+    anchors.forEach((el, idx) => {
+      const start = idx * rowHeight;
+      el.getBoundingClientRect = () => {
+        const top = 50 + start - stage.scrollTop;
+        return { top, bottom: top + rowHeight, left: 0, right: 760, width: 760, height: rowHeight, x: 0, y: top, toJSON() {} };
+      };
+    });
+    return anchors;
+  };
+
+  try {
+    // 1. Assistant reply elements (both MsgSegmentRow/TurnDetailBlock and BusReplyRow) carry data-read-anchor and data-read-seq,
+    //    and scrolling syncs the highest visible seq to POST /api/tasks/seen.
+    const tlSync = makeLongTimeline('tsk-sync', { turnCount: 5, humanNotifySeq: 50 });
+    // Turn 2 uses bus_say with detail to verify BusReplyRow + attached TurnDetailBlock anchors too.
+    tlSync.recentAttemptRaw['tsk-sync-a2'] = [
+      streamMessage({
+        seq: 20,
+        eventId: 'ev-tsk-sync-a2',
+        taskId: 'tsk-sync',
+        attemptId: 'tsk-sync-a2',
+        projectId: 'orbit',
+        payload: { source: 'bus_say', phase: 'final_answer', text: 'bus-reply-2', detail: 'detail-2' },
+        createdAt: 2100,
+      }),
+    ];
+    hydrateRawFor(tlSync);
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-sync', tl: tlSync })));
+    });
+    const stage1 = host.querySelector('.stage');
+    const anchors1 = mockReadAnchorLayout(stage1, 300, 400);
+    // 4 MsgSegmentRow TurnDetailBlocks + 1 BusReplyRow bubble + 1 attached TurnDetailBlock = 6 anchors.
+    expect(anchors1).toHaveLength(6);
+    expect(stage1.querySelector('.bus-reply-seg[data-read-anchor="ev-tsk-sync-a2"]')?.getAttribute('data-read-seq')).toBe('20');
+    expect(stage1.querySelector('.turn-detail-card.is-attached[data-read-anchor="ev-tsk-sync-a2~detail"]')?.getAttribute('data-read-event-id')).toBe('ev-tsk-sync-a2');
+    expect(stage1.querySelector('.turn-detail-card.is-attached[data-read-anchor="ev-tsk-sync-a2~detail"]')?.getAttribute('data-read-seq')).toBe('20');
+    expect(stage1.querySelector('[data-read-anchor="ev-tsk-sync-a3"]')?.getAttribute('data-read-seq')).toBe('30');
+
+    // Scroll to view top anchors (scrollTop=0 -> anchor 0 [0..300] seq=10 and anchor 1 [300..600] seq=20 overlap viewport [0..400]).
+    await act(async () => {
+      stage1.scrollTop = 0;
+      stage1.dispatchEvent(new Event('scroll'));
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(
+      seenCalls.some((batch) =>
+        batch.some((e) => e.taskId === 'tsk-sync' && e.seenEventSeq === 20 && e.seenEventId === 'ev-tsk-sync-a2'),
+      ),
+    ).toBe(true);
+
+    // 2. Evict 'tsk-evicted' from local Top-10 LRU by filling 10 other sessions; reopen with remote seenEventId='ev-tsk-evicted-a3' (seq 30 < latest 50).
+    for (let i = 1; i <= MAX_SCROLL_MEMORY_ENTRIES; i++) {
+      saveSessionScrollSnapshot(`tsk-fill-${i}:`, {
+        atBottom: false, anchorId: `a-${i}`, anchorOffset: -10, scrollTop: 100, lastSeenSeq: 1,
+      });
+    }
+    expect(loadSessionScrollSnapshot('tsk-evicted:')).toBeUndefined();
+
+    const tlEvicted = makeLongTimeline('tsk-evicted', { turnCount: 5, humanNotifySeq: 50 });
+    tlEvicted.task.seenEventSeq = 30;
+    tlEvicted.task.seenEventId = 'ev-tsk-evicted-a3';
+    hydrateRawFor(tlEvicted);
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-evicted', tl: tlEvicted })));
+    });
+    const stageEv = host.querySelector('.stage');
+    mockReadAnchorLayout(stageEv, 300, 400);
+    const tlEvicted6 = makeLongTimeline('tsk-evicted', { turnCount: 6, humanNotifySeq: 60 });
+    tlEvicted6.task.seenEventSeq = 30;
+    tlEvicted6.task.seenEventId = 'ev-tsk-evicted-a3';
+    hydrateRawFor(tlEvicted6);
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-evicted', tl: tlEvicted6 })));
+    });
+    // Anchor #3 starts at 600px; restored with top offset 16px -> scrollTop = 600 - 16 = 584px.
+    expect(stageEv.scrollTop).toBe(584);
+
+    // 3. When remote device read ALL the way through the latest assistant reply (seq 50), open sticks to bottom.
+    const tlAllRead = makeLongTimeline('tsk-remote-all', { turnCount: 5, humanNotifySeq: 50 });
+    tlAllRead.task.seenEventSeq = 50;
+    tlAllRead.task.seenEventId = 'ev-tsk-remote-all-a5';
+    hydrateRawFor(tlAllRead);
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-remote-all', tl: tlAllRead })));
+    });
+    const stageAll = host.querySelector('.stage');
+    mockReadAnchorLayout(stageAll, 300, 400);
+    expect(host.querySelector('.stage-jump-pill')).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
+});
+
+test('Orbital Turn Ring enforces damped_arc non-wrapping stops at turn 1 and turn N, shows #N · HH:mm readout, and jumps on click including last turn n-1', async () => {
+  // Pure damped_arc math invariants: strictly non-wrapping with asymptotic rubber-band resistance.
+  expect(clampDampedVirtualIndex(0, 120)).toBe(0);
+  expect(clampDampedVirtualIndex(119, 120)).toBe(119);
+  expect(clampDampedVirtualIndex(-50, 120)).toBeLessThan(0);
+  expect(clampDampedVirtualIndex(-50, 120)).toBeGreaterThan(-0.45);
+  expect(clampDampedVirtualIndex(200, 120)).toBeGreaterThan(119);
+  expect(clampDampedVirtualIndex(200, 120)).toBeLessThan(119.45);
+
+  const focalProj = projectOrbitalNode(50, 50);
+  const edgeProj = projectOrbitalNode(54, 50);
+  expect(focalProj.x).toBeGreaterThan(edgeProj.x);
+  expect(focalProj.scale).toBeGreaterThan(edgeProj.scale);
+  expect(focalProj.opacity).toBeGreaterThan(edgeProj.opacity);
+
+  // Rendered 120-turn Orbital Turn Ring: wheel through 120 turns, damped stop at 0 and 119, click last turn.
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  const stageRef = { current: document.createElement('div') };
+  const tl = makeLongTimeline('tsk-ring', { turnCount: 120 });
+  tl.approvals = [{
+    approvalId: 'ap-119',
+    taskId: 'tsk-ring',
+    attemptId: 'tsk-ring-a120',
+    kind: 'acp_tool_permission',
+    state: 'pending',
+    requestedBy: 'agent',
+    title: 'Approve last turn',
+    createdAt: 120_000,
+    updatedAt: 120_000,
+  }];
+  tl.attempts[118].state = 'failed';
+  const jumped = [];
+
+  try {
+    await act(async () => {
+      root.render(h(Minimap, { tl, stageRef, onJumpToAttempt: (aid) => jumped.push(aid) }));
+    });
+    const minimap = host.querySelector('.minimap.orbital-minimap');
+    const ring = host.querySelector('.orbital-ring');
+    expect(minimap?.getAttribute('data-boundary')).toBe('damped_arc');
+    expect(minimap?.querySelectorAll('.tick').length).toBeLessThanOrEqual(9);
+    expect(minimap?.querySelectorAll('.tick').length).toBeGreaterThanOrEqual(5);
+
+    // Wheel downward past end (n - 1 = 119) -> damped stop at Turn 120 (never wraps to Turn 1!).
+    await act(async () => {
+      for (let i = 0; i < 6; i++) {
+        ring.dispatchEvent(new WheelEvent('wheel', { deltaY: 240, bubbles: true, cancelable: true }));
+      }
+    });
+    expect(minimap?.getAttribute('data-focal-index')).toBe('119');
+    expect(minimap?.getAttribute('data-edge-bump')).toBe('end');
+    expect(minimap?.querySelector('.orbital-readout')?.textContent).toContain('#120');
+
+    // Verify semantic classes on last turn (ap) and previous failed turn (warn) and click last turn (index 119).
+    const lastBtn = minimap?.querySelector('button[data-turn-index="119"]');
+    const warnBtn = minimap?.querySelector('button[data-turn-index="118"]');
+    expect(lastBtn?.getAttribute('title')).toBe('第 120 轮');
+    expect(lastBtn?.classList.contains('ap')).toBe(true);
+    expect(warnBtn?.classList.contains('warn')).toBe(true);
+
+    await act(async () => {
+      lastBtn.click();
+    });
+    expect(jumped).toEqual(['tsk-ring-a120']);
+
+    // Wheel strongly upward all the way to Turn 1 (index 0) -> damped stop at 0 (never wraps to 119!).
+    await act(async () => {
+      for (let i = 0; i < 45; i++) {
+        ring.dispatchEvent(new WheelEvent('wheel', { deltaY: -240, bubbles: true, cancelable: true }));
+      }
+    });
+    expect(minimap?.getAttribute('data-focal-index')).toBe('0');
+    expect(minimap?.getAttribute('data-edge-bump')).toBe('start');
+    expect(minimap?.querySelector('.orbital-readout')?.textContent).toContain('#1');
+
+    const firstBtn = minimap?.querySelector('button[data-turn-index="0"]');
+    expect(firstBtn?.getAttribute('title')).toBe('第 1 轮');
+    await act(async () => {
+      firstBtn.click();
+    });
+    expect(jumped).toEqual(['tsk-ring-a120', 'tsk-ring-a1']);
+
+    // Real pointer sequence on node click: pointerdown must NOT capture on parent ring before drag threshold.
+    const captureCalls = [];
+    ring.setPointerCapture = (pid) => { captureCalls.push(pid); };
+    ring.hasPointerCapture = () => captureCalls.length > 0;
+    ring.releasePointerCapture = () => {};
+    await act(async () => {
+      for (let i = 0; i < 45; i++) {
+        ring.dispatchEvent(new WheelEvent('wheel', { deltaY: 240, bubbles: true, cancelable: true }));
+      }
+    });
+    const lastBtn2 = minimap?.querySelector('button[data-turn-index="119"]');
+    await act(async () => {
+      lastBtn2.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 7, button: 0, clientY: 112, bubbles: true }));
+      lastBtn2.dispatchEvent(new PointerEvent('pointerup', { pointerId: 7, button: 0, clientY: 112, bubbles: true }));
+      lastBtn2.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(captureCalls).toEqual([]);
+    expect(jumped).toEqual(['tsk-ring-a120', 'tsk-ring-a1', 'tsk-ring-a120']);
+
+    // Real vertical drag past 4px threshold captures pointer on parent ring and jumps on pointerup.
+    await act(async () => {
+      ring.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 9, button: 0, buttons: 1, clientY: 112, bubbles: true }));
+      ring.dispatchEvent(new PointerEvent('pointermove', { pointerId: 9, button: 0, buttons: 1, clientY: 64, bubbles: true }));
+      ring.dispatchEvent(new PointerEvent('pointerup', { pointerId: 9, button: 0, buttons: 0, clientY: 64, bubbles: true }));
+    });
+    expect(captureCalls).toEqual([9]);
+    expect(jumped).toEqual(['tsk-ring-a120', 'tsk-ring-a1', 'tsk-ring-a120', 'tsk-ring-a118']);
+
+    // Uncaptured pointerdown followed by pointerleave (released outside ring) MUST NOT ghost-drag when mouse re-enters with buttons=0.
+    const focalBeforeLeave = minimap?.getAttribute('data-focal-index');
+    await act(async () => {
+      ring.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, pointerType: 'mouse', button: 0, buttons: 1, clientY: 112, bubbles: true }));
+      ring.dispatchEvent(new PointerEvent('pointerleave', { pointerId: 1, pointerType: 'mouse', button: 0, buttons: 1, clientY: 113, bubbles: false }));
+      ring.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, pointerType: 'mouse', button: 0, buttons: 0, clientY: 16, bubbles: true }));
+    });
+    expect(captureCalls).toEqual([9]);
+    expect(minimap?.getAttribute('data-focal-index')).toBe(focalBeforeLeave);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
+test('scroll memory avoids downward drift on repeated reopen, syncs same-turn appended replies, and restores exact pixel offset inside attached Detail', async () => {
+  vi.useFakeTimers();
+  resetSessionScrollMemory(true);
+  useWorkbenchStore.setState({ seenEvents: {}, review: null });
+  const { client, host, root } = streamView();
+  const activeRoCallbacks = new Set();
+  const origRO = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class {
+    constructor(cb) { this._cb = cb; }
+    observe() { activeRoCallbacks.add(this._cb); }
+    disconnect() { activeRoCallbacks.delete(this._cb); }
+  };
+
+  const rawMap = new Map();
+  vi.spyOn(api, 'getAttemptRaw').mockImplementation(async (aid) => ({
+    attemptId: aid,
+    events: rawMap.get(aid) ?? [],
+  }));
+  const seenCalls = [];
+  vi.spyOn(api, 'markTasksSeen').mockImplementation(async (req) => {
+    seenCalls.push(req.entries);
+    const seenEvents = {};
+    for (const e of req.entries ?? []) {
+      if (e.seenEventSeq) seenEvents[e.taskId] = { seq: e.seenEventSeq, eventId: e.seenEventId };
+    }
+    return { seenTasks: {}, seenEvents };
+  });
+
+  const hydrateRawFor = (tl) => {
+    for (const [aid, evs] of Object.entries(tl.recentAttemptRaw ?? {})) {
+      rawMap.set(aid, evs);
+      client.setQueryData(['attempt-raw', aid], evs);
+    }
+  };
+
+  const mockAnchorRects = (stage, rects, clientHeight = 400) => {
+    const anchors = [...stage.querySelectorAll('[data-read-anchor]')];
+    const totalH = rects.reduce((acc, r) => Math.max(acc, r.top + r.height), clientHeight);
+    const maxScrollTop = Math.max(0, totalH - clientHeight);
+    let curScrollTop = Math.max(0, Math.min(stage.scrollTop || 0, maxScrollTop));
+    Object.defineProperty(stage, 'scrollHeight', { configurable: true, get: () => totalH });
+    Object.defineProperty(stage, 'clientHeight', { configurable: true, get: () => clientHeight });
+    Object.defineProperty(stage, 'scrollTop', {
+      configurable: true,
+      get: () => curScrollTop,
+      set: (v) => { curScrollTop = Math.max(0, Math.min(Number(v) || 0, maxScrollTop)); },
+    });
+    stage.getBoundingClientRect = () => ({
+      top: 50, bottom: 50 + clientHeight, left: 0, right: 800, width: 800, height: clientHeight, x: 0, y: 50, toJSON() {},
+    });
+    anchors.forEach((el, idx) => {
+      const box = rects[idx] ?? { top: idx * 200, height: 200 };
+      el.getBoundingClientRect = () => {
+        const top = 50 + box.top - curScrollTop;
+        return { top, bottom: top + box.height, left: 0, right: 760, width: 760, height: box.height, x: 0, y: top, toJSON() {} };
+      };
+    });
+    return anchors;
+  };
+
+  try {
+    // 1. Repeatedly opening a remote-restored session without scrolling MUST NOT drift downward after visible read-event sync.
+    const tlDrift = makeLongTimeline('tsk-drift', { turnCount: 8, humanNotifySeq: 80 });
+    tlDrift.task.seenEventSeq = 30;
+    tlDrift.task.seenEventId = 'ev-tsk-drift-a3';
+    hydrateRawFor(tlDrift);
+    const tlOther = makeLongTimeline('tsk-other', { turnCount: 2, humanNotifySeq: 20 });
+    hydrateRawFor(tlOther);
+
+    const driftRects = Array.from({ length: 8 }, (_, idx) => ({ top: idx * 200, height: 200 }));
+    const openPositions = [];
+    for (let round = 0; round < 3; round++) {
+      const synced = useWorkbenchStore.getState().seenEvents['tsk-drift'];
+      const curTl = {
+        ...tlDrift,
+        task: {
+          ...tlDrift.task,
+          seenEventSeq: synced?.seq ?? 30,
+          seenEventId: synced?.eventId ?? 'ev-tsk-drift-a3',
+        },
+      };
+      await act(async () => {
+        root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-drift', tl: curTl })));
+      });
+      const stage = host.querySelector('.stage');
+      mockAnchorRects(stage, driftRects, 450);
+      await act(async () => {
+        for (const cb of activeRoCallbacks) cb();
+        await vi.advanceTimersByTimeAsync(400);
+      });
+      openPositions.push(stage.scrollTop);
+      // Leave session without scrolling.
+      await act(async () => {
+        root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-other', tl: tlOther })));
+      });
+    }
+    // ev-tsk-drift-a3 top=400, restored with top offset 16 -> 384 across ALL 3 opens (zero drift even though seq synced to 50!).
+    expect(useWorkbenchStore.getState().seenEvents['tsk-drift']?.seq).toBe(50);
+    expect(openPositions).toEqual([384, 384, 384]);
+
+    // 2. Appending a new visible reply inside the SAME turn (attemptCount unchanged) triggers read-event sync after auto-stick.
+    seenCalls.length = 0;
+    const tlSameTurn = makeLongTimeline('tsk-same', { turnCount: 1, humanNotifySeq: 60 });
+    tlSameTurn.recentAttemptRaw['tsk-same-a1'] = [
+      streamMessage({
+        seq: 60,
+        eventId: 'ev-60',
+        taskId: 'tsk-same',
+        attemptId: 'tsk-same-a1',
+        projectId: 'orbit',
+        payload: { source: 'bus_say', phase: 'commentary', text: 'first-say' },
+        createdAt: 1100,
+      }),
+    ];
+    hydrateRawFor(tlSameTurn);
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-same', tl: tlSameTurn })));
+    });
+    const stageSame = host.querySelector('.stage');
+    mockAnchorRects(stageSame, [{ top: 0, height: 120 }], 400);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(seenCalls.some((b) => b.some((e) => e.taskId === 'tsk-same' && e.seenEventSeq === 60))).toBe(true);
+
+    // Append event 61 to the exact same attempt (attemptCount stays 1).
+    const evs61 = [
+      ...tlSameTurn.recentAttemptRaw['tsk-same-a1'],
+      streamMessage({
+        seq: 61,
+        eventId: 'ev-61',
+        taskId: 'tsk-same',
+        attemptId: 'tsk-same-a1',
+        projectId: 'orbit',
+        payload: { source: 'bus_say', phase: 'final_answer', text: 'second-say-same-turn' },
+        createdAt: 1200,
+      }),
+    ];
+    rawMap.set('tsk-same-a1', evs61);
+    await act(async () => {
+      client.setQueryData(['attempt-raw', 'tsk-same-a1'], evs61);
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    const anchorsAfter = mockAnchorRects(stageSame, [{ top: 0, height: 300 }, { top: 320, height: 280 }], 400);
+    expect(anchorsAfter).toHaveLength(2);
+    await act(async () => {
+      for (const cb of activeRoCallbacks) cb();
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(stageSame.scrollTop).toBe(200);
+    expect(
+      seenCalls.some((b) => b.some((e) => e.taskId === 'tsk-same' && e.seenEventSeq === 61 && e.seenEventId === 'ev-61')),
+    ).toBe(true);
+
+    // 3. Say + attached Detail use unique local anchor (ev-6~detail) for exact pixel restore while syncing canonical eventId (ev-6).
+    seenCalls.length = 0;
+    const tlDetail = makeLongTimeline('tsk-detail', { turnCount: 2, humanNotifySeq: 70 });
+    tlDetail.recentAttemptRaw['tsk-detail-a1'] = [
+      streamMessage({
+        seq: 60,
+        eventId: 'ev-6',
+        taskId: 'tsk-detail',
+        attemptId: 'tsk-detail-a1',
+        projectId: 'orbit',
+        payload: { source: 'bus_say', phase: 'final_answer', text: 'say-6', detail: 'long-detail-6' },
+        createdAt: 1100,
+      }),
+    ];
+    tlDetail.recentAttemptRaw['tsk-detail-a2'] = [
+      streamMessage({
+        seq: 70,
+        eventId: 'ev-7',
+        taskId: 'tsk-detail',
+        attemptId: 'tsk-detail-a2',
+        projectId: 'orbit',
+        payload: { source: 'bus_say', phase: 'final_answer', text: 'say-7' },
+        createdAt: 2100,
+      }),
+    ];
+    hydrateRawFor(tlDetail);
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-detail', tl: tlDetail })));
+    });
+    const stageDet = host.querySelector('.stage');
+    // Anchors: [0]=Say ev-6 (0..200), [1]=Detail ev-6~detail (300..900), [2]=Say ev-7 (950..1150)
+    const detRects = [
+      { top: 0, height: 200 },
+      { top: 300, height: 600 },
+      { top: 950, height: 200 },
+    ];
+    mockAnchorRects(stageDet, detRects, 400);
+
+    // Flush initial programmatic-scroll rAF, then scroll into attached Detail block at scrollTop = 387
+    // (Say is out of view; Detail straddles top at offset -87).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+      stageDet.scrollTop = 387;
+      stageDet.dispatchEvent(new Event('scroll'));
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    // Synced eventId MUST be canonical 'ev-6' (never 'ev-6~detail').
+    expect(
+      seenCalls.some((b) => b.some((e) => e.taskId === 'tsk-detail' && e.seenEventSeq === 60 && e.seenEventId === 'ev-6')),
+    ).toBe(true);
+
+    // Switch away and return -> exact pixel scrollTop MUST restore to 387 (NOT jump back to 300!).
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-other', tl: tlOther })));
+    });
+    expect(loadSessionScrollSnapshot('tsk-detail:')?.anchorId).toBe('ev-6~detail');
+    expect(loadSessionScrollSnapshot('tsk-detail:')?.anchorOffset).toBe(-87);
+
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-detail', tl: tlDetail })));
+    });
+    const stageDetReturn = host.querySelector('.stage');
+    mockAnchorRects(stageDetReturn, detRects, 400);
+    await act(async () => {
+      for (const cb of activeRoCallbacks) cb();
+    });
+    expect(stageDetReturn.scrollTop).toBe(387);
+  } finally {
+    globalThis.ResizeObserver = origRO;
+    await act(async () => root.unmount());
+    client.clear();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
   }
 });

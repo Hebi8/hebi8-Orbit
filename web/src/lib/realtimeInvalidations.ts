@@ -64,23 +64,54 @@ export function findCachedParentTaskId(queryClient: QueryClient | undefined, tas
  */
 export function patchSeenTasksAcrossCaches(
   queryClient: QueryClient,
-  entries: ReadonlyArray<{ taskId: string; watermark: number }>,
+  entries: ReadonlyArray<{ taskId: string; watermark?: number; seenEventSeq?: number; seenEventId?: string }>,
 ): void {
   if (!entries || entries.length === 0) return;
   const delta = new Map<string, number>();
-  for (const { taskId, watermark } of entries) {
-    if (!taskId || !Number.isFinite(watermark) || watermark <= 0) continue;
-    if (watermark > (delta.get(taskId) ?? 0)) {
+  const deltaEvents = new Map<string, { seq: number; eventId?: string }>();
+  for (const { taskId, watermark, seenEventSeq, seenEventId } of entries) {
+    if (!taskId) continue;
+    if (typeof watermark === 'number' && Number.isFinite(watermark) && watermark > 0 && watermark > (delta.get(taskId) ?? 0)) {
       delta.set(taskId, watermark);
     }
+    if (typeof seenEventSeq === 'number' && Number.isFinite(seenEventSeq) && seenEventSeq > 0) {
+      const seq = Math.trunc(seenEventSeq);
+      const cleanId = seenEventId?.trim() || undefined;
+      const prev = deltaEvents.get(taskId);
+      if (!prev || seq > prev.seq) {
+        deltaEvents.set(taskId, { seq, ...(cleanId ? { eventId: cleanId } : {}) });
+      } else if (seq === prev.seq && !prev.eventId && cleanId) {
+        deltaEvents.set(taskId, { seq, eventId: cleanId });
+      }
+    }
   }
-  if (delta.size === 0) return;
+  if (delta.size === 0 && deltaEvents.size === 0) return;
+
+  const patchTaskFields = <T extends { taskId: string; seenReadyVersion?: number; seenEventSeq?: number; seenEventId?: string }>(
+    t: T,
+  ): T => {
+    let next = t;
+    const w = delta.get(t.taskId);
+    if (w !== undefined && w > (next.seenReadyVersion ?? 0)) {
+      next = { ...next, seenReadyVersion: w };
+    }
+    const ev = deltaEvents.get(t.taskId);
+    if (ev && (ev.seq > (next.seenEventSeq ?? 0) || (ev.seq === (next.seenEventSeq ?? 0) && ev.eventId && !next.seenEventId))) {
+      next = {
+        ...next,
+        seenEventSeq: ev.seq,
+        ...(ev.eventId ? { seenEventId: ev.eventId } : {}),
+      };
+    }
+    return next;
+  };
 
   const bootState = queryClient.getQueryState(['bootstrap']);
   if (bootState?.status === 'success') {
     const prev = queryClient.getQueryData<BootstrapResponse>(['bootstrap']);
     if (prev) {
       const nextSeen = { ...(prev.seenTasks ?? {}) };
+      const nextSeenEvents = { ...(prev.seenEvents ?? {}) };
       let changed = false;
       for (const [taskId, watermark] of delta) {
         if (watermark > (nextSeen[taskId] ?? 0)) {
@@ -88,19 +119,24 @@ export function patchSeenTasksAcrossCaches(
           changed = true;
         }
       }
+      for (const [taskId, ev] of deltaEvents) {
+        const cur = nextSeenEvents[taskId];
+        if (!cur || ev.seq > cur.seq || (ev.seq === cur.seq && ev.eventId && !cur.eventId)) {
+          nextSeenEvents[taskId] = { seq: ev.seq, ...(ev.eventId ? { eventId: ev.eventId } : {}) };
+          changed = true;
+        }
+      }
       let listChanged = false;
       const activeTasks = prev.activeTasks.map((t) => {
-        const w = nextSeen[t.taskId] ?? 0;
-        if (w > (t.seenReadyVersion ?? 0)) {
-          listChanged = true;
-          return { ...t, seenReadyVersion: w };
-        }
-        return t;
+        const next = patchTaskFields(t);
+        if (next !== t) listChanged = true;
+        return next;
       });
       if (changed || listChanged) {
         queryClient.setQueryData<BootstrapResponse>(['bootstrap'], {
           ...prev,
           seenTasks: nextSeen,
+          seenEvents: nextSeenEvents,
           activeTasks: listChanged ? activeTasks : prev.activeTasks,
         });
       }
@@ -113,12 +149,9 @@ export function patchSeenTasksAcrossCaches(
       if (!Array.isArray(list) || list.length === 0) continue;
       let changed = false;
       const next = list.map((t) => {
-        const w = delta.get(t.taskId);
-        if (w !== undefined && w > (t.seenReadyVersion ?? 0)) {
-          changed = true;
-          return { ...t, seenReadyVersion: w };
-        }
-        return t;
+        const updated = patchTaskFields(t);
+        if (updated !== t) changed = true;
+        return updated;
       });
       if (changed) {
         queryClient.setQueryData<TaskSummary[]>(key, next);
@@ -128,6 +161,18 @@ export function patchSeenTasksAcrossCaches(
 
   patchTaskListQuery('project-tasks');
   patchTaskListQuery('all-tasks');
+
+  for (const [taskId] of deltaEvents) {
+    const tlKey = ['task-timeline', taskId];
+    if (queryClient.getQueryState(tlKey)?.status !== 'success') continue;
+    const tl = queryClient.getQueryData<TaskTimelineResponse>(tlKey);
+    if (tl?.task) {
+      const nextTask = patchTaskFields(tl.task);
+      if (nextTask !== tl.task) {
+        queryClient.setQueryData<TaskTimelineResponse>(tlKey, { ...tl, task: nextTask });
+      }
+    }
+  }
 }
 
 export interface HumanNotifyCachePatch {
@@ -554,6 +599,11 @@ export function collectInvalidations(
     if (kind === 'voice.settings_changed') {
       add('bootstrap');
       add('voice-settings');
+      continue;
+    }
+    if (kind === 'settings.companion_changed') {
+      add('bootstrap');
+      add('companion-settings');
       continue;
     }
     if (kind.startsWith('annotation.')) {

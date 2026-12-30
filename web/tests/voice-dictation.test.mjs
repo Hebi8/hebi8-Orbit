@@ -7,6 +7,7 @@ import { mergeWebkitResultSegments, voiceDictationController } from '../src/lib/
 import { composerDrafts } from '../src/lib/drafts';
 import { api } from '../src/lib/api';
 import { SettingsGeneralSection } from '../src/pages/settings/SettingsGeneralSection';
+import { SettingsAudioSection } from '../src/pages/settings/SettingsAudioSection';
 import { ORBIT_LOCALE_KEY, useWorkbenchStore as store } from '../src/store/useWorkbenchStore';
 import { createFakeRecognition } from './support/voiceCallHarness.mjs';
 
@@ -340,7 +341,7 @@ test('VoiceInputButton binds rec.lang to orbitLocale instead of navigator.langua
   expect(host.querySelector('textarea').value).toBe('草稿：');
 });
 
-test('SettingsGeneralSection switches orbitLocale, voice provider, Polish, and TTS endpoint/model/voice/language', async () => {
+test('SettingsGeneralSection switches orbitLocale and SettingsAudioSection switches voice provider, Polish, and TTS endpoint/model/voice/language', async () => {
   const updateSpy = vi.spyOn(api, 'updateVoiceSettings').mockImplementation(async (patch) => ({
     provider: 'native',
     hubNativeAvailable: true,
@@ -351,18 +352,23 @@ test('SettingsGeneralSection switches orbitLocale, voice provider, Polish, and T
   }));
 
   await act(async () => {
-    root.render(createElement(SettingsGeneralSection, {
-      workspaceName: 'Orbit',
-      discoveryId: 'disc-1',
-      inDesktop: false,
-      hasCurrentClient: false,
-      voiceSettings: {
-        provider: 'native', hubNativeAvailable: true, hasApiKey: false, polishEnabled: false,
-        ttsEnabled: true, ttsEndpointUrl: '', ttsModel: '', ttsVoice: '', ttsSpokenLang: '',
-      },
-      onRefreshAll: vi.fn(),
-      onCopyValue: vi.fn(),
-    }));
+    root.render(createElement('div', null,
+      createElement(SettingsGeneralSection, {
+        workspaceName: 'Orbit',
+        discoveryId: 'disc-1',
+        inDesktop: false,
+        hasCurrentClient: false,
+        onRefreshAll: vi.fn(),
+        onCopyValue: vi.fn(),
+      }),
+      createElement(SettingsAudioSection, {
+        voiceSettings: {
+          provider: 'native', hubNativeAvailable: true, hasApiKey: false, polishEnabled: false,
+          ttsEnabled: true, ttsEndpointUrl: '', ttsModel: '', ttsVoice: '', ttsSpokenLang: '',
+        },
+        onRefreshAll: vi.fn(),
+      }),
+    ));
   });
 
   const group = host.querySelector('[role="group"][aria-label="语言与语音"]');

@@ -1,16 +1,32 @@
-import { useContext, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { AudioLines, ChevronDown, ChevronUp, CornerUpLeft } from 'lucide-react';
-import type { PendingInput } from '../generated/protocol';
+import { Fragment, useContext, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { AudioLines, ChevronDown, ChevronUp } from 'lucide-react';
+import { CompanionAvatar, useCompanionIdentity, type CompanionIdentity } from '../components/CompanionIdentity';
 import { Md, MdLinkContext, type MdSurfaceContext } from '../components/Md';
 import { hhmm, type TurnTokenMeta } from '../lib/format';
 import { useHtmlSurfaceSnapshot } from '../lib/htmlSurface';
+import {
+  buildTurnWorkMap,
+  computeTurnSegmentLayout,
+  shouldShowQuoteBar,
+  type ClusterNodeMeta,
+  type TimelineQuoteIndex,
+  type TurnSegmentLayout,
+} from '../lib/humanPromptBlocks';
 import { selectTurnReply, projectTurnMessages, shouldForceDetailSurface, type Segment } from '../lib/segments';
 import { voiceCallController } from '../lib/voiceCall';
 import { ProcessGroup, ProcessStepsList } from './ProcessSteps';
-import { VoicePendingActions, VoiceReadTick } from './QueueBubbles';
-import { buildVoiceTimelinePlan, useLongPressInspect, type RenderableSegment } from './voiceChatGrouping';
+import {
+  BubbleQuoteBar,
+  DateDividerBar,
+  HumanBubbleInner,
+  MessageReadTick,
+  PureUiSubmissionRail,
+  clusterPosClass,
+  isPureUiSubmissionMessage,
+} from './TimelineContextBars';
+import { useLongPressInspect } from './voiceChatGrouping';
 
-export { ProcessStepsList, VoiceReadTick };
+export { ProcessStepsList, MessageReadTick, MessageReadTick as VoiceReadTick };
 
 function DuetSayBubbleBody({
   eventId,
@@ -21,6 +37,9 @@ function DuetSayBubbleBody({
   voiceMode,
   bodyClass,
   surfaceContext,
+  quoteEl,
+  inlineTimeEl,
+  hasEditedTag = false,
   onLongPressInspect,
 }: {
   eventId: string;
@@ -31,6 +50,9 @@ function DuetSayBubbleBody({
   voiceMode?: boolean;
   bodyClass: string;
   surfaceContext?: MdSurfaceContext;
+  quoteEl?: ReactNode;
+  inlineTimeEl?: ReactNode;
+  hasEditedTag?: boolean;
   onLongPressInspect?: () => void;
 }) {
   const [spokenOpen, setSpokenOpen] = useState(false);
@@ -43,26 +65,30 @@ function DuetSayBubbleBody({
   const trimmedSpoken = spoken?.trim() ?? '';
   const hasDistinctSpoken = Boolean(trimmedSpoken && trimmedSpoken !== text.trim());
   const showVoiceChrome = Boolean(trimmedSpoken) || Boolean(voiceMode) || isSpeaking;
+  const inlineCls = `${inlineTimeEl ? ' has-inline-time' : ''}${hasEditedTag ? ' has-edited-tag' : ''}`;
 
   if (!showVoiceChrome) {
     return (
       <div
-        className={bodyClass}
+        className={`${bodyClass}${inlineCls}`}
         data-long-press-inspect={onLongPressInspect ? 'true' : undefined}
         {...longPressHandlers}
       >
+        {quoteEl}
         <Md text={text} surfaceContext={surfaceContext} />
+        {inlineTimeEl}
       </div>
     );
   }
 
   return (
     <div
-      className={`${bodyClass} is-duet`}
+      className={`${bodyClass} is-duet${inlineCls}`}
       data-has-spoken={hasDistinctSpoken ? 'true' : undefined}
       data-long-press-inspect={onLongPressInspect ? 'true' : undefined}
       {...longPressHandlers}
     >
+      {quoteEl}
       <div className="say-duet-main">
         <button
           type="button"
@@ -107,6 +133,7 @@ function DuetSayBubbleBody({
           {trimmedSpoken}
         </div>
       )}
+      {inlineTimeEl}
     </div>
   );
 }
@@ -119,6 +146,9 @@ function TurnDetailBlock({
   eventId,
   eventIds,
   busReplySeq,
+  readAnchor,
+  readEventId,
+  readSeq,
   detailOf,
   interrupted,
   header,
@@ -131,11 +161,17 @@ function TurnDetailBlock({
   eventId?: string;
   eventIds?: string;
   busReplySeq?: number;
+  readAnchor?: string;
+  readEventId?: string;
+  readSeq?: number;
   detailOf?: string;
   interrupted?: boolean;
   header?: ReactNode;
   footer?: ReactNode;
 }) {
+  const effectiveAnchor = readAnchor || eventId || undefined;
+  const effectiveSeq =
+    readSeq && readSeq > 0 ? readSeq : busReplySeq && busReplySeq > 0 ? busReplySeq : undefined;
   return (
     <div
       className={`it turn-response-card turn-detail-card${className ? ` ${className}` : ''}`}
@@ -144,6 +180,9 @@ function TurnDetailBlock({
       data-event-id={eventId || undefined}
       data-event-ids={eventIds || undefined}
       data-bus-reply-seq={busReplySeq}
+      data-read-anchor={effectiveAnchor}
+      data-read-event-id={readEventId || undefined}
+      data-read-seq={effectiveSeq}
       data-detail-of={detailOf || undefined}
       data-interrupted={interrupted ? 'true' : undefined}
     >
@@ -167,6 +206,8 @@ function MsgSegmentRow({
   taskId,
   streaming,
   isLatestTurn,
+  clusterMeta,
+  companion,
 }: {
   segment: Extract<Segment, { kind: 'msg' }>;
   answer: boolean;
@@ -180,6 +221,8 @@ function MsgSegmentRow({
   taskId?: string;
   streaming: boolean;
   isLatestTurn: boolean;
+  clusterMeta?: ClusterNodeMeta;
+  companion: CompanionIdentity;
 }) {
   const targetId = segment.targetId;
   const rootMessageId = targetId || segment.messageId || segment.key;
@@ -188,6 +231,13 @@ function MsgSegmentRow({
   const orderSeq = keySeqMatch ? Number(keySeqMatch[1]) : undefined;
   const effectiveRenderAsSay =
     renderAsSay && (Boolean(segment.late) || !shouldForceDetailSurface(segment.text));
+  const readAnchor = targetId || segment.eventIds?.[0] || undefined;
+  const readSeq =
+    segment.maxSeq && segment.maxSeq > 0
+      ? segment.maxSeq
+      : segment.seq && segment.seq > 0
+        ? segment.seq
+        : undefined;
   const surfaceContext = useMemo<MdSurfaceContext | undefined>(
     () =>
       taskId
@@ -205,41 +255,52 @@ function MsgSegmentRow({
     [taskId, rootMessageId, segment.eventIds, effectiveRenderAsSay, streaming, isLatestTurn, orderSeq, segment.createdAt],
   );
   if (effectiveRenderAsSay) {
-    const timeEl =
+    const inlineTimeEl =
       segment.createdAt !== undefined && segment.createdAt > 0 ? (
-        <div className="say-msg-time mono">{hhmm(segment.createdAt)}</div>
+        <span className="say-msg-time mono">{hhmm(segment.createdAt)}</span>
       ) : null;
+    const showAvatar = clusterMeta ? clusterMeta.showAvatar : true;
+    const clusterPos = clusterMeta?.pos ?? 'single';
     return (
       <div
-        className={`it say-msg${answer ? ' turn-answer' : segment.late ? ' is-late' : ' turn-draft'}`}
+        className={`it say-msg ${clusterPosClass(clusterPos)}${showAvatar ? ' has-say-avatar' : ''}${answer ? ' turn-answer' : segment.late ? ' is-late' : ' turn-draft'}`}
         aria-label={segment.late ? '迟到记录' : answer ? '最终答复' : '正在回复'}
+        data-cluster-pos={clusterPos}
         data-event-id={targetId || undefined}
         data-event-ids={eventIdsAttr}
+        data-read-anchor={readAnchor}
+        data-read-seq={readSeq}
       >
         {segment.late && (
           <div className="say-msg-meta">
             <span className="say-late-tag">迟到记录</span>
           </div>
         )}
-        <DuetSayBubbleBody
-          eventId={targetId || segment.key}
-          text={segment.text}
-          spoken={segment.spoken}
-          taskId={taskId}
-          phase={segment.phase}
-          voiceMode={voiceMode}
-          bodyClass="say-msg-body"
-          surfaceContext={surfaceContext}
-          onLongPressInspect={isVoiceC2C && !isPA ? onInspectAttempt : undefined}
-        />
-        {runTrigger ? (
-          <div className="say-msg-foot">
-            {timeEl}
-            {runTrigger}
-          </div>
-        ) : (
-          timeEl
-        )}
+        <div className="say-msg-row">
+          <span className="say-msg-gutter" aria-hidden="true">
+            {showAvatar && (
+              <CompanionAvatar
+                sha256={companion.avatarSha256}
+                name={companion.displayName}
+                size={28}
+                className="say-gutter-avatar"
+              />
+            )}
+          </span>
+          <DuetSayBubbleBody
+            eventId={targetId || segment.key}
+            text={segment.text}
+            spoken={segment.spoken}
+            taskId={taskId}
+            phase={segment.phase}
+            voiceMode={voiceMode}
+            bodyClass="say-msg-body"
+            surfaceContext={surfaceContext}
+            inlineTimeEl={inlineTimeEl}
+            onLongPressInspect={isVoiceC2C && !isPA ? onInspectAttempt : undefined}
+          />
+        </div>
+        {runTrigger && <div className="say-msg-foot">{runTrigger}</div>}
       </div>
     );
   }
@@ -250,6 +311,8 @@ function MsgSegmentRow({
         aria-label="迟到记录"
         data-event-id={targetId || undefined}
         data-event-ids={eventIdsAttr}
+        data-read-anchor={readAnchor}
+        data-read-seq={readSeq}
       >
         <div className="turn-answer-heading">迟到记录</div>
         <Md text={segment.text} surfaceContext={surfaceContext} />
@@ -265,6 +328,8 @@ function MsgSegmentRow({
       ariaLabel={answer ? '最终答复' : '正在回复'}
       eventId={targetId}
       eventIds={eventIdsAttr}
+      readAnchor={readAnchor}
+      readSeq={readSeq}
       text={segment.text}
       surfaceContext={surfaceContext}
       footer={
@@ -288,11 +353,14 @@ function BusReplyRow({
   voiceMode,
   onJumpToAnchor,
   fallbackSummary,
+  quoteIndex,
   runTrigger,
   onInspectAttempt,
   taskId,
   streaming,
   isLatestTurn,
+  clusterMeta,
+  companion,
 }: {
   segment: Extract<Segment, { kind: 'busReply' }>;
   answer: boolean;
@@ -300,11 +368,14 @@ function BusReplyRow({
   voiceMode?: boolean;
   onJumpToAnchor?: (targetRef: string, fromEventId: string) => void;
   fallbackSummary?: string;
+  quoteIndex?: TimelineQuoteIndex;
   runTrigger?: ReactNode;
   onInspectAttempt?: () => void;
   taskId?: string;
   streaming: boolean;
   isLatestTurn: boolean;
+  clusterMeta?: ClusterNodeMeta;
+  companion: CompanionIdentity;
 }) {
   const hasText = segment.text.trim().length > 0;
   const detailText = segment.detail?.trim() ?? '';
@@ -347,48 +418,57 @@ function BusReplyRow({
     [taskId, hasDetail, segment.eventId, streaming, isLatestTurn, isEdited, segment.seq, segment.createdAt],
   );
   const isInterrupted = segment.interrupted === true;
+  const hasEditedSuffix = isInterrupted || segment.editedAt !== undefined;
   const editedTime = segment.editedAt !== undefined ? hhmm(segment.editedAt) : '';
   const timeTitle = isInterrupted
     ? (editedTime ? `已打断于 ${editedTime}` : '已打断')
     : segment.editedAt !== undefined
       ? (editedTime ? `已编辑于 ${editedTime}` : '已编辑')
       : undefined;
-  const metaHeader = (segment.late || segment.replyTo || fallbackSummary) ? (
-    <>
-      {(segment.late || segment.replyTo) && (
-        <div className="say-msg-meta">
-          {segment.late && <span className="say-late-tag">迟到记录</span>}
-          {segment.replyTo && (
-            <button
-              type="button"
-              className="bus-reply-anchor"
-              title={`定位引用 ${segment.replyTo}（不发送、不标读）`}
-              onClick={() => onJumpToAnchor?.(segment.replyTo!, segment.eventId)}
-            >
-              <CornerUpLeft size={11} strokeWidth={1.75} aria-hidden="true" />
-              <span className="ell">查看引用</span>
-            </button>
-          )}
-        </div>
-      )}
-      {fallbackSummary && (
-        <div className="bus-reply-ref-fallback" role="note">
-          引用摘要：{fallbackSummary}
-        </div>
-      )}
-    </>
-  ) : null;
 
-  const detailTimeEl = (
-    <div className="turn-response-time mono" title={timeTitle}>
-      {hhmm(segment.createdAt)}
-      {isInterrupted ? (
-        <span className="say-msg-edited"> · 已打断</span>
-      ) : (
-        segment.editedAt !== undefined && <span className="say-msg-edited"> · 已编辑</span>
-      )}
-    </div>
-  );
+  const showQuote = shouldShowQuoteBar(segment.replyTo, segment.eventId, quoteIndex);
+  const quoteEntry = segment.replyTo ? quoteIndex?.byRef.get(segment.replyTo) : undefined;
+  const quoteEl =
+    showQuote && segment.replyTo ? (
+      <BubbleQuoteBar
+        replyTo={segment.replyTo}
+        fromEventId={segment.eventId}
+        quoteEntry={quoteEntry}
+        fallbackSummary={fallbackSummary}
+        onJumpToAnchor={onJumpToAnchor}
+      />
+    ) : null;
+  const fallbackNoteEl =
+    fallbackSummary && (!quoteEl || Boolean(quoteEntry)) ? (
+      <div className="bus-reply-ref-fallback" role="note">
+        引用摘要：{fallbackSummary}
+      </div>
+    ) : null;
+
+  const detailTimeEl =
+    segment.createdAt > 0 ? (
+      <div className="turn-response-time mono" title={timeTitle}>
+        {hhmm(segment.createdAt)}
+        {isInterrupted ? (
+          <span className="say-msg-edited"> · 已打断</span>
+        ) : (
+          segment.editedAt !== undefined && <span className="say-msg-edited"> · 已编辑</span>
+        )}
+      </div>
+    ) : null;
+
+  const detailHeader =
+    segment.late || quoteEl || fallbackNoteEl ? (
+      <>
+        {segment.late && (
+          <div className="say-msg-meta">
+            <span className="say-late-tag">迟到记录</span>
+          </div>
+        )}
+        {quoteEl}
+        {fallbackNoteEl}
+      </>
+    ) : null;
 
   if (!hasText && hasDetail) {
     return (
@@ -397,8 +477,10 @@ function BusReplyRow({
         ariaLabel={segment.late ? '迟到记录' : answer ? '最终答复' : '详细内容'}
         eventId={segment.eventId}
         busReplySeq={segment.seq}
+        readAnchor={segment.eventId}
+        readSeq={segment.seq > 0 ? segment.seq : undefined}
         interrupted={isInterrupted}
-        header={metaHeader}
+        header={detailHeader}
         text={detailText}
         surfaceContext={detailSurfaceContext}
         footer={
@@ -422,8 +504,10 @@ function BusReplyRow({
         ariaLabel={segment.late ? '迟到记录' : answer ? '最终答复' : '详细内容'}
         eventId={segment.eventId}
         busReplySeq={segment.seq}
+        readAnchor={segment.eventId}
+        readSeq={segment.seq > 0 ? segment.seq : undefined}
         interrupted={isInterrupted}
-        header={metaHeader}
+        header={detailHeader}
         text={segment.text}
         surfaceContext={surfaceContext}
         footer={
@@ -448,54 +532,85 @@ function BusReplyRow({
           className={`is-attached${segment.late ? ' is-late' : ''}`}
           ariaLabel="详细内容"
           detailOf={segment.eventId}
+          readAnchor={segment.eventId ? `${segment.eventId}~detail` : undefined}
+          readEventId={segment.eventId || undefined}
+          readSeq={segment.seq > 0 ? segment.seq : undefined}
           text={detailText}
           surfaceContext={detailSurfaceContext}
-          footer={runTrigger ? <div className="turn-detail-foot">{runTrigger}</div> : null}
+          footer={
+            runTrigger ? (
+              <div className="turn-detail-foot is-with-action">
+                {runTrigger}
+                {detailTimeEl}
+              </div>
+            ) : (
+              detailTimeEl
+            )
+          }
         />
       </>
     );
   }
 
-  const timeEl = (
-    <div className="say-msg-time mono" title={timeTitle}>
-      {hhmm(segment.createdAt)}
-      {isInterrupted ? (
-        <span className="say-msg-edited"> · 已打断</span>
-      ) : (
-        segment.editedAt !== undefined && <span className="say-msg-edited"> · 已编辑</span>
-      )}
-    </div>
-  );
+  const inlineTimeEl =
+    segment.createdAt > 0 ? (
+      <span className="say-msg-time mono" title={timeTitle}>
+        {hhmm(segment.createdAt)}
+        {isInterrupted ? (
+          <span className="say-msg-edited"> · 已打断</span>
+        ) : (
+          segment.editedAt !== undefined && <span className="say-msg-edited"> · 已编辑</span>
+        )}
+      </span>
+    ) : null;
+  const showAvatar = clusterMeta ? clusterMeta.showAvatar : true;
+  const clusterPos = clusterMeta?.pos ?? 'single';
   const bubbleEl = (
     <div
-      className={`it say-msg bus-reply-seg${answer ? ' turn-answer' : ''}${spokenRail ? ' is-spoken-rail' : ''}${segment.late ? ' is-late' : ''}`}
+      className={`it say-msg bus-reply-seg ${clusterPosClass(clusterPos)}${showAvatar ? ' has-say-avatar' : ''}${answer ? ' turn-answer' : ''}${spokenRail ? ' is-spoken-rail' : ''}${segment.late ? ' is-late' : ''}`}
       aria-label={segment.late ? '迟到记录' : answer ? '最终答复' : '会话消息'}
+      data-cluster-pos={clusterPos}
       data-event-id={segment.eventId}
       data-bus-reply-seq={segment.seq}
+      data-read-anchor={segment.eventId || undefined}
+      data-read-seq={segment.seq > 0 ? segment.seq : undefined}
       data-interrupted={isInterrupted ? 'true' : undefined}
       data-duplex-rail={spokenRail ? 'spoken' : undefined}
       data-spoken-seq={spokenRail ? segment.seq : undefined}
     >
-      {metaHeader}
-      <DuetSayBubbleBody
-        eventId={segment.eventId}
-        text={segment.text}
-        spoken={segment.spoken}
-        taskId={taskId}
-        phase={segment.phase}
-        voiceMode={voiceMode}
-        bodyClass="say-msg-body bus-reply-body"
-        surfaceContext={surfaceContext}
-        onLongPressInspect={isVoiceC2C ? onInspectAttempt : undefined}
-      />
-      {!hasDetail && runTrigger ? (
-        <div className="say-msg-foot">
-          {timeEl}
-          {runTrigger}
+      {segment.late && (
+        <div className="say-msg-meta">
+          <span className="say-late-tag">迟到记录</span>
         </div>
-      ) : (
-        timeEl
       )}
+      <div className="say-msg-row">
+        <span className="say-msg-gutter" aria-hidden="true">
+          {showAvatar && (
+            <CompanionAvatar
+              sha256={companion.avatarSha256}
+              name={companion.displayName}
+              size={28}
+              className="say-gutter-avatar"
+            />
+          )}
+        </span>
+        <DuetSayBubbleBody
+          eventId={segment.eventId}
+          text={segment.text}
+          spoken={segment.spoken}
+          taskId={taskId}
+          phase={segment.phase}
+          voiceMode={voiceMode}
+          bodyClass="say-msg-body bus-reply-body"
+          surfaceContext={surfaceContext}
+          quoteEl={quoteEl}
+          inlineTimeEl={inlineTimeEl}
+          hasEditedTag={hasEditedSuffix}
+          onLongPressInspect={isVoiceC2C ? onInspectAttempt : undefined}
+        />
+      </div>
+      {fallbackNoteEl}
+      {!hasDetail && runTrigger && <div className="say-msg-foot">{runTrigger}</div>}
     </div>
   );
   if (!hasDetail) {
@@ -508,9 +623,21 @@ function BusReplyRow({
         className={`is-attached${segment.late ? ' is-late' : ''}`}
         ariaLabel="详细内容"
         detailOf={segment.eventId}
+        readAnchor={segment.eventId ? `${segment.eventId}~detail` : undefined}
+        readEventId={segment.eventId || undefined}
+        readSeq={segment.seq > 0 ? segment.seq : undefined}
         text={detailText}
         surfaceContext={detailSurfaceContext}
-        footer={runTrigger ? <div className="turn-detail-foot">{runTrigger}</div> : null}
+        footer={
+          runTrigger ? (
+            <div className="turn-detail-foot is-with-action">
+              {runTrigger}
+              {detailTimeEl}
+            </div>
+          ) : (
+            detailTimeEl
+          )
+        }
       />
     </>
   );
@@ -523,7 +650,6 @@ function usage(before?: number, after?: number): string { return before !== unde
 export function Segments({
   segs,
   projectedSegs,
-  renderSegs,
   turnReply,
   live = false,
   isPA = false,
@@ -537,18 +663,21 @@ export function Segments({
   attemptFinishedAt,
   replyEventId,
   taskId,
-  displayOnly = false,
   onJumpToAnchor,
   jumpFallbackByEventId,
+  quoteIndex,
+  companion: companionProp,
+  initialDayKey,
+  leadingUserTimestamp,
+  hasTrailingTypingBubble = false,
+  workMap: workMapProp,
+  turnLayout: turnLayoutProp,
   turnTokenMeta,
   runInspectorTrigger,
   onInspectAttempt,
-  editingPendingId,
-  onEditPending,
 }: {
   segs: Segment[];
   projectedSegs?: Segment[];
-  renderSegs?: readonly RenderableSegment[];
   turnReply?: Extract<Segment, { kind: 'msg' | 'busReply' }>;
   live?: boolean;
   isPA?: boolean;
@@ -566,12 +695,19 @@ export function Segments({
   displayOnly?: boolean;
   onJumpToAnchor?: (targetRef: string, fromEventId: string) => void;
   jumpFallbackByEventId?: Readonly<Record<string, string>>;
+  quoteIndex?: TimelineQuoteIndex;
+  companion?: CompanionIdentity;
+  initialDayKey?: string;
+  leadingUserTimestamp?: number;
+  hasTrailingTypingBubble?: boolean;
+  workMap?: ReturnType<typeof buildTurnWorkMap>;
+  turnLayout?: TurnSegmentLayout;
   turnTokenMeta?: TurnTokenMeta | null;
   runInspectorTrigger?: ReactNode;
   onInspectAttempt?: () => void;
-  editingPendingId?: string | null;
-  onEditPending?: (item: PendingInput) => void;
 }) {
+  const defaultCompanion = useCompanionIdentity();
+  const companion = companionProp ?? defaultCompanion;
   const mdLinkCtx = useContext(MdLinkContext);
   const surfaceSnap = useHtmlSurfaceSnapshot();
   const effectiveTaskId = taskId || mdLinkCtx.taskId;
@@ -588,66 +724,58 @@ export function Segments({
   const effectiveVoiceC2C = Boolean(isVoiceC2C);
   const effectiveHideProcess = Boolean(hideInlineProcess ?? (isPA || effectiveVoiceC2C));
   const effectiveRenderMsgAsSay = renderMsgAsSay ?? Boolean(effectiveVoiceC2C && !isNonHumanWakeup);
-  const effectiveVoiceChat = useMemo(
-    () =>
-      Boolean(
-        effectiveVoiceC2C ||
-          voiceMode ||
-          visible.some((s) => s.kind === 'input' && s.input.voiceMode === true),
-      ),
-    [effectiveVoiceC2C, voiceMode, visible],
-  );
-  const displaySegs = useMemo<readonly RenderableSegment[]>(() => {
-    if (renderSegs) return renderSegs;
-    if (!effectiveVoiceChat) return visible;
-    return buildVoiceTimelinePlan({
-      projectedSegs: visible,
-      isVoiceChat: true,
-      hasInitialHumanBubble: false,
-      initialPromptText: '',
-      initialStartedAt: 0,
-      initialVoiceMode: Boolean(voiceMode),
-      fusedPendingInputs: [],
-    }).renderSegs;
-  }, [renderSegs, effectiveVoiceChat, visible, voiceMode]);
   const lastBubbleKey = useMemo(() => {
     if (!(isPA || effectiveVoiceC2C) || !runInspectorTrigger) return '';
-    for (let i = displaySegs.length - 1; i >= 0; i--) {
-      const s = displaySegs[i];
+    for (let i = visible.length - 1; i >= 0; i--) {
+      const s = visible[i];
       if (s.kind === 'busReply' || s.kind === 'msg') return s.key;
     }
     return '';
-  }, [isPA, effectiveVoiceC2C, runInspectorTrigger, displaySegs]);
-  const { workByKey, lastWorkKey } = useMemo(() => {
-    const byKey = new Map<string, Extract<Segment, { kind: 'work' }>>();
-    let current: Extract<Segment, { kind: 'work' }> | null = null;
-    let lastKey = '';
-    for (const s of visible) {
-      if (s.kind === 'input') {
-        current = null;
-        continue;
-      }
-      if (s.kind !== 'work') continue;
-      if (!current) {
-        current = { ...s, items: [...s.items] };
-        byKey.set(s.key, current);
-        lastKey = s.key;
-      } else {
-        current.items.push(...s.items);
-        current.endedAt = s.endedAt;
-      }
-    }
-    return { workByKey: byKey, lastWorkKey: lastKey };
-  }, [visible]);
+  }, [isPA, effectiveVoiceC2C, runInspectorTrigger, visible]);
+  const { workByKey, lastWorkKey } = useMemo(
+    () => workMapProp ?? buildTurnWorkMap(visible),
+    [workMapProp, visible],
+  );
   const promotedInputKey = useMemo(() => {
     if (!promoteFirstInput) return '';
-    const first = displaySegs.find((s) => s.kind === 'input');
+    const first = visible.find((s) => s.kind === 'input');
     return first ? first.key : '';
-  }, [promoteFirstInput, displaySegs]);
+  }, [promoteFirstInput, visible]);
   const hasProcess = useMemo(
     () => Array.from(workByKey.values()).some((g) => g.items.length > 0) || (workByKey.size > 0 && live),
     [workByKey, live],
   );
+
+  const { dayBreakBefore, clusterMap } = useMemo(
+    () =>
+      turnLayoutProp ??
+      computeTurnSegmentLayout({
+        visible,
+        workByKey,
+        reply,
+        live,
+        hideInlineProcess: effectiveHideProcess,
+        renderMsgAsSay: effectiveRenderMsgAsSay,
+        attemptFinishedAt,
+        initialDayKey,
+        leadingUserTimestamp,
+        hasTrailingTypingBubble,
+      }),
+    [
+      turnLayoutProp,
+      visible,
+      workByKey,
+      reply,
+      live,
+      effectiveHideProcess,
+      effectiveRenderMsgAsSay,
+      attemptFinishedAt,
+      initialDayKey,
+      leadingUserTimestamp,
+      hasTrailingTypingBubble,
+    ],
+  );
+
   return (
     <>
       {!hasProcess && turnTokenMeta?.isAnomaly && (
@@ -659,7 +787,19 @@ export function Segments({
           {turnTokenMeta.text}
         </div>
       )}
-      {displaySegs.map((s) => {
+      {visible.map((s) => {
+        const dayBreakTs = dayBreakBefore.get(s.key);
+        const clusterMeta = clusterMap.get(s.key);
+        const wrapWithDate = (el: ReactNode) =>
+          dayBreakTs !== undefined ? (
+            <Fragment key={s.key}>
+              <DateDividerBar timestamp={dayBreakTs} />
+              {el}
+            </Fragment>
+          ) : (
+            <Fragment key={s.key}>{el}</Fragment>
+          );
+
         switch (s.kind) {
           case 'work': {
             if (effectiveHideProcess) return null;
@@ -679,94 +819,46 @@ export function Segments({
               />
             );
           }
-          case 'voiceInputGroup': {
-            const receiptState: 'sent' | 'read' = s.hasFusedPending ? 'sent' : 'read';
-            const hasFused = s.fusedPending.length > 0;
-            return (
-              <div
-                className={`it u${hasFused ? ' has-voice-pending-acts' : ''}`}
-                key={s.key}
-                data-input-id={s.inputIds[0]}
-                data-input-ids={s.inputIds.length > 1 ? s.inputIds.join(' ') : undefined}
-                data-pending-input-ids={hasFused ? s.fusedPending.map((p) => p.inputId).join(' ') : undefined}
-                data-voice-origin={s.voiceOrigin || effectiveVoiceC2C ? 'true' : undefined}
-              >
-                <div className="ub">
-                  {s.voiceOrigin && (
-                    <span className="voice-origin-ico" title="语音输入" aria-label="语音输入">
-                      <AudioLines size={12.5} strokeWidth={1.85} aria-hidden="true" />
-                    </span>
-                  )}
-                  {s.body}
-                </div>
-                <div className="umeta is-voice-meta">
-                  {hasFused && effectiveTaskId && (
-                    <VoicePendingActions
-                      taskId={effectiveTaskId}
-                      pendingItems={s.fusedPending}
-                      busy={live}
-                      displayOnly={displayOnly}
-                      editingId={editingPendingId}
-                      onEdit={onEditPending}
-                    />
-                  )}
-                  <span className="umeta-time mono">{hhmm(s.createdAt)}</span>
-                  <VoiceReadTick state={receiptState} />
-                </div>
-              </div>
-            );
-          }
           case 'input': {
-            const isPromotedPrimary = Boolean(promotedInputKey && s.key === promotedInputKey);
-            if (isPromotedPrimary) {
-              return (
-                <div
-                  className="it u"
-                  key={s.key}
-                  data-input-id={s.input.inputId}
-                  data-voice-origin={s.input.voiceMode ? 'true' : undefined}
-                >
-                  <div className="ub">
-                    {s.input.voiceMode && (
-                      <span className="voice-origin-ico" title="语音输入" aria-label="语音输入">
-                        <AudioLines size={12.5} strokeWidth={1.85} aria-hidden="true" />
-                      </span>
-                    )}
-                    {s.input.body}
-                  </div>
-                  <div className="umeta hover-meta">{hhmm(s.input.createdAt)}</div>
-                </div>
+            const pureUi = isPureUiSubmissionMessage(s.input.body);
+            if (pureUi) {
+              return wrapWithDate(
+                <PureUiSubmissionRail
+                  ui={pureUi}
+                  timestamp={s.input.createdAt}
+                  receiptState="read"
+                  inputId={s.input.inputId}
+                />,
               );
             }
-            return (
+            const isPromotedPrimary = Boolean(promotedInputKey && s.key === promotedInputKey);
+            const isVoiceStyled = Boolean(isPromotedPrimary || s.input.voiceMode || effectiveVoiceC2C);
+            const pos = clusterMeta?.pos ?? 'single';
+            return wrapWithDate(
               <div
-                className="it u u-injected"
-                key={s.key}
+                className={`it u ${clusterPosClass(pos)}${isVoiceStyled ? '' : ' u-injected'}`}
+                data-cluster-pos={pos}
                 data-input-id={s.input.inputId}
-                data-injected-state="injected"
-                data-inject-mechanism={s.input.mechanism || undefined}
+                data-injected-state={isVoiceStyled ? undefined : 'injected'}
+                data-inject-mechanism={isVoiceStyled ? undefined : s.input.mechanism || undefined}
                 data-voice-origin={s.input.voiceMode ? 'true' : undefined}
               >
                 <div className="ub">
-                  {s.input.voiceMode && (
-                    <span className="voice-origin-ico" title="语音输入" aria-label="语音输入">
-                      <AudioLines size={12.5} strokeWidth={1.85} aria-hidden="true" />
-                    </span>
-                  )}
-                  {s.input.body}
+                  <HumanBubbleInner
+                    rawText={s.input.body}
+                    voiceOrigin={Boolean(s.input.voiceMode)}
+                    timestamp={s.input.createdAt}
+                    receiptState="read"
+                    sourceId={s.input.inputId}
+                    onJumpToAnchor={onJumpToAnchor}
+                  />
                 </div>
-                <div className="umeta umeta-injected">
-                  <span className="umeta-time mono">{hhmm(s.input.createdAt)}</span>
-                  <span className="umeta-sep" aria-hidden="true">·</span>
-                  <span className="umeta-injected-mark">已并入</span>
-                </div>
-              </div>
+              </div>,
             );
           }
           case 'msg':
-            return (
+            return wrapWithDate(
               <MsgSegmentRow
-                key={s.key}
                 segment={s}
                 answer={s === reply}
                 isPA={isPA}
@@ -779,24 +871,28 @@ export function Segments({
                 taskId={effectiveTaskId}
                 streaming={live}
                 isLatestTurn={isLatestTurn}
-              />
+                clusterMeta={clusterMeta}
+                companion={companion}
+              />,
             );
           case 'busReply':
-            return (
+            return wrapWithDate(
               <BusReplyRow
-                key={s.key}
                 answer={s === reply}
                 segment={s}
                 isVoiceC2C={effectiveVoiceC2C}
                 voiceMode={voiceMode}
                 onJumpToAnchor={onJumpToAnchor}
                 fallbackSummary={jumpFallbackByEventId?.[s.eventId]}
+                quoteIndex={quoteIndex}
                 runTrigger={s.key === lastBubbleKey ? runInspectorTrigger : undefined}
                 onInspectAttempt={effectiveVoiceC2C ? onInspectAttempt : undefined}
                 taskId={effectiveTaskId}
                 streaming={live}
                 isLatestTurn={isLatestTurn}
-              />
+                clusterMeta={clusterMeta}
+                companion={companion}
+              />,
             );
           case 'compact':
             return (

@@ -588,3 +588,56 @@ test('per-task seenTasks storage isolates concurrent multi-tab writes and evicts
   assert.ok(capStorage.getItem(seenTaskStorageKey('tsk_old_1')));
   assert.equal(parseSeenTaskRecord(capStorage.getItem(seenTaskStorageKey('tsk_fresh_low_version')))?.w, 1);
 });
+
+test('seenEventSeq and seenEventId sync monotonically across devices, survive offline queue, and hydrate from bootstrap', async () => {
+  const storageA = new MemoryStorage();
+  const storageB = new MemoryStorage();
+  const hubEvents: Record<string, { seq: number; eventId?: string }> = {};
+  const sentBatches: SeenSyncWireEntry[][] = [];
+  let onlineA = false;
+
+  const clientA = createSeenSyncClient({
+    getStorage: () => storageA,
+    sendToHub: async (entries) => {
+      if (!onlineA) throw new Error('offline A');
+      sentBatches.push(entries);
+      for (const e of entries) {
+        if (e.seenEventSeq && e.seenEventSeq > (hubEvents[e.taskId]?.seq ?? 0)) {
+          hubEvents[e.taskId] = { seq: e.seenEventSeq, ...(e.seenEventId ? { eventId: e.seenEventId } : {}) };
+        }
+      }
+      return { seenTasks: {}, seenEvents: { ...hubEvents } };
+    },
+  });
+
+  // 1. Offline client A records seen event cursor -> persisted into pending queue and visible locally.
+  clientA.markLocalSeenEvent('tsk_ev', 42, 'ev_reply_42');
+  assert.deepEqual(clientA.getSeenEvents().tsk_ev, { seq: 42, eventId: 'ev_reply_42' });
+  assert.equal(sentBatches.length, 0);
+
+  // 2. Client A reconnects and flushes -> Hub stores { seq: 42, eventId: 'ev_reply_42' }.
+  onlineA = true;
+  await clientA.flushPending();
+  assert.equal(sentBatches.length, 1);
+  assert.deepEqual(sentBatches[0], [{ taskId: 'tsk_ev', seenEventSeq: 42, seenEventId: 'ev_reply_42' }]);
+  assert.deepEqual(hubEvents.tsk_ev, { seq: 42, eventId: 'ev_reply_42' });
+
+  // 3. Fresh Client B reconciles from bootstrap.seenEvents and never regresses on older remote events.
+  const clientB = createSeenSyncClient({
+    getStorage: () => storageB,
+    sendToHub: async () => ({ seenTasks: {}, seenEvents: { ...hubEvents } }),
+  });
+  await clientB.reconcileBootstrap('scope-ev', {
+    seenTasks: {},
+    seenEvents: { tsk_ev: { seq: 42, eventId: 'ev_reply_42' } },
+    activeTasks: [],
+    openInboxItems: [],
+  });
+  assert.deepEqual(clientB.getSeenEvents().tsk_ev, { seq: 42, eventId: 'ev_reply_42' });
+
+  // Older cursor does not regress; newer cursor advances.
+  clientB.ingestRemoteSeenEvents([{ taskId: 'tsk_ev', seq: 30, eventId: 'ev_old' }]);
+  assert.deepEqual(clientB.getSeenEvents().tsk_ev, { seq: 42, eventId: 'ev_reply_42' });
+  clientB.ingestRemoteSeenEvents([{ taskId: 'tsk_ev', seq: 88, eventId: 'ev_reply_88' }]);
+  assert.deepEqual(clientB.getSeenEvents().tsk_ev, { seq: 88, eventId: 'ev_reply_88' });
+});

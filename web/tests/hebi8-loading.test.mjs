@@ -324,21 +324,25 @@ test('Hebi8 keeps a pure C2C stream with explicit-link jump cards, hidden child_
   }
 });
 
-test('Hebi8 resolves replyTo anchors directly against existing data-input-id and data-attempt-id bubbles without network pagination', async () => {
+test('Hebi8 suppresses adjacent replyTo bars (smart_non_adjacent) and resolves non-adjacent replyTo anchors against data-input-id and data-attempt-id without network pagination', async () => {
   const { client, host, root } = streamView();
   document.body.appendChild(host);
   const tl = streamTimeline({
     task: makeTask({ taskId: 'tsk-anchor', projectId: '_pa', title: 'Hebi8' }),
     attempts: [
-      streamAttempt({ attemptId: 'att-anchor-1', taskId: 'tsk-anchor', projectId: '_pa', attemptNo: 1, promptText: '第一条人类消息', state: 'succeeded', startedAt: 1000, finishedAt: 3000 }),
+      streamAttempt({ attemptId: 'att-anchor-1', taskId: 'tsk-anchor', projectId: '_pa', attemptNo: 1, promptText: '第一条人类消息', state: 'succeeded', startedAt: 1000, finishedAt: 4000 }),
     ],
     inTurnInputs: [
       { inputId: 'inp-mid-1', attemptId: 'att-anchor-1', seq: 2, createdAt: 1500, body: '中途补充一句' },
     ],
     recentAttemptRaw: {
       'att-anchor-1': [
-        streamMessage({ seq: 1, eventId: 'ev-say-att', taskId: 'tsk-anchor', attemptId: 'att-anchor-1', projectId: '_pa', payload: { source: 'bus_say', replyTo: 'att-anchor-1', text: '回应首条' }, createdAt: 1200 }),
-        streamMessage({ seq: 3, eventId: 'ev-say-inp', taskId: 'tsk-anchor', attemptId: 'att-anchor-1', projectId: '_pa', payload: { source: 'bus_say', replyTo: 'inp-mid-1', phase: 'final_answer', text: '回应插话' }, createdAt: 2000 }),
+        // Immediately adjacent to att-anchor-1 -> smart_non_adjacent suppresses redundant quote bar.
+        streamMessage({ seq: 1, eventId: 'ev-say-adj', taskId: 'tsk-anchor', attemptId: 'att-anchor-1', projectId: '_pa', payload: { source: 'bus_say', replyTo: 'att-anchor-1', text: '紧邻回应首条' }, createdAt: 1200 }),
+        // Non-adjacent to att-anchor-1 (ev-say-adj & inp-mid-1 intervened) -> renders TG inline quote bar.
+        streamMessage({ seq: 3, eventId: 'ev-say-att', taskId: 'tsk-anchor', attemptId: 'att-anchor-1', projectId: '_pa', payload: { source: 'bus_say', replyTo: 'att-anchor-1', text: '跨条回应首条' }, createdAt: 2000 }),
+        // Non-adjacent to inp-mid-1 (ev-say-att intervened) -> renders TG inline quote bar.
+        streamMessage({ seq: 4, eventId: 'ev-say-inp', taskId: 'tsk-anchor', attemptId: 'att-anchor-1', projectId: '_pa', payload: { source: 'bus_say', replyTo: 'inp-mid-1', phase: 'final_answer', text: '跨条回应插话' }, createdAt: 2600 }),
       ],
     },
     attemptRawComplete: { 'att-anchor-1': true },
@@ -355,8 +359,12 @@ test('Hebi8 resolves replyTo anchors directly against existing data-input-id and
     await act(async () => {
       root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-anchor', tl, boot: hebi8Boot({ snapshotSeq: 100 }), displayOnly: true })));
     });
-    const anchors = [...host.querySelectorAll('.bus-reply-anchor')];
+    expect(host.querySelector('[data-event-id="ev-say-adj"] .bubble-quote-bar')).toBeNull();
+    const anchors = [...host.querySelectorAll('.bubble-quote-bar.bus-reply-anchor')];
     expect(anchors).toHaveLength(2);
+    expect(anchors[0].textContent).toContain('你');
+    expect(anchors[0].textContent).toContain('第一条人类消息');
+    expect(anchors[1].textContent).toContain('中途补充一句');
     await act(async () => anchors[0].click());
     await act(async () => anchors[1].click());
     expect(rawSpy).not.toHaveBeenCalled();

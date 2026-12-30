@@ -1153,7 +1153,13 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 		}
 		if !shouldReadAfterWake {
 			unlockPost()
-			writeJSON(w, http.StatusOK, busReadMessagesResponse{Messages: []busDirectMessage{}})
+			emptyResp := busReadMessagesResponse{Messages: []busDirectMessage{}}
+			if r.Context().Err() == nil {
+				if ur, uErr := s.store.GetTaskHumanReadStatus(r.Context(), req.CallerTaskID); uErr == nil && ur != "" {
+					emptyResp.UserRead = ur
+				}
+			}
+			writeJSON(w, http.StatusOK, emptyResp)
 			return
 		}
 		pass, errStatus, errCode, err = s.readBusMessagesOnce(r.Context(), req, reqMsgID, true)
@@ -1175,6 +1181,9 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 	}
 
 	resp := pass.resp
+	if ur, uErr := s.store.GetTaskHumanReadStatus(r.Context(), req.CallerTaskID); uErr == nil && ur != "" {
+		resp.UserRead = ur
+	}
 	receipts := pass.receipts
 	if req.DeferAck || len(receipts) == 0 {
 		resp.Receipts = receipts

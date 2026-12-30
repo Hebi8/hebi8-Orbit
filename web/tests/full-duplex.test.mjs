@@ -142,7 +142,8 @@ test('Segments splits work blocks across injected human input and marks mid-turn
   const injected = host.querySelector('[data-input-id="inp_1"]');
   expect(injected.dataset.injectedState).toBe('injected');
   expect(injected.dataset.injectMechanism).toBe('agy_hook');
-  expect(injected.textContent).toContain('已并入');
+  expect(injected.textContent).not.toContain('已并入');
+  expect(injected.querySelector('[data-read-receipt="read"]')).not.toBeNull();
 
   const spoken = host.querySelector('[data-event-id="ev_b1"]');
   expect(spoken.dataset.duplexRail).toBe('spoken');

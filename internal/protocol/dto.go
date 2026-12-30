@@ -208,20 +208,22 @@ type InboxItemView struct {
 
 // BootstrapResponse is captured in a single read-only SQLite transaction.
 type BootstrapResponse struct {
-	WorkspaceName   string             `json:"workspaceName,omitempty"`
-	Setup           *SetupStatusView   `json:"setup,omitempty"`
-	VoiceSettings   *VoiceSettingsView `json:"voiceSettings,omitempty"`
-	Hebi8MainTaskID string             `json:"hebi8MainTaskId,omitempty"`
-	Projects        []ProjectView                     `json:"projects"`
-	Machines        []MachineView                     `json:"machines"`
-	AgentDefaults   map[string]GlobalAgentDefaultView `json:"agentDefaults,omitempty"`
-	OpenInboxItems  []InboxItemView                   `json:"openInboxItems"`
-	ActiveTasks     []TaskSummary      `json:"activeTasks"`
-	SeenTasks       map[string]int64   `json:"seenTasks,omitempty"`
-	PAThreads       []PAThread         `json:"paThreads"`
-	PAState         PAStateView        `json:"paState"`
-	BusEnabled      *bool              `json:"busEnabled,omitempty"`
-	SnapshotSeq     int64              `json:"snapshotSeq"`
+	WorkspaceName     string                            `json:"workspaceName,omitempty"`
+	Setup             *SetupStatusView                  `json:"setup,omitempty"`
+	VoiceSettings     *VoiceSettingsView                `json:"voiceSettings,omitempty"`
+	CompanionSettings *CompanionSettingsView            `json:"companionSettings,omitempty"`
+	Hebi8MainTaskID   string                            `json:"hebi8MainTaskId,omitempty"`
+	Projects          []ProjectView                     `json:"projects"`
+	Machines          []MachineView                     `json:"machines"`
+	AgentDefaults     map[string]GlobalAgentDefaultView `json:"agentDefaults,omitempty"`
+	OpenInboxItems    []InboxItemView                   `json:"openInboxItems"`
+	ActiveTasks       []TaskSummary                     `json:"activeTasks"`
+	SeenTasks         map[string]int64                  `json:"seenTasks,omitempty"`
+	SeenEvents        map[string]SeenEventCursor        `json:"seenEvents,omitempty"`
+	PAThreads         []PAThread                        `json:"paThreads"`
+	PAState           PAStateView                       `json:"paState"`
+	BusEnabled        *bool                             `json:"busEnabled,omitempty"`
+	SnapshotSeq       int64                             `json:"snapshotSeq"`
 }
 
 // BlobManifestItem references a content-addressed attachment blob.
@@ -427,6 +429,8 @@ type ChildTaskView struct {
 	Version              int64       `json:"version"`
 	ReadyVersion         int64       `json:"readyVersion"`
 	SeenReadyVersion     int64       `json:"seenReadyVersion,omitempty"`
+	SeenEventSeq         int64       `json:"seenEventSeq,omitempty"`
+	SeenEventID          string      `json:"seenEventId,omitempty"`
 	HumanSubscribed      bool        `json:"humanSubscribed,omitempty"`
 	HumanUnread          bool        `json:"humanUnread,omitempty"`
 	HumanNotifySeq       int64       `json:"humanNotifySeq,omitempty"`
@@ -552,6 +556,8 @@ type TaskSummary struct {
 	Version               int64         `json:"version"`
 	ReadyVersion          int64         `json:"readyVersion"`
 	SeenReadyVersion      int64         `json:"seenReadyVersion,omitempty"`
+	SeenEventSeq          int64         `json:"seenEventSeq,omitempty"`
+	SeenEventID           string        `json:"seenEventId,omitempty"`
 	HumanSubscribed       bool          `json:"humanSubscribed,omitempty"`
 	HumanUnread           bool          `json:"humanUnread,omitempty"`
 	HumanNotifySeq        int64         `json:"humanNotifySeq,omitempty"`

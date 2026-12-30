@@ -19,7 +19,7 @@ import {
 import { navigate, paths, pipelineViews } from '../lib/router';
 import { useImeGuard } from '../lib/ime';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
-import { PAIcon } from './Icons';
+import { CompanionAvatar, useCompanionIdentity } from './CompanionIdentity';
 import { BriefView, usePABrief } from './PAViews';
 import { StatusMark } from './StatusMark';
 
@@ -40,7 +40,9 @@ export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
   const resting = useResting();
   const ready = useContext(WorkspaceReady);
   const toggleTheme = useWorkbenchStore((s) => s.toggleTheme);
+  const openSettings = useWorkbenchStore((s) => s.openSettings);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
+  const companion = useCompanionIdentity(boot);
   const [q, setQ] = useState('');
   const [act, setAct] = useState(0);
   const [out, setOut] = useState<Out>(null);
@@ -84,9 +86,9 @@ export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
     if (k && ready && !resting) {
       list.push({
         key: 'ask',
-        group: 'Hebi8',
-        icon: <PAIcon />,
-        label: `问 Hebi8：${q.trim()}`,
+        group: companion.displayName,
+        icon: <CompanionAvatar sha256={companion.avatarSha256} name={companion.displayName} size={14} />,
+        label: `问 ${companion.displayName}：${q.trim()}`,
         trail: <span className="d">↵</span>,
         run: () => {
           if (!askHebi8.isPending) {
@@ -110,7 +112,7 @@ export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
         t.projectId === SCRATCH_PROJECT_ID
           ? '自由 Chat'
           : t.projectId === PA_PROJECT_ID
-            ? 'Hebi8'
+            ? companion.displayName
             : boot.projects.find((p) => p.projectId === t.projectId)?.displayName ?? t.projectId;
       list.push({
         key: `t:${t.taskId}`,
@@ -137,22 +139,36 @@ export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
       { key: 'brief', group: '动作', icon: <Zap size={14} strokeWidth={1.6} />, label: '今日摘要', run: () => brief.mutate() },
       { key: 'new', group: '动作', icon: <Plus size={14} strokeWidth={1.6} />, label: '新建线程', trail: <span className="d">⌘N</span>, run: () => go(paths.newThread()) },
       { key: 'home', group: '动作', icon: <LayoutGrid size={14} strokeWidth={1.6} />, label: '总览', run: () => go(paths.home()) },
-      { key: 'pa', group: '动作', icon: <PAIcon />, label: 'Hebi8', run: () => go(paths.hebi8()) },
+      { key: 'pa', group: '动作', icon: <CompanionAvatar sha256={companion.avatarSha256} name={companion.displayName} size={14} />, label: companion.displayName, run: () => go(paths.hebi8()) },
       { key: 'artifacts', group: '动作', icon: <Layers size={14} strokeWidth={1.6} />, label: '产物', run: () => go(paths.artifacts()) },
       ...pipelineViews.map(([view, label]) => ({
         key: 'pipeline-' + view, group: '动作', icon: <WorkbenchIcon name="Pipelines" size={15} />,
         label: '管道 · ' + label, run: () => go(paths.pipelines(view)),
       })),
       { key: 'archived', group: '动作', icon: <WorkbenchIcon name="Archive" size={14} />, label: '已归档会话', run: () => go(paths.archived()) },
-      { key: 'settings', group: '动作', icon: <SlidersHorizontal size={14} strokeWidth={1.6} />, label: '网络与机器设置', run: () => go(paths.settings()) },
+      {
+        key: 'settings',
+        group: '动作',
+        icon: <SlidersHorizontal size={14} strokeWidth={1.6} />,
+        label: '设置',
+        trail: <span className="d">⌘,</span>,
+        run: () => {
+          setOpen(false);
+          openSettings();
+        },
+      },
       { key: 'theme', group: '动作', icon: <SunMoon size={14} strokeWidth={1.6} />, label: '切换深 / 浅色', run: () => toggleTheme() },
     ];
-    list.push(...actions.filter((a) => match(a.label)));
+    list.push(
+      ...actions.filter((a) =>
+        match(a.key === 'pa' ? `${a.label} hebi8` : a.key === 'settings' ? `${a.label} 网络与机器设置` : a.label),
+      ),
+    );
 
     return list;
     // chat/brief mutate fns are stable per hook instance
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, boot, tasksBy, inboxByTask, seenTasks, ready, resting]);
+  }, [q, boot, tasksBy, inboxByTask, seenTasks, ready, resting, companion]);
 
   useEffect(() => setAct(0), [q]);
   const groups: string[] = [];
@@ -163,11 +179,11 @@ export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
       <div className="scrim" onClick={() => setOpen(false)} />
       <section className="cmdk" role="dialog" aria-label="全局快唤">
         <div className="ck-in">
-          <PAIcon />
+          <CompanionAvatar sha256={companion.avatarSha256} name={companion.displayName} size={15} />
           <input
             ref={inputRef}
             value={q}
-            placeholder="跳线程、搜项目，或问 Hebi8…"
+            placeholder={`跳线程、搜项目，或问 ${companion.displayName}…`}
             onChange={(e) => setQ(e.target.value)}
             {...ime.compositionProps}
             onKeyDown={(e) => {
@@ -192,7 +208,7 @@ export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
             {askHebi8.isPending || brief.isPending ? (
               <div className="running">
                 <span className="spin" />
-                <span className="shim">{brief.isPending ? '汇总中…' : '正在发送给 Hebi8…'}</span>
+                <span className="shim">{brief.isPending ? '汇总中…' : `正在发送给 ${companion.displayName}…`}</span>
               </div>
             ) : out?.kind === 'brief' ? (
               <BriefView brief={out.res} projects={boot.projects} />
@@ -200,7 +216,7 @@ export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
             {out && (
               <div style={{ marginTop: 10 }}>
                 <button type="button" className="btn" onClick={() => go(paths.hebi8())}>
-                  在 Hebi8 页继续 <ArrowUpRight size={12} strokeWidth={1.6} />
+                  在 {companion.displayName} 页继续 <ArrowUpRight size={12} strokeWidth={1.6} />
                 </button>
               </div>
             )}

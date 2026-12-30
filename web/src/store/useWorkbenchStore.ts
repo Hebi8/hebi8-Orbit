@@ -1,12 +1,21 @@
 import { create } from 'zustand';
-import type { DesktopUpdatePendingState } from '../pages/settings/settingsHelpers';
-import type { AgentAuthSessionView, BootstrapResponse, IDEScheme, ReleaseInfo, VoiceSettingsView } from '../generated/protocol';
+import type { DesktopUpdatePendingState, SettingsSectionId } from '../pages/settings/settingsHelpers';
+import type {
+  AgentAuthSessionView,
+  BootstrapResponse,
+  CompanionSettingsView,
+  IDEScheme,
+  ReleaseInfo,
+  VoiceSettingsView,
+} from '../generated/protocol';
 import {
   createSeenSyncClient,
   parsePendingSeenTaskKey,
   parseSeenTaskKey,
   parseSeenTaskRecord,
+  type SeenEventCursor,
   type SeenFlushOptions,
+  type SeenSyncHubResponse,
   type SeenSyncWireEntry,
   type SeenTaskEntry,
 } from '../lib/seenStorage';
@@ -33,6 +42,13 @@ export interface ReviewState {
   /** Optional specific artifact locator/id (e.g. 'ryugi:<bindingId>' or 'blob:<sha>:<path>') when tab === 'art'. */
   artifactId?: string;
   codeScope?: ReviewCodeScope;
+}
+
+export interface SettingsModalState {
+  open: boolean;
+  section?: SettingsSectionId;
+  machineId?: string;
+  check?: boolean;
 }
 
 export interface FilePreviewState {
@@ -167,6 +183,7 @@ interface WorkbenchState {
   theme: ThemeMode;
   orbitLocale: OrbitLocale;
   voiceSettings: VoiceSettingsView | null;
+  companionSettings: CompanionSettingsView | null;
   desktopNotificationsEnabled: boolean;
   curfewCutoff: CurfewCutoff;
   curfewActive: boolean;
@@ -178,6 +195,7 @@ interface WorkbenchState {
   mobileNavOpen: boolean;
   cmdkOpen: boolean;
   machinesOpen: boolean;
+  settingsModal: SettingsModalState;
   review: ReviewState | null;
   filePreview: FilePreviewState | null;
   reviewRatios: Record<ReviewTab, number>;
@@ -207,12 +225,14 @@ interface WorkbenchState {
   failoverBannerDismissedKey: string | null;
   promptCache: Record<string, string>;
   seenTasks: Record<string, number>;
+  seenEvents: Record<string, SeenEventCursor>;
   deselectedAnnotations: Record<string, string[]>;
   toast: ToastState | null;
 
   toggleTheme: () => void;
   setOrbitLocale: (locale: OrbitLocale) => void;
   setVoiceSettings: (settings: VoiceSettingsView | null) => void;
+  setCompanionSettings: (settings: CompanionSettingsView | null) => void;
   setDesktopNotificationsEnabled: (enabled: boolean) => void;
   setCurfewCutoff: (cutoff: CurfewCutoff) => void;
   toggleSidebar: () => void;
@@ -221,6 +241,8 @@ interface WorkbenchState {
   setMobileNavOpen: (open: boolean) => void;
   setCmdkOpen: (open: boolean) => void;
   setMachinesOpen: (open: boolean) => void;
+  openSettings: (opts?: { section?: SettingsSectionId; machineId?: string; check?: boolean }) => void;
+  closeSettings: () => void;
   openReview: (
     tab: ReviewTab,
     taskId: string,
@@ -264,10 +286,16 @@ interface WorkbenchState {
   rememberPrompt: (key: string, body: string) => void;
   markTaskSeen: (taskId: string, watermark: number) => void;
   markTasksSeen: (entries: ReadonlyArray<SeenTaskEntry>) => void;
+  markTaskSeenEvent: (taskId: string, seq: number, eventId?: string) => void;
   ingestRemoteSeenTasks: (entries: ReadonlyArray<SeenTaskEntry> | Readonly<Record<string, number>>) => void;
-  reconcileConfirmedBootstrapSeen: (boot: Pick<BootstrapResponse, 'workspaceName' | 'setup' | 'seenTasks' | 'activeTasks' | 'openInboxItems'>) => Promise<void>;
+  ingestRemoteSeenEvents: (
+    entries: ReadonlyArray<{ taskId: string; seq: number; eventId?: string }> | Readonly<Record<string, SeenEventCursor>>,
+  ) => void;
+  reconcileConfirmedBootstrapSeen: (
+    boot: Pick<BootstrapResponse, 'workspaceName' | 'setup' | 'seenTasks' | 'seenEvents' | 'activeTasks' | 'openInboxItems'>,
+  ) => Promise<void>;
   flushPendingSeenSync: (opts?: SeenFlushOptions) => Promise<boolean>;
-  syncSeenTaskFromStorage: (taskId: string, watermark: number) => void;
+  syncSeenTaskFromStorage: (taskId: string, watermark: number, seenEventSeq?: number, seenEventId?: string) => void;
   toggleAnnotationSelected: (taskId: string, annotationId: string, selected: boolean) => void;
   clearDeselectedAnnotations: (taskId: string) => void;
   showToast: (text: string, tone?: 'info' | 'err', action?: ToastAction) => void;
@@ -275,10 +303,12 @@ interface WorkbenchState {
 }
 
 let toastSeq = 0;
-let seenSyncTransport: ((entries: SeenSyncWireEntry[], flushOpts?: SeenFlushOptions) => Promise<Record<string, number>>) | undefined;
+let seenSyncTransport:
+  | ((entries: SeenSyncWireEntry[], flushOpts?: SeenFlushOptions) => Promise<Record<string, number> | SeenSyncHubResponse>)
+  | undefined;
 
 export function registerSeenSyncTransport(
-  fn: (entries: SeenSyncWireEntry[], flushOpts?: SeenFlushOptions) => Promise<Record<string, number>>,
+  fn: (entries: SeenSyncWireEntry[], flushOpts?: SeenFlushOptions) => Promise<Record<string, number> | SeenSyncHubResponse>,
 ) {
   seenSyncTransport = fn;
 }
@@ -289,8 +319,8 @@ const seenSyncClient = createSeenSyncClient({
     if (!seenSyncTransport) throw new Error('seen sync transport not ready');
     return seenSyncTransport(entries, flushOpts);
   },
-  onChange: (nextSeen) => {
-    useWorkbenchStore.setState({ seenTasks: nextSeen });
+  onChange: (nextSeen, nextSeenEvents) => {
+    useWorkbenchStore.setState({ seenTasks: nextSeen, seenEvents: nextSeenEvents });
   },
 });
 
@@ -300,6 +330,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   theme: initialTheme,
   orbitLocale: initialLocale,
   voiceSettings: null,
+  companionSettings: null,
   desktopNotificationsEnabled: initialDesktopNotifications,
   curfewCutoff: initialCutoff,
   curfewActive: isCurfewActive(initialCutoff),
@@ -311,6 +342,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   mobileNavOpen: false,
   cmdkOpen: false,
   machinesOpen: false,
+  settingsModal: { open: false },
   review: null,
   filePreview: null,
   reviewRatios: {
@@ -349,6 +381,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   failoverBannerDismissedKey: null,
   promptCache: readJSON<Record<string, string>>(PROMPT_CACHE_KEY, {}),
   seenTasks: seenSyncClient.getSeenTasks(),
+  seenEvents: seenSyncClient.getSeenEvents(),
   deselectedAnnotations: {},
   toast: null,
 
@@ -365,6 +398,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({ orbitLocale: next });
   },
   setVoiceSettings: (voiceSettings) => set({ voiceSettings }),
+  setCompanionSettings: (companionSettings) => set({ companionSettings }),
   setDesktopNotificationsEnabled: (enabled) => {
     writeLS(ORBIT_DESKTOP_NOTIFICATIONS_KEY, enabled ? '1' : '0');
     set({ desktopNotificationsEnabled: enabled });
@@ -391,6 +425,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({ cmdkOpen: open, machinesOpen: false, ...(open ? { mobileNavOpen: false } : {}) });
   },
   setMachinesOpen: (open) => set({ machinesOpen: open }),
+  openSettings: (opts) =>
+    set({
+      settingsModal: {
+        open: true,
+        ...(opts?.section ? { section: opts.section } : {}),
+        ...(opts?.machineId ? { machineId: opts.machineId } : {}),
+        ...(opts?.check ? { check: true } : {}),
+      },
+      cmdkOpen: false,
+      machinesOpen: false,
+      mobileNavOpen: false,
+    }),
+  closeSettings: () => set({ settingsModal: { open: false } }),
   openReview: (tab, taskId, deliveryId, artifactId, codeScope) =>
     set({
       review: {
@@ -612,28 +659,45 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   markTasksSeen: (entries) => {
     if (!entries || entries.length === 0) return;
     const next = seenSyncClient.markLocalSeen(entries);
-    if (next !== get().seenTasks) {
-      set({ seenTasks: next });
+    const nextEvents = seenSyncClient.getSeenEvents();
+    if (next !== get().seenTasks || nextEvents !== get().seenEvents) {
+      set({ seenTasks: next, seenEvents: nextEvents });
+    }
+  },
+  markTaskSeenEvent: (taskId, seq, eventId) => {
+    if (!taskId || !Number.isFinite(seq) || seq <= 0) return;
+    const nextEvents = seenSyncClient.markLocalSeenEvent(taskId, seq, eventId);
+    if (nextEvents !== get().seenEvents) {
+      set({ seenEvents: nextEvents });
     }
   },
   ingestRemoteSeenTasks: (entries) => {
     const next = seenSyncClient.ingestRemoteSeen(entries);
-    if (next !== get().seenTasks) {
-      set({ seenTasks: next });
+    const nextEvents = seenSyncClient.getSeenEvents();
+    if (next !== get().seenTasks || nextEvents !== get().seenEvents) {
+      set({ seenTasks: next, seenEvents: nextEvents });
+    }
+  },
+  ingestRemoteSeenEvents: (entries) => {
+    const nextEvents = seenSyncClient.ingestRemoteSeenEvents(entries);
+    if (nextEvents !== get().seenEvents) {
+      set({ seenEvents: nextEvents });
     }
   },
   reconcileConfirmedBootstrapSeen: async (boot) => {
     const scope = boot.setup?.discoveryId || boot.workspaceName || 'default';
     const next = await seenSyncClient.reconcileBootstrap(scope, boot);
-    if (next !== get().seenTasks) {
-      set({ seenTasks: next });
+    const nextEvents = seenSyncClient.getSeenEvents();
+    if (next !== get().seenTasks || nextEvents !== get().seenEvents) {
+      set({ seenTasks: next, seenEvents: nextEvents });
     }
   },
   flushPendingSeenSync: (opts) => seenSyncClient.flushPending(opts),
-  syncSeenTaskFromStorage: (taskId, watermark) => {
-    const next = seenSyncClient.ingestStorageObservation(taskId, watermark);
-    if (next !== get().seenTasks) {
-      set({ seenTasks: next });
+  syncSeenTaskFromStorage: (taskId, watermark, seenEventSeq, seenEventId) => {
+    const next = seenSyncClient.ingestStorageObservation(taskId, watermark, seenEventSeq, seenEventId);
+    const nextEvents = seenSyncClient.getSeenEvents();
+    if (next !== get().seenTasks || nextEvents !== get().seenEvents) {
+      set({ seenTasks: next, seenEvents: nextEvents });
     }
   },
   toggleAnnotationSelected: (taskId, annotationId, selected) =>
@@ -719,7 +783,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
     if (!taskId || e.newValue === null) return;
     const rec = parseSeenTaskRecord(e.newValue);
     if (rec) {
-      useWorkbenchStore.getState().syncSeenTaskFromStorage(taskId, rec.w);
+      useWorkbenchStore.getState().syncSeenTaskFromStorage(taskId, rec.w, rec.es, rec.ei);
     }
   });
 }

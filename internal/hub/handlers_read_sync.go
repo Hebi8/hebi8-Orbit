@@ -30,5 +30,8 @@ func (s *Server) handleMarkTasksSeen(w http.ResponseWriter, r *http.Request) {
 	if res.Event != nil {
 		s.broker.Broadcast(*res.Event)
 	}
+	if len(res.ExtraEvents) > 0 {
+		s.broker.Broadcast(res.ExtraEvents...)
+	}
 	writeJSON(w, http.StatusOK, res.Response)
 }

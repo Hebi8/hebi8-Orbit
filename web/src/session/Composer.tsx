@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Check, MessageSquare, Pencil, X } from 'lucide-react';
+import { Check, Pencil } from 'lucide-react';
 import type {
   AgentModeOption,
   AgentProbe,
@@ -25,6 +25,7 @@ import { updateTaskMCPsSerialized, useTaskMCPsPending } from '../hooks/queries';
 import { STAGE2_LABELS, shouldArmStoppingForAttempt } from '../lib/commandReceipts';
 import { composerDrafts } from '../lib/drafts';
 import { SendUpIcon, StopSquareIcon } from '../components/Icons';
+import { useCompanionIdentity } from '../components/CompanionIdentity';
 import { TaskRefChips } from '../components/TaskRefPicker';
 import {
   defaultModeFor,
@@ -47,7 +48,12 @@ import {
   toggleMCPName,
 } from '../lib/mcp';
 import {
-  formatStagedOrbitUiAdjustments,
+  composeHumanPromptWithBlocks,
+  reviewPointsStore,
+  useStagedReviewPoints,
+  type StagedReviewPoint,
+} from '../lib/humanPromptBlocks';
+import {
   orbitUiStore,
   useStagedOrbitUiAdjustments,
   type StagedOrbitUiAdjustment,
@@ -66,6 +72,7 @@ import {
   runningComposerPlaceholder,
   type RunningSendMode,
 } from './RunningActionControls';
+import { ComposerAttachChips } from './TimelineContextBars';
 
 export { useComposerAutoGrow, type ComposerIndicatorMode };
 
@@ -299,6 +306,7 @@ function SessionComposer({
     () => composerDrafts.get(draftKey),
   );
   const stagedUi = useStagedOrbitUiAdjustments(task.taskId);
+  const stagedReviewPoints = useStagedReviewPoints(task.taskId);
   const [editText, setEditText] = useState('');
   const text = editing ? editText : draft.text;
   const refIds = draft.refIds;
@@ -561,6 +569,7 @@ function SessionComposer({
       verifiedSite?: boolean;
       verifiedAttemptId?: string;
       stagedUiSnapshot?: readonly StagedOrbitUiAdjustment[];
+      stagedReviewSnapshot?: readonly StagedReviewPoint[];
     }) => {
       return api.followup(v.submittedTaskId, {
         message: v.message,
@@ -582,6 +591,9 @@ function SessionComposer({
         composerDrafts.clear(v.submittedTaskId);
         if (v.stagedUiSnapshot && v.stagedUiSnapshot.length > 0) {
           orbitUiStore.clearStaged(v.submittedTaskId);
+        }
+        if (v.stagedReviewSnapshot && v.stagedReviewSnapshot.length > 0) {
+          reviewPointsStore.clear(v.submittedTaskId);
         }
       }
       if (activeTaskIdRef.current === v.submittedTaskId) {
@@ -606,7 +618,13 @@ function SessionComposer({
           return { ...tl, pendingInputs: [...tl.pendingInputs, input] };
         });
       }
-      return { submitted, stagedUiSnapshot: v.stagedUiSnapshot, inputId, key };
+      return {
+        submitted,
+        stagedUiSnapshot: v.stagedUiSnapshot,
+        stagedReviewSnapshot: v.stagedReviewSnapshot,
+        inputId,
+        key,
+      };
     },
     onSuccess: (res, v, optimistic) => {
       if (res.attempt) remember(`att:${res.attempt.attemptId}`, v.message);
@@ -653,6 +671,9 @@ function SessionComposer({
         if (optimistic.stagedUiSnapshot && optimistic.stagedUiSnapshot.length > 0) {
           orbitUiStore.restoreStaged(v.submittedTaskId, optimistic.stagedUiSnapshot);
         }
+        if (optimistic.stagedReviewSnapshot && optimistic.stagedReviewSnapshot.length > 0) {
+          reviewPointsStore.restore(v.submittedTaskId, optimistic.stagedReviewSnapshot);
+        }
       }
       if (v.voiceStream?.stage !== 'prefix') {
         toast(errMsg(e), 'err');
@@ -671,6 +692,7 @@ function SessionComposer({
       verifiedSite?: boolean;
       verifiedAttemptId?: string;
       stagedUiSnapshot?: readonly StagedOrbitUiAdjustment[];
+      stagedReviewSnapshot?: readonly StagedReviewPoint[];
     }) =>
       api.dispatchAnnotations(v.submittedTaskId, {
         annotationIds: v.ids,
@@ -684,7 +706,10 @@ function SessionComposer({
       if (v.stagedUiSnapshot && v.stagedUiSnapshot.length > 0) {
         orbitUiStore.clearStaged(v.submittedTaskId);
       }
-      return { submitted, stagedUiSnapshot: v.stagedUiSnapshot };
+      if (v.stagedReviewSnapshot && v.stagedReviewSnapshot.length > 0) {
+        reviewPointsStore.clear(v.submittedTaskId);
+      }
+      return { submitted, stagedUiSnapshot: v.stagedUiSnapshot, stagedReviewSnapshot: v.stagedReviewSnapshot };
     },
     onSuccess: (res, v, ctx) => {
       clearDeselected(v.submittedTaskId);
@@ -699,6 +724,9 @@ function SessionComposer({
     onError: (e, v, ctx) => {
       if (ctx?.stagedUiSnapshot && ctx.stagedUiSnapshot.length > 0) {
         orbitUiStore.restoreStaged(v.submittedTaskId, ctx.stagedUiSnapshot);
+      }
+      if (ctx?.stagedReviewSnapshot && ctx.stagedReviewSnapshot.length > 0) {
+        reviewPointsStore.restore(v.submittedTaskId, ctx.stagedReviewSnapshot);
       }
       toast(errMsg(e), 'err');
     },
@@ -746,7 +774,8 @@ function SessionComposer({
   const hasAnnotations = !editing && openAnnotations.length > 0;
   const hasMediaAttachments = !editing && mediaAttachments.length > 0;
   const hasStagedUi = !editing && stagedUi.length > 0;
-  const hasPayload = !uploading && (!!text.trim() || hasAnnotations || hasMediaAttachments || hasStagedUi);
+  const hasReviewPoints = !editing && stagedReviewPoints.length > 0;
+  const hasPayload = !uploading && (!!text.trim() || hasAnnotations || hasMediaAttachments || hasStagedUi || hasReviewPoints);
   const canInjectInTurn = !hasAnnotations && !hasMediaAttachments && !refIds.length &&
     !hasAdapterChange && !hasModelChange && !hasEffortChange && !hasModeChange &&
     !mcpUpdating && !hasRunningMcpMismatch;
@@ -774,10 +803,8 @@ function SessionComposer({
       return;
     }
     const stagedUiSnapshot = orbitUiStore.getStaged(submittedTaskId);
-    const stagedUiBlock = formatStagedOrbitUiAdjustments(stagedUiSnapshot);
-    const composedMessage = stagedUiBlock
-      ? (msg ? `${msg}\n\n${stagedUiBlock}` : stagedUiBlock)
-      : msg;
+    const stagedReviewSnapshot = reviewPointsStore.getStaged(submittedTaskId);
+    const composedMessage = composeHumanPromptWithBlocks(msg, stagedUiSnapshot, stagedReviewSnapshot);
     const mode: FollowupMode = busy
       ? (explicitMode ?? (isPA ? (canInjectInTurn ? 'inject' : 'queue') : resolveRunningFollowupMode(runningSendMode, canInjectInTurn)))
       : 'queue';
@@ -791,6 +818,7 @@ function SessionComposer({
       verifiedSite: needsVerifyGate ? true : undefined,
       verifiedAttemptId: needsVerifyGate ? needsVerifyAttemptId : undefined,
       stagedUiSnapshot: stagedUiSnapshot.length > 0 ? stagedUiSnapshot : undefined,
+      stagedReviewSnapshot: stagedReviewSnapshot.length > 0 ? stagedReviewSnapshot : undefined,
     };
     if (hasAnnotations) {
       dispatchAnns.mutate({ ...submission, ids: openAnnotations.map((a) => a.annotationId) });
@@ -907,11 +935,12 @@ function SessionComposer({
     task.projectId,
   ]);
 
+  const companion = useCompanionIdentity();
   let placeholder = placeholderProp ?? '发消息继续对话…';
   if (editing) placeholder = '编辑这条…';
-  else if (busy && isPA) placeholder = '发消息给 Hebi8…';
+  else if (busy && isPA) placeholder = `发消息给 ${companion.displayName}…`;
   else if (busy) placeholder = runningComposerPlaceholder(runningSendMode, canInjectInTurn);
-  else if (isPA && !placeholderProp) placeholder = '问问 Hebi8，或输入 @ / /ref 引用对话上下文…';
+  else if (isPA && !placeholderProp) placeholder = `问问 ${companion.displayName}，或输入 @ / /ref 引用对话上下文…`;
 
   const renderActionSlot = () => {
     if (waitingForTimeline) {
@@ -999,9 +1028,11 @@ function SessionComposer({
         title={
           hasAnnotations
             ? '连同 Review 批注一起发送 (Enter)'
-            : hasStagedUi
-              ? '连同界面调整一起发送 (Enter)'
-              : '发送 (Enter)'
+            : hasReviewPoints
+              ? '连同引用要点一起发送 (Enter)'
+              : hasStagedUi
+                ? '连同界面调整一起发送 (Enter)'
+                : '发送 (Enter)'
         }
         aria-label="发送"
         onClick={() => submit()}
@@ -1035,37 +1066,14 @@ function SessionComposer({
         </>
       }
       attachRow={
-        hasAnnotations || hasStagedUi ? (
-          <div className="composer-attach-row">
-            {hasAnnotations && (
-              <button
-                type="button"
-                className="attach-chip"
-                title="发送将一并附带这些 Review 批注"
-                onClick={() => onOpenReview?.()}
-              >
-                <MessageSquare size={12} strokeWidth={1.8} />
-                <span>{openAnnotations.length} 条 Review 批注</span>
-              </button>
-            )}
-            {hasStagedUi && (
-              <span
-                className="attach-chip orbit-ui-stage-chip"
-                title={stagedUi.map((item) => `${item.label}: ${item.displayValue}`).join('\n')}
-              >
-                <span>已附带 {stagedUi.length} 项界面调整</span>
-                <button
-                  type="button"
-                  className="orbit-ui-stage-clear"
-                  aria-label="清除界面调整"
-                  title="清除已暂存的界面调整"
-                  onClick={() => orbitUiStore.clearStaged(task.taskId)}
-                >
-                  <X size={11} strokeWidth={2} aria-hidden="true" />
-                </button>
-              </span>
-            )}
-          </div>
+        hasAnnotations || hasStagedUi || hasReviewPoints ? (
+          <ComposerAttachChips
+            taskId={task.taskId}
+            openAnnotations={hasAnnotations ? openAnnotations : []}
+            stagedUi={hasStagedUi ? stagedUi : []}
+            stagedReviewPoints={hasReviewPoints ? stagedReviewPoints : []}
+            onOpenReview={onOpenReview}
+          />
         ) : undefined
       }
       chipsRow={

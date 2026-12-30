@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react';
-import { useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { ChevronRight, Clock } from 'lucide-react';
+import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useCompanionIdentity } from '../components/CompanionIdentity';
 import { WorkbenchIcon } from '../components/WorkbenchIcon';
 import type {
   AttemptView,
@@ -25,136 +25,41 @@ import { api, errMsg } from '../lib/api';
 import { HISTORICAL_RAW_CONCURRENCY, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
 import { PA_PROJECT_ID, hhmm, indexInboxByTask, isAttemptLive, isTaskBusy, taskTitle } from '../lib/format';
 import { collectProjectMachineRoots } from '../lib/fileLinks';
+import { localCalendarDayKey, unresolvedInputRefsKey, type TimelineQuoteIndex } from '../lib/humanPromptBlocks';
+import { isPreview } from '../preview/mode';
 import { resolveSessionFileContext } from '../lib/ide';
 import { formatMCPNamesCSV, parseMCPNamesCSV, resolveMachineAvailableMCPs } from '../lib/mcp';
 import { navigate, paths } from '../lib/router';
-import { isSilentBackgroundWakeupTurn, parseBusWakePrompt } from '../lib/wakeup';
+import {
+  isSilentBackgroundWakeupTurn,
+  parseBusWakePrompt,
+  partitionStandaloneChildReceipts,
+} from '../lib/wakeup';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { Composer, type SessionComposerProps } from './Composer';
 import { Minimap } from './Minimap';
 import { QueueBubbles } from './QueueBubbles';
+import {
+  DateDividerBar,
+  FoldDividerBar,
+  HumanBubbleInner,
+  PureUiSubmissionRail,
+  SelectionQuotePopover,
+  SilentPatrolGroup,
+  buildTimelineQuoteIndex,
+  collectAttemptReplyMeta,
+  computeTimelineDateDividers,
+  isPureUiSubmissionMessage,
+  parseFoldDivider,
+  resolveVisibleAttemptEndTs,
+  type FoldDividerInfo,
+} from './TimelineContextBars';
 import { ChildReceiptCommRail, HiddenVoicePrewarmRawLoader, InboundCommRail, Turn, WakeupRail, hasVoicePrewarmVisibleEvidence, isEmptyVoicePrewarmAttempt } from './Turn';
 import { WorkerStream } from './WorkerStream';
 import { ScrollToBottomPill } from './ScrollToBottomPill';
 import { useSessionScrollMemory } from './useSessionScrollMemory';
 import { extractBusReplyCandidates } from './VoiceCallControls';
 import { voiceCallController, type VoiceReplyCandidate } from '../lib/voiceCall';
-import { partitionPendingVoiceInputs } from './voiceChatGrouping';
-
-interface FoldDividerInfo {
-  eventId: string;
-  segmentId: string;
-  title: string;
-  turnCount: number;
-  endAttemptId: string;
-  endAttemptNo: number;
-  foldedId: string;
-  foldedCount: number;
-}
-
-function parseFoldDivider(ev: EventRecord): FoldDividerInfo | null {
-  if (ev.kind !== 'hebi8.folded') return null;
-  const p = ev.payload ?? {};
-  const segmentId = typeof p.segmentId === 'string' ? p.segmentId : '';
-  if (!segmentId) return null;
-  return {
-    eventId: ev.eventId,
-    segmentId,
-    title: typeof p.title === 'string' ? p.title : '',
-    turnCount: typeof p.turnCount === 'number' ? p.turnCount : 0,
-    endAttemptId: (typeof p.endAttemptId === 'string' && p.endAttemptId) || ev.attemptId || '',
-    endAttemptNo: typeof p.endAttemptNo === 'number' ? p.endAttemptNo : 0,
-    foldedId: typeof p.foldedId === 'string' ? p.foldedId : '',
-    foldedCount: typeof p.foldedCount === 'number' ? p.foldedCount : 0,
-  };
-}
-
-function FoldDividerBar({
-  info,
-  onOpenFoldNode,
-}: {
-  info: FoldDividerInfo;
-  onOpenFoldNode?: (nodeId: string) => void;
-}) {
-  return (
-    <div className="h8-fold-divider" role="separator" aria-label={`已折叠换代 ${info.segmentId}`}>
-      <span className="h8-fold-line" aria-hidden="true" />
-      <div className="h8-fold-pill">
-        <button
-          type="button"
-          className="h8-fold-btn"
-          title={info.title ? `${info.segmentId} · ${info.title}` : `查看 ${info.segmentId} 摘要`}
-          onClick={() => onOpenFoldNode?.(info.segmentId)}
-        >
-          已折叠换代 · <span className="mono">{info.segmentId}</span>
-          {info.turnCount > 0 ? ` · ${info.turnCount} 轮` : ''} · 点击查看摘要
-        </button>
-        {info.foldedId && (
-          <button
-            type="button"
-            className="h8-fold-btn h8-fold-hi"
-            title={`查看高层折叠节点 ${info.foldedId}`}
-            onClick={() => onOpenFoldNode?.(info.foldedId)}
-          >
-            · 已合并 {info.foldedCount || 5} 段 → <span className="mono">{info.foldedId}</span>
-          </button>
-        )}
-      </div>
-      <span className="h8-fold-line" aria-hidden="true" />
-    </div>
-  );
-}
-
-function SilentPatrolGroup({
-  groupId,
-  items,
-  isPA,
-  open,
-  onToggle,
-  renderTurn,
-}: {
-  groupId: string;
-  items: { attempt: AttemptView; index: number }[];
-  isPA: boolean;
-  open: boolean;
-  onToggle: () => void;
-  renderTurn: (attempt: AttemptView, index: number) => ReactNode;
-}) {
-  const firstTime = hhmm(items[0].attempt.startedAt);
-  const lastTime = hhmm(items[items.length - 1].attempt.startedAt);
-  const timeRange = firstTime === lastTime ? firstTime : `${firstTime}–${lastTime}`;
-  const labelPrefix = isPA ? '后台巡检' : '后台检查';
-  return (
-    <div
-      id={groupId}
-      className={`it silent-patrol-group${open ? ' is-open' : ''}`}
-      data-silent-patrol-count={items.length}
-    >
-      <button
-        type="button"
-        className="comm-row is-in is-resting silent-patrol-row"
-        aria-expanded={open}
-        onClick={onToggle}
-      >
-        <span className="comm-dir-ico wakeup-ico" aria-hidden="true">
-          <Clock size={12.5} strokeWidth={1.7} />
-        </span>
-        <span className="silent-patrol-lbl">{labelPrefix} · {items.length} 次无新动态</span>
-        <span className="comm-trail">
-          <span className="wakeup-time mono">{timeRange}</span>
-          <span className="comm-chev" aria-hidden="true">
-            <ChevronRight size={12} strokeWidth={1.7} />
-          </span>
-        </span>
-      </button>
-      {open && (
-        <div className="silent-patrol-body">
-          {items.map(({ attempt, index }) => renderTurn(attempt, index))}
-        </div>
-      )}
-    </div>
-  );
-}
 
 export function LoadingConversation({ task, boot, worker, inDrawer = false }: {
   task: TaskSummary | ChildTaskView;
@@ -394,6 +299,7 @@ export function SessionConversation({
   onInspectRun?: (attemptId: string) => void;
 }) {
   const qc = useQueryClient();
+  const companion = useCompanionIdentity(boot);
   const resting = useResting();
   const remember = useWorkbenchStore((s) => s.rememberPrompt);
   const [editing, setEditing] = useState<PendingInput | null>(null);
@@ -412,6 +318,8 @@ export function SessionConversation({
     humanSubscribed: tl.task.humanSubscribed,
     humanUnread: tl.task.humanUnread,
     humanNotifySeq: tl.task.humanNotifySeq,
+    remoteSeenEventSeq: tl.task.seenEventSeq,
+    remoteSeenEventId: tl.task.seenEventId,
     displayOnly,
     compact,
   });
@@ -749,16 +657,27 @@ export function SessionConversation({
       const allIds = node.dataset.eventIds;
       if (allIds && allIds.split(' ').includes(targetRef)) return node;
     }
+    for (const node of root.querySelectorAll<HTMLElement>('[data-read-anchor]')) {
+      if (node.dataset.readAnchor === targetRef) return node;
+    }
     for (const node of root.querySelectorAll<HTMLElement>('[data-input-id]')) {
       if (node.dataset.inputId === targetRef || node.dataset.inputIds?.split(' ').includes(targetRef)) return node;
     }
+    for (const node of root.querySelectorAll<HTMLElement>('[data-pending-input-id]')) {
+      if (node.dataset.pendingInputId === targetRef) return node;
+    }
+    for (const node of root.querySelectorAll<HTMLElement>('[data-msg-id]')) {
+      if (node.dataset.msgId === targetRef) return node;
+    }
     for (const node of root.querySelectorAll<HTMLElement>('[data-attempt-id]')) {
       if (node.dataset.attemptId === targetRef) {
-        return node.querySelector<HTMLElement>('.it.u') ?? node;
+        return node.querySelector<HTMLElement>('.it.u, .it.ui-submit-rail, details.wakeup-rail, details.comm-in') ?? node;
       }
     }
     return null;
   }, []);
+
+  const quoteIndexRef = useRef<TimelineQuoteIndex | undefined>(undefined);
 
   const handleJumpToAnchor = useCallback(
     async (targetRef: string, fromEventId: string) => {
@@ -772,17 +691,25 @@ export function SessionConversation({
           return next;
         });
 
-      const existing = findAnchorNode(ref);
+      const resolveDomTarget = (candidate: string): HTMLElement | null => {
+        const direct = findAnchorNode(candidate);
+        if (direct) return direct;
+        const mapped = quoteIndexRef.current?.byRef.get(candidate)?.anchorId;
+        return mapped && mapped !== candidate ? findAnchorNode(mapped) : null;
+      };
+
+      const existing = resolveDomTarget(ref);
       if (existing) {
         clearFallback();
         flashAndScrollElement(existing);
         return;
       }
 
+      const rawEventRef = ref.endsWith('~detail') ? ref.slice(0, -'~detail'.length) : ref;
       // On-demand paginated history hydration via shared AttemptRawSyncController (read-only, merges with WS frames).
       for (const att of [...tl.attempts].reverse()) {
         try {
-          const matchedEv = await hydrateAttemptRawUntilEvent(qc, att.attemptId, ref, {
+          const matchedEv = await hydrateAttemptRawUntilEvent(qc, att.attemptId, rawEventRef, {
             live: isAttemptLive(att.state),
           });
           if (matchedEv) {
@@ -794,7 +721,7 @@ export function SessionConversation({
                   window.setTimeout(resolve, 0);
                 }
               });
-              const hydrated = findAnchorNode(ref);
+              const hydrated = resolveDomTarget(ref) ?? (rawEventRef !== ref ? findAnchorNode(rawEventRef) : null);
               if (hydrated) {
                 clearFallback();
                 flashAndScrollElement(hydrated);
@@ -838,89 +765,10 @@ export function SessionConversation({
     [findAnchorNode, flashAndScrollElement, qc, taskId, tl.attempts],
   );
 
-  const { standaloneReceiptsBeforeAttemptId, tailStandaloneReceipts } = useMemo(() => {
-    type StandaloneReceiptItem = {
-      key: string;
-      createdAt: number;
-      meta: ChildResultMeta;
-      fullBody: string;
-    };
-    const before = new Map<string, StandaloneReceiptItem[]>();
-    const tail: StandaloneReceiptItem[] = [];
-    if (task.projectId === PA_PROJECT_ID) {
-      return { standaloneReceiptsBeforeAttemptId: before, tailStandaloneReceipts: tail };
-    }
-    const coveredAttemptIds = new Set<string>();
-    const coveredMsgTaskKeys = new Set<string>();
-    for (const att of tl.attempts) {
-      const list =
-        att.childResults && att.childResults.length > 0
-          ? att.childResults
-          : att.childResult
-            ? [att.childResult]
-            : [];
-      for (const cr of list) {
-        if (cr.childAttemptId) coveredAttemptIds.add(cr.childAttemptId);
-        if (cr.msgId && cr.childTaskId) coveredMsgTaskKeys.add(`${cr.msgId}:${cr.childTaskId}`);
-      }
-    }
-    const items: StandaloneReceiptItem[] = [];
-    const seenKeys = new Set<string>();
-    for (const ev of tl.events) {
-      if (ev.kind !== 'task.child_receipt') continue;
-      const p = (ev.payload ?? {}) as {
-        msgId?: string;
-        body?: string;
-        bodiesByAttemptId?: Record<string, string>;
-        bodiesByChildTaskId?: Record<string, string>;
-        childResult?: ChildResultMeta;
-        childResults?: ChildResultMeta[];
-      };
-      const metas =
-        Array.isArray(p.childResults) && p.childResults.length > 0
-          ? p.childResults
-          : p.childResult
-            ? [p.childResult]
-            : [];
-      const fallbackBody = typeof p.body === 'string' ? p.body.trim() : '';
-      for (let idx = 0; idx < metas.length; idx++) {
-        const cr = metas[idx];
-        if (!cr || !cr.childTaskId) continue;
-        const msgId = cr.msgId || p.msgId || '';
-        if (cr.childAttemptId && coveredAttemptIds.has(cr.childAttemptId)) continue;
-        if (msgId && coveredMsgTaskKeys.has(`${msgId}:${cr.childTaskId}`)) continue;
-        const dedupKey = cr.childAttemptId || `${ev.eventId}:${idx}`;
-        if (seenKeys.has(dedupKey)) continue;
-        seenKeys.add(dedupKey);
-        const byAtt = cr.childAttemptId ? p.bodiesByAttemptId?.[cr.childAttemptId]?.trim() : '';
-        const byTask = p.bodiesByChildTaskId?.[cr.childTaskId]?.trim() || '';
-        const fullBody =
-          byAtt ||
-          byTask ||
-          (metas.length === 1 && fallbackBody ? fallbackBody : '') ||
-          cr.summary?.trim() ||
-          cr.errorDetail?.trim() ||
-          fallbackBody;
-        items.push({
-          key: dedupKey,
-          createdAt: ev.createdAt,
-          meta: cr,
-          fullBody,
-        });
-      }
-    }
-    for (const item of items) {
-      const nextAtt = tl.attempts.find((a) => a.startedAt > item.createdAt);
-      if (nextAtt) {
-        const list = before.get(nextAtt.attemptId) ?? [];
-        list.push(item);
-        before.set(nextAtt.attemptId, list);
-      } else {
-        tail.push(item);
-      }
-    }
-    return { standaloneReceiptsBeforeAttemptId: before, tailStandaloneReceipts: tail };
-  }, [task.projectId, tl.attempts, tl.events]);
+  const { standaloneReceiptsBeforeAttemptId, tailStandaloneReceipts } = useMemo(
+    () => partitionStandaloneChildReceipts(task.projectId, tl.attempts, tl.events),
+    [task.projectId, tl.attempts, tl.events],
+  );
 
   const isPA = task.projectId === PA_PROJECT_ID;
   const hasFoldableWakeups = useMemo(
@@ -1170,11 +1018,100 @@ export function SessionConversation({
     }
   }, [pendingJumpAttemptId, expandedPatrolKeys, patrolGroupByAttemptId]);
 
-  const { fusedForLastTurn, remainingPendingInputs } = useMemo(() => partitionPendingVoiceInputs({
-    tl, lastAttempt, lastAttemptHidden: Boolean(lastAttempt && hiddenAttemptIds.has(lastAttempt.attemptId)),
-    lastAttemptRaw: lastAttempt ? qc.getQueryData<EventRecord[]>(['attempt-raw', lastAttempt.attemptId]) ?? tl.recentAttemptRaw?.[lastAttempt.attemptId] : undefined,
-    pendingInputs, editingId: editing?.inputId ?? null, voiceCallActiveForTask: voiceCallActiveHere,
-  }), [tl, lastAttempt, hiddenAttemptIds, qc, paRawCacheRev, pendingInputs, editing?.inputId, voiceCallActiveHere]);
+  const [quoteRawRev, setQuoteRawRev] = useState(0);
+  const [dateRawRev, setDateRawRev] = useState(0);
+  const { attemptIds: attemptIdsWithReplyTo, replyRefs } = useMemo(
+    () => collectAttemptReplyMeta(tl, (aid) => qc.getQueryData<EventRecord[]>(['attempt-raw', aid]) ?? tl.recentAttemptRaw?.[aid]),
+    [tl, qc, paRawCacheRev, quoteRawRev],
+  );
+  const hasAnyReplyToRef = useRef(false);
+  hasAnyReplyToRef.current = attemptIdsWithReplyTo.size > 0;
+  const attemptStartDayMap = useMemo(() => {
+    const map = new Map<string, { startDay: string; spansMidnight: boolean }>();
+    for (const a of tl.attempts) {
+      const startDay = localCalendarDayKey(a.startedAt);
+      const endDay = localCalendarDayKey(a.finishedAt);
+      map.set(a.attemptId, { startDay, spansMidnight: Boolean(startDay && endDay && startDay !== endDay) });
+    }
+    return map;
+  }, [tl.attempts]);
+  const attemptStartDayRef = useRef(attemptStartDayMap);
+  attemptStartDayRef.current = attemptStartDayMap;
+
+  useEffect(() => {
+    if (tl.attempts.length === 0) return;
+    return qc.getQueryCache().subscribe((ev) => {
+      if (ev.type !== 'updated' || ev.query?.state?.fetchStatus !== 'idle') return;
+      const key = ev.query?.queryKey;
+      if (!Array.isArray(key) || key[0] !== 'attempt-raw') return;
+      const aid = typeof key[1] === 'string' ? key[1] : '';
+      const meta = aid ? attemptStartDayRef.current.get(aid) : undefined;
+      if (!meta) return;
+      const data = ev.query?.state?.data as EventRecord[] | undefined;
+      const evHasReply = Boolean(
+        data?.some((item) => item.kind === 'acp.message_batch' && typeof item.payload?.replyTo === 'string' && item.payload.replyTo.trim()),
+      );
+      if (evHasReply || hasAnyReplyToRef.current) setQuoteRawRev((n) => n + 1);
+      if (
+        meta.spansMidnight ||
+        (meta.startDay && data?.some((item) => { const d = localCalendarDayKey(item.createdAt); return Boolean(d && d !== meta.startDay); }))
+      ) {
+        setDateRawRev((n) => n + 1);
+      }
+    });
+  }, [qc, tl.attempts.length]);
+
+  const baseQuoteIndex = useMemo(() => {
+    if (attemptIdsWithReplyTo.size === 0) return undefined;
+    return buildTimelineQuoteIndex({
+      tl,
+      getRawEvents: (aid) => qc.getQueryData<EventRecord[]>(['attempt-raw', aid]) ?? tl.recentAttemptRaw?.[aid],
+      hiddenAttemptIds,
+      assistantName: companion.displayName,
+    });
+  }, [attemptIdsWithReplyTo, tl, qc, hiddenAttemptIds, companion.displayName, paRawCacheRev, quoteRawRev]);
+
+  const unresolvedInpKey = useMemo(
+    () => unresolvedInputRefsKey(replyRefs, baseQuoteIndex?.byRef),
+    [replyRefs, baseQuoteIndex],
+  );
+  const contextInputsQ = useQuery({
+    queryKey: ['task-context-inputs', taskId, unresolvedInpKey],
+    queryFn: () => api.getTaskContextInputs(taskId, 200),
+    enabled: Boolean(unresolvedInpKey) && !isPreview,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const resolvedContextInputs = contextInputsQ.data?.inputs;
+
+  const quoteIndex = useMemo(() => {
+    if (!baseQuoteIndex || !resolvedContextInputs?.length) return baseQuoteIndex;
+    return buildTimelineQuoteIndex({
+      tl,
+      getRawEvents: (aid) => qc.getQueryData<EventRecord[]>(['attempt-raw', aid]) ?? tl.recentAttemptRaw?.[aid],
+      hiddenAttemptIds,
+      assistantName: companion.displayName,
+      contextInputs: resolvedContextInputs,
+    });
+  }, [baseQuoteIndex, resolvedContextInputs, tl, qc, hiddenAttemptIds, companion.displayName, paRawCacheRev, quoteRawRev]);
+  quoteIndexRef.current = quoteIndex;
+
+  const { entryDateDividers, tailPrevDayKey } = useMemo(() => {
+    const ranges = timelineEntries.map((entry) =>
+      entry.kind === 'silentPatrol'
+        ? { key: entry.key, startTs: entry.items[0].attempt.startedAt, endTs: entry.items[0].attempt.startedAt }
+        : {
+            key: entry.key,
+            startTs: entry.attempt.startedAt,
+            endTs: resolveVisibleAttemptEndTs(
+              entry.attempt,
+              tl,
+              qc.getQueryData<EventRecord[]>(['attempt-raw', entry.attempt.attemptId]) ?? tl.recentAttemptRaw?.[entry.attempt.attemptId],
+            ),
+          },
+    );
+    return computeTimelineDateDividers(ranges, pendingInputs.map((p) => p.createdAt));
+  }, [timelineEntries, tl, qc, pendingInputs, dateRawRev]);
 
   const renderTurn = (a: AttemptView, i: number) => (
     <Turn
@@ -1199,12 +1136,12 @@ export function SessionConversation({
       onOpenNativeMember={onOpenNativeMember}
       onJumpToAnchor={handleJumpToAnchor}
       jumpFallbackByEventId={jumpFallbacks}
+      quoteIndex={attemptIdsWithReplyTo.has(a.attemptId) ? quoteIndex : undefined}
+      contextInputs={resolvedContextInputs}
+      companion={companion}
       inspectedAttemptId={inspectedAttemptId}
       onInspectRun={onInspectRun}
       voiceCallActiveForTask={voiceCallActiveHere}
-      fusedPendingInputs={i === tl.attempts.length - 1 ? fusedForLastTurn : undefined}
-      editingPendingId={editing?.inputId ?? null}
-      onEditPending={setEditing}
     />
   );
 
@@ -1256,6 +1193,15 @@ export function SessionConversation({
         }
       }}
     >
+      <div className="stage-shell">
+        {!worker && !compact && !inDrawer && tlForMinimap.attempts.length > 0 && (
+          <Minimap
+            tl={tlForMinimap}
+            stageRef={stageRef}
+            patrolGroupByAttemptId={collapsedPatrolGroupByAttemptId}
+            onJumpToAttempt={handleMinimapJump}
+          />
+        )}
       <div className="stage" ref={stageRef} onScroll={onScroll}>
         {worker ? (
           <div ref={tlRef}>
@@ -1263,14 +1209,6 @@ export function SessionConversation({
           </div>
         ) : (
           <>
-            {!compact && !inDrawer && tlForMinimap.attempts.length > 0 && (
-              <Minimap
-                tl={tlForMinimap}
-                stageRef={stageRef}
-                patrolGroupByAttemptId={collapsedPatrolGroupByAttemptId}
-                onJumpToAttempt={handleMinimapJump}
-              />
-            )}
             {hiddenVoicePrewarmProbes.map((a) => (
               <HiddenVoicePrewarmRawLoader key={`vp-raw-${a.attemptId}`} attemptId={a.attemptId} enabled={!enabledRawIds || enabledRawIds.has(a.attemptId)} live={isAttemptLive(a.state)} />
             ))}
@@ -1290,11 +1228,23 @@ export function SessionConversation({
                         targetTaskId={tl.parentSummary?.taskId}
                         openLinkLabel={tl.parentSummary ? '打开父会话' : undefined}
                       />
-                    ) : (
-                      <div className="it u">
-                        <div className="ub">{task.goal}</div>
-                      </div>
-                    )}
+                    ) : (() => {
+                      const pureUiGoal = isPureUiSubmissionMessage(task.goal);
+                      return pureUiGoal ? (
+                        <PureUiSubmissionRail ui={pureUiGoal} timestamp={task.createdAt} receiptState="sent" />
+                      ) : (
+                        <div className="it u is-cluster-single">
+                          <div className="ub">
+                            <HumanBubbleInner
+                              rawText={task.goal}
+                              timestamp={task.createdAt}
+                              receiptState="sent"
+                              onJumpToAnchor={handleJumpToAnchor}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })()}
                     <div className="it running">
                       <span className="spin" />
                       <span className="shim">准备中…</span>
@@ -1302,8 +1252,11 @@ export function SessionConversation({
                   </>
                 ) : null
               )}
-              {timelineEntries.map((entry) => (
+              {timelineEntries.map((entry) => {
+                const dateDividerTs = entryDateDividers.get(entry.key);
+                return (
                 <Fragment key={entry.key}>
+                  {dateDividerTs !== undefined && <DateDividerBar timestamp={dateDividerTs} />}
                   {entry.beforeReceipts.map((rc) => (
                     <ChildReceiptCommRail
                       key={rc.key}
@@ -1336,7 +1289,8 @@ export function SessionConversation({
                     <FoldDividerBar key={div.eventId} info={div} onOpenFoldNode={onOpenFoldNode} />
                   ))}
                 </Fragment>
-              ))}
+                );
+              })}
               {orphanFoldDividers.map((div) => (
                 <FoldDividerBar key={div.eventId} info={div} onOpenFoldNode={onOpenFoldNode} />
               ))}
@@ -1358,19 +1312,27 @@ export function SessionConversation({
               ))}
               <QueueBubbles
                 taskId={taskId}
-                items={remainingPendingInputs}
-                allItems={pendingInputs}
+                items={pendingInputs}
                 displayOnly={displayOnly}
                 busy={!!task.activeAttemptId}
                 editingId={editing?.inputId ?? null}
                 onEdit={setEditing}
                 resolveTaskTitle={resolveTaskTitle}
                 onOpenTask={handleOpenDelegatedTask}
+                onJumpToAnchor={handleJumpToAnchor}
+                prevDayKey={tailPrevDayKey}
               />
             </div>
+            <SelectionQuotePopover
+              taskId={taskId}
+              tlRef={tlRef}
+              stageRef={stageRef}
+              enabled={!displayOnly && !task.archivedAt && !worker}
+            />
           </>
         )}
         <ScrollToBottomPill visible={showScrollToBottom} hasNewReplies={hasNewReplies} onClick={scrollToBottom} />
+      </div>
       </div>
       {!displayOnly && !task.archivedAt && !worker && activeElicitations.length > 0 && (
         <div className="elicit-dock">

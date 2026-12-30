@@ -3,6 +3,7 @@ package hub
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
@@ -83,6 +84,59 @@ func buildTurnPresenceDirectiveForVoiceModeWithPrewarm(mode string, voiceMode bo
 	return strings.TrimSuffix(dir, closeTag) + clause + closeTag
 }
 
+func sanitizeTurnPresenceAttr(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for _, r := range trimmed {
+		if unicode.IsControl(r) || unicode.IsSpace(r) || r == '&' || r == '<' || r == '>' || r == '"' || r == '\'' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// withTurnPresenceUserRead inserts user_read="..." onto a <turn_presence mode="..."> opening tag
+// when userRead is non-empty, leaving the directive untouched otherwise.
+func withTurnPresenceUserRead(directive, userRead string) string {
+	safe := sanitizeTurnPresenceAttr(userRead)
+	if directive == "" || safe == "" || !strings.HasPrefix(directive, "<turn_presence ") {
+		return directive
+	}
+	idx := strings.IndexByte(directive, '>')
+	if idx <= 0 || strings.Contains(directive[:idx], "user_read=") {
+		return directive
+	}
+	return directive[:idx] + ` user_read="` + safe + `"` + directive[idx:]
+}
+
+// injectTurnPresenceUserRead injects user_read="..." onto an existing trailing or leading
+// <turn_presence mode="..."> directive in prompt while preserving its directive body.
+func injectTurnPresenceUserRead(prompt, userRead string) string {
+	safe := sanitizeTurnPresenceAttr(userRead)
+	if prompt == "" || safe == "" {
+		return prompt
+	}
+	if start, end, ok := protocol.FindTrailingTurnPresenceBounds(prompt); ok {
+		return prompt[:start] + withTurnPresenceUserRead(prompt[start:end], safe) + prompt[end:]
+	}
+	if protocol.HasLeadingTurnPresenceDirective(prompt) {
+		trimmed := strings.TrimLeftFunc(prompt, unicode.IsSpace)
+		leadBytes := len(prompt) - len(trimmed)
+		if idx := strings.IndexByte(trimmed, '>'); idx > 0 {
+			openTag := trimmed[:idx+1]
+			if protocol.HasTurnPresenceModeAttr(openTag) && !strings.Contains(openTag, "user_read=") {
+				return prompt[:leadBytes+idx] + ` user_read="` + safe + `"` + prompt[leadBytes+idx:]
+			}
+		}
+	}
+	return prompt
+}
+
 // splitTrailingTurnPresence splits a complete trailing <turn_presence mode="...">...</turn_presence>
 // block (at start of string or on its own trailing line) from s so body + trailing == s.
 func splitTrailingTurnPresence(s string) (body string, trailing string, ok bool) {
@@ -103,6 +157,18 @@ func hasTurnPresenceDirective(prompt string) bool {
 
 func maxTurnPresenceReserveUnits() int {
 	maxUnits := 0
+	worstUserRead := "unread:999999999999,last_seen:" + strings.Repeat("a", 128)
+	consider := func(dir string) {
+		if dir == "" {
+			return
+		}
+		if u := EstimateContextUnits(dir + "\n\n"); u > maxUnits {
+			maxUnits = u
+		}
+		if u := EstimateContextUnits(withTurnPresenceUserRead(dir, worstUserRead) + "\n\n"); u > maxUnits {
+			maxUnits = u
+		}
+	}
 	for _, mode := range []string{
 		protocol.TurnPresenceHumanPresent,
 		protocol.TurnPresenceSubscribedWakeup,
@@ -110,18 +176,11 @@ func maxTurnPresenceReserveUnits() int {
 		protocol.TurnPresenceHebi8Human,
 		protocol.TurnPresenceHebi8Patrol,
 	} {
-		if u := EstimateContextUnits(buildTurnPresenceDirectiveForMode(mode) + "\n\n"); u > maxUnits {
-			maxUnits = u
-		}
-		if u := EstimateContextUnits(buildTurnPresenceDirectiveForVoiceMode(mode, false, "") + "\n\n"); u > maxUnits {
-			maxUnits = u
-		}
-		if u := EstimateContextUnits(buildTurnPresenceDirectiveForVoiceMode(mode, true, "ja-JP") + "\n\n"); u > maxUnits {
-			maxUnits = u
-		}
-		if u := EstimateContextUnits(buildTurnPresenceDirectiveForVoiceModeWithPrewarm(mode, true, "ja-JP", true) + "\n\n"); u > maxUnits {
-			maxUnits = u
-		}
+		consider(buildTurnPresenceDirectiveForMode(mode))
+		consider(buildTurnPresenceDirectiveForVoiceMode(mode, false, ""))
+		consider(buildTurnPresenceDirectiveForVoiceMode(mode, true, "ja-JP"))
+		consider(buildTurnPresenceDirectiveForVoiceModeWithPrewarm(mode, true, "ja-JP", true))
+		consider(buildVoiceSpeculativeTurnPresenceDirective(mode, "ja-JP"))
 	}
 	return maxUnits + 1
 }

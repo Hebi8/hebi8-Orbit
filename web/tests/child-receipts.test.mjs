@@ -616,4 +616,188 @@ describe('Child receipt timeline and read state', () => {
       }),
     ).rejects.toMatchObject({ code: 'CURFEW_ACTIVE' });
   });
+
+  it('indexes and jumps to exact per-receipt data-msg-id across multi-receipt turns and standalone receipts, and passes limit=200 on getTaskContextInputs', async () => {
+    const fetchSpy = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ inputs: [] }),
+    }));
+    vi.stubGlobal('fetch', fetchSpy);
+    await api.getTaskContextInputs('tsk_ctx_200', 200);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0][0])).toContain('/api/tasks/tsk_ctx_200/context/inputs?limit=200');
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    root = createRoot(container);
+
+    const tl = {
+      task: {
+        taskId: 'tsk_multi_rc',
+        projectId: 'hebi8-orbit',
+        title: 'Multi Receipt Quotes',
+        goal: 'Coordinate workers',
+        state: 'ready',
+        preferredAdapter: 'agy',
+        version: 4,
+        readyVersion: 4,
+        createdAt: 1000,
+        updatedAt: 5000,
+      },
+      attempts: [
+        {
+          attemptId: 'att_multi_1',
+          taskId: 'tsk_multi_rc',
+          projectId: 'hebi8-orbit',
+          attemptNo: 1,
+          machineId: 'hub-node',
+          adapter: 'agy',
+          triggerKind: 'child_result',
+          state: 'succeeded',
+          startedAt: 2000,
+          finishedAt: 3000,
+          childResults: [
+            {
+              childTaskId: 'tsk_ca',
+              childAttemptId: 'att_ca',
+              childTitle: 'Worker Alpha',
+              childState: 'succeeded',
+              summary: 'ALPHA_DISTINCT_SUMMARY',
+              msgId: 'msg_alpha_1',
+            },
+            {
+              childTaskId: 'tsk_cb',
+              childAttemptId: 'att_cb',
+              childTitle: 'Worker Beta',
+              childState: 'succeeded',
+              summary: 'BETA_DISTINCT_SUMMARY',
+              msgId: 'msg_beta_2',
+            },
+          ],
+        },
+        {
+          attemptId: 'att_multi_2',
+          taskId: 'tsk_multi_rc',
+          projectId: 'hebi8-orbit',
+          attemptNo: 2,
+          machineId: 'hub-node',
+          adapter: 'agy',
+          triggerKind: 'followup',
+          promptText: 'Review both receipts',
+          state: 'succeeded',
+          startedAt: 4000,
+          finishedAt: 4800,
+        },
+      ],
+      deliveries: [],
+      approvals: [],
+      annotations: [],
+      pendingInputs: [],
+      events: [
+        {
+          seq: 15,
+          eventId: 'evt_standalone_rc',
+          streamId: 'task:tsk_multi_rc',
+          taskId: 'tsk_multi_rc',
+          actorKind: 'system',
+          actorId: 'hub',
+          kind: 'task.child_receipt',
+          visibility: 'timeline',
+          createdAt: 3500,
+          payload: {
+            msgId: 'msg_gamma_3',
+            body: 'GAMMA_STANDALONE_BODY',
+            childResult: {
+              childTaskId: 'tsk_cg',
+              childAttemptId: 'att_cg',
+              childTitle: 'Worker Gamma',
+              childState: 'succeeded',
+              summary: 'GAMMA_DISTINCT_SUMMARY',
+            },
+          },
+        },
+      ],
+      recentAttemptRaw: {
+        att_multi_1: [],
+        att_multi_2: [
+          {
+            seq: 21,
+            eventId: 'evt_say_beta',
+            streamId: 'task:tsk_multi_rc',
+            taskId: 'tsk_multi_rc',
+            attemptId: 'att_multi_2',
+            actorKind: 'agent',
+            actorId: 'agy',
+            kind: 'acp.message_batch',
+            visibility: 'raw_acp',
+            createdAt: 4200,
+            payload: {
+              source: 'bus_say',
+              phase: 'commentary',
+              text: 'Replying specifically to Beta',
+              replyTo: 'msg_beta_2',
+            },
+          },
+          {
+            seq: 22,
+            eventId: 'evt_say_gamma',
+            streamId: 'task:tsk_multi_rc',
+            taskId: 'tsk_multi_rc',
+            attemptId: 'att_multi_2',
+            actorKind: 'agent',
+            actorId: 'agy',
+            kind: 'acp.message_batch',
+            visibility: 'raw_acp',
+            createdAt: 4500,
+            payload: {
+              source: 'bus_say',
+              phase: 'final_answer',
+              text: 'And acknowledging standalone Gamma',
+              replyTo: 'msg_gamma_3',
+            },
+          },
+        ],
+      },
+    };
+    vi.spyOn(api, 'getAttemptRaw').mockImplementation(async (aid) => ({
+      events: tl.recentAttemptRaw[aid] ?? [],
+    }));
+
+    await act(async () => {
+      root.render(
+        h(
+          QueryClientProvider,
+          { client: qc },
+          h(SessionConversation, { taskId: 'tsk_multi_rc', tl, displayOnly: true }),
+        ),
+      );
+    });
+
+    const alphaRail = container.querySelector('details.comm-in[data-msg-id="msg_alpha_1"]');
+    const betaRail = container.querySelector('details.comm-in[data-msg-id="msg_beta_2"]');
+    const gammaRail = container.querySelector('details.comm-in[data-msg-id="msg_gamma_3"]');
+    expect(alphaRail).not.toBeNull();
+    expect(betaRail).not.toBeNull();
+    expect(gammaRail).not.toBeNull();
+
+    const quoteBars = [...container.querySelectorAll('.bubble-quote-bar')];
+    expect(quoteBars.length).toBe(2);
+    expect(quoteBars[0].textContent).toContain('Worker Beta');
+    expect(quoteBars[0].textContent).toContain('BETA_DISTINCT_SUMMARY');
+    expect(quoteBars[1].textContent).toContain('Worker Gamma');
+    expect(quoteBars[1].textContent).toContain('GAMMA_DISTINCT_SUMMARY');
+
+    await act(async () => {
+      quoteBars[0].click();
+    });
+    expect(betaRail.classList.contains('is-anchor-flash')).toBe(true);
+    expect(alphaRail.classList.contains('is-anchor-flash')).toBe(false);
+
+    await act(async () => {
+      quoteBars[1].click();
+    });
+    expect(gammaRail.classList.contains('is-anchor-flash')).toBe(true);
+  });
 });

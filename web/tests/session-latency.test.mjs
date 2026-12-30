@@ -322,7 +322,8 @@ test.each([
   expect(composerDrafts.get(id)).toEqual({ text: '', refIds: [] });
   const queued = qc.getQueryData(key).pendingInputs[0];
   expect(queued).toMatchObject({ inputId: expect.stringMatching(/^optimistic-/), kind: 'followup', body: 'My message' });
-  expect(get('.qb .bub').textContent).toBe('My message');
+  expect(get('.qb .bub .bub-prose')?.textContent).toBe('My message');
+  expect(get('.qb .bub [data-read-receipt="sent"]')).not.toBeNull();
   expect(get('.qb .qacts')).toBeNull();
   expect(readTimeline(id).pendingInputs).toEqual([]);
   if (replacement) await input('Next draft');

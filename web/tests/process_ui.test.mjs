@@ -143,14 +143,16 @@ test('useRealtimeSync invalidates fleet-updates on updates.changed WS frame', as
   }
 });
 
-test('acknowledged in-turn text remains a user message on replay', async () => {
+test('acknowledged in-turn text remains an independent user bubble with inline ✓✓ receipt and zero 已并入 label', async () => {
   const host = document.createElement('div');
   const root = createRoot(host);
   const input = { inputId: 'i1', body: '保留草稿和 **原始批注**', createdAt: 1000 };
   const segs = [{ kind: 'input', key: 'input-i1', input }];
   await act(async () => root.render(createElement(Segments, { segs, taskId: 't1' })));
-  expect(host.querySelector('[data-input-id="i1"] .ub').textContent).toBe(input.body);
-  expect(host.textContent).toContain('已并入');
+  const ub = host.querySelector('[data-input-id="i1"] .ub');
+  expect(ub.querySelector('.bub-prose')?.textContent).toBe(input.body);
+  expect(ub.querySelector('[data-read-receipt="read"]')).not.toBeNull();
+  expect(host.textContent).not.toContain('已并入');
   act(() => root.unmount());
 });
 

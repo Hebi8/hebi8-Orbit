@@ -158,6 +158,7 @@ export function InboundCommRail({
   insertions = 0,
   deletions = 0,
   targetTaskId,
+  msgId,
   openLinkLabel,
   onOpenTarget,
 }: {
@@ -169,6 +170,7 @@ export function InboundCommRail({
   insertions?: number;
   deletions?: number;
   targetTaskId?: string;
+  msgId?: string;
   openLinkLabel?: string;
   onOpenTarget?: (taskId: string) => void;
 }) {
@@ -176,7 +178,7 @@ export function InboundCommRail({
   const hasDiff = insertions > 0 || deletions > 0;
 
   return (
-    <details className={`it comm-in ${isFailed ? 'is-failed' : ''}`}>
+    <details className={`it comm-in ${isFailed ? 'is-failed' : ''}`} data-msg-id={msgId || undefined}>
       <summary className="comm-row is-in">
         <span className="comm-dir-ico is-in" aria-hidden="true">
           <CornerDownLeft size={13} strokeWidth={1.75} />
@@ -448,6 +450,7 @@ export function ChildReceiptCommRail({
         insertions={cr?.insertions ?? 0}
         deletions={cr?.deletions ?? 0}
         targetTaskId={cr?.childTaskId}
+        msgId={cr?.msgId?.trim() || undefined}
         openLinkLabel={onOpenChild ? '分屏查看' : '打开会话'}
         onOpenTarget={onOpenChild}
       />

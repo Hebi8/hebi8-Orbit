@@ -1026,6 +1026,16 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       boot.voiceSettings = next;
       return structuredClone(next);
     },
+    async getCompanionSettings() {
+      return structuredClone(boot.companionSettings ?? { displayName: 'Hebi8' });
+    },
+    async updateCompanionSettings(input) {
+      const cur = boot.companionSettings ?? { displayName: 'Hebi8' };
+      const displayName = input.displayName != null ? (input.displayName.trim().slice(0, 32) || 'Hebi8') : cur.displayName;
+      const avatarSha256 = input.avatarSha256 !== undefined ? (input.avatarSha256?.trim().toLowerCase() || undefined) : cur.avatarSha256;
+      boot.companionSettings = { displayName, ...(avatarSha256 ? { avatarSha256 } : {}) };
+      return structuredClone(boot.companionSettings);
+    },
     async transcribeAudio(_blob, opts) {
       const lang = opts?.language ?? 'zh';
       if (lang === 'en') return { text: 'Check hebi8-Orbit worktree voice transcription' };
@@ -1204,24 +1214,35 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     },
     async markTasksSeen(req: MarkTasksSeenRequest) {
       const out: Record<string, number> = {};
+      const outEvents: Record<string, { seq: number; eventId?: string }> = {};
       const updated: SeenTaskSyncEntry[] = [];
+      const seenEvByTask = boot.seenEvents ?? (boot.seenEvents = {});
       for (const entry of req.entries ?? []) {
         const id = entry.taskId?.trim();
-        if (!id) continue;
-        const tl = timelines.get(id);
-        if (!tl) continue;
+        const tl = id ? timelines.get(id) : undefined;
+        if (!id || !tl) continue;
         const curReady = tl.task.readyVersion ?? 0;
         const prevSeen = Math.max(seenByTask[id] ?? 0, tl.task.seenReadyVersion ?? 0);
-        let clamped = entry.readyVersion;
-        if (clamped < 0) clamped = 0;
-        if (clamped > curReady) clamped = curReady;
+        const clamped = Math.max(0, Math.min(entry.readyVersion ?? 0, curReady));
         const nextSeen = Math.max(prevSeen, clamped);
         if (nextSeen > 0) seenByTask[id] = nextSeen;
         tl.task.seenReadyVersion = nextSeen;
         out[id] = nextSeen;
-        if (nextSeen > prevSeen) updated.push({ taskId: id, readyVersion: nextSeen });
+        const prevEvSeq = Math.max(seenEvByTask[id]?.seq ?? 0, tl.task.seenEventSeq ?? 0);
+        const candSeq = Math.max(0, Math.trunc(entry.seenEventSeq ?? 0));
+        const nextEvSeq = Math.max(prevEvSeq, candSeq);
+        const nextEvId = candSeq > prevEvSeq ? (entry.seenEventId?.trim() || undefined) : (seenEvByTask[id]?.eventId ?? tl.task.seenEventId);
+        if (nextEvSeq > 0) {
+          seenEvByTask[id] = { seq: nextEvSeq, ...(nextEvId ? { eventId: nextEvId } : {}) };
+          tl.task.seenEventSeq = nextEvSeq;
+          tl.task.seenEventId = nextEvId;
+          outEvents[id] = seenEvByTask[id];
+        }
+        if (nextSeen > prevSeen || nextEvSeq > prevEvSeq) {
+          updated.push({ taskId: id, ...(nextSeen > 0 ? { readyVersion: nextSeen } : {}), ...(nextEvSeq > 0 ? { seenEventSeq: nextEvSeq, ...(nextEvId ? { seenEventId: nextEvId } : {}) } : {}) });
+        }
       }
-      return structuredClone({ seenTasks: out, ...(updated.length > 0 && { updated }) });
+      return structuredClone({ seenTasks: out, ...(Object.keys(outEvents).length > 0 && { seenEvents: outEvents }), ...(updated.length > 0 && { updated }) });
     },
     async getFleetUpdateStatus() { return structuredClone(fleet); },
     async checkFleetUpdate() {

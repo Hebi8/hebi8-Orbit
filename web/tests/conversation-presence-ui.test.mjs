@@ -5,6 +5,12 @@ import { QueryClient } from '@tanstack/react-query';
 import { expect, it, vi } from 'vitest';
 import { seedTimelineAttemptRaw } from '../src/hooks/queries';
 import { api } from '../src/lib/api';
+import { hhmm } from '../src/lib/format';
+import {
+  formatDateDividerLabel,
+  parseStructuredHumanPrompt,
+  reviewPointsStore,
+} from '../src/lib/humanPromptBlocks';
 import { buildSegments } from '../src/lib/segments';
 import { voiceCallController } from '../src/lib/voiceCall';
 import { Segments } from '../src/session/Segments';
@@ -1048,7 +1054,7 @@ it('promotes oversized and structured bus_say and voiceMode msg to full-width De
       const card = view.container.querySelector('.turn-detail-card.bus-reply-seg.bus-detail-only[data-detail-surface="true"]');
       expect(card, label).toBeTruthy();
       expect(card?.getAttribute('data-event-id'), label).toBe(`evt-${label}`);
-      expect(card?.querySelector('.bus-reply-ref-fallback')?.textContent, label).toContain('原始提问摘要');
+      expect(card?.querySelector('.bubble-quote-bar')?.textContent, label).toContain('原始提问摘要');
       expect(card?.querySelector('.pa-run-btn')?.textContent, label).toBe('查看运行');
       if (label === 'heading') {
         expect(card?.getAttribute('data-interrupted')).toBe('true');
@@ -1056,7 +1062,7 @@ it('promotes oversized and structured bus_say and voiceMode msg to full-width De
       } else {
         expect(card?.textContent).toContain('已编辑');
       }
-      act(() => card?.querySelector('.bus-reply-anchor')?.click());
+      act(() => card?.querySelector('.bubble-quote-bar')?.click());
       expect(onJump).toHaveBeenCalledWith('msg_ref_1', `evt-${label}`);
     } finally {
       view.unmount();
@@ -1348,3 +1354,4 @@ it('prevents an in-flight short Say playback cursor from overwriting Detail when
     }
   }
 });
+

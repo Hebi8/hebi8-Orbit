@@ -1,17 +1,19 @@
 // @vitest-environment happy-dom
 import assert from 'node:assert/strict';
-import { act } from 'react';
+import { act, createElement as h } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createElement } from 'react';
 import { expect, test, vi } from 'vitest';
 import type { AgentProbe, BootstrapResponse, GlobalAgentDefaultView, MachineView } from '../src/generated/protocol';
+import { App } from '../src/App';
 import { AgentList } from '../src/components/AgentList';
-import { api } from '../src/lib/api';
-import { parseHash, paths } from '../src/lib/router';
+import { api, setStoredClientToken } from '../src/lib/api';
+import { parseHash, paths, replaceHash } from '../src/lib/router';
 import { SettingsPage } from '../src/pages/SettingsPage';
 import { SettingsAgentsSection } from '../src/pages/settings/SettingsAgentsSection';
 import { createPreviewApi } from '../src/preview/api';
+import { useWorkbenchStore } from '../src/store/useWorkbenchStore';
 import {
   clickEl,
   findButton,
@@ -59,7 +61,7 @@ function makeMachine(overrides: Partial<MachineView> = {}): MachineView {
 test('settings sections, initial expansion, and machine/agent deep-link transitions stay consistent', () => {
   assert.deepEqual(
     SETTINGS_SECTIONS.map((s) => s.id),
-    ['general', 'network', 'agents', 'machines', 'updates'],
+    ['general', 'companion', 'audio', 'network', 'agents', 'machines', 'updates'],
   );
 
   assert.equal(resolveInitialSettingsSection(undefined, settingsMachines), 'general');
@@ -753,6 +755,7 @@ test('SettingsPage 5-section nav, SettingsMachinesSection Agent jump link, and S
       tailscaleShared: false,
     });
     vi.spyOn(api, 'getVoiceSettings').mockResolvedValue({ provider: 'native', hubNativeAvailable: true, hasApiKey: false });
+    vi.spyOn(api, 'getCompanionSettings').mockResolvedValue({ displayName: 'Hebi8' });
     vi.spyOn(api, 'listClients').mockResolvedValue([]);
     vi.spyOn(api, 'getFleetUpdateStatus').mockResolvedValue({
       hubVersion: '0.3.6',
@@ -797,7 +800,7 @@ test('SettingsPage 5-section nav, SettingsMachinesSection Agent jump link, and S
     });
 
     const navLabels = [...container.querySelectorAll('.set-nav-item .set-nav-lbl')].map((el) => el.textContent?.trim());
-    expect(navLabels).toEqual(['常规与外观', '网络与主控', 'Agent', '机器与目录', '版本与更新']);
+    expect(navLabels).toEqual(['常规与外观', '主线助手', '音频与语音', '网络与主控', 'Agent', '机器与目录', '版本与更新']);
     expect(container.querySelector('.set-hd h2')?.textContent).toBe('机器与目录');
     expect(container.querySelector('.ag-row')).toBeNull();
     const manageAgentsBtn = findButton(container, '管理 Agent →', true);
@@ -997,6 +1000,173 @@ test('SettingsPage 5-section nav, SettingsMachinesSection Agent jump link, and S
     act(() => root.unmount());
     container.remove();
     globalThis.fetch = origFetch;
+    window.localStorage.clear();
+    vi.restoreAllMocks();
+  }
+});
+
+test('settings floating modal preserves underlying route, supports ⌘,/Esc/backdrop/deep-link, and live-updates companion identity', async () => {
+  const origFetch = globalThis.fetch;
+  const origWS = globalThis.WebSocket;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+  const preview = createPreviewApi(Date.now(), false);
+  const boot = await preview.bootstrap();
+  const targetTask = boot.activeTasks.find((t) => !t.parentTaskId && t.projectId !== '_pa') ?? boot.activeTasks[0];
+  expect(targetTask).toBeTruthy();
+
+  try {
+    URL.createObjectURL = vi.fn(() => 'blob:avatar-preview-1');
+    URL.revokeObjectURL = vi.fn();
+    vi.stubGlobal('WebSocket', class { static OPEN = 1; close() {} });
+    globalThis.fetch = vi.fn(async () => new Response('{}')) as typeof fetch;
+
+    setStoredClientToken('client-test');
+    useWorkbenchStore.setState({
+      settingsModal: { open: false },
+      companionSettings: null,
+      cmdkOpen: false,
+      machinesOpen: false,
+      review: null,
+      toast: null,
+    });
+
+    vi.spyOn(api, 'bootstrap').mockImplementation(preview.bootstrap);
+    vi.spyOn(api, 'listMachines').mockImplementation(preview.listMachines);
+    vi.spyOn(api, 'listProjectTasks').mockImplementation(preview.listProjectTasks);
+    vi.spyOn(api, 'listAllTasks').mockImplementation(preview.listAllTasks);
+    vi.spyOn(api, 'getTaskTimeline').mockImplementation(preview.getTaskTimeline);
+    vi.spyOn(api, 'getAttemptRaw').mockImplementation(preview.getAttemptRaw);
+    vi.spyOn(api, 'getHebi8Main').mockImplementation(preview.getHebi8Main);
+    vi.spyOn(api, 'getHebi8Inbox').mockImplementation(preview.getHebi8Inbox);
+    vi.spyOn(api, 'getBusBackplane').mockImplementation(preview.getBusBackplane);
+    vi.spyOn(api, 'getNetworkSettings').mockImplementation(preview.getNetworkSettings);
+    vi.spyOn(api, 'getVoiceSettings').mockImplementation(preview.getVoiceSettings);
+    vi.spyOn(api, 'getCompanionSettings').mockImplementation(preview.getCompanionSettings);
+    const updateCompanionSpy = vi.spyOn(api, 'updateCompanionSettings').mockImplementation(preview.updateCompanionSettings);
+    const uploadBlobSpy = vi.spyOn(api, 'uploadBlob').mockImplementation(preview.uploadBlob);
+    vi.spyOn(api, 'fetchBlob').mockImplementation(preview.fetchBlob);
+    vi.spyOn(api, 'getFleetUpdateStatus').mockImplementation(preview.getFleetUpdateStatus);
+    vi.spyOn(api, 'listClients').mockResolvedValue([]);
+    vi.spyOn(api, 'createWSTicket').mockResolvedValue({ ticket: 'fixture' });
+
+    window.history.replaceState(null, '', paths.session(targetTask.taskId));
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client: qc }, h(App)));
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('.stage .tl .turn')).not.toBeNull();
+    });
+    const stageNodeBefore = container.querySelector('.stage');
+    const composerInput = container.querySelector<HTMLTextAreaElement>('.composer textarea');
+    expect(composerInput).not.toBeNull();
+    await act(async () => {
+      composerInput!.focus();
+    });
+    expect(document.activeElement).toBe(composerInput);
+
+    // 1. Open floating settings modal with ⌘, — underlying SessionPage stays mounted, focus moves into dialog, and background app becomes inert!
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', metaKey: true, bubbles: true }));
+    });
+    const dialog = container.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"][aria-label="设置"]');
+    expect(dialog).not.toBeNull();
+    expect(container.querySelector('.stage')).toBe(stageNodeBefore);
+    expect(dialog!.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(composerInput);
+    expect(container.querySelector('.app')?.hasAttribute('inert')).toBe(true);
+
+    // Tabbing inside Settings modal wraps cleanly within dialog focusables and never leaks back to Composer.
+    await act(async () => {
+      dialog!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(dialog!.contains(document.activeElement)).toBe(true);
+
+    const navButtons = [...dialog!.querySelectorAll('.set-nav-item')];
+    expect(navButtons.map((b) => b.textContent?.trim())).toEqual([
+      '常规与外观',
+      '主线助手',
+      '音频与语音',
+      '网络与主控',
+      'Agent',
+      '机器与目录',
+      '版本与更新',
+    ]);
+
+    // 2. Switch to 主线助手 tab, rename companion & upload avatar, verify propagation across Sidebar & MobileTabs & CommandPalette.
+    await clickEl(navButtons[1] as HTMLElement, 10);
+    const nameInput = dialog!.querySelector<HTMLInputElement>('input[aria-label="主线助手名称"]');
+    expect(nameInput).not.toBeNull();
+    await setInputValue(nameInput!, 'Astra');
+    await clickEl(findButton(dialog as HTMLElement, '保存', true)!, 15);
+    expect(updateCompanionSpy).toHaveBeenCalledWith({ displayName: 'Astra' });
+    expect(container.querySelector('.side .quick')?.textContent).toContain('Astra');
+    expect(container.querySelector('.mtabs')?.textContent).toContain('Astra');
+
+    // Upload avatar image via file input -> calls uploadBlob + updateCompanionSettings({ avatarSha256 }).
+    const fileInput = dialog!.querySelector<HTMLInputElement>('input[aria-label="选择主线助手头像图片"]');
+    expect(fileInput).not.toBeNull();
+    const avatarFile = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'avatar.png', { type: 'image/png' });
+    Object.defineProperty(fileInput!, 'files', { configurable: true, value: [avatarFile] });
+    await act(async () => {
+      fileInput!.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(uploadBlobSpy).toHaveBeenCalledTimes(1);
+    const uploadedSha = uploadBlobSpy.mock.calls[0][0];
+    expect(updateCompanionSpy).toHaveBeenLastCalledWith({ avatarSha256: uploadedSha });
+    await vi.waitFor(() => {
+      expect(container.querySelector('.side [data-companion-avatar="image"] img')).not.toBeNull();
+    });
+
+    // Reset back to defaults.
+    await clickEl(findButton(dialog as HTMLElement, '恢复默认图标与名称', false)!, 15);
+    expect(updateCompanionSpy).toHaveBeenLastCalledWith({ displayName: '', avatarSha256: '' });
+    expect(container.querySelector('.side .quick')?.textContent).toContain('Hebi8');
+    expect(container.querySelector('.side [data-companion-avatar="fallback"]')).not.toBeNull();
+
+    // 3. Switch to 音频与语音 tab and confirm voice controls live there.
+    await clickEl(navButtons[2] as HTMLElement, 10);
+    expect(dialog!.querySelector('[role="group"][aria-label="听写引擎"]')).not.toBeNull();
+
+    // 4. Esc dismisses floating settings modal without unmounting SessionPage, clears inert, and restores focus to Composer.
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(container.querySelector('[role="dialog"][aria-label="设置"]')).toBeNull();
+    expect(container.querySelector('.stage')).toBe(stageNodeBefore);
+    expect(container.querySelector('.app')?.hasAttribute('inert')).toBe(false);
+    expect(document.activeElement).toBe(composerInput);
+
+    // 5. Deep-link `#/settings?section=companion` opens modal over SessionPage and backdrop dismiss cleans up hash without bouncing.
+    await act(async () => {
+      replaceHash(paths.settingsSection('companion'));
+    });
+    expect(container.querySelector('[role="dialog"][aria-label="设置"]')).not.toBeNull();
+    expect(container.querySelector('input[aria-label="主线助手名称"]')).not.toBeNull();
+    expect(container.querySelector('.stage')).toBe(stageNodeBefore);
+
+    const backdrop = container.querySelector<HTMLElement>('[data-settings-backdrop="true"]');
+    expect(backdrop).not.toBeNull();
+    await act(async () => {
+      backdrop!.click();
+    });
+    expect(container.querySelector('[role="dialog"][aria-label="设置"]')).toBeNull();
+    expect(window.location.hash).toBe(paths.session(targetTask.taskId));
+    expect(container.querySelector('.stage')).toBe(stageNodeBefore);
+  } finally {
+    await act(async () => root.unmount());
+    qc.clear();
+    container.remove();
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWS;
     window.localStorage.clear();
     vi.restoreAllMocks();
   }

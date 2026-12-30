@@ -693,8 +693,9 @@ const (
 	EventDelegationSent          EventKind = "delegation.sent"
 	EventAgentAuthUpdated        EventKind = "agent.auth_updated"
 	EventHebi8InboxAcked         EventKind = "hebi8.inbox_acked"
-	EventBusStateChanged         EventKind = "bus.state_changed"
-	EventVoiceSettingsChanged    EventKind = "voice.settings_changed"
+	EventBusStateChanged          EventKind = "bus.state_changed"
+	EventVoiceSettingsChanged     EventKind = "voice.settings_changed"
+	EventCompanionSettingsChanged EventKind = "settings.companion_changed"
 )
 
 var AllEventKinds = []EventKind{
@@ -765,6 +766,7 @@ var AllEventKinds = []EventKind{
 	EventHebi8InboxAcked,
 	EventBusStateChanged,
 	EventVoiceSettingsChanged,
+	EventCompanionSettingsChanged,
 }
 
 // IDEScheme defines supported URI schemes for one-click IDE jump.

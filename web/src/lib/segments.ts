@@ -268,7 +268,7 @@ export interface BusReplyEditMark {
 export type Segment =
   | { kind: 'work'; key: string; items: WorkItem[]; startedAt: number; endedAt: number }
   | { kind: 'input'; key: string; input: InTurnInput }
-  | { kind: 'msg'; key: string; seq?: number; text: string; spoken?: string; targetId?: string; eventIds?: string[];
+  | { kind: 'msg'; key: string; seq?: number; maxSeq?: number; text: string; spoken?: string; targetId?: string; eventIds?: string[];
       messageId?: string; phase?: AssistantPhase; createdAt?: number; unsolicited?: boolean; late?: boolean;
       boundaryAfterSeq?: number }
   | { kind: 'busReply'; key: string; eventId: string; seq: number; text: string; detail?: string; spoken?: string; createdAt: number; editedAt?: number; edits?: BusReplyEditMark[]; initialPhase?: AssistantPhase | null; interrupted?: boolean; replyTo?: string; phase?: AssistantPhase; late?: boolean }
@@ -549,6 +549,7 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
         if (!msgBreak && last?.kind === 'msg' && last.unsolicited === unsolicited && last.late === late &&
             (!messageId || last.messageId === messageId) && (!phase || last.phase === phase)) {
           last.text += t;
+          if (ev.seq > (last.maxSeq ?? last.seq ?? 0)) last.maxSeq = ev.seq;
           if (spoken && !last.spoken) last.spoken = spoken;
           if (!last.targetId && chunkId) last.targetId = chunkId;
           if (chunkId) {
@@ -561,6 +562,7 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
             kind: 'msg',
             key: `m${ev.seq}`,
             seq: ev.seq,
+            maxSeq: ev.seq,
             text: t, ...(spoken ? { spoken } : {}), messageId, phase, unsolicited, late, createdAt: ev.createdAt,
             targetId: chunkId || undefined,
             eventIds: chunkId ? [chunkId] : undefined,

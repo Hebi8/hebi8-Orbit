@@ -9,7 +9,8 @@ import { voiceCallController } from '../src/lib/voiceCall';
 import { QueueBubbles } from '../src/session/QueueBubbles';
 import { SessionConversation } from '../src/session/SessionConversation';
 import { SessionPage } from '../src/session/SessionPage';
-import { buildVoiceTimelinePlan, isVoiceC2CTurn } from '../src/session/voiceChatGrouping';
+import { isVoiceC2CTurn } from '../src/session/voiceChatGrouping';
+import { computeBubbleClusters } from '../src/lib/humanPromptBlocks';
 import { useWorkbenchStore } from '../src/store/useWorkbenchStore';
 import { makeChild, makeTask } from './support/sessionFixtures.ts';
 import { streamAttempt, streamMessage, streamTimeline } from './support/attemptStream.mjs';
@@ -98,7 +99,7 @@ afterEach(() => {
   useWorkbenchStore.setState({ toast: null, previewPhase: null, rightCardOpen: false, mobileDockOpen: false });
 });
 
-test('coalesces multi-clause in-turn and trailing pending voice inputs with \\n into one solid bubble and upgrades ✓ to ✓✓ when consumed', async () => {
+test('renders independent human voice bubbles with tight cluster grouping, inline HH:mm + ✓/✓✓ ticks, and zero 已并入 labels', async () => {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   const host = document.createElement('div');
   document.body.appendChild(host);
@@ -165,27 +166,29 @@ test('coalesces multi-clause in-turn and trailing pending voice inputs with \\n 
       root.render(h(QueryClientProvider, { client: qc }, h(SessionConversation, { taskId: 'tsk_voice', tl: pendingTl, boot, displayOnly: true })));
     });
 
-    // All 4 consecutive human voice clauses coalesce into ONE solid .ub bubble with \n.
-    const userBubbles = host.querySelectorAll('.it.u');
-    expect(userBubbles).toHaveLength(1);
+    // Consumed human messages stay independent `.it.u` bubbles with inline ✓✓ and tight grouping; zero "已并入".
+    const userBubbles = [...host.querySelectorAll('.it.u')];
+    expect(userBubbles).toHaveLength(2);
     expect(userBubbles[0].classList.contains('u-injected')).toBe(false);
-    expect(userBubbles[0].querySelector('.ub')?.textContent).toBe(
-      '帮我查一下今天的日志\n特别是部署报错那一段\n顺便看一下内存曲线\n还有磁盘空间',
-    );
-    // Zero duplicate QueueBubbles and zero "待并入…" / "已并入" labels.
-    expect(host.querySelectorAll('.qb')).toHaveLength(0);
-    expect(host.textContent).not.toContain('待并入');
+    expect(userBubbles[0].getAttribute('data-cluster-pos')).toBe('first');
+    expect(userBubbles[0].querySelector('.ub .bub-prose')?.textContent).toBe('帮我查一下今天的日志');
+    expect(userBubbles[0].querySelector('.ub [data-read-receipt="read"]')).not.toBeNull();
+
+    expect(userBubbles[1].classList.contains('u-injected')).toBe(false);
+    expect(userBubbles[1].getAttribute('data-cluster-pos')).toBe('last');
+    expect(userBubbles[1].querySelector('.ub .bub-prose')?.textContent).toBe('特别是部署报错那一段');
+    expect(userBubbles[1].querySelector('.ub [data-read-receipt="read"]')).not.toBeNull();
+
+    // Unconsumed pending inputs stay independent `.qb` bubbles with inline ✓ (`data-read-receipt="sent"`).
+    const qbs = [...host.querySelectorAll('.qb')];
+    expect(qbs).toHaveLength(2);
+    expect(qbs[0].querySelector('.bub .bub-prose')?.textContent).toBe('顺便看一下内存曲线');
+    expect(qbs[0].querySelector('.bub [data-read-receipt="sent"]')).not.toBeNull();
+    expect(qbs[1].querySelector('.bub .bub-prose')?.textContent).toBe('还有磁盘空间');
+    expect(qbs[1].querySelector('.bub [data-read-receipt="sent"]')).not.toBeNull();
     expect(host.textContent).not.toContain('已并入');
 
-    // Trailing unconsumed pending inputs keep single check ✓ (data-read-receipt="sent").
-    const sentTick = userBubbles[0].querySelector('.voice-read-tick');
-    expect(sentTick?.classList.contains('is-sent')).toBe(true);
-    expect(sentTick?.getAttribute('data-read-receipt')).toBe('sent');
-    expect(sentTick?.getAttribute('aria-label')).toBe('已发送，等待模型读取');
-    expect(userBubbles[0].querySelector('.umeta.is-voice-meta')).not.toBeNull();
-    expect(userBubbles[0].querySelector('.umeta.hover-meta')).toBeNull();
-
-    // Once all clauses are consumed into inTurnInputs, the same single bubble upgrades to ✓✓ (read).
+    // Once consumed into inTurnInputs, all 4 render as independent `.it.u` bubbles with ✓✓ (`data-read-receipt="read"`).
     const consumedTl = streamTimeline({
       snapshotSeq: 30,
       task,
@@ -204,18 +207,13 @@ test('coalesces multi-clause in-turn and trailing pending voice inputs with \\n 
       root.render(h(QueryClientProvider, { client: qc }, h(SessionConversation, { taskId: 'tsk_voice', tl: consumedTl, boot, displayOnly: true })));
     });
 
-    const upgradedBubbles = host.querySelectorAll('.it.u');
-    expect(upgradedBubbles).toHaveLength(1);
-    expect(upgradedBubbles[0].querySelector('.ub')?.textContent).toBe(
-      '帮我查一下今天的日志\n特别是部署报错那一段\n顺便看一下内存曲线\n还有磁盘空间',
-    );
-    const readTick = upgradedBubbles[0].querySelector('.voice-read-tick');
-    expect(readTick?.classList.contains('is-read')).toBe(true);
-    expect(readTick?.getAttribute('data-read-receipt')).toBe('read');
-    expect(readTick?.getAttribute('aria-label')).toBe('模型已读');
+    const upgradedBubbles = [...host.querySelectorAll('.it.u')];
+    expect(upgradedBubbles).toHaveLength(4);
+    expect(upgradedBubbles.map((el) => el.getAttribute('data-cluster-pos'))).toEqual(['first', 'middle', 'middle', 'last']);
+    expect(upgradedBubbles.every((el) => el.querySelector('.ub [data-read-receipt="read"]') !== null)).toBe(true);
     expect(host.querySelector('[data-read-receipt="sent"]')).toBeNull();
 
-    // Undispatched queued voice attempt renders single check ✓ until Runner starts it.
+    // Undispatched queued attempt renders inline single check ✓ until Runner starts it.
     const queuedTl = streamTimeline({
       snapshotSeq: 35,
       task: { ...task, activeAttemptId: 'att_q1' },
@@ -232,7 +230,7 @@ test('coalesces multi-clause in-turn and trailing pending voice inputs with \\n 
     await act(async () => {
       root.render(h(QueryClientProvider, { client: qc }, h(SessionConversation, { taskId: 'tsk_voice', tl: queuedTl, boot, displayOnly: true })));
     });
-    expect(host.querySelector('.it.u [data-read-receipt="sent"]')).not.toBeNull();
+    expect(host.querySelector('.it.u .ub [data-read-receipt="sent"]')).not.toBeNull();
   } finally {
     await act(async () => root.unmount());
     qc.clear();
@@ -240,7 +238,7 @@ test('coalesces multi-clause in-turn and trailing pending voice inputs with \\n 
   }
 });
 
-test('post-reply voice clauses start a second solid bubble below assistant Say and QueueBubbles coalesces post-reply pending voice items cleanly', async () => {
+test('keeps post-reply human voice messages and pending QueueBubbles independent with hover edit/withdraw/reorder actions', async () => {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   const host = document.createElement('div');
   document.body.appendChild(host);
@@ -266,7 +264,6 @@ test('post-reply voice clauses start a second solid bubble below assistant Say a
     startedAt: 1700000000000,
   });
 
-  // Case A: assistant replied, then user spoke 2 in-turn clauses + 1 pending voice clause.
   const rawWithReply = [
     streamMessage({
       seq: 10, eventId: 'ev_say_1', taskId: 'tsk_voice_2', attemptId: 'att_v2', projectId: 'orbit',
@@ -301,53 +298,25 @@ test('post-reply voice clauses start a second solid bubble below assistant Say a
     });
 
     const bubbles = [...host.querySelectorAll('.it.u')];
-    expect(bubbles).toHaveLength(2);
-    expect(bubbles[0].querySelector('.ub')?.textContent).toBe('第一轮问题');
+    expect(bubbles).toHaveLength(3);
+    expect(bubbles[0].querySelector('.ub .bub-prose')?.textContent).toBe('第一轮问题');
     expect(bubbles[0].querySelector('[data-read-receipt="read"]')).not.toBeNull();
-    // Never merged across assistant Say bubble.
     const sayEl = host.querySelector('.bus-reply-seg');
     expect(sayEl?.textContent).toContain('已经查完第一部分，一切正常。');
     expect(bubbles[0].compareDocumentPosition(sayEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(sayEl.compareDocumentPosition(bubbles[1]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(bubbles[1].querySelector('.ub .bub-prose')?.textContent).toBe('那帮我重启一下');
+    expect(bubbles[2].querySelector('.ub .bub-prose')?.textContent).toBe('重启完告诉我');
 
-    expect(bubbles[1].classList.contains('u-injected')).toBe(false);
-    expect(bubbles[1].querySelector('.ub')?.textContent).toBe('那帮我重启一下\n重启完告诉我\n顺便清一下缓存');
-    expect(bubbles[1].querySelector('[data-read-receipt="sent"]')).not.toBeNull();
-    expect(host.querySelectorAll('.qb')).toHaveLength(0);
+    // Pending voice input renders independently in QueueBubbles with inline ✓.
+    const pendingQbs = host.querySelectorAll('.qb');
+    expect(pendingQbs).toHaveLength(1);
+    expect(pendingQbs[0].querySelector('.bub .bub-prose')?.textContent).toBe('顺便清一下缓存');
+    expect(pendingQbs[0].querySelector('.bub [data-read-receipt="sent"]')).not.toBeNull();
 
-    // Case B: assistant replied, and user's next two voice clauses are STILL pending (no post-reply inTurnInput yet).
-    const tlPostReplyQueued = streamTimeline({
-      snapshotSeq: 45,
-      task,
-      attempts: [liveAttempt],
-      inTurnInputs: [],
-      pendingInputs: [
-        makeVoicePending('inp_q1', '接下来看一下测试', { taskId: 'tsk_voice_2', position: 1, createdAt: 1700000008000 }),
-        makeVoicePending('inp_q2', '重点看集成测试', { taskId: 'tsk_voice_2', position: 2, createdAt: 1700000009000 }),
-      ],
-      recentAttemptRaw: { att_v2: rawWithReply },
-      attemptRawComplete: { att_v2: false },
-    });
-
-    await act(async () => {
-      root.render(h(QueryClientProvider, { client: qc }, h(SessionConversation, { taskId: 'tsk_voice_2', tl: tlPostReplyQueued, boot, displayOnly: true })));
-    });
-
-    // Bubble 1 keeps only pre-reply text; post-reply pending voice items render in QueueBubbles as ONE solid bubble with ✓.
-    expect(host.querySelectorAll('.it.u')).toHaveLength(1);
-    expect(host.querySelector('.it.u .ub')?.textContent).toBe('第一轮问题');
-    const qbs = host.querySelectorAll('.qb');
-    expect(qbs).toHaveLength(1);
-    expect(qbs[0].classList.contains('is-voice-qb')).toBe(true);
-    const solidBub = qbs[0].querySelector('.bub.is-voice-solid');
-    expect(solidBub?.textContent).toBe('接下来看一下测试\n重点看集成测试');
-    expect(qbs[0].querySelector('[data-read-receipt="sent"]')).not.toBeNull();
-    expect(qbs[0].textContent).not.toContain('待并入');
-    expect(qbs[0].textContent).not.toContain('下一轮发出');
-
-    // Interactive QueueBubbles hover actions (edit & group delete) stay accessible on coalesced voice items,
-    // while non-voice pending inputs preserve standard dashed queue wording.
+    // Interactive QueueBubbles hover actions (interrupt/edit/reorder/withdraw) act per independent item.
     const deleteSpy = vi.spyOn(api, 'deleteQueueInput').mockResolvedValue({});
+    const reorderSpy = vi.spyOn(api, 'reorderQueue').mockResolvedValue({});
     const onEdit = vi.fn();
     await act(async () => {
       root.render(
@@ -372,18 +341,23 @@ test('post-reply voice clauses start a second solid bubble below assistant Say a
       );
     });
 
-    const mixedQbs = host.querySelectorAll('.qb');
-    expect(mixedQbs).toHaveLength(2);
-    expect(mixedQbs[0].querySelector('.bub.is-voice-solid')?.textContent).toBe('语音一\n语音二');
+    const mixedQbs = [...host.querySelectorAll('.qb')];
+    expect(mixedQbs).toHaveLength(3);
+    expect(mixedQbs[0].querySelector('.bub.is-voice-solid .bub-prose')?.textContent).toBe('语音一');
     expect(mixedQbs[0].querySelector('.qa.interrupt-now')).not.toBeNull();
-    expect(mixedQbs[1].querySelector('.bub.is-voice-solid')).toBeNull();
-    expect(mixedQbs[1].textContent).toContain('下一轮发出');
+    expect(mixedQbs[1].querySelector('.bub.is-voice-solid .bub-prose')?.textContent).toBe('语音二');
+    expect(mixedQbs[2].querySelector('.bub.is-voice-solid')).toBeNull();
+    expect(mixedQbs[2].textContent).toContain('下一轮发出');
+    expect(mixedQbs.every((el) => el.querySelector('.bub [data-read-receipt="sent"]') !== null)).toBe(true);
 
-    await act(async () => mixedQbs[0].querySelector('button[title="编辑"]').click());
+    await act(async () => mixedQbs[1].querySelector('button[title="编辑"]').click());
     expect(onEdit).toHaveBeenCalledWith(expect.objectContaining({ inputId: 'inp_q2' }));
 
-    await act(async () => mixedQbs[0].querySelector('button[title="撤回"]').click());
-    expect(deleteSpy).toHaveBeenCalledWith('tsk_voice_2', 'inp_q1');
+    await act(async () => mixedQbs[0].querySelector('button[title="下移"]').click());
+    expect(reorderSpy).toHaveBeenCalledWith('tsk_voice_2', ['inp_q2', 'inp_q1', 'inp_txt']);
+
+    await act(async () => mixedQbs[1].querySelector('button[title="撤回"]').click());
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
     expect(deleteSpy).toHaveBeenCalledWith('tsk_voice_2', 'inp_q2');
   } finally {
     await act(async () => root.unmount());
@@ -689,30 +663,24 @@ test('SessionPage opens Hebi8RunInspector in right split pane via clicking 查�
   }
 });
 
-test('buildVoiceTimelinePlan pure grouping handles pre-reply work interleaving and never drops absorbed inputIds', () => {
-  const plan = buildVoiceTimelinePlan({
-    projectedSegs: [
-      { kind: 'work', key: 'w1', startedAt: 100, endedAt: 150, items: [{ kind: 'thought', key: 'th1', text: 'thinking' }] },
-      { kind: 'input', key: 'i1', input: { inputId: 'inp_a', attemptId: 'a1', seq: 2, createdAt: 200, body: '第二句', voiceMode: true } },
-      { kind: 'work', key: 'w2', startedAt: 210, endedAt: 250, items: [] },
-      { kind: 'input', key: 'i2', input: { inputId: 'inp_b', attemptId: 'a1', seq: 3, createdAt: 300, body: '第三句', voiceMode: true } },
-      { kind: 'busReply', key: 'br1', eventId: 'ev1', seq: 4, createdAt: 400, text: '收到' },
-    ],
-    isVoiceChat: true,
-    hasInitialHumanBubble: true,
-    initialPromptText: '第一句',
-    initialStartedAt: 50,
-    initialVoiceMode: true,
-    fusedPendingInputs: [],
-  });
-  expect(plan.initialBubbleText).toBe('第一句\n第二句\n第三句');
-  expect(plan.initialAbsorbedInputIds).toEqual(['inp_a', 'inp_b']);
-  expect(plan.initialBubbleTime).toBe(300);
-  expect(plan.renderSegs.filter((s) => s.kind === 'voiceInputGroup')).toHaveLength(0);
-  expect(plan.renderSegs.some((s) => s.kind === 'busReply')).toBe(true);
+test('computeBubbleClusters groups consecutive Say/User bubbles within 5 minutes and breaks on detail cards, other roles, and >= 5m gaps', () => {
+  const clusters = computeBubbleClusters([
+    { key: 'u1', role: 'user', timestamp: 1_000 },
+    { key: 'u2', role: 'user', timestamp: 60_000 },
+    { key: 's1', role: 'say', timestamp: 70_000 },
+    { key: 's2', role: 'say', timestamp: 120_000, breaksAfter: true }, // attached Detail breaks cluster
+    { key: 's3', role: 'say', timestamp: 130_000 },
+    { key: 's4', role: 'say', timestamp: 130_000 + 5 * 60 * 1000 }, // >= 5m gap starts a new cluster
+  ]);
+  expect(clusters.get('u1')).toEqual({ pos: 'first', isFirst: true, isLast: false, showAvatar: false });
+  expect(clusters.get('u2')).toEqual({ pos: 'last', isFirst: false, isLast: true, showAvatar: false });
+  expect(clusters.get('s1')).toEqual({ pos: 'first', isFirst: true, isLast: false, showAvatar: false });
+  expect(clusters.get('s2')).toEqual({ pos: 'last', isFirst: false, isLast: true, showAvatar: true });
+  expect(clusters.get('s3')).toEqual({ pos: 'single', isFirst: true, isLast: true, showAvatar: true });
+  expect(clusters.get('s4')).toEqual({ pos: 'single', isFirst: true, isLast: true, showAvatar: true });
 });
 
-test('voice_prewarm coalesces pre-reply clauses into one solid bubble and resolves replyTo anchor against coalesced data-input-ids', async () => {
+test('voice_prewarm renders independent human bubbles and jumps via non-adjacent TG quote bar to earlier inp_*', async () => {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   const host = document.createElement('div');
   document.body.appendChild(host);
@@ -726,7 +694,7 @@ test('voice_prewarm coalesces pre-reply clauses into one solid bubble and resolv
   });
   const raw = [
     { seq: 2, eventId: 'ev_pw_th', streamId: 'att_pw_1', taskId: 'tsk_pw', attemptId: 'att_pw_1', projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.thought_batch', visibility: 'raw_acp', payload: { text: '预热处理语音输入' }, createdAt: 1500 },
-    streamMessage({ seq: 5, eventId: 'ev_pw_say', taskId: 'tsk_pw', attemptId: 'att_pw_1', projectId: 'orbit', payload: { source: 'bus_say', phase: 'final_answer', replyTo: 'inp_pw2', text: '收到两句，已处理完成。' }, createdAt: 3000 }),
+    streamMessage({ seq: 5, eventId: 'ev_pw_say', taskId: 'tsk_pw', attemptId: 'att_pw_1', projectId: 'orbit', payload: { source: 'bus_say', phase: 'final_answer', replyTo: 'inp_pw1', text: '收到两句，已处理完成。' }, createdAt: 3000 }),
   ];
   const tl = streamTimeline({
     snapshotSeq: 10,
@@ -749,15 +717,19 @@ test('voice_prewarm coalesces pre-reply clauses into one solid bubble and resolv
     await act(async () => {
       root.render(h(QueryClientProvider, { client: qc }, h(SessionConversation, { taskId: 'tsk_pw', tl, boot, displayOnly: true })));
     });
-    const bubbles = host.querySelectorAll('.it.u');
-    expect(bubbles).toHaveLength(1);
-    expect(bubbles[0].querySelector('.ub')?.textContent).toBe('第一句前缀\n第二句尾句');
+    const bubbles = [...host.querySelectorAll('.it.u')];
+    expect(bubbles).toHaveLength(2);
+    expect(bubbles[0].querySelector('.ub .bub-prose')?.textContent).toBe('第一句前缀');
     expect(bubbles[0].getAttribute('data-input-id')).toBe('inp_pw1');
-    expect(bubbles[0].getAttribute('data-input-ids')).toBe('inp_pw1 inp_pw2');
     expect(bubbles[0].querySelector('[data-read-receipt="read"]')).not.toBeNull();
+    expect(bubbles[1].querySelector('.ub .bub-prose')?.textContent).toBe('第二句尾句');
+    expect(bubbles[1].getAttribute('data-input-id')).toBe('inp_pw2');
 
-    // Clicking 查看引用 targeting the second coalesced clause jumps straight to that bubble.
-    await act(async () => host.querySelector('.bus-reply-anchor').click());
+    // Non-adjacent TG quote bar targeting inp_pw1 (inp_pw2 sits in between) shows author + excerpt and jumps cleanly.
+    const quoteBar = host.querySelector('.bubble-quote-bar.bus-reply-anchor');
+    expect(quoteBar).not.toBeNull();
+    expect(quoteBar.textContent).toContain('第一句前缀');
+    await act(async () => quoteBar.click());
     expect(scrolled).toHaveLength(1);
     expect(scrolled[0]).toBe(bubbles[0]);
   } finally {
@@ -768,7 +740,7 @@ test('voice_prewarm coalesces pre-reply clauses into one solid bubble and resolv
   }
 });
 
-test('preserves steer/edit/withdraw actions on fused voice pending inputs and per-item eligibility inside partial steering-in-flight groups', async () => {
+test('keeps per-item steer/edit/withdraw/reorder actions independent on pending voice and text queue items', async () => {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   const host = document.createElement('div');
   document.body.appendChild(host);
@@ -777,7 +749,7 @@ test('preserves steer/edit/withdraw actions on fused voice pending inputs and pe
   const task = makeTask({
     taskId: 'tsk_fused_acts',
     projectId: 'orbit',
-    title: 'Fused Voice Actions',
+    title: 'Independent Pending Actions',
     state: 'running',
     activeAttemptId: 'att_fa_1',
   });
@@ -794,7 +766,7 @@ test('preserves steer/edit/withdraw actions on fused voice pending inputs and pe
     startedAt: 1700000000000,
   });
 
-  const tlInitialFused = streamTimeline({
+  const tlMixed = streamTimeline({
     snapshotSeq: 15,
     task,
     attempts: [liveAttempt],
@@ -811,6 +783,10 @@ test('preserves steer/edit/withdraw actions on fused voice pending inputs and pe
         createdAt: 1700000003000,
         payload: { mode: 'inject', voiceMode: true },
       }),
+      {
+        inputId: 'inp_text_1', taskId: 'tsk_fused_acts', projectId: 'orbit', kind: 'followup', source: 'human',
+        body: '文本排队消息', payload: { mode: 'queue' }, position: 3, state: 'queued', createdAt: 1700000004000, updatedAt: 1700000004000,
+      },
     ],
     recentAttemptRaw: { att_fa_1: [] },
     attemptRawComplete: { att_fa_1: false },
@@ -821,175 +797,6 @@ test('preserves steer/edit/withdraw actions on fused voice pending inputs and pe
   vi.spyOn(api, 'listAllTasks').mockResolvedValue([task]);
   const steerSpy = vi.spyOn(api, 'steerQueueInput').mockResolvedValue({});
   const deleteSpy = vi.spyOn(api, 'deleteQueueInput').mockResolvedValue({});
-
-  try {
-    await act(async () => {
-      root.render(
-        h(
-          QueryClientProvider,
-          { client: qc },
-          h(SessionConversation, { taskId: 'tsk_fused_acts', tl: tlInitialFused, boot, displayOnly: false }),
-        ),
-      );
-    });
-
-    // Fused into ONE solid .it.u bubble (zero .qb duplicates), yet pending actions remain accessible for actionable item `inp_fa_waiting`!
-    const bubbles = host.querySelectorAll('.it.u');
-    expect(bubbles).toHaveLength(1);
-    expect(host.querySelectorAll('.qb')).toHaveLength(0);
-    expect(bubbles[0].classList.contains('has-voice-pending-acts')).toBe(true);
-    expect(bubbles[0].querySelector('.ub')?.textContent).toBe('第一句原始语音\n正在注入的一句\n还在排队的一句');
-
-    const interruptBtn = bubbles[0].querySelector('button.qa.interrupt-now');
-    const editBtn = bubbles[0].querySelector('button[title="编辑"]');
-    const withdrawBtn = bubbles[0].querySelector('button[title="撤回"]');
-    expect(interruptBtn).not.toBeNull();
-    expect(editBtn).not.toBeNull();
-    expect(withdrawBtn).not.toBeNull();
-
-    // Steer and withdraw target ONLY the actionable item (`inp_fa_waiting`), never the in-flight item!
-    await act(async () => interruptBtn.click());
-    expect(steerSpy).toHaveBeenCalledWith('tsk_fused_acts', 'inp_fa_waiting');
-
-    await act(async () => withdrawBtn.click());
-    expect(deleteSpy).toHaveBeenCalledTimes(1);
-    expect(deleteSpy).toHaveBeenCalledWith('tsk_fused_acts', 'inp_fa_waiting');
-
-    // Clicking 编辑 splits `inp_fa_waiting` out into Composer editing mode without losing `inp_fa_in_flight` in the bubble.
-    await act(async () => editBtn.click());
-    expect(host.querySelector('.it.u .ub')?.textContent).toBe('第一句原始语音\n正在注入的一句');
-    expect(host.querySelector('.qb.editing')).not.toBeNull();
-    expect(host.querySelector('.qb.editing')?.getAttribute('data-pending-input-id')).toBe('inp_fa_waiting');
-
-    // Post-reply fused bubble in Segments also retains its hover actions.
-    const postReplyRaw = [
-      streamMessage({
-        seq: 5, eventId: 'ev_fa_say', taskId: 'tsk_fused_acts', attemptId: 'att_fa_1', projectId: 'orbit',
-        payload: { source: 'bus_say', text: '好的，请继续说。' }, createdAt: 1700000001000,
-      }),
-    ];
-    const tlPostFused = streamTimeline({
-      snapshotSeq: 25,
-      task,
-      attempts: [liveAttempt],
-      inTurnInputs: [
-        { inputId: 'inp_fa_post1', attemptId: 'att_fa_1', seq: 6, createdAt: 1700000004000, body: '回复后第一句', voiceMode: true },
-      ],
-      pendingInputs: [
-        makeVoicePending('inp_fa_post2', '回复后待发句', { taskId: 'tsk_fused_acts', position: 1, createdAt: 1700000005000 }),
-      ],
-      recentAttemptRaw: { att_fa_1: postReplyRaw },
-      attemptRawComplete: { att_fa_1: false },
-    });
-    qc.setQueryData(['attempt-raw', 'att_fa_1'], postReplyRaw);
-    await act(async () => {
-      root.render(
-        h(
-          QueryClientProvider,
-          { client: qc },
-          h(SessionConversation, { taskId: 'tsk_fused_acts', tl: tlPostFused, boot, displayOnly: false }),
-        ),
-      );
-    });
-    const postBubbles = host.querySelectorAll('.it.u');
-    expect(postBubbles).toHaveLength(2);
-    expect(postBubbles[1].classList.contains('has-voice-pending-acts')).toBe(true);
-    expect(postBubbles[1].querySelector('button.qa.interrupt-now')).not.toBeNull();
-    expect(postBubbles[1].querySelector('button[title="编辑"]')).not.toBeNull();
-    expect(postBubbles[1].querySelector('button[title="撤回"]')).not.toBeNull();
-
-    // Unfused QueueBubbles voice group with one steeringInFlight item keeps actions alive for sibling waiting item!
-    steerSpy.mockClear();
-    deleteSpy.mockClear();
-    const onEdit = vi.fn();
-    await act(async () => {
-      root.render(
-        h(
-          QueryClientProvider,
-          { client: qc },
-          h(QueueBubbles, {
-            taskId: 'tsk_fused_acts',
-            items: [
-              makeVoicePending('inp_u_inflight', '注入中', {
-                taskId: 'tsk_fused_acts',
-                position: 1,
-                payload: { mode: 'inject', voiceMode: true, steeringInFlightAttemptId: 'att_fa_1' },
-              }),
-              makeVoicePending('inp_u_ready', '待撤回', {
-                taskId: 'tsk_fused_acts',
-                position: 2,
-                payload: { mode: 'inject', voiceMode: true },
-              }),
-            ],
-            busy: true,
-            editingId: null,
-            onEdit,
-          }),
-        ),
-      );
-    });
-    const unfusedGroup = host.querySelector('.qb.is-voice-qb');
-    expect(unfusedGroup?.querySelector('button.qa.interrupt-now')).not.toBeNull();
-    await act(async () => unfusedGroup.querySelector('button[title="编辑"]').click());
-    expect(onEdit).toHaveBeenCalledWith(expect.objectContaining({ inputId: 'inp_u_ready' }));
-    await act(async () => unfusedGroup.querySelector('button[title="撤回"]').click());
-    expect(deleteSpy).toHaveBeenCalledTimes(1);
-    expect(deleteSpy).toHaveBeenCalledWith('tsk_fused_acts', 'inp_u_ready');
-  } finally {
-    await act(async () => root.unmount());
-    qc.clear();
-    host.remove();
-  }
-});
-
-test('reordering mixed pending queue preserves fused leading voice items at their original indices', async () => {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
-  const host = document.createElement('div');
-  document.body.appendChild(host);
-  const root = createRoot(host);
-  const boot = makeBoot();
-  const task = makeTask({
-    taskId: 'tsk_reorder',
-    projectId: 'orbit',
-    title: 'Mixed Queue Reorder',
-    state: 'running',
-    activeAttemptId: 'att_ro_1',
-  });
-  const liveAttempt = streamAttempt({
-    attemptId: 'att_ro_1',
-    taskId: 'tsk_reorder',
-    projectId: 'orbit',
-    attemptNo: 1,
-    triggerKind: 'followup',
-    voiceMode: true,
-    promptText: '初始语音',
-    state: 'running',
-    dispatchedAt: 1700000000500,
-    startedAt: 1700000000000,
-  });
-
-  const tl = streamTimeline({
-    snapshotSeq: 30,
-    task,
-    attempts: [liveAttempt],
-    pendingInputs: [
-      makeVoicePending('inp_voice_1', '语音1', { taskId: 'tsk_reorder', position: 1, createdAt: 1700000001000 }),
-      {
-        inputId: 'inp_text_1', taskId: 'tsk_reorder', projectId: 'orbit', kind: 'followup', source: 'human',
-        body: '文本1', payload: { mode: 'queue' }, position: 2, state: 'queued', createdAt: 1700000002000, updatedAt: 1700000002000,
-      },
-      {
-        inputId: 'inp_text_2', taskId: 'tsk_reorder', projectId: 'orbit', kind: 'followup', source: 'human',
-        body: '文本2', payload: { mode: 'queue' }, position: 3, state: 'queued', createdAt: 1700000003000, updatedAt: 1700000003000,
-      },
-    ],
-    recentAttemptRaw: { att_ro_1: [] },
-    attemptRawComplete: { att_ro_1: false },
-  });
-
-  qc.setQueryData(['attempt-raw', 'att_ro_1'], []);
-  vi.spyOn(api, 'getAttemptRaw').mockResolvedValue({ events: [], nextCursor: 30, hasMore: false });
-  vi.spyOn(api, 'listAllTasks').mockResolvedValue([task]);
   const reorderSpy = vi.spyOn(api, 'reorderQueue').mockResolvedValue({});
 
   try {
@@ -998,20 +805,28 @@ test('reordering mixed pending queue preserves fused leading voice items at thei
         h(
           QueryClientProvider,
           { client: qc },
-          h(SessionConversation, { taskId: 'tsk_reorder', tl, boot, displayOnly: false }),
+          h(SessionConversation, { taskId: 'tsk_fused_acts', tl: tlMixed, boot, displayOnly: false }),
         ),
       );
     });
 
-    // `inp_voice_1` fused into `.it.u`; `QueueBubbles` shows `[文本1, 文本2]`.
-    expect(host.querySelector('.it.u .ub')?.textContent).toBe('初始语音\n语音1');
-    const qbs = host.querySelectorAll('.qb');
-    expect(qbs).toHaveLength(2);
-    expect(qbs[0].querySelector('button[title="上移"]')?.disabled).toBe(true);
+    expect(host.querySelectorAll('.it.u')).toHaveLength(1);
+    expect(host.querySelector('.it.u .ub .bub-prose')?.textContent).toBe('第一句原始语音');
+    const qbs = [...host.querySelectorAll('.qb')];
+    expect(qbs).toHaveLength(3);
 
-    // Moving `文本1` down must submit the FULL order `['inp_voice_1', 'inp_text_2', 'inp_text_1']` so `inp_voice_1` is not pushed to the tail!
-    await act(async () => qbs[0].querySelector('button[title="下移"]').click());
-    expect(reorderSpy).toHaveBeenCalledExactlyOnceWith('tsk_reorder', ['inp_voice_1', 'inp_text_2', 'inp_text_1']);
+    // Steering-in-flight item hides action bar; waiting items keep independent interrupt/edit/reorder/withdraw.
+    expect(qbs[0].querySelector('.qacts')).toBeNull();
+    expect(qbs[0].textContent).toContain('并入中…');
+
+    await act(async () => qbs[1].querySelector('button.qa.interrupt-now').click());
+    expect(steerSpy).toHaveBeenCalledWith('tsk_fused_acts', 'inp_fa_waiting');
+
+    await act(async () => qbs[1].querySelector('button[title="下移"]').click());
+    expect(reorderSpy).toHaveBeenCalledWith('tsk_fused_acts', ['inp_fa_in_flight', 'inp_text_1', 'inp_fa_waiting']);
+
+    await act(async () => qbs[1].querySelector('button[title="撤回"]').click());
+    expect(deleteSpy).toHaveBeenCalledWith('tsk_fused_acts', 'inp_fa_waiting');
   } finally {
     await act(async () => root.unmount());
     qc.clear();

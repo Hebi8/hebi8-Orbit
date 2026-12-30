@@ -10,7 +10,7 @@ import type {
 
 export const GLOBAL_AGENT_SCOPE = '_global';
 
-export type SettingsSectionId = 'general' | 'network' | 'agents' | 'machines' | 'updates';
+export type SettingsSectionId = 'general' | 'companion' | 'audio' | 'network' | 'agents' | 'machines' | 'updates';
 
 export interface SettingsSectionMeta {
   id: SettingsSectionId;
@@ -20,7 +20,9 @@ export interface SettingsSectionMeta {
 }
 
 export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
-  { id: 'general', label: '常规与外观', shortLabel: '常规', description: '工作区名称、外观主题与登录状态' },
+  { id: 'general', label: '常规与外观', shortLabel: '常规', description: '工作区名称、外观主题、语言与通知' },
+  { id: 'companion', label: '主线助手', shortLabel: '助手', description: '自定义主线助手名称与头像' },
+  { id: 'audio', label: '音频与语音', shortLabel: '音频', description: '听写引擎、自定义热词、文本纠偏与语音播报' },
   { id: 'network', label: '网络与主控', shortLabel: '网络', description: '主控顺位、外部接入、发现网络与客户端设备' },
   { id: 'agents', label: 'Agent', shortLabel: 'Agent', description: '通用默认、跨机预填与各机 Agent 登录配置' },
   { id: 'machines', label: '机器与目录', shortLabel: '机器', description: '执行主机、设备角色、MCP 与目录白名单' },

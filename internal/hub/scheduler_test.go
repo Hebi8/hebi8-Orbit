@@ -101,6 +101,22 @@ func TestPerAttemptPresencePromptContract(t *testing.T) {
 		if need := EstimateContextUnits(dir+"\n\n") + 1; reserve < need {
 			t.Fatalf("maxTurnPresenceReserveUnits()=%d < mode=%q voice=%v need=%d", reserve, tc.mode, tc.voiceMode, need)
 		}
+		dirWithUR := withTurnPresenceUserRead(dir, "unread:999999999999,last_seen:"+strings.Repeat("x", 128))
+		if need := EstimateContextUnits(dirWithUR+"\n\n") + 1; reserve < need {
+			t.Fatalf("maxTurnPresenceReserveUnits()=%d < mode=%q voice=%v with user_read need=%d", reserve, tc.mode, tc.voiceMode, need)
+		}
+		if _, _, ok := protocol.FindTrailingTurnPresenceBounds(dirWithUR); !ok {
+			t.Fatalf("withTurnPresenceUserRead broke FindTrailingTurnPresenceBounds for mode=%q: %s", tc.mode, dirWithUR)
+		}
+		if specDir := buildVoiceSpeculativeTurnPresenceDirective(tc.mode, "ja-JP"); specDir != "" {
+			specWithUR := injectTurnPresenceUserRead("user text\n\n"+specDir, "unread:999999999999,last_seen:&<>\"'"+strings.Repeat("x", 120))
+			if strings.Contains(specWithUR, `user_read="unread:999999999999,last_seen:&`) || !strings.Contains(specWithUR, "speculative prefix turn") {
+				t.Fatalf("injectTurnPresenceUserRead failed to sanitize '&' or preserve speculative body: %s", specWithUR)
+			}
+			if _, trailing, ok := splitTrailingTurnPresence(specWithUR); !ok || EstimateContextUnits(strings.TrimSpace(trailing)+"\n\n")+1 > reserve {
+				t.Fatalf("maxTurnPresenceReserveUnits()=%d must cover voice speculative directive with user_read", reserve)
+			}
+		}
 		if tc.voiceMode && (tc.mode == protocol.TurnPresenceHumanPresent || tc.mode == protocol.TurnPresenceHebi8Human) {
 			if !strings.Contains(dir, "wait_ms=45000") || strings.Contains(dir, "wait_ms=20000") {
 				t.Fatalf("voice mode %q directive must expose wait_ms=45000 exclusively: %s", tc.mode, dir)

@@ -4,7 +4,6 @@ import { isApprovalTerminal } from '../lib/approvalCache';
 import { isAttemptQueuedUndispatched, STAGE2_LABELS } from '../lib/commandReceipts';
 import {
   ArrowUpRight,
-  AudioLines,
   ChevronRight,
   FileSpreadsheet,
   FileText,
@@ -17,18 +16,16 @@ import type {
   AttemptView,
   BoardMemberCursor,
   ChildTaskView,
-  ContextInjectionKind,
-  ContextInjectionMeta,
+  ContextInputRecord,
   EventRecord,
   InboxItemView,
   MachineView,
-  PendingInput,
   ProjectView,
   TaskSummary,
   TaskTimelineResponse,
 } from '../generated/protocol';
-import { ADAPTER_LABELS } from '../lib/agentCaps';
 import { AuthedInlineImage } from '../components/AuthedInlineImage';
+import { CompanionAvatar, useCompanionIdentity, type CompanionIdentity } from '../components/CompanionIdentity';
 import { PromptAttachmentList } from '../components/MediaAttachments';
 import { ApprovalNotice } from '../components/ApprovalNotice';
 import { ElicitationCard } from '../components/ElicitationCard';
@@ -57,6 +54,13 @@ import {
 } from '../lib/format';
 import { collectProjectMachineRoots } from '../lib/fileLinks';
 import { resolveSessionFileContext } from '../lib/ide';
+import {
+  buildTurnWorkMap,
+  computeTurnSegmentLayout,
+  localCalendarDayKey,
+  resolveAttemptInputIds,
+  type TimelineQuoteIndex,
+} from '../lib/humanPromptBlocks';
 import { navigate, paths } from '../lib/router';
 import { lastLiveStep } from '../lib/segments';
 import { indexChildReceiptBodies, resolveChildReceiptBody } from '../lib/wakeup';
@@ -70,20 +74,34 @@ import {
   stripChildReceiptLinesFromMixedWakeup,
   stripSystemWakeupBoilerplate,
 } from './CommRails';
-import { VoicePendingActions, VoiceReadTick } from './QueueBubbles';
 import { Segments } from './Segments';
 import {
-  buildVoiceTimelinePlan,
+  ContextInjectionRail,
+  HumanBubbleInner,
+  MessageReadTick,
+  PureUiSubmissionRail,
+  clusterPosClass,
+  extractAttemptContextInjection,
+  isPureUiSubmissionMessage,
+} from './TimelineContextBars';
+import {
   classifyTurnPrompt,
   hasVoicePrewarmVisibleEvidence,
   isEmptyVoicePrewarmAttempt,
   isNativeVoiceTurn,
   isVoiceC2CTurn,
-  isVoiceTurnContext,
   projectAttemptSegments,
 } from './voiceChatGrouping';
 
-export { ChildReceiptCommRail, InboundCommRail, WakeupRail, hasVoicePrewarmVisibleEvidence, isEmptyVoicePrewarmAttempt };
+export {
+  ChildReceiptCommRail,
+  ContextInjectionRail,
+  InboundCommRail,
+  WakeupRail,
+  extractAttemptContextInjection,
+  hasVoicePrewarmVisibleEvidence,
+  isEmptyVoicePrewarmAttempt,
+};
 
 /** Invisible raw loader for hidden `voice_prewarm` shells so cold historical raw still hydrates without rendering a card. */
 export function HiddenVoicePrewarmRawLoader({ attemptId, enabled, live }: { attemptId: string; enabled: boolean; live: boolean }) {
@@ -119,92 +137,6 @@ export function resolveChildAnchorAttemptId(
 }
 
 const CODE_KINDS = new Set(['code_diff', 'mixed', 'workspace_snapshot']);
-
-const CONTEXT_INJECTION_LABELS: Record<ContextInjectionKind, string> = {
-  cross_adapter: '已注入跨模型交接上下文',
-  session_recovery: '已注入会话冷恢复上下文',
-  hebi8_fold: '已注入主线折叠开场上下文',
-};
-
-const CONTEXT_INJECTION_REASON_LABELS: Record<string, string> = {
-  resume_fallback: '续接回退',
-  worktree_switched: '工作区切换',
-  session_uninitialized: '首次冷启',
-  uninitialized_session_recovery: '冷启恢复',
-  cross_adapter: '切换模型',
-};
-
-export function extractAttemptContextInjection(
-  events: readonly EventRecord[],
-  attemptId: string,
-): ContextInjectionMeta | null {
-  for (let i = events.length - 1; i >= 0; i--) {
-    const ev = events[i];
-    if (ev.kind !== 'attempt.state_changed' || ev.attemptId !== attemptId) continue;
-    const raw = ev.payload?.contextInjection;
-    if (!raw || typeof raw !== 'object') continue;
-    const obj = raw as Record<string, unknown>;
-    const kind = obj.kind;
-    if (kind !== 'cross_adapter' && kind !== 'session_recovery' && kind !== 'hebi8_fold') {
-      continue;
-    }
-    const content = typeof obj.content === 'string' ? obj.content.trim() : '';
-    if (!content) continue;
-    const units =
-      typeof obj.units === 'number' && Number.isFinite(obj.units) && obj.units > 0
-        ? Math.round(obj.units)
-        : Math.max(1, Math.ceil(new TextEncoder().encode(content).length / 3));
-    const reason = typeof obj.reason === 'string' && obj.reason.trim() ? obj.reason.trim() : undefined;
-    const targetAdapter =
-      typeof obj.targetAdapter === 'string' && obj.targetAdapter.trim()
-        ? (obj.targetAdapter.trim() as ContextInjectionMeta['targetAdapter'])
-        : undefined;
-    return {
-      kind,
-      ...(reason ? { reason } : {}),
-      ...(targetAdapter ? { targetAdapter } : {}),
-      units,
-      content,
-    };
-  }
-  return null;
-}
-
-/**
- * Ground-truth single-line collapsible timeline rail for runner-dispatched context injections
- * (`cross_adapter`, `session_recovery`, `hebi8_fold`). Renders nothing unless the runner
- * actually dispatched an injection block on this attempt.
- */
-export function ContextInjectionRail({ injection }: { injection: ContextInjectionMeta }) {
-  const label = CONTEXT_INJECTION_LABELS[injection.kind];
-  const adapterLabel = injection.targetAdapter
-    ? ADAPTER_LABELS[injection.targetAdapter] ?? injection.targetAdapter
-    : '';
-  const reasonLabel = injection.reason
-    ? CONTEXT_INJECTION_REASON_LABELS[injection.reason] ?? injection.reason
-    : '';
-  const metaParts = [adapterLabel, reasonLabel].filter(Boolean);
-  return (
-    <details className="it ctx-inj-rail" data-context-injection={injection.kind}>
-      <summary className="comm-row is-in is-resting ctx-inj-row">
-        <span className="comm-dir-ico ctx-inj-ico" aria-hidden="true">
-          <Layers size={12} strokeWidth={1.7} />
-        </span>
-        <span className="comm-ttl ctx-inj-lbl">{label}</span>
-        {metaParts.length > 0 && <span className="comm-meta">{metaParts.join(' · ')}</span>}
-        <span className="comm-trail">
-          <span className="ctx-inj-units mono">{injection.units} units</span>
-          <span className="comm-chev" aria-hidden="true">
-            <ChevronRight size={12} strokeWidth={1.7} />
-          </span>
-        </span>
-      </summary>
-      <div className="comm-in-body ctx-inj-body">
-        <Md text={injection.content} />
-      </div>
-    </details>
-  );
-}
 
 function ArtifactGlyph({ kind }: { kind: string }) {
   switch (kind) {
@@ -334,12 +266,12 @@ export const Turn = memo(function Turn({
   onOpenNativeMember,
   onJumpToAnchor,
   jumpFallbackByEventId,
+  quoteIndex,
+  contextInputs,
+  companion: companionProp,
   inspectedAttemptId,
   onInspectRun,
   voiceCallActiveForTask = false,
-  fusedPendingInputs,
-  editingPendingId,
-  onEditPending,
 }: {
   attempt: AttemptView;
   index: number;
@@ -361,13 +293,15 @@ export const Turn = memo(function Turn({
   onOpenNativeMember?: (member: BoardMemberCursor) => void;
   onJumpToAnchor?: (targetRef: string, fromEventId: string) => void;
   jumpFallbackByEventId?: Readonly<Record<string, string>>;
+  quoteIndex?: TimelineQuoteIndex;
+  contextInputs?: readonly ContextInputRecord[];
+  companion?: CompanionIdentity;
   inspectedAttemptId?: string | null;
   onInspectRun?: (attemptId: string) => void;
   voiceCallActiveForTask?: boolean;
-  fusedPendingInputs?: readonly PendingInput[];
-  editingPendingId?: string | null;
-  onEditPending?: (item: PendingInput) => void;
 }) {
+  const defaultCompanion = useCompanionIdentity();
+  const companion = companionProp ?? defaultCompanion;
   const qc = useQueryClient();
   const live = isAttemptLive(attempt.state);
   // Keep each historical answer visible while hydrating its raw ACP events; terminal turns stay cached across navigation.
@@ -669,35 +603,25 @@ export const Turn = memo(function Turn({
     () => isVoiceC2CTurn(attempt, segs, { isPA, voiceCallActiveForTask }),
     [attempt, segs, isPA, voiceCallActiveForTask],
   );
-  const isVoiceChat = isVoiceC2C || (isPA && isVoiceTurnContext(attempt, segs, voiceCallActiveForTask));
   const hideInlineProcess = isPA || isVoiceC2C;
   const renderMsgAsSay = isNativeVoice && !isNonHumanWakeup;
-  const voicePlan = useMemo(
-    () =>
-      buildVoiceTimelinePlan({
-        projectedSegs,
-        isVoiceChat,
-        hasInitialHumanBubble,
-        initialPromptText: effectivePromptText,
-        initialStartedAt: attempt.startedAt,
-        initialVoiceMode: Boolean(attempt.voiceMode),
-        fusedPendingInputs: isLast && live ? (fusedPendingInputs ?? []) : [],
-      }),
-    [
-      projectedSegs,
-      isVoiceChat,
-      hasInitialHumanBubble,
-      effectivePromptText,
-      attempt.startedAt,
-      attempt.voiceMode,
-      isLast,
-      live,
-      fusedPendingInputs,
-    ],
+  const attemptInputIds = useMemo(
+    () => resolveAttemptInputIds(attempt.attemptId, tl.events, tl.inTurnInputs, contextInputs),
+    [attempt.attemptId, tl.events, tl.inTurnInputs, contextInputs],
   );
-  const isInitialVoiceBubble = isVoiceChat || Boolean(attempt.voiceMode);
-  const initialReceiptState: 'sent' | 'read' =
-    isAttemptQueuedUndispatched(attempt) || voicePlan.initialHasFusedPending ? 'sent' : 'read';
+  const initialReceiptState: 'sent' | 'read' = isAttemptQueuedUndispatched(attempt) ? 'sent' : 'read';
+  const pureUiInitial =
+    hasInitialHumanBubble &&
+    prompt.detail.length === 0 &&
+    !(attempt.refTasks && attempt.refTasks.length > 0)
+      ? isPureUiSubmissionMessage(effectivePromptText, attempt.attachments)
+      : null;
+  const initialDayKey = localCalendarDayKey(attempt.startedAt);
+  const initialHasBubble = Boolean(
+    hasInitialHumanBubble &&
+      !pureUiInitial &&
+      (effectivePromptText || !(attempt.attachments && attempt.attachments.length > 0)),
+  );
   const canInspectRun =
     (isPA || isVoiceC2C) && !compact && Boolean(onInspectRun) && (hasProcessWork || dispatchedChildren.length > 0 || hasHiddenChildResultInfo);
   const isInspecting = canInspectRun && inspectedAttemptId === attempt.attemptId;
@@ -717,6 +641,44 @@ export const Turn = memo(function Turn({
     hideInlineProcess && live && attempt.state !== 'waiting_approval' && attempt.state !== 'waiting_resource';
   const showSegmentsContent = !((!rawEnabled || raw.isLoading) && !raw.data && !savedProse.length && !raw.isError);
   const attachRunTriggerToSegments = Boolean(runInspectorTrigger && showSegmentsContent && hasVisibleBubble);
+  const hasBetweenSegmentsAndTyping =
+    approvals.length > 0 ||
+    inlineElicitations.length > 0 ||
+    (isPA && !compact && paCrossDirCards.length > 0) ||
+    (!isPA && (dispatchedChildren.length > 0 || turnNativeMembers.length > 0)) ||
+    (!isPA && sentDelegations.length > 0);
+  const typingJoinsSegments = Boolean(showTypingBubble && showSegmentsContent && !hasBetweenSegmentsAndTyping);
+  const workMap = useMemo(() => buildTurnWorkMap(projectedSegs), [projectedSegs]);
+  const turnLayout = useMemo(
+    () =>
+      computeTurnSegmentLayout({
+        visible: projectedSegs,
+        workByKey: workMap.workByKey,
+        reply: turnReply,
+        live,
+        hideInlineProcess,
+        renderMsgAsSay,
+        attemptFinishedAt: attempt.finishedAt,
+        initialDayKey,
+        leadingUserTimestamp: initialHasBubble ? attempt.startedAt : undefined,
+        hasTrailingTypingBubble: typingJoinsSegments,
+      }),
+    [
+      projectedSegs,
+      workMap.workByKey,
+      turnReply,
+      live,
+      hideInlineProcess,
+      renderMsgAsSay,
+      attempt.finishedAt,
+      initialDayKey,
+      initialHasBubble,
+      attempt.startedAt,
+      typingJoinsSegments,
+    ],
+  );
+  const initialClusterPos = turnLayout.leadingUserPos;
+  const typingClusterPos = turnLayout.trailingTypingPos;
 
   const turnContent = (
     <div
@@ -789,17 +751,21 @@ export const Turn = memo(function Turn({
           targetTaskId={tl.parentSummary?.taskId}
           openLinkLabel={tl.parentSummary ? '打开父会话' : undefined}
         />
+      ) : pureUiInitial ? (
+        <PureUiSubmissionRail
+          ui={pureUiInitial}
+          timestamp={attempt.startedAt}
+          receiptState={initialReceiptState}
+          inputId={attemptInputIds[0]}
+          inputIds={attemptInputIds.length > 1 ? attemptInputIds.join(' ') : undefined}
+        />
       ) : (
         <div
-          className={`it u${voicePlan.initialFusedPending.length > 0 ? ' has-voice-pending-acts' : ''}`}
-          data-voice-origin={voicePlan.initialVoiceOrigin || isVoiceC2C ? 'true' : undefined}
-          data-input-id={voicePlan.initialAbsorbedInputIds[0] || undefined}
-          data-input-ids={voicePlan.initialAbsorbedInputIds.length > 1 ? voicePlan.initialAbsorbedInputIds.join(' ') : undefined}
-          data-pending-input-ids={
-            voicePlan.initialFusedPending.length > 0
-              ? voicePlan.initialFusedPending.map((p) => p.inputId).join(' ')
-              : undefined
-          }
+          className={`it u ${clusterPosClass(initialClusterPos)}`}
+          data-cluster-pos={initialClusterPos}
+          data-voice-origin={attempt.voiceMode || isVoiceC2C ? 'true' : undefined}
+          data-input-id={attemptInputIds[0] || undefined}
+          data-input-ids={attemptInputIds.length > 1 ? attemptInputIds.join(' ') : undefined}
         >
           {attempt.refTasks && attempt.refTasks.length > 0 && (
             <div className="turn-refs" aria-label="引用的对话">
@@ -823,14 +789,22 @@ export const Turn = memo(function Turn({
           {attempt.attachments && attempt.attachments.length > 0 && (
             <PromptAttachmentList attachments={attempt.attachments} align="end" />
           )}
-          {(voicePlan.initialBubbleText || !(attempt.attachments && attempt.attachments.length > 0)) && (
+          {initialHasBubble ? (
             <div className={`ub ${prompt.placeholder ? 'phd' : ''}`}>
-              {voicePlan.initialVoiceOrigin && (
-                <span className="voice-origin-ico" title="语音输入" aria-label="语音输入">
-                  <AudioLines size={12.5} strokeWidth={1.85} aria-hidden="true" />
-                </span>
-              )}
-              {voicePlan.initialBubbleText}
+              <HumanBubbleInner
+                rawText={effectivePromptText}
+                attachments={attempt.attachments}
+                voiceOrigin={Boolean(attempt.voiceMode)}
+                timestamp={attempt.startedAt}
+                receiptState={initialReceiptState}
+                sourceId={attemptInputIds[0] || attempt.attemptId}
+                onJumpToAnchor={onJumpToAnchor}
+              />
+            </div>
+          ) : (
+            <div className="umeta is-media-only-meta">
+              <span className="umeta-time mono">{hhmm(attempt.startedAt)}</span>
+              <MessageReadTick state={initialReceiptState} />
             </div>
           )}
           {prompt.detail.length > 0 && (
@@ -842,24 +816,6 @@ export const Turn = memo(function Turn({
               ))}
               {prompt.detail.length > 8 && <div className="faint">… 另 {prompt.detail.length - 8} 条</div>}
             </div>
-          )}
-          {isInitialVoiceBubble ? (
-            <div className="umeta is-voice-meta">
-              {voicePlan.initialFusedPending.length > 0 && (
-                <VoicePendingActions
-                  taskId={tl.task.taskId}
-                  pendingItems={voicePlan.initialFusedPending}
-                  busy={live}
-                  displayOnly={displayOnly || !!tl.task.archivedAt}
-                  editingId={editingPendingId}
-                  onEdit={onEditPending}
-                />
-              )}
-              <span className="umeta-time mono">{hhmm(voicePlan.initialBubbleTime)}</span>
-              <VoiceReadTick state={initialReceiptState} />
-            </div>
-          ) : (
-            <div className="umeta hover-meta">{hhmm(attempt.startedAt)}</div>
           )}
         </div>
       ))}
@@ -884,7 +840,6 @@ export const Turn = memo(function Turn({
           <Segments
             segs={segs}
             projectedSegs={projectedSegs}
-            renderSegs={voicePlan.renderSegs}
             turnReply={turnReply}
             live={live}
             isPA={isPA}
@@ -902,11 +857,16 @@ export const Turn = memo(function Turn({
             displayOnly={displayOnly || !!tl.task.archivedAt}
             onJumpToAnchor={onJumpToAnchor}
             jumpFallbackByEventId={jumpFallbackByEventId}
+            quoteIndex={quoteIndex}
+            companion={companion}
+            initialDayKey={initialDayKey}
+            leadingUserTimestamp={initialHasBubble ? attempt.startedAt : undefined}
+            hasTrailingTypingBubble={typingJoinsSegments}
+            workMap={workMap}
+            turnLayout={turnLayout}
             turnTokenMeta={live || attempt.state === 'succeeded' ? turnTokenMeta : null}
             runInspectorTrigger={attachRunTriggerToSegments ? runInspectorTrigger : undefined}
             onInspectAttempt={isVoiceC2C && canInspectRun ? () => onInspectRun?.(attempt.attemptId) : undefined}
-            editingPendingId={editingPendingId}
-            onEditPending={onEditPending}
           />
           {raw.isError && !displayOnly && (
             <div className="it nt">
@@ -1000,13 +960,28 @@ export const Turn = memo(function Turn({
         ))}
 
       {showTypingBubble ? (
-        <div className="it say-msg is-typing" role="status" aria-label="正在输入">
-          <div className="say-msg-body say-typing-body">
-            <span className="say-typing-dots" aria-hidden="true">
-              <span />
-              <span />
-              <span />
+        <div
+          className={`it say-msg is-typing has-say-avatar ${clusterPosClass(typingClusterPos)}`}
+          data-cluster-pos={typingClusterPos}
+          role="status"
+          aria-label="正在输入"
+        >
+          <div className="say-msg-row">
+            <span className="say-msg-gutter" aria-hidden="true">
+              <CompanionAvatar
+                sha256={companion.avatarSha256}
+                name={companion.displayName}
+                size={28}
+                className="say-gutter-avatar"
+              />
             </span>
+            <div className="say-msg-body say-typing-body">
+              <span className="say-typing-dots" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+            </div>
           </div>
           {runInspectorTrigger && !attachRunTriggerToSegments && (
             <div className="say-msg-foot">{runInspectorTrigger}</div>

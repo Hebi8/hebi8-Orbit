@@ -1,19 +1,23 @@
 import { Layers, LayoutGrid, Plus } from 'lucide-react';
+import type { BootstrapResponse } from '../generated/protocol';
 import type { SessionMark } from '../lib/format';
 import { navigate, paths, type Route } from '../lib/router';
-import { PAIcon } from './Icons';
+import { CompanionAvatar, useCompanionIdentity } from './CompanionIdentity';
 import { StatusMark } from './StatusMark';
 
-/** < 768px: fixed 4-tab bar (总览 / Hebi8 / 产物 / 新建), aligned with v4.1 mobile spec. */
+/** < 768px: fixed 4-tab bar (总览 / Companion / 产物 / 新建), aligned with v4.1 mobile spec. */
 export function MobileTabs({
+  boot,
   route,
   hasUrgent,
   hebi8Mark,
 }: {
+  boot?: BootstrapResponse;
   route: Route;
   hasUrgent: boolean;
   hebi8Mark?: SessionMark;
 }) {
+  const companion = useCompanionIdentity(boot);
   const tab =
     route.name === 'home'
       ? 'home'
@@ -45,8 +49,8 @@ export function MobileTabs({
         aria-current={tab === 'pa' ? 'page' : undefined}
         onClick={() => navigate(paths.hebi8())}
       >
-        <PAIcon size={17} />
-        Hebi8
+        <CompanionAvatar sha256={companion.avatarSha256} name={companion.displayName} size={17} />
+        <span className="ell">{companion.displayName}</span>
         {visibleHebi8Mark && (
           <span className="mtab-mark">
             <StatusMark mark={visibleHebi8Mark} />
