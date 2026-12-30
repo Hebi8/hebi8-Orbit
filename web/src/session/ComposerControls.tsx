@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Check, RefreshCw } from 'lucide-react';
@@ -99,6 +99,27 @@ export function useComposerAutoGrow(
   }, [taRef, grow, rebindDep]);
 }
 
+/** Flushes uncommitted textarea DOM value into composerDrafts on pagehide / beforeunload. */
+export function useFlushDomDraftOnUnload(
+  taRef: RefObject<HTMLTextAreaElement | null>,
+  flush: (domValue: string) => void,
+) {
+  const flushRef = useRef(flush);
+  flushRef.current = flush;
+  useEffect(() => {
+    const onUnload = () => {
+      const domVal = taRef.current?.value;
+      if (domVal) flushRef.current(domVal);
+    };
+    window.addEventListener('pagehide', onUnload);
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      window.removeEventListener('pagehide', onUnload);
+      window.removeEventListener('beforeunload', onUnload);
+    };
+  }, [taRef]);
+}
+
 export function usePromptAttachmentUploader({
   enabled = true,
   getAttachments,
@@ -158,6 +179,99 @@ export function usePromptAttachmentUploader({
   }, []);
 
   return { uploadingNames, handleUploadFiles, handleRemoveAttachment };
+}
+
+/** Shared IME-safe inline custom model ID editor used by desktop pill and mobile sheet. */
+export function useCustomModelEditor({
+  effectiveModel,
+  effectiveAdapter,
+  machineId,
+  isCurrentCustom,
+  onModelChange,
+}: {
+  effectiveModel: string;
+  effectiveAdapter: string;
+  machineId?: string;
+  isCurrentCustom: boolean;
+  onModelChange: (model: string) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const composingRef = useRef(false);
+  const handledRef = useRef(false);
+
+  useEffect(() => {
+    handledRef.current = true;
+    setEditing(false);
+  }, [effectiveAdapter, machineId]);
+
+  const open = useCallback(() => {
+    handledRef.current = false;
+    setDraft(isCurrentCustom ? effectiveModel : '');
+    setEditing(true);
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      try {
+        el.select();
+      } catch {
+        // ignore selection errors on detached inputs
+      }
+    });
+  }, [effectiveModel, isCurrentCustom]);
+
+  const commit = useCallback(
+    (rawValue?: string) => {
+      if (handledRef.current) return;
+      handledRef.current = true;
+      const trimmed = (rawValue ?? inputRef.current?.value ?? draft).trim();
+      setEditing(false);
+      if (trimmed) {
+        onModelChange(trimmed);
+      }
+    },
+    [draft, onModelChange],
+  );
+
+  const cancel = useCallback(() => {
+    handledRef.current = true;
+    setEditing(false);
+  }, []);
+
+  const onKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLInputElement>) => {
+      if (e.nativeEvent.isComposing || composingRef.current || e.keyCode === 229) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        commit(e.currentTarget.value);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        cancel();
+      }
+    },
+    [commit, cancel],
+  );
+
+  return {
+    editing,
+    draft,
+    setDraft,
+    inputRef,
+    open,
+    commit,
+    cancel,
+    onKeyDown,
+    onCompositionStart: () => {
+      composingRef.current = true;
+    },
+    onCompositionEnd: () => {
+      composingRef.current = false;
+    },
+  };
 }
 
 /**

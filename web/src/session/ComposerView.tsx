@@ -29,6 +29,7 @@ import {
 } from '../lib/agentCaps';
 import { detectInlineRefTrigger, stripInlineRefToken } from '../lib/inlineRefTrigger';
 import { extractTransferFiles } from '../lib/mediaUpload';
+import { navigate } from '../lib/router';
 import type { VoiceCallSubmitResult, VoiceReplyCandidate } from '../lib/voiceCall';
 import { useResting, toast } from '../store/useWorkbenchStore';
 import {
@@ -38,9 +39,17 @@ import {
   PermissionModeControl,
   QuotaMeterRow,
   useComposerAutoGrow,
+  useCustomModelEditor,
   useMachineQuotaRefresh,
   type ComposerIndicatorMode,
 } from './ComposerControls';
+import {
+  CUSTOM_MODEL_OPTION_VALUE,
+  SETUP_ADAPTER_PREFIX,
+  buildMachineModelOptions,
+  settingsAgentDeepLink,
+  type ComposerAdapterOption,
+} from './composerMachineScope';
 import { buildInlineRefOptions, InlineRefMenu, type InlineRefOption } from './InlineRefMenu';
 import { matchingSlashCommands, SlashCommandMenu } from './SlashCommandMenu';
 import { VoiceCallBar, VoiceCallButton } from './VoiceCallControls';
@@ -86,6 +95,7 @@ export interface ComposerViewProps {
   refProminent?: boolean;
   controlsDisabled?: boolean;
   availableAdapters: readonly SessionAdapter[];
+  adapterOptions?: readonly ComposerAdapterOption[];
   effectiveAdapter: SessionAdapter | '';
   onAdapterChange: (adapter: SessionAdapter) => void;
   activeProbe?: AgentProbe;
@@ -168,6 +178,7 @@ export function ComposerView({
   refProminent = false,
   controlsDisabled = false,
   availableAdapters,
+  adapterOptions,
   effectiveAdapter,
   onAdapterChange,
   activeProbe,
@@ -208,6 +219,57 @@ export function ComposerView({
   const [debouncedRefQuery, setDebouncedRefQuery] = useState('');
   const [dragOver, setDragOver] = useState(false);
   const dragDepthRef = useRef(0);
+  const desktopModelSelectRef = useRef<HTMLSelectElement | null>(null);
+  const mobileModelSelectRef = useRef<HTMLSelectElement | null>(null);
+
+  const resolvedAdapterOptions = useMemo<readonly ComposerAdapterOption[]>(() => {
+    if (adapterOptions) return adapterOptions;
+    return availableAdapters.map((adapter) => ({ adapter, ready: true, state: 'ready' as const }));
+  }, [adapterOptions, availableAdapters]);
+
+  const modelOptions = useMemo(
+    () => buildMachineModelOptions(activeProbe, effectiveAdapter || 'agy', effectiveModel, modelChoices),
+    [activeProbe, effectiveAdapter, effectiveModel, modelChoices],
+  );
+  const activeModelOption = useMemo(
+    () => (effectiveModel ? modelOptions.find((o) => o.id === effectiveModel) : undefined),
+    [effectiveModel, modelOptions],
+  );
+
+  const customModel = useCustomModelEditor({
+    effectiveModel,
+    effectiveAdapter: effectiveAdapter || '',
+    machineId,
+    isCurrentCustom: Boolean(activeModelOption?.isCustom),
+    onModelChange,
+  });
+
+  useEffect(() => {
+    if (standalone || !currentTaskId) return;
+    const onFocusModel = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ taskId?: string }>).detail;
+      if (detail?.taskId && detail.taskId !== currentTaskId) return;
+      const isMobile =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(max-width: 767px)').matches;
+      if (isMobile) {
+        setMobileSheetOpen(true);
+        requestAnimationFrame(() => mobileModelSelectRef.current?.focus());
+        return;
+      }
+      if (customModel.editing) {
+        customModel.inputRef.current?.focus();
+        return;
+      }
+      const sel = desktopModelSelectRef.current;
+      if (sel && !sel.disabled) {
+        sel.focus();
+      }
+    };
+    window.addEventListener('orbit:composer-focus-model', onFocusModel);
+    return () => window.removeEventListener('orbit:composer-focus-model', onFocusModel);
+  }, [standalone, currentTaskId, customModel.editing, customModel.inputRef]);
   const catalog = useMachines(
     !commands && !activeProbe?.commands?.length && (standalone || value.startsWith('/')),
   );
@@ -495,6 +557,29 @@ export function ComposerView({
   };
   const agentDisplay = effectiveAdapter ? ADAPTER_LABELS[effectiveAdapter] ?? effectiveAdapter : '无可用 Agent';
   const modelDisplay = effectiveModel || activeProbe?.defaultModel || '默认模型';
+  const modelTitle = activeModelOption?.unavailableReason
+    ? `模型：${modelDisplay}（${activeModelOption.unavailableReason}）`
+    : `模型：${modelDisplay}`;
+  const defaultModelOptionLabel = activeProbe?.defaultModel
+    ? `默认 (${activeProbe.defaultModel})`
+    : '跟随 Agent 默认值';
+  const handleAdapterSelectChange = (rawValue: string) => {
+    if (rawValue.startsWith(SETUP_ADAPTER_PREFIX)) {
+      const target = rawValue.slice(SETUP_ADAPTER_PREFIX.length);
+      const opt = resolvedAdapterOptions.find((o) => o.adapter === target);
+      navigate(opt?.settingsUrl ?? settingsAgentDeepLink(machineId, target));
+      return;
+    }
+    if (rawValue) onAdapterChange(rawValue as SessionAdapter);
+  };
+  const handleModelSelectChange = (rawValue: string) => {
+    if (rawValue === CUSTOM_MODEL_OPTION_VALUE) {
+      customModel.open();
+      return;
+    }
+    if (customModel.editing) customModel.cancel();
+    onModelChange(rawValue);
+  };
   const effortDisplay = effectiveEffort ? effortLabel(effectiveEffort) : '默认';
   const resolvedPermModeId = effectiveMode || activeProbe?.defaultMode || '';
   const permIconKind = classifyPermissionMode(resolvedPermModeId);
@@ -622,43 +707,102 @@ export function ComposerView({
               <ChevronDown size={10} strokeWidth={1.8} className="rt-pill-chev" aria-hidden="true" />
               <select
                 value={effectiveAdapter}
-                disabled={controlsDisabled || availableAdapters.length === 0}
-                onChange={(e) => onAdapterChange(e.target.value as SessionAdapter)}
+                disabled={controlsDisabled || resolvedAdapterOptions.length === 0}
+                onChange={(e) => handleAdapterSelectChange(e.target.value)}
                 aria-label="Agent"
               >
-                {availableAdapters.length === 0 ? (
+                {resolvedAdapterOptions.length === 0 ? (
                   <option value="">无可用 Agent</option>
                 ) : (
-                  availableAdapters.map((a) => (
-                    <option key={a} value={a}>
-                      {ADAPTER_LABELS[a] ?? a}
-                    </option>
-                  ))
+                  <>
+                    {effectiveAdapter &&
+                      !resolvedAdapterOptions.some((o) => o.ready && o.adapter === effectiveAdapter) && (
+                        <option value={effectiveAdapter} disabled hidden>
+                          {ADAPTER_LABELS[effectiveAdapter] ?? effectiveAdapter}
+                        </option>
+                      )}
+                    {resolvedAdapterOptions.map((opt) => {
+                      const label = ADAPTER_LABELS[opt.adapter] ?? opt.adapter;
+                      if (opt.ready) {
+                        return (
+                          <option key={opt.adapter} value={opt.adapter}>
+                            {label}
+                          </option>
+                        );
+                      }
+                      return (
+                        <option
+                          key={opt.adapter}
+                          value={`${SETUP_ADAPTER_PREFIX}${opt.adapter}`}
+                          data-adapter-state={opt.state}
+                        >
+                          {`${label} (${opt.statusHint ?? '去设置'})`}
+                        </option>
+                      );
+                    })}
+                  </>
                 )}
               </select>
             </label>
 
             <span className="rt-sep">·</span>
 
-            <label className={`rt-pill rt-pill-model ${controlsDisabled ? 'is-disabled' : ''}`} title={`模型：${modelDisplay}`}>
-              <span className="rt-pill-val">{modelDisplay}</span>
-              <ChevronDown size={10} strokeWidth={1.8} className="rt-pill-chev" aria-hidden="true" />
-              <select
-                value={effectiveModel}
-                disabled={controlsDisabled}
-                onChange={(e) => onModelChange(e.target.value)}
-                aria-label="模型"
+            {customModel.editing && !mobileSheetOpen ? (
+              <span
+                className="rt-pill rt-pill-model"
+                style={{ maxWidth: 168, padding: '0 4px', gap: 2, cursor: 'text' }}
               >
-                <option value="">
-                  {activeProbe?.defaultModel ? `默认 (${activeProbe.defaultModel})` : '跟随 Agent 默认值'}
-                </option>
-                {modelChoices.map((mc) => (
-                  <option key={mc} value={mc}>
-                    {mc}
-                  </option>
-                ))}
-              </select>
-            </label>
+                <input
+                  ref={customModel.inputRef}
+                  type="text"
+                  value={customModel.draft}
+                  disabled={controlsDisabled}
+                  placeholder={effectiveModel || '如 MiniMax-M2.7'}
+                  aria-label="自定义模型 ID"
+                  style={{
+                    width: '100%',
+                    minWidth: 84,
+                    height: 21,
+                    fontSize: 11,
+                    background: 'transparent',
+                    border: 0,
+                    outline: 'none',
+                    color: 'var(--fg)',
+                    padding: 0,
+                  }}
+                  onChange={(e) => customModel.setDraft(e.target.value)}
+                  onCompositionStart={customModel.onCompositionStart}
+                  onCompositionEnd={customModel.onCompositionEnd}
+                  onKeyDown={customModel.onKeyDown}
+                  onBlur={(e) => customModel.commit(e.currentTarget.value)}
+                />
+              </span>
+            ) : (
+              <label className={`rt-pill rt-pill-model ${controlsDisabled ? 'is-disabled' : ''}`} title={modelTitle}>
+                <span className="rt-pill-val">{modelDisplay}</span>
+                <ChevronDown size={10} strokeWidth={1.8} className="rt-pill-chev" aria-hidden="true" />
+                <select
+                  ref={desktopModelSelectRef}
+                  value={effectiveModel}
+                  disabled={controlsDisabled}
+                  onChange={(e) => handleModelSelectChange(e.target.value)}
+                  aria-label="模型"
+                >
+                  <option value="">{defaultModelOptionLabel}</option>
+                  {modelOptions.map((opt) => (
+                    <option
+                      key={opt.id}
+                      value={opt.id}
+                      disabled={opt.disabled}
+                      title={opt.unavailableReason}
+                    >
+                      {opt.label}
+                    </option>
+                  ))}
+                  <option value={CUSTOM_MODEL_OPTION_VALUE}>自定义模型…</option>
+                </select>
+              </label>
+            )}
 
             {effortChoices.length > 0 && (
               <>
@@ -810,42 +954,88 @@ export function ComposerView({
                 <div className="mobile-sheet-sec">
                   <span className="mobile-sheet-lbl">Agent</span>
                   <div className="mobile-sheet-pills">
-                    {availableAdapters.length === 0 ? (
+                    {resolvedAdapterOptions.length === 0 ? (
                       <span className="faint" style={{ fontSize: 12 }}>无可用 Agent</span>
                     ) : (
-                      availableAdapters.map((a) => (
-                        <button
-                          key={a}
-                          type="button"
-                          disabled={controlsDisabled}
-                          className={`mobile-sheet-pill ${effectiveAdapter === a ? 'on' : ''}`}
-                          onClick={() => onAdapterChange(a)}
-                        >
-                          {ADAPTER_LABELS[a] ?? a}
-                        </button>
-                      ))
+                      resolvedAdapterOptions.map((opt) => {
+                        const label = ADAPTER_LABELS[opt.adapter] ?? opt.adapter;
+                        if (opt.ready) {
+                          return (
+                            <button
+                              key={opt.adapter}
+                              type="button"
+                              disabled={controlsDisabled}
+                              className={`mobile-sheet-pill ${effectiveAdapter === opt.adapter ? 'on' : ''}`}
+                              onClick={() => onAdapterChange(opt.adapter)}
+                            >
+                              {label}
+                            </button>
+                          );
+                        }
+                        return (
+                          <button
+                            key={opt.adapter}
+                            type="button"
+                            disabled={controlsDisabled}
+                            className="mobile-sheet-pill"
+                            data-adapter-state={opt.state}
+                            style={{ opacity: 0.72 }}
+                            onClick={() => {
+                              setMobileSheetOpen(false);
+                              navigate(opt.settingsUrl ?? settingsAgentDeepLink(machineId, opt.adapter));
+                            }}
+                          >
+                            {`${label} · ${opt.statusHint ?? '去设置'}`}
+                          </button>
+                        );
+                      })
                     )}
                   </div>
                 </div>
 
-                <label className="mobile-sheet-sec">
-                  <span className="mobile-sheet-lbl">模型</span>
-                  <select
-                    className="field mobile-sheet-select"
-                    value={effectiveModel}
-                    disabled={controlsDisabled}
-                    onChange={(e) => onModelChange(e.target.value)}
-                  >
-                    <option value="">
-                      {activeProbe?.defaultModel ? `默认 (${activeProbe.defaultModel})` : '跟随 Agent 默认值'}
-                    </option>
-                    {modelChoices.map((mc) => (
-                      <option key={mc} value={mc}>
-                        {mc}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <div className="mobile-sheet-sec">
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <span className="mobile-sheet-lbl">模型</span>
+                    <select
+                      ref={mobileModelSelectRef}
+                      className="field mobile-sheet-select"
+                      value={customModel.editing ? CUSTOM_MODEL_OPTION_VALUE : effectiveModel}
+                      disabled={controlsDisabled}
+                      aria-label="模型"
+                      onChange={(e) => handleModelSelectChange(e.target.value)}
+                    >
+                      <option value="">{defaultModelOptionLabel}</option>
+                      {modelOptions.map((opt) => (
+                        <option
+                          key={opt.id}
+                          value={opt.id}
+                          disabled={opt.disabled}
+                          title={opt.unavailableReason}
+                        >
+                          {opt.label}
+                        </option>
+                      ))}
+                      <option value={CUSTOM_MODEL_OPTION_VALUE}>自定义模型…</option>
+                    </select>
+                  </label>
+                  {customModel.editing && (
+                    <input
+                      ref={customModel.inputRef}
+                      type="text"
+                      className="field"
+                      style={{ marginTop: 6 }}
+                      value={customModel.draft}
+                      disabled={controlsDisabled}
+                      placeholder={effectiveModel || '输入自定义模型 ID，如 MiniMax-M2.7'}
+                      aria-label="自定义模型 ID"
+                      onChange={(e) => customModel.setDraft(e.target.value)}
+                      onCompositionStart={customModel.onCompositionStart}
+                      onCompositionEnd={customModel.onCompositionEnd}
+                      onKeyDown={customModel.onKeyDown}
+                      onBlur={(e) => customModel.commit(e.currentTarget.value)}
+                    />
+                  )}
+                </div>
 
                 {effortChoices.length > 0 && (
                   <div className="mobile-sheet-sec">

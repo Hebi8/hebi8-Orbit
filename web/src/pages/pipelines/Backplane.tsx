@@ -23,7 +23,8 @@ function Pulse({ sample, filter, openRuns }: Props) {
       <span className="mono">{status.mode ?? '—'}</span>
       <span className="mono">PID {status.pid ?? '—'}</span>
       {status.instanceId && <CopyValue label="复制实例 ID" value={status.instanceId} />}
-      <span>{status.fenced == null ? '围栏未知' : status.fenced ? '围栏只读' : '无围栏'}</span>
+      {status.fenced === true && <span>只读围栏</span>}
+      {status.enabled && status.healthy && status.fenced == null && <span>围栏状态未知</span>}
       {status.error && <span>{status.error}</span>}
     </div>
     <div className="pipe-counts">

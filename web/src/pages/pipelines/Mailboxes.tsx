@@ -1,28 +1,89 @@
 import { useState } from 'react';
 import { Search } from 'lucide-react';
-import type { BusMailboxView } from '../../generated/protocol';
-import { useResolveBusAlert, useWorkReadOnly } from '../../hooks/queries';
+import type { BootstrapResponse, BusMailboxView } from '../../generated/protocol';
+import { StatusMark } from '../../components/StatusMark';
+import { useResolveBusAlert, useWorkReadOnly, type BackplaneSample } from '../../hooks/queries';
 import { useMessagePeek } from '../../hooks/useMessagePeek';
 import { errMsg } from '../../lib/api';
+import type { SessionMark } from '../../lib/format';
 import { toast } from '../../store/useWorkbenchStore';
 import { CopyValue, Disclosure, ErrorLine, Section, Timestamp, matches, usePipeline } from './shared';
 import { TaskLink, Unavailable, taskPath, targetName, type ProjectionProps } from './projection';
 
-function MessagePeek({ mailbox }: { mailbox: BusMailboxView }) {
+function messageStateMark(state: string): SessionMark {
+  switch (state.trim().toLowerCase()) {
+    case 'unread':
+      return 'ready';
+    case 'pending':
+    case 'armed':
+    case 'queued':
+      return 'armed';
+    case 'failed':
+    case 'expired':
+    case 'dead':
+      return 'failed';
+    default:
+      return null;
+  }
+}
+
+function formatMessageSender(
+  boot: BootstrapResponse,
+  fromMailboxId: string,
+  sample?: BackplaneSample,
+): { label: string; linkTo?: string } {
+  const raw = fromMailboxId.trim();
+  if (!raw) return { label: '未知发送方' };
+  const lower = raw.toLowerCase();
+  if (lower === 'user' || lower === 'human') return { label: '用户' };
+  if (lower === 'system' || lower === 'hub' || lower === 'orbit-hub' || lower === 'bus') return { label: '系统' };
+  if (raw.startsWith('task:')) {
+    const id = raw.slice('task:'.length);
+    const resolved = targetName(boot, raw, sample);
+    const hasTitle = Boolean(resolved && resolved !== id && resolved !== raw);
+    const label = hasTitle ? resolved : (id.startsWith('tsk_') ? `会话 ${id.slice(0, 12)}` : `会话 ${id}`);
+    return { label, linkTo: taskPath(boot, id) };
+  }
+  if (raw.startsWith('spawn:')) {
+    return { label: targetName(boot, raw, sample) };
+  }
+  if (raw.startsWith('schedule:')) return { label: '定时调度' };
+  if (raw.startsWith('webhook:')) return { label: `Webhook · ${raw.slice('webhook:'.length)}` };
+  if (raw.startsWith('rss:')) return { label: `订阅源 · ${raw.slice('rss:'.length)}` };
+  if (raw.startsWith('github:')) return { label: `GitHub · ${raw.slice('github:'.length)}` };
+  return { label: raw };
+}
+
+function MessagePeek({ mailbox, sample }: { mailbox: BusMailboxView; sample: BackplaneSample }) {
+  const { boot } = usePipeline();
   const { unread, rows, open, busy, more, error, load, toggle } = useMessagePeek(mailbox.mailboxId);
   return <>
     <button className="btn" type="button" aria-expanded={open} disabled={busy} onClick={toggle}>{open ? '收起消息' : `查看未读直达 · ${mailbox.unreadDirect}`}</button>
     {open && <section aria-label="只读消息" className="pipe-peek">
       <h3>未读总量 {unread ?? mailbox.unreadDirect} · 只读</h3>
-      {rows.map((m) => <article key={m.msgId}>
-        <div className="pipe-inline pipe-sub">
-          <CopyValue label="复制消息 ID" value={m.msgId} />
-          <span>{m.fromMailboxId} · {m.state}{m.noWake && ' · 静默'}</span>
-          <Timestamp ms={m.createdAt} />
-        </div>
-        {m.replyToMsgId && <p className="pipe-note">回复 {m.replyToMsgId}</p>}
-        <p className="pipe-prose">{m.body}</p>
-      </article>)}
+      {rows.map((m) => {
+        const sender = formatMessageSender(boot, m.fromMailboxId, sample);
+        const mark = messageStateMark(m.state);
+        return (
+          <article key={m.msgId}>
+            <div className="pipe-inline pipe-sub">
+              <CopyValue label="复制消息 ID" value={m.msgId} />
+              {sender.linkTo ? (
+                <a className="pipe-link" href={sender.linkTo} title={m.fromMailboxId}>
+                  {sender.label}
+                </a>
+              ) : (
+                <span title={m.fromMailboxId}>{sender.label}</span>
+              )}
+              {m.noWake && <span>静默</span>}
+              <Timestamp ms={m.createdAt} />
+              <StatusMark mark={mark} />
+            </div>
+            {m.replyToMsgId && <p className="pipe-note">回复 {m.replyToMsgId}</p>}
+            <p className="pipe-prose">{m.body}</p>
+          </article>
+        );
+      })}
       <ErrorLine error={error} />
       {busy && <p className="pipe-note">读取中…</p>}
       {!busy && (more || error) && <button className="btn" type="button" onClick={() => void load()}>{error ? '重试' : '下一页'}</button>}
@@ -92,7 +153,7 @@ export function Mailboxes({ sample, filter }: ProjectionProps) {
             <span>订阅 {m.activeSubscriptions ?? '未知'} · 积压 {m.cursorLag ?? '未知'}</span></>}>
           <div className="pipe-inline">
             <CopyValue value={m.mailboxId} label="复制信箱 ID" />
-            <MessagePeek mailbox={m} />
+            <MessagePeek mailbox={m} sample={sample} />
           </div>
           {sample.subscriptions.filter((s) => s.mailboxId === m.mailboxId).map((s) => <div className="pipe-inline" key={s.topicId}>
             <span className="mono">{s.topicId}</span>
@@ -102,7 +163,7 @@ export function Mailboxes({ sample, filter }: ProjectionProps) {
       </div>)}
       {!mailboxes.length && !sample.unavailable.includes('mailboxes') && <p className="pipe-note">暂无匹配的信箱</p>}
       <Feed sample={sample} filter={filter} />
-      <h3>防环告警与死信</h3>
+      <h3>投递异常与阻断</h3>
       {alerts.map((alert) => {
         const resolving = resolvingKeys.has(alert.alertKey);
         return (

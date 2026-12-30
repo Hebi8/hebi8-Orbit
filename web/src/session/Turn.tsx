@@ -35,6 +35,7 @@ import { CrossDirSessionCards, type CrossDirSessionItem } from '../components/PA
 import { StatusMark } from '../components/StatusMark';
 import { scheduleAttemptRawCatchup, useAttemptRaw, useMdLinkRecommendedSshHost } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
+import { findAgentProbe } from '../lib/agentCaps';
 import { deliveryInlineImages, deliveryReusableArtifacts } from '../lib/artifacts';
 import {
   PA_PROJECT_ID,
@@ -74,6 +75,11 @@ import {
   stripSystemWakeupBoilerplate,
 } from './CommRails';
 import { Segments } from './Segments';
+import {
+  focusComposerModelSelector,
+  isModelUnavailableError,
+  pickSafeFallbackModel,
+} from './composerMachineScope';
 import {
   ContextInjectionRail,
   HumanBubbleInner,
@@ -207,9 +213,39 @@ function usePromptFor(attempt: AttemptView, tl: TaskTimelineResponse): { text: s
   }, [attempt, tl, cache]);
 }
 
-function RetryNotice({ attempt, taskId, needsVerify }: { attempt: AttemptView; taskId: string; needsVerify: boolean }) {
+function RetryNotice({
+  attempt,
+  tl,
+  machines,
+  needsVerify,
+}: {
+  attempt: AttemptView;
+  tl: TaskTimelineResponse;
+  machines?: readonly MachineView[];
+  needsVerify: boolean;
+}) {
   const qc = useQueryClient();
   const resting = useResting();
+  const noticeRef = useRef<HTMLDivElement | null>(null);
+  const taskId = tl.task.taskId;
+  const modelUnavailable = !needsVerify && isModelUnavailableError(attempt.errorCode, attempt.errorDetail);
+  const activeProbe = useMemo(
+    () => (modelUnavailable ? findAgentProbe(machines, attempt.machineId, attempt.adapter) : undefined),
+    [modelUnavailable, machines, attempt.machineId, attempt.adapter],
+  );
+  const safeFallbackModel = useMemo(
+    () => (modelUnavailable ? pickSafeFallbackModel(activeProbe, tl.runtimeConfig?.model) : undefined),
+    [modelUnavailable, activeProbe, tl.runtimeConfig?.model],
+  );
+  const retryPrompt = attempt.promptText?.trim() || (attempt.triggerKind === 'initial' ? tl.task.goal.trim() : '');
+  const hasRetryPayload = Boolean(retryPrompt || attempt.attachments?.length);
+  const canSwitchAndRetry = Boolean(
+    modelUnavailable && safeFallbackModel && hasRetryPayload && attempt.triggerKind !== 'annotation_batch',
+  );
+  const invalidateAfterRetry = () => {
+    void qc.invalidateQueries({ queryKey: ['task-timeline', taskId] });
+    void qc.invalidateQueries({ queryKey: ['bootstrap'] });
+  };
   const retry = useMutation({
     mutationFn: () =>
       api.retryTask(taskId, {
@@ -218,27 +254,67 @@ function RetryNotice({ attempt, taskId, needsVerify }: { attempt: AttemptView; t
       }),
     onSuccess: (res) => {
       toast(res.dispatched === false ? 'Hub 已入账 · 等待送达 Runner…' : '已发起重试');
-      void qc.invalidateQueries({ queryKey: ['task-timeline', taskId] });
-      void qc.invalidateQueries({ queryKey: ['bootstrap'] });
+      invalidateAfterRetry();
     },
     onError: (e) => toast(errMsg(e), 'err'),
   });
+  const retryWithFallback = useMutation({
+    mutationFn: () =>
+      api.followup(taskId, {
+        message: retryPrompt,
+        mode: 'queue',
+        config: { model: safeFallbackModel! },
+        attachments: attempt.attachments?.length ? attempt.attachments : undefined,
+        referencedTaskIds: attempt.refTasks?.length ? attempt.refTasks.map((r) => r.taskId) : undefined,
+      }),
+    onSuccess: (res) => {
+      toast(res.dispatched === false ? `已切换为 ${safeFallbackModel} · 等待送达 Runner…` : `已切换为 ${safeFallbackModel} 并重试`);
+      invalidateAfterRetry();
+    },
+    onError: (e) => toast(errMsg(e), 'err'),
+  });
+  const fallbackLabel =
+    safeFallbackModel === activeProbe?.defaultModel?.trim() ? '切回默认模型重试' : `改用 ${safeFallbackModel ?? ''} 重试`;
+  const busy = retry.isPending || retryWithFallback.isPending;
   return (
-    <div className={`it nt ${needsVerify ? '' : 'bad'}`}>
+    <div ref={noticeRef} className={`it nt ${needsVerify ? '' : 'bad'}`}>
       <div className="nt-h">
         <span className="lbl" title={attempt.errorCode || undefined}>
           {needsVerify ? '上一轮中途断了' : attemptStateLabel(attempt.state)}
         </span>
       </div>
       <div className="nt-b">
-        {needsVerify
-          ? '工作区可能有没提交的改动，看一眼再继续。'
-          : attempt.errorDetail || '这一轮没能完成。'}
+        {needsVerify ? (
+          '工作区可能有没提交的改动，看一眼再继续。'
+        ) : modelUnavailable ? (
+          <>
+            <div>当前账号或端点不支持该模型，请切换其他模型后重试。</div>
+            {attempt.errorDetail && <div className="faint" style={{ fontSize: 11.5, marginTop: 2 }}>{attempt.errorDetail}</div>}
+          </>
+        ) : (
+          attempt.errorDetail || '这一轮没能完成。'
+        )}
       </div>
       <div className="nt-a">
-        <button type="button" className="btn pri" disabled={resting || retry.isPending} onClick={() => retry.mutate()}>
-          重试
-        </button>
+        {modelUnavailable ? (
+          <>
+            {canSwitchAndRetry && safeFallbackModel && (
+              <button type="button" className="btn pri" disabled={resting || busy} title={`切换为 ${safeFallbackModel} 并重新发送`} onClick={() => retryWithFallback.mutate()}>
+                {fallbackLabel}
+              </button>
+            )}
+            <button type="button" className={canSwitchAndRetry ? 'btn' : 'btn pri'} disabled={resting || busy} onClick={() => focusComposerModelSelector(noticeRef.current, taskId)}>
+              换模型
+            </button>
+            <button type="button" className="btn ghost" disabled={resting || busy} onClick={() => retry.mutate()}>
+              重试
+            </button>
+          </>
+        ) : (
+          <button type="button" className="btn pri" disabled={resting || retry.isPending} onClick={() => retry.mutate()}>
+            重试
+          </button>
+        )}
       </div>
     </div>
   );
@@ -1018,34 +1094,49 @@ export const Turn = memo(function Turn({
         </div>
       )}
 
-      {!displayOnly && isLast && taskIdle && (attempt.state === 'needs_verification' || attempt.state === 'failed' || attempt.state === 'expired') && (
-        <RetryNotice attempt={attempt} taskId={tl.task.taskId} needsVerify={attempt.state === 'needs_verification'} />
-      )}
-
-      {!live && attempt.state !== 'succeeded' && (() => {
+      {(() => {
+        const showRetryNotice =
+          !displayOnly &&
+          isLast &&
+          taskIdle &&
+          (attempt.state === 'needs_verification' || attempt.state === 'failed' || attempt.state === 'expired');
         const doneTokenText = turnTokenMeta
           ? turnTokenMeta.isAnomaly
             ? turnTokenMeta.text
             : turnTokenMeta.usageText
           : null;
+        const finishedTime = attempt.finishedAt ? hhmm(attempt.finishedAt) : '';
+        const prefixParts = [!showRetryNotice ? attemptStateLabel(attempt.state) : '', finishedTime].filter(Boolean);
+        const showDoneLine = !live && attempt.state !== 'succeeded' && (prefixParts.length > 0 || Boolean(doneTokenText));
         return (
-          <div
-            className="it done-line"
-            style={doneTokenText ? { flexWrap: 'wrap', whiteSpace: 'normal' } : undefined}
-          >
-            {attemptStateLabel(attempt.state)}
-            {attempt.finishedAt ? ` · ${hhmm(attempt.finishedAt)}` : ''}
-            {turnTokenMeta && doneTokenText && (
-              <span
-                className={`mono${turnTokenMeta.isAnomaly ? ' done-token-anomaly' : ''}`}
-                data-token-usage=""
-                title={turnTokenMeta.title}
-              >
-                {' · '}
-                {doneTokenText}
-              </span>
+          <>
+            {showRetryNotice && (
+              <RetryNotice
+                attempt={attempt}
+                tl={tl}
+                machines={machines ?? parentLinkCtx.machines}
+                needsVerify={attempt.state === 'needs_verification'}
+              />
             )}
-          </div>
+            {showDoneLine && (
+              <div
+                className="it done-line"
+                style={doneTokenText ? { flexWrap: 'wrap', whiteSpace: 'normal' } : undefined}
+              >
+                {prefixParts.join(' · ')}
+                {turnTokenMeta && doneTokenText && (
+                  <span
+                    className={`mono${turnTokenMeta.isAnomaly ? ' done-token-anomaly' : ''}`}
+                    data-token-usage=""
+                    title={turnTokenMeta.title}
+                  >
+                    {prefixParts.length > 0 ? ' · ' : ''}
+                    {doneTokenText}
+                  </span>
+                )}
+              </div>
+            )}
+          </>
         );
       })()}
     </div>

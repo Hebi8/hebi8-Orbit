@@ -20,7 +20,6 @@ import type {
   VoiceInterruptNote,
   VoiceStreamNote,
 } from '../generated/protocol';
-import { SessionAdapterValues } from '../generated/protocol';
 import { updateTaskMCPsSerialized, useTaskMCPsPending } from '../hooks/queries';
 import { STAGE2_LABELS, shouldArmStoppingForAttempt } from '../lib/commandReceipts';
 import { composerDrafts } from '../lib/drafts';
@@ -28,9 +27,7 @@ import { SendUpIcon, StopSquareIcon } from '../components/Icons';
 import { useCompanionIdentity } from '../components/CompanionIdentity';
 import { TaskRefChips } from '../components/TaskRefPicker';
 import {
-  defaultModeFor,
   findAgentProbe,
-  isFullBypassMode,
   nextModeOverrideAfterSend,
   probeEfforts,
   probeModels,
@@ -62,10 +59,18 @@ import type { VoiceCallSubmitResult, VoiceReplyCandidate } from '../lib/voiceCal
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import {
   useComposerAutoGrow,
+  useFlushDomDraftOnUnload,
   usePromptAttachmentUploader,
   type ComposerIndicatorMode,
 } from './ComposerControls';
 import { ComposerView } from './ComposerView';
+import {
+  buildSessionRuntimePayload,
+  resolveMachineAdapterScope,
+  resolveSessionModelSelection,
+  resolveSessionRuntimeState,
+  type ComposerAdapterOption,
+} from './composerMachineScope';
 import {
   RunningActionControls,
   resolveRunningFollowupMode,
@@ -120,6 +125,7 @@ export interface StandaloneComposerProps {
   indicatorMode?: ComposerIndicatorMode;
   contextUsage?: ContextUsage | null;
   availableAdapters: readonly SessionAdapter[];
+  adapterOptions?: readonly ComposerAdapterOption[];
   effectiveAdapter: SessionAdapter | '';
   onAdapterChange: (adapter: SessionAdapter) => void;
   activeProbe?: AgentProbe;
@@ -242,6 +248,7 @@ function StandaloneComposer(props: StandaloneComposerProps) {
       refProminent={props.refProminent}
       controlsDisabled={props.controlsDisabled}
       availableAdapters={props.availableAdapters}
+      adapterOptions={props.adapterOptions}
       effectiveAdapter={props.effectiveAdapter}
       onAdapterChange={props.onAdapterChange}
       activeProbe={props.activeProbe}
@@ -337,79 +344,30 @@ function SessionComposer({
     },
   });
 
-  useEffect(() => {
-    const flushDomDraft = () => {
-      if (editingRef.current) return;
-      const domVal = taRef.current?.value;
-      if (!domVal) return;
-      const key = activeDraftKeyRef.current;
-      const stored = composerDrafts.get(key);
-      if (domVal !== stored.text) {
-        composerDrafts.set(key, { ...stored, text: domVal });
-      }
-    };
-    window.addEventListener('pagehide', flushDomDraft);
-    window.addEventListener('beforeunload', flushDomDraft);
-    return () => {
-      window.removeEventListener('pagehide', flushDomDraft);
-      window.removeEventListener('beforeunload', flushDomDraft);
-    };
-  }, []);
+  useFlushDomDraftOnUnload(taRef, (domVal) => {
+    if (editingRef.current) return;
+    const key = activeDraftKeyRef.current;
+    const stored = composerDrafts.get(key);
+    if (domVal !== stored.text) composerDrafts.set(key, { ...stored, text: domVal });
+  });
   const busy = isTaskBusy(task);
   const isPA = task.projectId === PA_PROJECT_ID;
 
   const taskAdapter = (task.preferredAdapter || 'agy') as SessionAdapter;
-  const availableAdapters = useMemo(() => {
-    const list: SessionAdapter[] = [];
-    const seen = new Set<string>();
-    for (const mach of machines) {
-      if (mach.transportMode === 'ssh_outbound') continue;
-      for (const ag of mach.agents ?? []) {
-        if (
-          ag.state === 'ready' &&
-          ag.enabled &&
-          (SessionAdapterValues as readonly string[]).includes(ag.adapter) &&
-          !seen.has(ag.adapter)
-        ) {
-          seen.add(ag.adapter);
-          list.push(ag.adapter as SessionAdapter);
-        }
-      }
-      for (const adp of mach.adapters ?? []) {
-        if ((SessionAdapterValues as readonly string[]).includes(adp) && !seen.has(adp)) {
-          seen.add(adp);
-          list.push(adp as SessionAdapter);
-        }
-      }
-    }
-    if ((SessionAdapterValues as readonly string[]).includes(taskAdapter) && !seen.has(taskAdapter)) {
-      list.unshift(taskAdapter);
-    }
-    if (list.length === 0) list.push('agy');
-    return list;
-  }, [machines, taskAdapter]);
-
-  const effectiveAdapter = (adapterOverride || taskAdapter) as SessionAdapter;
-  const activeProbe = useMemo(
-    () => findAgentProbe(machines, machineId, effectiveAdapter),
-    [machines, machineId, effectiveAdapter],
+  const adapterScope = useMemo(
+    () => resolveMachineAdapterScope(machines, machineId, taskAdapter, { fallbackToDefault: true }),
+    [machines, machineId, taskAdapter],
   );
+  const availableAdapters = adapterScope.readyAdapters;
+  const effectiveAdapter = (adapterOverride || taskAdapter) as SessionAdapter;
+  const activeProbe = useMemo(() => findAgentProbe(machines, machineId, effectiveAdapter), [machines, machineId, effectiveAdapter]);
 
-  const persistedSameAdapter = effectiveAdapter === taskAdapter;
-  const persistedModel = persistedSameAdapter ? (runtimeConfig?.model ?? '') : '';
-  const persistedEffort = persistedSameAdapter
-    ? (runtimeConfig?.thought_level || runtimeConfig?.effort || runtimeConfig?.reasoning_effort || '')
-    : '';
-  const persistedMode =
-    persistedSameAdapter && !(effectiveAdapter !== 'agy' && isFullBypassMode(runtimeConfig?.mode))
-      ? (runtimeConfig?.mode ?? '')
-      : '';
-  const effectiveModel = modelOverride || persistedModel || activeProbe?.defaultModel || '';
-  const effectiveEffort = effortOverride || persistedEffort || activeProbe?.defaultEffort || '';
-  const effectiveMode =
-    modeOverride ||
-    persistedMode ||
-    defaultModeFor(activeProbe, effectiveAdapter, isPA);
+  const rt = resolveSessionRuntimeState({
+    taskAdapter, effectiveAdapter, runtimeConfig, activeProbe, isPA,
+    adapterOverride, modelOverride, effortOverride, modeOverride,
+  });
+  const { persistedModel, persistedEffort, persistedMode, effectiveModel, effectiveEffort, effectiveMode,
+    hasAdapterChange, hasModelChange, hasEffortChange, hasModeChange } = rt;
 
   const effectiveAvailableMcps = useMemo(
     () => (availableMcpsProp !== undefined ? [...availableMcpsProp] : resolveMachineAvailableMCPs(machines, machineId)),
@@ -423,11 +381,6 @@ function SessionComposer({
   );
   const mcpUpdating = useTaskMCPsPending(task.taskId);
   const hasRunningMcpMismatch = busy && persistedMcpCSV !== runningMcpCSV;
-
-  const hasAdapterChange = Boolean(adapterOverride && adapterOverride !== taskAdapter);
-  const hasModelChange = Boolean(modelOverride && modelOverride !== persistedModel);
-  const hasEffortChange = Boolean(effortOverride && effortOverride !== persistedEffort);
-  const hasModeChange = Boolean(modeOverride && modeOverride !== persistedMode);
 
   useEffect(() => {
     if (adapterOverride && adapterOverride === taskAdapter) setAdapterOverride('');
@@ -510,18 +463,11 @@ function SessionComposer({
     onEditDone();
   };
 
-  const buildRuntimePayload = () => {
-    const cfg: Record<string, string> = {};
-    if (hasModelChange) cfg.model = modelOverride;
-    if (hasEffortChange) cfg.thought_level = effortOverride;
-    if (hasModeChange) cfg.mode = modeOverride;
-    const explicitFullPermission = hasModeChange && isFullBypassMode(modeOverride) ? true : undefined;
-    return {
-      adapter: hasAdapterChange ? (adapterOverride as SessionAdapter) : undefined,
-      config: Object.keys(cfg).length > 0 ? cfg : undefined,
-      explicitFullPermission,
-    };
-  };
+  const buildRuntimePayload = () =>
+    buildSessionRuntimePayload({
+      hasAdapterChange, hasModelChange, hasEffortChange, hasModeChange,
+      adapterOverride, modelOverride, effortOverride, modeOverride,
+    });
 
   const handleToggleMcp = (mcpName: string) => {
     if (resting || waitingForTimeline || editing || isPA) return;
@@ -1146,6 +1092,7 @@ function SessionComposer({
       onVoiceSubmit={!editing ? submitVoiceUtterance : undefined}
       refProminent={isPA}
       availableAdapters={availableAdapters}
+      adapterOptions={adapterScope.options}
       effectiveAdapter={effectiveAdapter}
       onAdapterChange={(next) => {
         if (next === taskAdapter) {
@@ -1169,7 +1116,9 @@ function SessionComposer({
       commands={effectiveAdapter === (commandsAdapter || taskAdapter) ? commands : undefined}
       effectiveModel={effectiveModel}
       modelChoices={modelChoices}
-      onModelChange={setModelOverride}
+      onModelChange={(next) =>
+        setModelOverride(resolveSessionModelSelection(next, persistedModel, activeProbe))
+      }
       effectiveEffort={effectiveEffort}
       effortChoices={effortChoices}
       onEffortChange={setEffortOverride}

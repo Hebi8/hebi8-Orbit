@@ -34,7 +34,6 @@ import {
   probeEfforts,
   probeModels,
   probeModes,
-  sessionAdapters,
 } from '../lib/agentCaps';
 import {
   loadComposerPrefs,
@@ -50,6 +49,7 @@ import { resolveEffectiveLocalMachineId, resolveStoredOrServerLocalMachineId } f
 import { formatMCPNamesCSV, normalizeMCPNames, toggleMCPName } from '../lib/mcp';
 import { navigate, paths, type NewMode } from '../lib/router';
 import { Composer } from '../session/Composer';
+import { isModelUnavailable, resolveMachineAdapterScope } from '../session/composerMachineScope';
 import { voiceCallController } from '../lib/voiceCall';
 import { composerDrafts, restoreSourceFields } from '../lib/drafts';
 import { SourceCopy, TaskSourceForm } from '../components/TaskSources';
@@ -163,6 +163,7 @@ export function NewThreadPage({
   const [machineId, setMachineId] = useState<string>(initialMachineId ?? '');
   const [prefs, setPrefs] = useState<ComposerPrefs>(() => loadComposerPrefs());
   const [explicitAdapter, setExplicitAdapter] = useState<string>(initialAdapter ?? '');
+  const [explicitModel, setExplicitModel] = useState<{ machineId: string; adapter: string; model: string } | null>(null);
   const [useWorktree, setUseWorktree] = useState(false);
   const [refIds, setRefIds] = useState<string[]>(initialDraft.refIds);
   const [mcps, setMcps] = useState<string[]>(() => normalizeMCPNames(initialDraft.mcps));
@@ -352,7 +353,11 @@ export function NewThreadPage({
     return n;
   }, [execMachines]);
 
-  const readyAdaptersOnMachine = useMemo(() => selectedMachine ? sessionAdapters(selectedMachine) : [], [selectedMachine]);
+  const machineAdapterScope = useMemo(
+    () => resolveMachineAdapterScope(execMachines, selectedMachine?.machineId),
+    [execMachines, selectedMachine?.machineId],
+  );
+  const readyAdaptersOnMachine = machineAdapterScope.readyAdapters;
 
   const machineHasReadyAgent = readyAdaptersOnMachine.length > 0;
 
@@ -370,10 +375,21 @@ export function NewThreadPage({
     () => findAgentProbe(execMachines, selectedMachine?.machineId, activeAdapterId),
     [execMachines, selectedMachine?.machineId, activeAdapterId],
   );
-  const { model, effort, mode: permMode } = useMemo(
+  const rememberedRuntime = useMemo(
     () => pickRememberedRuntime(prefs, activeAdapterId, activeProbe),
     [prefs, activeAdapterId, activeProbe],
   );
+  const selectedMachineKey = selectedMachine?.machineId ?? '';
+  const model =
+    explicitModel &&
+    explicitModel.machineId === selectedMachineKey &&
+    explicitModel.adapter === activeAdapterId
+      ? explicitModel.model
+      : rememberedRuntime.model && !isModelUnavailable(activeProbe, rememberedRuntime.model)
+        ? rememberedRuntime.model
+        : '';
+  const effort = rememberedRuntime.effort;
+  const permMode = rememberedRuntime.mode;
 
   const modelChoices = useMemo(
     () => probeModels(activeProbe, activeAdapterId || 'agy', model),
@@ -392,10 +408,16 @@ export function NewThreadPage({
 
   const handleAdapterChange = (next: SessionAdapter) => {
     setExplicitAdapter(next);
+    setExplicitModel(null);
     setPrefs((prev) => updateComposerPrefs(prev, next));
   };
-  const handleModelChange = (next: string) =>
-    setPrefs((prev) => updateComposerPrefs(prev, activeAdapterId, { model: next }));
+  const handleModelChange = (next: string) => {
+    const trimmed = next.trim();
+    setExplicitModel(
+      trimmed ? { machineId: selectedMachineKey, adapter: activeAdapterId, model: trimmed } : null,
+    );
+    setPrefs((prev) => updateComposerPrefs(prev, activeAdapterId, { model: trimmed }));
+  };
   const handleEffortChange = (next: string) =>
     setPrefs((prev) => updateComposerPrefs(prev, activeAdapterId, { effort: next }));
   const handleModeChange = (next: string) =>
@@ -755,7 +777,11 @@ export function NewThreadPage({
           {(totalReadyAgents === 0 || !machineHasReadyAgent) && (
             <div className="nt-no-agent">
               <span>{totalReadyAgents === 0 ? '还没有可用的本地 Agent' : '当前设备还没有可用的 Agent'}</span>
-              <button type="button" className="nt-no-agent-link" onClick={() => navigate(paths.onboarding())}>
+              <button
+                type="button"
+                className="nt-no-agent-link"
+                onClick={() => navigate(paths.settingsAgents(selectedMachine?.machineId))}
+              >
                 去接入 Agent
               </button>
             </div>
@@ -1030,6 +1056,7 @@ export function NewThreadPage({
               submitting={submit.isPending}
               controlsDisabled={!machineHasReadyAgent}
               availableAdapters={readyAdaptersOnMachine}
+              adapterOptions={machineAdapterScope.options}
               effectiveAdapter={activeAdapterId}
               onAdapterChange={handleAdapterChange}
               activeProbe={activeProbe}
