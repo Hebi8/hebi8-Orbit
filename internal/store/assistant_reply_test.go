@@ -861,10 +861,12 @@ func TestBusSayVoiceInterruptPreservesPhaseReplyToAndZeroNotify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RecordBusSayToUserEditDetailAndNotify: %v", err)
 	}
+	// Body-only edit omitting detail, replyTo, and end=false verifies chained 1-hop editOf normalization,
+	// monotonic final_answer preservation, non-empty replyTo preservation, and detail preservation on interrupt.
 	editEv, _, _, _, err := st.RecordBusSayToUserEditAndNotify(
 		ctx, res1.Task.TaskID, res1.Attempt.AttemptID, "agent:hub",
 		editEv1.EventID, "第一句已经播完，第二句再次微调正在讲，第三句还没读到。",
-		"msg_anchor_1", "k_edit_2", true,
+		"", "k_edit_2", false,
 		"最初の文です。修正した二番目の文です。三番目の文です。",
 	)
 	if err != nil {
@@ -1258,5 +1260,162 @@ func TestBusSayDetailProjectionNotifyEditAndOfflineWatermark(t *testing.T) {
 	afterRevoke, err := st.GetTask(ctx, resOff.Task.TaskID)
 	if err != nil || !afterRevoke.HumanUnread || afterRevoke.HumanNotifyKind != "reply" || !strings.Contains(afterRevoke.HumanNotifySummary, "Offline") {
 		t.Fatalf("expected cancelled approval rollback to restore unread detail-only reply, got %+v err=%v", afterRevoke, err)
+	}
+}
+
+func TestGetTaskHumanReadStatusPhaselessNativeAndConcludingDetail(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "read_status.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	res, err := st.CreateTask(ctx, CreateTaskParams{
+		ProjectID:     protocol.ScratchProjectID,
+		Goal:          "Verify phaseless native replies and non-final bus_say + concluding Detail read status",
+		Adapter:       protocol.AdapterAgy,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID := res.Task.TaskID
+	att1 := res.Attempt.AttemptID
+
+	appendRaw := func(attID string, kind protocol.EventKind, payload map[string]any) protocol.EventRecord {
+		t.Helper()
+		ev, aErr := st.AppendEvent(ctx, AppendEventParams{
+			StreamID:   "task:" + taskID,
+			ProjectID:  protocol.ScratchProjectID,
+			TaskID:     taskID,
+			AttemptID:  attID,
+			ActorKind:  protocol.ActorAgent,
+			ActorID:    "acp",
+			Kind:       kind,
+			Visibility: protocol.VisibilityRawACP,
+			Payload:    payload,
+		})
+		if aErr != nil {
+			t.Fatalf("AppendEvent(%s): %v", kind, aErr)
+		}
+		return ev
+	}
+	closeAttempt := func(attID string) {
+		t.Helper()
+		if wErr := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+			if _, e := tx.ExecContext(ctx, `UPDATE attempts SET state = 'succeeded' WHERE attempt_id = ?`, attID); e != nil {
+				return e
+			}
+			_, e := tx.ExecContext(ctx, `UPDATE tasks SET state = 'in_review', active_attempt_id = NULL WHERE task_id = ?`, taskID)
+			return e
+		}); wErr != nil {
+			t.Fatalf("closeAttempt(%s): %v", attID, wErr)
+		}
+	}
+
+	// 1. Phaseless native reply followed by trailing bus_read / h8s_record tool call (no bus_say) MUST count as unread.
+	evNative1 := appendRaw(att1, protocol.EventACPMessageBatch, map[string]any{"text": "Phaseless formal native reply."})
+	appendRaw(att1, protocol.EventACPToolCall, map[string]any{"toolCallId": "tc_standby", "name": "bus_read", "status": "completed"})
+	if got, err := st.GetTaskHumanReadStatus(ctx, taskID); err != nil || got != "unread:1" {
+		t.Fatalf("phaseless native + trailing tool without bus_say: got %q err=%v, want unread:1", got, err)
+	}
+	if _, err := st.MarkTasksSeen(ctx, []protocol.SeenTaskSyncEntry{{TaskID: taskID, SeenEventSeq: evNative1.Seq, SeenEventID: evNative1.EventID}}, "human"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.GetTaskHumanReadStatus(ctx, taskID); err != nil || got != "all" {
+		t.Fatalf("after marking phaseless native seen: got %q err=%v, want all", got, err)
+	}
+	closeAttempt(att1)
+
+	// 2. Attempt 2: upfront bus_say(end=false) + pre-tool chatter + tool call + concluding native Detail + late tool_call_update.
+	//    Pre-tool chatter clears on tool call (since epochHasSay=true), while BOTH bus_say and concluding Detail count!
+	_, att2Rec, _, err := st.CreateNextAttempt(ctx, CreateNextAttemptParams{
+		TaskID:      taskID,
+		Adapter:     protocol.AdapterAgy,
+		TriggerKind: protocol.TriggerFollowup,
+		Prompt:      "Compare configs",
+		ActorKind:   protocol.ActorHuman,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	att2 := att2Rec.AttemptID
+	evSay2, _, err := st.RecordBusSayToUserDetailAndNotify(ctx, taskID, att2, "agent:hub", "Checking configs now.", "", "", "say-nf", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendRaw(att2, protocol.EventACPMessageBatch, map[string]any{"text": "Pre-tool chatter."})
+	appendRaw(att2, protocol.EventACPToolCall, map[string]any{"toolCallId": "tc_cfg", "name": "read_file", "status": "in_progress"})
+	evDetail2 := appendRaw(att2, protocol.EventACPMessageBatch, map[string]any{"text": "## Comparison Table\n| A | B |\n| - | - |"})
+	appendRaw(att2, protocol.EventACPToolCallUpdate, map[string]any{"toolCallId": "tc_cfg", "status": "completed"})
+
+	if got, err := st.GetTaskHumanReadStatus(ctx, taskID); err != nil || got != "unread:2,last_seen:"+evNative1.EventID {
+		t.Fatalf("non-final bus_say + concluding Detail: got %q err=%v, want unread:2,last_seen:%s", got, err, evNative1.EventID)
+	}
+	// Marking only evSay2 seen MUST keep concluding Detail unread!
+	if _, err := st.MarkTasksSeen(ctx, []protocol.SeenTaskSyncEntry{{TaskID: taskID, SeenEventSeq: evSay2.Seq, SeenEventID: evSay2.EventID}}, "human"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.GetTaskHumanReadStatus(ctx, taskID); err != nil || got != "unread:1,last_seen:"+evSay2.EventID {
+		t.Fatalf("after seeing only bus_say(end=false): got %q err=%v, want unread:1,last_seen:%s", got, err, evSay2.EventID)
+	}
+	if _, err := st.MarkTasksSeen(ctx, []protocol.SeenTaskSyncEntry{{TaskID: taskID, SeenEventSeq: evDetail2.Seq, SeenEventID: evDetail2.EventID}}, "human"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.GetTaskHumanReadStatus(ctx, taskID); err != nil || got != "all" {
+		t.Fatalf("after seeing concluding Detail: got %q err=%v, want all", got, err)
+	}
+
+	// 3. Mid-turn human input starts Epoch 1: cross-epoch editOf(end=true) on Epoch 0's bus_say MUST NOT suppress Epoch 1's native reply.
+	if _, _, err := st.EnqueuePendingInput(ctx, taskID, protocol.PendingInputFollowup, protocol.PendingSourceHuman, "Also check timeout", map[string]any{"mode": "inject"}, "human"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := st.DrainInTurnHumanInputs(ctx, taskID, att2, "bus_read", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := st.RecordBusSayToUserEditDetailAndNotify(ctx, taskID, att2, "agent:hub", evSay2.EventID, "~~Checking~~ Checked.", "", "", "say-nf-edit", true); err != nil {
+		t.Fatal(err)
+	}
+	evEpoch1 := appendRaw(att2, protocol.EventACPMessageBatch, map[string]any{"text": "Timeout verified at 30s."})
+	if got, err := st.GetTaskHumanReadStatus(ctx, taskID); err != nil || got != "unread:1,last_seen:"+evDetail2.EventID {
+		t.Fatalf("cross-epoch editOf(end=true) must not suppress epoch 1 native reply: got %q err=%v", got, err)
+	}
+	if _, err := st.MarkTasksSeen(ctx, []protocol.SeenTaskSyncEntry{{TaskID: taskID, SeenEventSeq: evEpoch1.Seq, SeenEventID: evEpoch1.EventID}}, "human"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.GetTaskHumanReadStatus(ctx, taskID); err != nil || got != "all" {
+		t.Fatalf("after seeing epoch 1 reply: got %q err=%v, want all", got, err)
+	}
+	closeAttempt(att2)
+
+	// 4. bus_say(end=false) + pre-tool chatter + tool call + "Done." -> pre-tool chatter cleared, only bus_say counts.
+	_, att3Rec, _, err := st.CreateNextAttempt(ctx, CreateNextAttemptParams{
+		TaskID:      taskID,
+		Adapter:     protocol.AdapterAgy,
+		TriggerKind: protocol.TriggerFollowup,
+		Prompt:      "Quick check",
+		ActorKind:   protocol.ActorHuman,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evSay3, _, err := st.RecordBusSayToUserDetailAndNotify(ctx, taskID, att3Rec.AttemptID, "agent:hub", "All healthy.", "", "", "say-3", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendRaw(att3Rec.AttemptID, protocol.EventACPMessageBatch, map[string]any{"text": "Pre-tool chatter."})
+	appendRaw(att3Rec.AttemptID, protocol.EventACPToolCall, map[string]any{"toolCallId": "tc_3", "name": "read_file", "status": "completed"})
+	appendRaw(att3Rec.AttemptID, protocol.EventACPMessageBatch, map[string]any{"text": "Done."})
+	if got, err := st.GetTaskHumanReadStatus(ctx, taskID); err != nil || got != "unread:1,last_seen:"+evEpoch1.EventID {
+		t.Fatalf("pre-tool chatter after bus_say + tool + Done. should fold: got %q err=%v", got, err)
+	}
+	if _, err := st.MarkTasksSeen(ctx, []protocol.SeenTaskSyncEntry{{TaskID: taskID, SeenEventSeq: evSay3.Seq, SeenEventID: evSay3.EventID}}, "human"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.GetTaskHumanReadStatus(ctx, taskID); err != nil || got != "all" {
+		t.Fatalf("after seeing say-3: got %q err=%v, want all", got, err)
 	}
 }

@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-import { act, createElement } from 'react';
+import { StrictMode, act, createElement } from 'react';
 import { QueryClient } from '@tanstack/react-query';
 import { expect, it, vi } from 'vitest';
 import indexCss from '../src/index.css?raw';
@@ -1261,6 +1261,170 @@ it('paces live bus_say(items=[...]) and rapid consecutive bus_say bubbles at 130
     seenSpy.mockRestore();
     liveView.unmount();
     qcLive.clear();
+    vi.useRealTimers();
+  }
+});
+
+it('reveals hydrated/reloaded/terminal bus_say at 0ms, hides editOf of paced Say from Voice TTS, survives StrictMode, and falls back to task.goal for initial quote excerpts', async () => {
+  const seenSpy = vi.spyOn(api, 'markTasksSeen').mockResolvedValue({ updated: [] });
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(1_700_000_200_000));
+
+  const mkSay = (attemptId, seq, eventId, text, extraPayload = {}) => ({
+    seq,
+    eventId,
+    streamId: attemptId,
+    taskId: 'tsk_hyd',
+    projectId: 'orbit',
+    attemptId,
+    actorKind: 'agent',
+    actorId: 'agy',
+    kind: 'acp.message_batch',
+    visibility: 'raw_acp',
+    createdAt: 1_700_000_200_000 + seq * 100,
+    payload: { source: 'bus_say', text, ...extraPayload },
+  });
+
+  // 1. displayOnly=true placeholder (stale running, empty raw) -> real terminal succeeded timeline reveals all 3 at 0ms.
+  const qcPh = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const phAtt = {
+    attemptId: 'att_ph', taskId: 'tsk_hyd', projectId: 'orbit', attemptNo: 1, machineId: 'mac-node', adapter: 'agy',
+    triggerKind: 'initial', initiatorActorKind: 'human', state: 'running', promptText: '', startedAt: 1_700_000_190_000,
+  };
+  const hist3 = [
+    mkSay('att_ph', 1, 'ev_r1', '重连前第一句'),
+    mkSay('att_ph', 2, 'ev_r2', '重连前第二句'),
+    mkSay('att_ph', 3, 'ev_r3', '重连前第三句', { replyTo: 'att_ph', phase: 'final_answer' }),
+  ];
+  const phView = mountWithQuery(
+    createElement(SessionConversation, {
+      taskId: 'tsk_hyd',
+      tl: makeBaseTl({
+        task: { taskId: 'tsk_hyd', goal: '初始目标文本回退验证', state: 'running', activeAttemptId: 'att_ph' },
+        attempts: [phAtt],
+      }),
+      displayOnly: true,
+    }),
+    qcPh,
+  );
+  qcPh.setQueryData(['attempt-raw', 'att_ph'], hist3);
+  phView.rerender(
+    createElement(SessionConversation, {
+      taskId: 'tsk_hyd',
+      tl: makeBaseTl({
+        task: { taskId: 'tsk_hyd', goal: '初始目标文本回退验证', state: 'done' },
+        attempts: [{ ...phAtt, state: 'succeeded', finishedAt: 1_700_000_195_000 }],
+        recentAttemptRaw: { att_ph: hist3 },
+        attemptRawComplete: { att_ph: true },
+      }),
+      displayOnly: false,
+    }),
+  );
+  expect([...phView.container.querySelectorAll('.bus-reply-seg')]).toHaveLength(3);
+  // Also verifies initial attempt empty promptText falls back to tl.task.goal in TimelineQuoteIndex!
+  expect(
+    phView.container.querySelector('[data-event-id="ev_r3"] .bubble-quote-excerpt')?.textContent,
+  ).toContain('初始目标文本回退验证');
+  phView.unmount();
+  qcPh.clear();
+
+  // 2. Cold reload of a LIVE attempt while attempt-raw is still unloaded (fetching) -> once initial raw resolves,
+  //    existing 3 bubbles reveal at 0ms; only a subsequent live burst paces, and editOf targeting a hidden Say
+  //    is filtered out of VoiceCallControls TTS until reveal. Also runs inside React <StrictMode> to verify
+  //    double-renders never swallow pendingInput flushes!
+  const qcStrict = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const rawResolvers = [];
+  const rawReloadSpy = vi.spyOn(api, 'getAttemptRaw').mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        rawResolvers.push(resolve);
+      }),
+  );
+  const observeSpy = vi.spyOn(voiceCallController, 'observeBusReplies');
+  voiceCallController.setTestHooks({ previewMode: true, hasMicSupport: () => true, playEarcon: () => {} });
+  const unreg = voiceCallController.registerTarget({
+    scopeKey: 'call:tsk_hyd', taskId: 'tsk_hyd', isBusy: () => true, onSubmitUtterance: () => {},
+  });
+  const liveAtt = {
+    attemptId: 'att_reload_live', taskId: 'tsk_hyd', projectId: 'orbit', attemptNo: 1, machineId: 'mac-node', adapter: 'agy',
+    triggerKind: 'initial', initiatorActorKind: 'human', state: 'running', promptText: '继续巡检', startedAt: 1_700_000_200_000,
+  };
+  const makeReloadTl = (overrides = {}) =>
+    makeBaseTl({
+      task: { taskId: 'tsk_hyd', projectId: 'orbit', state: 'running', activeAttemptId: 'att_reload_live' },
+      attempts: [liveAtt],
+      ...overrides,
+    });
+  const strictView = mountWithQuery(
+    createElement(StrictMode, null, createElement(SessionConversation, { taskId: 'tsk_hyd', tl: makeReloadTl(), displayOnly: false })),
+    qcStrict,
+  );
+  try {
+    await act(async () => {
+      await voiceCallController.start('call:tsk_hyd', [], 0);
+    });
+    const initial3 = [
+      mkSay('att_reload_live', 1, 'ev_i1', '刷新前第一条'),
+      mkSay('att_reload_live', 2, 'ev_i2', '刷新前第二条'),
+      mkSay('att_reload_live', 3, 'ev_i3', '刷新前第三条'),
+    ];
+    await act(async () => {
+      while (rawResolvers.length > 0) {
+        rawResolvers.shift()({ attemptId: 'att_reload_live', events: initial3, hasMore: false });
+      }
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    // All 3 historical bubbles from the initial raw hydration MUST appear immediately at 0ms!
+    expect([...strictView.container.querySelectorAll('.bus-reply-seg')]).toHaveLength(3);
+
+    // Now a genuinely new 2-item burst + editOf on the hidden 2nd item arrives live -> #2 & its editOf stay hidden from Voice TTS.
+    observeSpy.mockClear();
+    const withBurst = [
+      ...initial3,
+      mkSay('att_reload_live', 4, 'ev_n1', '新增第一条立即出'),
+      mkSay('att_reload_live', 5, 'ev_n2', '新增第二条待节拍'),
+      mkSay('att_reload_live', 6, 'ev_n2_rev', '新增第二条修订版', { editOf: 'ev_n2' }),
+    ];
+    await act(async () => {
+      qcStrict.setQueryData(['attempt-raw', 'att_reload_live'], withBurst);
+    });
+    expect([...strictView.container.querySelectorAll('.bus-reply-seg')]).toHaveLength(4);
+    expect(strictView.container.textContent).not.toContain('新增第二条修订版');
+    for (const [, candidates] of observeSpy.mock.calls) {
+      expect(candidates.some((c) => c.eventId === 'ev_n2' || c.eventId === 'ev_n2_rev')).toBe(false);
+    }
+
+    // New pendingInput under StrictMode flushes ev_n2 immediately with revised text (never swallowed by double-render!).
+    strictView.rerender(
+      createElement(
+        StrictMode,
+        null,
+        createElement(SessionConversation, {
+          taskId: 'tsk_hyd',
+          tl: makeReloadTl({
+            pendingInputs: [
+              {
+                inputId: 'inp_strict_flush', taskId: 'tsk_hyd', projectId: 'orbit', kind: 'followup', source: 'human',
+                body: '严格模式冲刷', payload: { mode: 'inject' }, position: 1, state: 'queued',
+                createdAt: 1_700_000_201_000, updatedAt: 1_700_000_201_000,
+              },
+            ],
+          }),
+          displayOnly: false,
+        }),
+      ),
+    );
+    expect([...strictView.container.querySelectorAll('.bus-reply-seg')]).toHaveLength(5);
+    expect(strictView.container.textContent).toContain('新增第二条修订版');
+    expect(observeSpy.mock.calls.at(-1)?.[1].some((c) => c.eventId === 'ev_n2' && c.text.includes('新增第二条修订版'))).toBe(true);
+  } finally {
+    voiceCallController.stop();
+    unreg();
+    rawReloadSpy.mockRestore();
+    observeSpy.mockRestore();
+    seenSpy.mockRestore();
+    strictView.unmount();
+    qcStrict.clear();
     vi.useRealTimers();
   }
 });

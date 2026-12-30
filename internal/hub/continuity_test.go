@@ -684,7 +684,7 @@ func TestHebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
 	}
 	dfH2 := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
 
-	tpBlock := extractXMLBlock(dfH2.Prompt, `<turn_presence mode="hebi8_human">`, "</turn_presence>")
+	tpBlock := extractXMLBlock(dfH2.Prompt, `<turn_presence mode="hebi8_human"`, "</turn_presence>")
 	if tpBlock == "" || !strings.HasSuffix(dfH2.Prompt, "\n\n"+tpBlock) {
 		t.Fatalf("expected trailing balanced hebi8_human <turn_presence> in post-fold prompt:\n%s", dfH2.Prompt)
 	}
@@ -697,7 +697,7 @@ func TestHebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
 		t.Fatalf("combined turn_presence + fold opening + spine + inbox exceeded %d units: got %d", hub.WorkingViewMaxTotalUnits, units)
 	}
 	for _, tags := range [][2]string{
-		{`<turn_presence mode="hebi8_human">`, "</turn_presence>"},
+		{`<turn_presence mode="hebi8_human"`, "</turn_presence>"},
 		{"<hebi8_fold_opening", "</hebi8_fold_opening>"},
 		{"<hebi8_participated_inbox", "</hebi8_participated_inbox>"},
 	} {
@@ -1193,7 +1193,7 @@ func TestFallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
 	if inboxStart < 0 {
 		t.Fatalf("expected <hebi8_participated_inbox> in synchronous idle turn 2 prompt")
 	}
-	promptTP := extractXMLBlock(dfH2.Prompt, `<turn_presence mode="hebi8_human">`, "</turn_presence>")
+	promptTP := extractXMLBlock(dfH2.Prompt, `<turn_presence mode="hebi8_human"`, "</turn_presence>")
 	if promptTP == "" || !strings.HasSuffix(dfH2.Prompt, "\n\n"+promptTP) {
 		t.Fatalf("expected trailing <turn_presence mode=\"hebi8_human\"> in turn 2 prompt:\n%s", dfH2.Prompt)
 	}
@@ -1205,7 +1205,7 @@ func TestFallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
 	if inboxPrefixUnits < 1000 || unconstrainedWV.TotalUnits+inboxPrefixUnits <= hub.WorkingViewMaxTotalUnits {
 		t.Fatalf("test sanity failed: unconstrainedWV=%d inboxPrefix=%d", unconstrainedWV.TotalUnits, inboxPrefixUnits)
 	}
-	fbTP := extractXMLBlock(dfH2.FallbackFreshPrompt, `<turn_presence mode="hebi8_human">`, "</turn_presence>")
+	fbTP := extractXMLBlock(dfH2.FallbackFreshPrompt, `<turn_presence mode="hebi8_human"`, "</turn_presence>")
 	if extractXMLBlock(dfH2.FallbackFreshPrompt, "<session_recovery_opening", "</session_recovery_opening>") == "" ||
 		fbTP == "" || !strings.HasSuffix(dfH2.FallbackFreshPrompt, "\n\n"+fbTP) {
 		t.Fatalf("expected balanced FallbackFreshPrompt with trailing <turn_presence>:\n%s", dfH2.FallbackFreshPrompt)
@@ -1235,7 +1235,7 @@ func TestFallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
 		Message: handoverMsg, Adapter: protocol.AdapterAgy, Mode: protocol.FollowupModeQueue,
 	}, http.StatusCreated)
 	dfHandover := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
-	hoTP := extractXMLBlock(dfHandover.Prompt, `<turn_presence mode="hebi8_human">`, "</turn_presence>")
+	hoTP := extractXMLBlock(dfHandover.Prompt, `<turn_presence mode="hebi8_human"`, "</turn_presence>")
 	if extractXMLBlock(dfHandover.Prompt, "<cross_adapter_delta", "</cross_adapter_delta>") == "" ||
 		extractXMLBlock(dfHandover.Prompt, "<hebi8_participated_inbox", "</hebi8_participated_inbox>") == "" ||
 		hoTP == "" || !strings.HasSuffix(dfHandover.Prompt, "\n\n"+hoTP) {
@@ -1287,7 +1287,7 @@ func TestFallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
 		t.Fatalf("expected heavy <referenced_conversations> (>4500 units) preserved in cross-adapter handover prompt, got len=%d:\n%s",
 			len(refBlock), dfRefHandover.Prompt)
 	}
-	refHoTP := extractXMLBlock(dfRefHandover.Prompt, `<turn_presence mode="hebi8_human">`, "</turn_presence>")
+	refHoTP := extractXMLBlock(dfRefHandover.Prompt, `<turn_presence mode="hebi8_human"`, "</turn_presence>")
 	if extractXMLBlock(dfRefHandover.Prompt, "<cross_adapter_delta", "</cross_adapter_delta>") == "" ||
 		refHoTP == "" || !strings.HasSuffix(dfRefHandover.Prompt, "\n\n"+refHoTP) {
 		t.Fatalf("expected balanced <cross_adapter_delta> and trailing <turn_presence> with heavy ref:\n%s", dfRefHandover.Prompt)

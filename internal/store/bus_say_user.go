@@ -711,8 +711,12 @@ func (s *Store) RecordBusSayToUserInterrupt(
 				Detail  *string `json:"detail"`
 			}
 			if json.Unmarshal([]byte(revPayloadJSON), &rev) == nil {
-				preserveEnd = strings.TrimSpace(rev.Phase) == string(protocol.PhaseFinalAnswer)
-				preservedReplyTo = strings.TrimSpace(rev.ReplyTo)
+				if strings.TrimSpace(rev.Phase) == string(protocol.PhaseFinalAnswer) {
+					preserveEnd = true
+				}
+				if rt := strings.TrimSpace(rev.ReplyTo); rt != "" {
+					preservedReplyTo = rt
+				}
 				if rev.Detail != nil {
 					preservedDetail = strings.TrimSpace(*rev.Detail)
 				}

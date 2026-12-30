@@ -612,6 +612,7 @@ export function SessionConversation({
     taskId,
     tl,
     qc,
+    displayOnly,
   });
   const [voiceRawRev, setVoiceRawRev] = useState(0);
 
@@ -630,15 +631,11 @@ export function SessionConversation({
       }
       const filtered =
         hidden && hidden.size > 0
-          ? allEvents.filter(
-              (ev) =>
-                !(
-                  ev.kind === 'acp.message_batch' &&
-                  ev.payload?.source === 'bus_say' &&
-                  ev.eventId &&
-                  hidden.has(ev.eventId)
-                ),
-            )
+          ? allEvents.filter((ev) => {
+              if (ev.kind !== 'acp.message_batch' || ev.payload?.source !== 'bus_say') return true;
+              const editOf = typeof ev.payload.editOf === 'string' ? ev.payload.editOf.trim() : '';
+              return !(ev.eventId && hidden.has(ev.eventId)) && !(editOf && hidden.has(editOf));
+            })
           : allEvents;
       return extractBusReplyCandidates(filtered);
     },

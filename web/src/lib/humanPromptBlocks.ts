@@ -580,19 +580,17 @@ export interface TurnSegmentLayoutInput {
   attemptFinishedAt?: number | null;
   initialDayKey?: string;
   leadingUserTimestamp?: number;
-  hasTrailingTypingBubble?: boolean;
 }
 
 export interface TurnSegmentLayout {
   dayBreakBefore: Map<string, number>;
   clusterMap: Map<string, ClusterNodeMeta>;
   leadingUserPos: BubbleClusterPos;
-  trailingTypingPos: BubbleClusterPos;
 }
 
 /**
  * Single shared layout pass computing intra-turn cross-day dividers and bubble cluster boundaries
- * across the optional leading human bubble, projected segments, and optional trailing typing bubble.
+ * across the optional leading human bubble and projected segments.
  */
 export function computeTurnSegmentLayout(input: TurnSegmentLayoutInput): TurnSegmentLayout {
   const {
@@ -605,7 +603,6 @@ export function computeTurnSegmentLayout(input: TurnSegmentLayoutInput): TurnSeg
     attemptFinishedAt,
     initialDayKey,
     leadingUserTimestamp,
-    hasTrailingTypingBubble = false,
   } = input;
 
   const dayBreakBefore = new Map<string, number>();
@@ -683,16 +680,12 @@ export function computeTurnSegmentLayout(input: TurnSegmentLayoutInput): TurnSeg
     }
     nodes.push({ key: s.key, role: 'other' });
   }
-  if (hasTrailingTypingBubble) {
-    nodes.push({ key: '__trailing_typing__', role: 'say', timestamp: 0 });
-  }
 
   const clusterMap = computeBubbleClusters(nodes);
   return {
     dayBreakBefore,
     clusterMap,
     leadingUserPos: clusterMap.get('__leading_user__')?.pos ?? 'single',
-    trailingTypingPos: clusterMap.get('__trailing_typing__')?.pos ?? 'single',
   };
 }
 

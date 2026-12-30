@@ -375,7 +375,9 @@ export function buildTimelineQuoteIndex(params: {
 
   for (const attempt of tl.attempts) {
     if (hiddenAttemptIds.has(attempt.attemptId)) continue;
-    const cls = classifyTurnPrompt(attempt, tl);
+    const initialGoalFallback =
+      attempt.triggerKind === 'initial' && !attempt.promptText?.trim() ? tl.task.goal : undefined;
+    const cls = classifyTurnPrompt(attempt, tl, initialGoalFallback);
     const attemptInputIds = resolveAttemptInputIds(
       attempt.attemptId,
       tl.events,
@@ -386,7 +388,9 @@ export function buildTimelineQuoteIndex(params: {
 
     if (cls.hasInitialHumanBubble) {
       const orderIdx = nextOrder++;
-      const excerpt = summarizeQuoteText(cls.effectivePromptText || attempt.promptText || '');
+      const excerpt = summarizeQuoteText(
+        cls.effectivePromptText || attempt.promptText || (attempt.triggerKind === 'initial' ? tl.task.goal : ''),
+      );
       const anchorId = attemptInputIds[0] || attempt.attemptId;
       indexEntry([attempt.attemptId, ...attemptInputIds], {
         authorLabel: '你',

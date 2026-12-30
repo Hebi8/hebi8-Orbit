@@ -669,7 +669,6 @@ export function Segments({
   companion: companionProp,
   initialDayKey,
   leadingUserTimestamp,
-  hasTrailingTypingBubble = false,
   workMap: workMapProp,
   turnLayout: turnLayoutProp,
   turnTokenMeta,
@@ -699,7 +698,6 @@ export function Segments({
   companion?: CompanionIdentity;
   initialDayKey?: string;
   leadingUserTimestamp?: number;
-  hasTrailingTypingBubble?: boolean;
   workMap?: ReturnType<typeof buildTurnWorkMap>;
   turnLayout?: TurnSegmentLayout;
   turnTokenMeta?: TurnTokenMeta | null;
@@ -759,7 +757,6 @@ export function Segments({
         attemptFinishedAt,
         initialDayKey,
         leadingUserTimestamp,
-        hasTrailingTypingBubble,
       }),
     [
       turnLayoutProp,
@@ -772,7 +769,6 @@ export function Segments({
       attemptFinishedAt,
       initialDayKey,
       leadingUserTimestamp,
-      hasTrailingTypingBubble,
     ],
   );
 

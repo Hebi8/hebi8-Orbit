@@ -605,11 +605,43 @@ func TestReadSyncSeenEventCursorClampingHumanAckAndReadStatus(t *testing.T) {
 	}
 
 	// If a subscribed_wakeup DOES emit bus_say(to="user"), that bus_say MUST count as unread.
-	if _, _, err := env.st.RecordBusSayToUserDetailAndNotify(ctx, taskID, silentAtt.AttemptID, "agent:hub-node", "CI failed on master", "", "", "say-wake-alert", true); err != nil {
+	evWakeSay, _, err := env.st.RecordBusSayToUserDetailAndNotify(ctx, taskID, silentAtt.AttemptID, "agent:hub-node", "CI failed on master", "", "", "say-wake-alert", false)
+	if err != nil {
 		t.Fatalf("RecordBusSay on wakeup: %v", err)
 	}
 	if st, err := env.st.GetTaskHumanReadStatus(ctx, taskID); err != nil || st != "unread:1,last_seen:"+gotSanitized {
 		t.Fatalf("expected bus_say on subscribed_wakeup to report unread:1,last_seen:%s, got %q err=%v", gotSanitized, st, err)
+	}
+	// Under dc4ca02, a non-final bus_say(end=false) followed by a concluding native streaming Detail
+	// counts BOTH visible replies so user_read stays unread until the human reads the concluding Detail.
+	evWakeDetail, err := env.st.AppendEvent(ctx, store.AppendEventParams{
+		StreamID:   "task:" + taskID,
+		ProjectID:  "demo-app",
+		TaskID:     taskID,
+		AttemptID:  silentAtt.AttemptID,
+		ActorKind:  protocol.ActorAgent,
+		ActorID:    "acp",
+		Kind:       protocol.EventACPMessageBatch,
+		Visibility: protocol.VisibilityRawACP,
+		Payload:    map[string]any{"text": "## CI Failure Detail\n| Job | Status |\n| - | - |"},
+	})
+	if err != nil {
+		t.Fatalf("append concluding native Detail after non-final bus_say: %v", err)
+	}
+	if st, err := env.st.GetTaskHumanReadStatus(ctx, taskID); err != nil || st != "unread:2,last_seen:"+gotSanitized {
+		t.Fatalf("expected unread:2 (bus_say(end=false) + concluding native Detail), got %q err=%v", st, err)
+	}
+	if _, err := env.st.MarkTasksSeen(ctx, []protocol.SeenTaskSyncEntry{{TaskID: taskID, SeenEventSeq: evWakeSay.Seq, SeenEventID: evWakeSay.EventID}}, "human"); err != nil {
+		t.Fatalf("MarkTasksSeen evWakeSay: %v", err)
+	}
+	if st, err := env.st.GetTaskHumanReadStatus(ctx, taskID); err != nil || st != "unread:1,last_seen:"+evWakeSay.EventID {
+		t.Fatalf("expected concluding Detail to stay unread after seeing only bus_say(end=false), got %q err=%v", st, err)
+	}
+	if _, err := env.st.MarkTasksSeen(ctx, []protocol.SeenTaskSyncEntry{{TaskID: taskID, SeenEventSeq: evWakeDetail.Seq, SeenEventID: evWakeDetail.EventID}}, "human"); err != nil {
+		t.Fatalf("MarkTasksSeen evWakeDetail: %v", err)
+	}
+	if st, err := env.st.GetTaskHumanReadStatus(ctx, taskID); err != nil || st != "all" {
+		t.Fatalf("expected all after seeing concluding Detail, got %q err=%v", st, err)
 	}
 }
 

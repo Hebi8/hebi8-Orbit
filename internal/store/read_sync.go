@@ -341,6 +341,7 @@ func (s *Store) GetTaskHumanReadStatus(ctx context.Context, taskID string) (stri
 
 		rows, err := tx.QueryContext(ctx, `
 			SELECT e.seq,
+			       COALESCE(e.event_id, ''),
 			       COALESCE(e.attempt_id, ''),
 			       COALESCE(a.turn_presence_mode, ''),
 			       CASE WHEN e.kind = 'acp.message_batch' THEN e.payload_json ELSE '' END,
@@ -377,9 +378,15 @@ func (s *Store) GetTaskHumanReadStatus(ctx context.Context, taskID string) (stri
 			hasAttempt       bool
 			attHasSay        bool
 			attHasHumanInput bool
+			attEpoch         int
+			bubbleEpoch      = make(map[string]int)
+			bubbleDetail     = make(map[string]string)
 			attSeqs          []int64
 			epochHasSay      bool
+			epochHasFinalSay bool
+			epochLastSaySeq  int64
 			epochFinalSeq    int64
+			epochProseSeq    int64
 			segStarted       bool
 			segMsgID         string
 			segPhase         protocol.AssistantPhase
@@ -391,8 +398,12 @@ func (s *Store) GetTaskHumanReadStatus(ctx context.Context, taskID string) (stri
 				return
 			}
 			txt := strings.TrimSpace(segText.String())
-			if segPhase == protocol.PhaseFinalAnswer && txt != "" && !isSilentTurnCloseToken(txt) {
-				epochFinalSeq = segMaxSeq
+			if segPhase != protocol.PhaseCommentary && txt != "" && !isSilentTurnCloseToken(txt) {
+				if segPhase == protocol.PhaseFinalAnswer {
+					epochFinalSeq = segMaxSeq
+				} else {
+					epochProseSeq = segMaxSeq
+				}
 			}
 			segStarted = false
 			segMsgID = ""
@@ -402,11 +413,20 @@ func (s *Store) GetTaskHumanReadStatus(ctx context.Context, taskID string) (stri
 		}
 		flushEpoch := func() {
 			flushSeg()
-			if !epochHasSay && epochFinalSeq > 0 {
-				attSeqs = append(attSeqs, epochFinalSeq)
+			if !epochHasFinalSay {
+				nativeSeq := epochFinalSeq
+				if nativeSeq == 0 {
+					nativeSeq = epochProseSeq
+				}
+				if nativeSeq > 0 && (!epochHasSay || nativeSeq > epochLastSaySeq) {
+					attSeqs = append(attSeqs, nativeSeq)
+				}
 			}
 			epochHasSay = false
+			epochHasFinalSay = false
+			epochLastSaySeq = 0
 			epochFinalSeq = 0
+			epochProseSeq = 0
 		}
 		flushAttempt := func() {
 			flushEpoch()
@@ -418,14 +438,17 @@ func (s *Store) GetTaskHumanReadStatus(ctx context.Context, taskID string) (stri
 			}
 			attHasSay = false
 			attHasHumanInput = false
+			attEpoch = 0
+			clear(bubbleEpoch)
+			clear(bubbleDetail)
 			attSeqs = attSeqs[:0]
 		}
 
 		for rows.Next() {
 			var seq int64
-			var attID, attMode, rawJSON string
+			var eventID, attID, attMode, rawJSON string
 			var isHumanInput int
-			if err := rows.Scan(&seq, &attID, &attMode, &rawJSON, &isHumanInput); err != nil {
+			if err := rows.Scan(&seq, &eventID, &attID, &attMode, &rawJSON, &isHumanInput); err != nil {
 				return err
 			}
 
@@ -450,10 +473,15 @@ func (s *Store) GetTaskHumanReadStatus(ctx context.Context, taskID string) (stri
 			if isHumanInput == 1 {
 				attHasHumanInput = true
 				flushEpoch()
+				attEpoch++
 				continue
 			}
 			if rawJSON == "" {
 				flushSeg()
+				if epochHasSay {
+					epochFinalSeq = 0
+					epochProseSeq = 0
+				}
 				continue
 			}
 			if !hasChunk {
@@ -462,6 +490,31 @@ func (s *Store) GetTaskHumanReadStatus(ctx context.Context, taskID string) (stri
 
 			if chunk.Source == "bus_say" {
 				flushSeg()
+				if targetID := strings.TrimSpace(chunk.EditOf); targetID != "" {
+					det := bubbleDetail[targetID]
+					if chunk.Detail != nil {
+						det = *chunk.Detail
+						bubbleDetail[targetID] = det
+					}
+					if busSayCombinedText(chunk.Text, det) == "" {
+						continue
+					}
+					origEpoch, knownBubble := bubbleEpoch[targetID]
+					olderEpoch := (knownBubble && origEpoch < attEpoch) || (!knownBubble && attEpoch > 0)
+					if !olderEpoch && !chunk.Interrupted {
+						epochHasSay = true
+						attHasSay = true
+						if seq > epochLastSaySeq {
+							epochLastSaySeq = seq
+						}
+						if chunk.Phase == protocol.PhaseFinalAnswer {
+							epochHasFinalSay = true
+						}
+						epochFinalSeq = 0
+						epochProseSeq = 0
+					}
+					continue
+				}
 				det := ""
 				if chunk.Detail != nil {
 					det = *chunk.Detail
@@ -469,15 +522,16 @@ func (s *Store) GetTaskHumanReadStatus(ctx context.Context, taskID string) (stri
 				if busSayCombinedText(chunk.Text, det) == "" {
 					continue
 				}
-				if strings.TrimSpace(chunk.EditOf) != "" {
-					if !chunk.Interrupted {
-						epochHasSay = true
-						attHasSay = true
-					}
-					continue
-				}
+				bubbleEpoch[eventID] = attEpoch
+				bubbleDetail[eventID] = det
 				epochHasSay = true
 				attHasSay = true
+				if chunk.Phase == protocol.PhaseFinalAnswer {
+					epochHasFinalSay = true
+				}
+				epochLastSaySeq = seq
+				epochFinalSeq = 0
+				epochProseSeq = 0
 				attSeqs = append(attSeqs, seq)
 				continue
 			}

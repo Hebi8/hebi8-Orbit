@@ -346,7 +346,8 @@ test('mid-turn human input starts a fresh reply epoch and falls back only when n
   );
 
   // Subsequent second human input without another edit/bus_say opens a fresh epoch where real prose wins again;
-  // epoch 1's standalone reply (ev(5)) stays visible as 'msg', whereas a same-epoch tool call after ev(5) folds it into 'work'.
+  // without an in-epoch bus_say, a native reply followed by trailing work (e.g. bus_read / h8s_record) stays visible
+  // across both live and terminal modes, whereas an in-epoch bus_say causes subsequent work to fold pre-tool chatter.
   const input2 = { seq: 6, inputId: 'inp-2', attemptId: 'a1', createdAt: 6000, body: 'Also check light mode' };
   const secondEpochAfterEdit = buildSegments(
     [
@@ -368,21 +369,39 @@ test('mid-turn human input starts a fresh reply epoch and falls back only when n
   );
 
   const input2AfterTool = { seq: 7, inputId: 'inp-2-tool', attemptId: 'a1', createdAt: 7000, body: 'Also check light mode' };
-  const secondEpochPreToolFold = buildSegments(
+  const secondEpochTrailingWorkPreserved = buildSegments(
     [
       ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Initial wrap-up' }),
       ev(4, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', text: '~~Initial~~ Corrected', phase: 'final_answer' }),
-      ev(5, 'acp.message_batch', { text: 'Pre-tool transition note before second input.' }),
-      ev(6, 'acp.tool_call', { toolCallId: 'tc_mid', name: 'read', title: 'theme.css', status: 'completed' }),
+      ev(5, 'acp.message_batch', { text: 'Formal epoch 1 reply before bus_read standby.' }),
+      ev(6, 'acp.tool_call', { toolCallId: 'tc_mid', name: 'bus_read', title: 'bus_read', status: 'completed' }),
       ev(8, 'acp.message_batch', { text: 'Light mode verified too.' }),
     ],
     [input, input2AfterTool],
   );
-  assert.equal(selectTurnReply(secondEpochPreToolFold, false), secondEpochPreToolFold[5]);
+  assert.equal(selectTurnReply(secondEpochTrailingWorkPreserved, false), secondEpochTrailingWorkPreserved[5]);
   for (const live of [false, true]) {
     assert.deepEqual(
-      projectTurnMessages(secondEpochPreToolFold, selectTurnReply(secondEpochPreToolFold, live), live, { isPA: false }).map((s) => s.kind),
-      ['busReply', 'input', 'work', 'work', 'input', 'msg'],
+      projectTurnMessages(secondEpochTrailingWorkPreserved, selectTurnReply(secondEpochTrailingWorkPreserved, live), live, { isPA: false }).map((s) => s.kind),
+      ['busReply', 'input', 'msg', 'work', 'input', 'msg'],
+    );
+  }
+
+  const input2AfterSayWork = { seq: 8, inputId: 'inp-2-say-tool', attemptId: 'a1', createdAt: 8000, body: 'Also check light mode' };
+  const secondEpochInEpochSayPreToolFold = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Initial wrap-up' }),
+      ev(4, 'acp.message_batch', { source: 'bus_say', text: 'Checking theme now.' }),
+      ev(5, 'acp.message_batch', { text: 'Pre-tool transition note after in-epoch Say.' }),
+      ev(6, 'acp.tool_call', { toolCallId: 'tc_mid_say', name: 'read', title: 'theme.css', status: 'completed' }),
+      ev(9, 'acp.message_batch', { text: 'Light mode verified too.' }),
+    ],
+    [input, input2AfterSayWork],
+  );
+  for (const live of [false, true]) {
+    assert.deepEqual(
+      projectTurnMessages(secondEpochInEpochSayPreToolFold, selectTurnReply(secondEpochInEpochSayPreToolFold, live), live, { isPA: false }).map((s) => s.kind),
+      ['busReply', 'input', 'busReply', 'work', 'work', 'input', 'msg'],
     );
   }
 
@@ -879,14 +898,59 @@ test('in-flight streaming msg stays visible when mid-turn human inputs or non-bl
     ['work', 'msg'],
   );
 
-  const boundaryCleared = buildSegments([
-    ev(1, 'acp.message_batch', { text: 'Cleared before empty thought' }),
+  // Without an in-epoch bus_say, trailing empty thought boundary or standby tool calls (bus_read / h8s_record)
+  // MUST keep the formal native reply visible in both live and terminal modes; with an in-epoch bus_say, they fold it.
+  const boundaryWithoutSay = buildSegments([
+    ev(1, 'acp.message_batch', { text: 'Formal native reply before empty thought' }),
     ev(2, 'acp.thought_batch', { text: '' }),
   ]);
-  assert.deepEqual(
-    projectTurnMessages(boundaryCleared, selectTurnReply(boundaryCleared, true), true, { isPA: false }).map((s) => s.kind),
-    ['work'],
-  );
+  for (const live of [true, false]) {
+    assert.deepEqual(
+      projectTurnMessages(boundaryWithoutSay, selectTurnReply(boundaryWithoutSay, live), live, { isPA: false }).map((s) => s.kind),
+      ['msg'],
+      `boundaryWithoutSay live=${live}`,
+    );
+  }
+
+  const boundaryWithSay = buildSegments([
+    ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Checking status...' }),
+    ev(2, 'acp.message_batch', { text: 'Cleared before empty thought' }),
+    ev(3, 'acp.thought_batch', { text: '' }),
+  ]);
+  for (const live of [true, false]) {
+    assert.deepEqual(
+      projectTurnMessages(boundaryWithSay, selectTurnReply(boundaryWithSay, live), live, { isPA: false }).map((s) => s.kind),
+      ['busReply', 'work'],
+      `boundaryWithSay live=${live}`,
+    );
+  }
+
+  const nativeFollowedByStandbyTool = buildSegments([
+    ev(1, 'acp.message_batch', { text: '## Complete Analysis\n\nEverything is verified.' }),
+    ev(2, 'acp.tool_call', { toolCallId: 'tc_standby', name: 'bus_read', title: 'bus_read(wait_ms=20000)', status: 'in_progress' }),
+  ]);
+  for (const live of [true, false]) {
+    assert.deepEqual(
+      projectTurnMessages(nativeFollowedByStandbyTool, selectTurnReply(nativeFollowedByStandbyTool, live), live, { isPA: false }).map((s) => s.kind),
+      ['msg', 'work'],
+      `nativeFollowedByStandbyTool live=${live}`,
+    );
+  }
+
+  // Late acp.tool_call_update after upfront bus_say(end=false) + concluding native Detail preserves Detail in live & terminal modes.
+  const lateToolUpdatePreservesDetail = buildSegments([
+    ev(1, 'acp.tool_call', { toolCallId: 'tc_early', name: 'read_file', title: 'main.go', status: 'in_progress' }),
+    ev(2, 'acp.message_batch', { source: 'bus_say', text: 'Checked main.go, writing summary.' }),
+    ev(3, 'acp.message_batch', { text: '## Concluding Detail\n\nAll invariants hold.' }),
+    ev(4, 'acp.tool_call_update', { toolCallId: 'tc_early', status: 'completed' }),
+  ]);
+  for (const live of [true, false]) {
+    assert.deepEqual(
+      projectTurnMessages(lateToolUpdatePreservesDetail, selectTurnReply(lateToolUpdatePreservesDetail, live), live, { isPA: false }).map((s) => s.kind),
+      ['work', 'busReply', 'msg'],
+      `lateToolUpdatePreservesDetail live=${live}`,
+    );
+  }
 });
 
 test('multi-epoch turns retain prior-epoch formal replies while folding pre-tool chatter, pre-say prose, finalSay epilogues, and Done.', () => {

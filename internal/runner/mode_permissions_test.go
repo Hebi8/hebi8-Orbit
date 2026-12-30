@@ -554,3 +554,74 @@ func TestOpenCodeUnderscoreBuiltinMCPAndPiYoloPermission(t *testing.T) {
 		}
 	})
 }
+
+func TestHandleSessionUpdateEmitsToolCallUpdateEventKind(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	outbox, err := OpenLocalOutbox(ctx, t.TempDir()+"/outbox.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = outbox.Close() })
+
+	r := &Runner{
+		runCtx:       ctx,
+		outbox:       outbox,
+		coalescer:    NewChunkCoalescer(time.Minute, func(string, string, protocol.EventKind, string, ChunkMeta) {}),
+		sessionOwner: map[acp.SessionId]string{},
+		attempts:     map[string]*attemptContext{},
+		drainingSIDs: map[acp.SessionId]bool{},
+	}
+	t.Cleanup(func() { r.coalescer.Close() })
+
+	sid := acp.SessionId("sess_tc_kind")
+	att := &attemptContext{
+		dispatch: protocol.AttemptDispatchFrame{
+			AttemptID:  "att_tc_kind",
+			LeaseToken: "lease_tc_kind",
+			Adapter:    protocol.AdapterAgy,
+		},
+		tracker: NewActiveSwarmTracker("att_tc_kind"),
+	}
+	r.sessionOwner[sid] = att.dispatch.AttemptID
+	r.attempts[att.dispatch.AttemptID] = att
+
+	if err := r.handleSessionUpdate(ctx, acp.SessionNotification{
+		SessionId: sid,
+		Update: acp.SessionUpdate{
+			ToolCall: &acp.SessionUpdateToolCall{
+				ToolCallId: "tc_late_upd",
+				Kind:       acp.ToolKindRead,
+				Title:      "README.md",
+				Status:     acp.ToolCallStatusInProgress,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("ToolCall update failed: %v", err)
+	}
+	if err := r.handleSessionUpdate(ctx, acp.SessionNotification{
+		SessionId: sid,
+		Update: acp.SessionUpdate{
+			ToolCallUpdate: &acp.SessionToolCallUpdate{
+				ToolCallId: "tc_late_upd",
+				Status:     acp.PatchSet(acp.ToolCallStatusCompleted),
+			},
+		},
+	}); err != nil {
+		t.Fatalf("ToolCallUpdate failed: %v", err)
+	}
+
+	_, frames, err := outbox.ReadUnacked(ctx, att.dispatch.AttemptID, 0, 10)
+	if err != nil {
+		t.Fatalf("ReadUnacked: %v", err)
+	}
+	if len(frames) != 2 {
+		t.Fatalf("expected 2 outbox frames, got %d", len(frames))
+	}
+	if frames[0].Payload["kind"] != string(protocol.EventACPToolCall) {
+		t.Fatalf("frame 0 kind = %v, want %s", frames[0].Payload["kind"], protocol.EventACPToolCall)
+	}
+	if frames[1].Payload["kind"] != string(protocol.EventACPToolCallUpdate) {
+		t.Fatalf("frame 1 kind = %v, want %s", frames[1].Payload["kind"], protocol.EventACPToolCallUpdate)
+	}
+}

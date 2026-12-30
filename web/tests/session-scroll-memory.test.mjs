@@ -1047,3 +1047,112 @@ test('scroll memory locks overflow-anchor while managed, ignores post-rAF progra
     vi.useRealTimers();
   }
 });
+
+test('cross-device read sync sticks to bottom when humanNotifySeq is invisible attempt.finished seq and re-evaluates after delayed attempt-raw hydration', async () => {
+  resetSessionScrollMemory(true);
+  useWorkbenchStore.setState({ seenEvents: {}, review: null });
+  const { client, host, root } = streamView();
+  const activeRoCallbacks = new Set();
+  const origRO = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class {
+    constructor(cb) { this._cb = cb; }
+    observe() { activeRoCallbacks.add(this._cb); }
+    disconnect() { activeRoCallbacks.delete(this._cb); }
+  };
+
+  vi.spyOn(api, 'getAttemptRaw').mockImplementation(() => new Promise(() => {}));
+  vi.spyOn(api, 'markTasksSeen').mockResolvedValue({ seenTasks: {}, seenEvents: {} });
+
+  const mockLayout = (stage, totalH = 1200, clientH = 400) => {
+    const maxScroll = Math.max(0, totalH - clientH);
+    let topVal = Math.max(0, Math.min(stage.scrollTop || 0, maxScroll));
+    Object.defineProperty(stage, 'scrollHeight', { configurable: true, get: () => totalH });
+    Object.defineProperty(stage, 'clientHeight', { configurable: true, get: () => clientH });
+    Object.defineProperty(stage, 'scrollTop', {
+      configurable: true,
+      get: () => topVal,
+      set: (v) => { topVal = Math.max(0, Math.min(Number(v) || 0, maxScroll)); },
+    });
+    stage.getBoundingClientRect = () => ({
+      top: 50, bottom: 50 + clientH, left: 0, right: 800, width: 800, height: clientH, x: 0, y: 50, toJSON() {},
+    });
+    const anchors = [...stage.querySelectorAll('[data-read-anchor]')];
+    anchors.forEach((el, idx) => {
+      const start = idx * 240;
+      el.getBoundingClientRect = () => {
+        const top = 50 + start - topVal;
+        return { top, bottom: top + 240, left: 0, right: 760, width: 760, height: 240, x: 0, y: top, toJSON() {} };
+      };
+    });
+  };
+
+  try {
+    // 1. Subscribed non-bus_say turn: final visible reply is seq 50, attempt.finished sets humanNotifySeq=51,
+    //    Device A read to bottom -> seenEventSeq=50, humanUnread=false. Device B MUST stick to bottom with ZERO pill!
+    const tlReady = makeLongTimeline('tsk-fin-seq', { turnCount: 5, humanSubscribed: true, humanUnread: false, humanNotifySeq: 51 });
+    tlReady.task.seenEventSeq = 50;
+    tlReady.task.seenEventId = 'ev-tsk-fin-seq-a5';
+    for (const [aid, evs] of Object.entries(tlReady.recentAttemptRaw)) {
+      client.setQueryData(['attempt-raw', aid], evs);
+    }
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-fin-seq', tl: tlReady })));
+    });
+    const stage1 = host.querySelector('.stage');
+    mockLayout(stage1, 1200, 400);
+    await act(async () => {
+      for (const cb of activeRoCallbacks) cb();
+    });
+    expect(stage1.scrollTop).toBe(800);
+    expect(host.querySelector('.stage-jump-pill')).toBeNull();
+
+    // 2. Initial mount BEFORE attempt-raw hydrates (latestInStage === null): MUST NOT strand at scrollTop=0 with
+    //    a false "新回复" pill; once raw hydrates, re-evaluates remoteCoversLatest and sticks to bottom!
+    const tlDelayed = makeLongTimeline('tsk-delayed-raw', { turnCount: 5, humanSubscribed: true, humanUnread: false, humanNotifySeq: 51 });
+    const delayedRaw = tlDelayed.recentAttemptRaw;
+    tlDelayed.recentAttemptRaw = {};
+    tlDelayed.attemptRawComplete = {};
+    tlDelayed.task.seenEventSeq = 50;
+    tlDelayed.task.seenEventId = 'ev-tsk-delayed-raw-a5';
+
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-delayed-raw', tl: tlDelayed })));
+    });
+    const stage2 = host.querySelector('.stage');
+    mockLayout(stage2, 1200, 400);
+    // Before raw hydrates, there must be NO false "有新回复" pill.
+    expect(host.querySelector('.stage-jump-pill')?.textContent ?? '').not.toContain('有新回复');
+
+    // Now attempt-raw hydrates -> anchors mount -> MutationObserver / ResizeObserver reconciles bottom stickiness.
+    await act(async () => {
+      for (const [aid, evs] of Object.entries(delayedRaw)) {
+        client.setQueryData(['attempt-raw', aid], evs);
+      }
+    });
+    mockLayout(stage2, 1200, 400);
+    await act(async () => {
+      for (const cb of activeRoCallbacks) cb();
+    });
+    expect(stage2.scrollTop).toBe(800);
+    expect(host.querySelector('.stage-jump-pill')).toBeNull();
+
+    // 3. Genuine unread notification beyond remoteSeq (humanUnread=true, humanNotifySeq=51 > seenEventSeq=50)
+    //    MUST NOT auto-stick to bottom and MUST keep the "有新回复" pill visible.
+    const tlGenuineUnread = makeLongTimeline('tsk-true-unread', { turnCount: 5, humanSubscribed: true, humanUnread: true, humanNotifySeq: 51 });
+    tlGenuineUnread.task.seenEventSeq = 50;
+    tlGenuineUnread.task.seenEventId = 'ev-tsk-true-unread-a5';
+    for (const [aid, evs] of Object.entries(tlGenuineUnread.recentAttemptRaw)) {
+      client.setQueryData(['attempt-raw', aid], evs);
+    }
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-true-unread', tl: tlGenuineUnread })));
+    });
+    expect(host.querySelector('.stage-jump-pill')?.textContent).toContain('有新回复');
+  } finally {
+    globalThis.ResizeObserver = origRO;
+    await act(async () => root.unmount());
+    client.clear();
+    vi.restoreAllMocks();
+    resetSessionScrollMemory(true);
+  }
+});

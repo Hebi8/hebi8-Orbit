@@ -162,7 +162,7 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 		}
 		enrichToolCallUpdatePayload(evPayload, u.ToolCallUpdate, att.tracker)
 		_, _ = r.enqueueOutbox(r.runCtx, attemptID, leaseToken, protocol.OutboxFrameEvents, map[string]any{
-			"kind":       string(protocol.EventACPToolCall),
+			"kind":       string(protocol.EventACPToolCallUpdate),
 			"visibility": string(protocol.VisibilityRawACP),
 			"actorKind":  string(protocol.ActorAgent),
 			"actorId":    string(att.dispatch.Adapter),
