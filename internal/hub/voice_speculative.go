@@ -22,7 +22,8 @@ const (
 	voiceSpecGateTTL                     = 60 * time.Second
 	voiceSpecParkedAckTimeout            = 2 * time.Second
 	rawVoiceAudioPromptCue               = `[Raw user voice audio is attached alongside the local ASR reference transcript below: evaluate actual pronunciation, stress, rhythm, linking, and any mispronounced or dropped words directly from the attached audio waveform rather than trusting ASR auto-correction.]`
-	voiceTailCheckInstruction            = `User finished speaking with voice_tail above (your unpublished draft was NOT shown or spoken, and write restrictions for this utterance are now lifted). Branch 1: If voice_tail does NOT materially invalidate your draft, immediately call bus_say(to="user", ...) with the ready answer (incorporating any minor constraint). Branch 2: If voice_tail changes direction or requires new investigation/reorganization, FIRST immediately call bus_say(to="user", ...) with one short spoken sentence letting the user know you caught the change and are reorganizing, THEN compute and send the updated answer.`
+	voiceTailCheckInstruction              = `User finished speaking with voice_tail above (your unpublished draft was NOT shown or spoken, and write restrictions for this utterance are now lifted). Branch 1: If voice_tail does NOT materially invalidate your draft, immediately call bus_say(to="user", ...) with the ready answer (incorporating any minor constraint). Branch 2: If voice_tail changes direction or requires new investigation/reorganization, FIRST immediately call bus_say(to="user", ...) with one short spoken sentence letting the user know you caught the change and are reorganizing, THEN compute and send the updated answer.`
+	voiceTailConcurrentConsumedInstruction = `A concurrent bus_say call already consumed the user's voice_tail above (this pre-tail unpublished draft was NOT shown or spoken). Do NOT resend this stale draft blindly; reconcile with the full utterance (prefix + voice_tail) and send only one updated bus_say(to="user", ...) if still needed.`
 )
 
 type voiceSpeculativeState struct {
@@ -44,6 +45,7 @@ type voiceSpeculativeUtterance struct {
 	canceled          bool
 	tailConsumed      bool
 	busSayWaiting     bool
+	busSayWaiters     int
 	commitCh          chan struct{}
 	commitClosed      bool
 	tailConsumedAckCh chan bool
@@ -479,6 +481,17 @@ func buildHeldForTailCheckResponse(utteranceID, tailText, draftBody string) map[
 	}
 }
 
+func buildConcurrentHeldForTailCheckResponse(utteranceID, tailText, draftBody string) map[string]any {
+	return map[string]any{
+		"delivered":              "held_for_tail_check",
+		"utterance_id":           utteranceID,
+		"voice_tail":             tailText,
+		"unpublished_draft_body": draftBody,
+		"tail_already_consumed":  true,
+		"instruction":            voiceTailConcurrentConsumedInstruction,
+	}
+}
+
 type voiceTailConsumeOutcome int
 
 const (
@@ -640,6 +653,7 @@ func (s *Server) reconcileVoiceSpeculativeBusSay(
 
 	// Case 1: Gate is open -> park until EOT commit, cancel, request ctx cancel, or timeout.
 	if !gate.committed && !gate.canceled {
+		gate.busSayWaiters++
 		gate.busSayWaiting = true
 		if gate.attemptID == "" && strings.TrimSpace(attemptID) != "" {
 			gate.attemptID = strings.TrimSpace(attemptID)
@@ -669,7 +683,10 @@ func (s *Server) reconcileVoiceSpeculativeBusSay(
 		}
 
 		s.voiceSpec.mu.Lock()
-		gate.busSayWaiting = false
+		if gate.busSayWaiters > 0 {
+			gate.busSayWaiters--
+		}
+		gate.busSayWaiting = gate.busSayWaiters > 0
 		ackCh := gate.tailConsumedAckCh
 		gate.tailConsumedAckCh = nil
 		sendAck := func(ok bool) {
@@ -696,13 +713,24 @@ func (s *Server) reconcileVoiceSpeculativeBusSay(
 				},
 			}
 		}
-		if gate.trivialTail || strings.TrimSpace(gate.tailText) == "" || gate.tailConsumed {
+		if gate.trivialTail || strings.TrimSpace(gate.tailText) == "" {
 			if s.voiceSpec.gates[taskID] == gate {
 				delete(s.voiceSpec.gates, taskID)
 			}
 			s.voiceSpec.mu.Unlock()
 			sendAck(true)
 			return voiceSpecBusSayResult{action: "deliver"}
+		}
+		if gate.tailConsumed {
+			tailText := gate.tailText
+			if s.voiceSpec.gates[taskID] == gate {
+				delete(s.voiceSpec.gates, taskID)
+			}
+			s.voiceSpec.mu.Unlock()
+			return voiceSpecBusSayResult{
+				action:  "respond",
+				payload: buildConcurrentHeldForTailCheckResponse(utteranceID, tailText, unpublished),
+			}
 		}
 		tailInputID := gate.tailInputID
 		gate.tailConsumed = true
@@ -766,12 +794,24 @@ func (s *Server) reconcileVoiceSpeculativeBusSay(
 	}
 
 	// Case 3: Gate was already committed before bus_say arrived.
-	if gate.trivialTail || strings.TrimSpace(gate.tailText) == "" || gate.tailConsumed {
+	if gate.trivialTail || strings.TrimSpace(gate.tailText) == "" {
 		if s.voiceSpec.gates[taskID] == gate {
 			delete(s.voiceSpec.gates, taskID)
 		}
 		s.voiceSpec.mu.Unlock()
 		return voiceSpecBusSayResult{action: "deliver"}
+	}
+	if gate.tailConsumed {
+		utteranceID := gate.utteranceID
+		tailText := gate.tailText
+		if s.voiceSpec.gates[taskID] == gate {
+			delete(s.voiceSpec.gates, taskID)
+		}
+		s.voiceSpec.mu.Unlock()
+		return voiceSpecBusSayResult{
+			action:  "respond",
+			payload: buildConcurrentHeldForTailCheckResponse(utteranceID, tailText, unpublished),
+		}
 	}
 	utteranceID := gate.utteranceID
 	tailInputID := gate.tailInputID

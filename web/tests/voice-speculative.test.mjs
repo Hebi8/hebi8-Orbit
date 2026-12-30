@@ -4,7 +4,8 @@ import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { Composer } from '../src/session/Composer';
-import { VoiceCallBar, VoiceCallButton } from '../src/session/VoiceCallControls';
+import { NewThreadPage } from '../src/pages/NewThreadPage';
+import { VoiceCallBar, VoiceCallButton, extractBusReplyCandidates } from '../src/session/VoiceCallControls';
 import {
   VoiceVadEngine,
   joinVoiceClauses,
@@ -760,4 +761,351 @@ test('rawAudioMode toggle in VoiceCallBar persists preference, releases idle voi
   expect(localStorage.getItem('orbit.voiceCall.rawAudio')).toBeNull();
 
   followupSpy.mockRestore();
+});
+
+test('sequential bus_say(items) replies queue without self-preemption and edit_of preserves omitted spoken on conversational bubbles', async () => {
+  setVoiceSettings();
+  const playedSentences = [];
+  const abortedInputs = [];
+  let pendingPlayResolve = null;
+  let holdFirstSynth = true;
+  let releaseFirstSynth = null;
+
+  createVoiceCallHarness({
+    synthesizeSpeech: (req, signal) => {
+      playedSentences.push(req.input);
+      if (holdFirstSynth && req.input.includes('第一条第一句')) {
+        holdFirstSynth = false;
+        return new Promise((resolve, reject) => {
+          const onAbort = () => {
+            abortedInputs.push(req.input);
+            reject(new DOMException('aborted', 'AbortError'));
+          };
+          signal?.addEventListener('abort', onAbort, { once: true });
+          releaseFirstSynth = () => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve(new Blob([new Uint8Array([1, 2])], { type: 'audio/wav' }));
+          };
+        });
+      }
+      return Promise.resolve(new Blob([new Uint8Array([1, 2])], { type: 'audio/wav' }));
+    },
+    playAudioBlob: (_blob, signal) =>
+      new Promise((resolve) => {
+        const done = () => {
+          signal?.removeEventListener('abort', done);
+          resolve();
+        };
+        signal?.addEventListener('abort', done, { once: true });
+        pendingPlayResolve = done;
+      }),
+  });
+
+  const unreg = voiceCallController.registerTarget({
+    scopeKey: 'call:items-seq',
+    taskId: 'tsk_items_seq',
+    isBusy: () => true,
+    getBaselineSeq: () => 10,
+    onSubmitUtterance: () => {},
+  });
+  await voiceCallController.start('call:items-seq', [], 10);
+
+  // Paced bus_say(items=[item0, item1, item2], end=true): items 0..1 omit phase (undefined), item 2 has final_answer.
+  voiceCallController.observeBusReplies('tsk_items_seq', [
+    { eventId: 'it_0', seq: 11, text: '第一条第一句。第一条第二句。' },
+  ]);
+  await Promise.resolve();
+  // Item 1 arrives while item 0 sentence 0 is still synthesizing (before audioStarted) -> MUST NOT abort item 0!
+  voiceCallController.observeBusReplies('tsk_items_seq', [
+    { eventId: 'it_0', seq: 11, text: '第一条第一句。第一条第二句。' },
+    { eventId: 'it_1', seq: 12, text: '第二条接着说。' },
+  ]);
+  expect(abortedInputs).toEqual([]);
+  releaseFirstSynth?.();
+  await new Promise((r) => setTimeout(r, 15));
+  expect(voiceCallController.getSnapshot().speakingEventId).toBe('it_0');
+
+  // Item 2 arrives while item 0 is still speaking sentence 0 and item 1 is queued -> item 1 MUST stay queued!
+  voiceCallController.observeBusReplies('tsk_items_seq', [
+    { eventId: 'it_0', seq: 11, text: '第一条第一句。第一条第二句。' },
+    { eventId: 'it_1', seq: 12, text: '第二条接着说。' },
+    { eventId: 'it_2', seq: 13, phase: 'final_answer', text: '第三条最终收尾。' },
+  ]);
+
+  // Drain all 4 sentences sequentially.
+  for (let step = 0; step < 4; step++) {
+    const fn = pendingPlayResolve;
+    pendingPlayResolve = null;
+    fn?.();
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  expect(abortedInputs).toEqual([]);
+  expect(playedSentences).toEqual([
+    '第一条第一句。',
+    '第一条第二句。',
+    '第二条接着说。',
+    '第三条最终收尾。',
+  ]);
+  voiceCallController.stop(false);
+  unreg();
+
+  // extractBusReplyCandidates: editOf preserves omitted spoken on conversational edits,
+  // updates spoken when explicitly provided, and clears omitted spoken when promoted to Detail.
+  const mkEv = (seq, eventId, payload) => ({
+    seq, eventId, streamId: 'att_1', projectId: 'orbit', taskId: 'tsk_edit_spoken', attemptId: 'att_1',
+    actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch', visibility: 'raw_acp',
+    payload: { source: 'bus_say', ...payload }, createdAt: 1700000000000 + seq * 1000,
+  });
+  const rootEv = mkEv(1, 'e_root', { text: '初版文字。', spoken: '元の発話です。' });
+  const editKeepSpoken = mkEv(2, 'e_rev1', { editOf: 'e_root', text: '修正后文字。' });
+  expect(extractBusReplyCandidates([rootEv, editKeepSpoken])).toEqual([
+    expect.objectContaining({ eventId: 'e_root', text: '修正后文字。', spoken: '元の発話です。', edited: true }),
+  ]);
+
+  const editNewSpoken = mkEv(3, 'e_rev2', { editOf: 'e_root', text: '再次修正。', spoken: '新しい発話です。' });
+  expect(extractBusReplyCandidates([rootEv, editKeepSpoken, editNewSpoken])).toEqual([
+    expect.objectContaining({ eventId: 'e_root', text: '再次修正。', spoken: '新しい発話です。', edited: true }),
+  ]);
+
+  const editToDetailNoSpoken = mkEv(4, 'e_rev3', { editOf: 'e_root', text: '| A | B |\n| --- | --- |\n| 1 | 2 |' });
+  expect(extractBusReplyCandidates([rootEv, editToDetailNoSpoken])).toEqual([]);
+
+  const editToDetailWithSpoken = mkEv(5, 'e_rev4', {
+    editOf: 'e_root',
+    text: '| A | B |\n| --- | --- |\n| 1 | 2 |',
+    spoken: '表を更新しました。',
+  });
+  expect(extractBusReplyCandidates([rootEv, editToDetailWithSpoken])).toEqual([
+    expect.objectContaining({ eventId: 'e_root', text: '', spoken: '表を更新しました。', edited: true }),
+  ]);
+});
+
+test('NewThreadPage forwards rawAudioMode WAV attachments across chat/project/PA and voiceCall forces standby release on busy rawAudio toggle & in-flight prewarm', async () => {
+  setVoiceSettings();
+  const uploadedAtt = {
+    sha256: 'b'.repeat(64),
+    name: 'voice-utterance.wav',
+    mimeType: 'audio/wav',
+    sizeBytes: 2048,
+  };
+  const ntBoot = {
+    workspaceName: 'Orbit',
+    snapshotSeq: 20,
+    projects: [{
+      projectId: 'proj_1',
+      displayName: 'Alpha',
+      defaultBranch: 'master',
+      defaultCapability: 'primary-dev',
+      defaultAdapter: 'agy',
+      anchors: { 'primary-dev': { machine: 'hub-node', path: '/home/orbit/alpha' } },
+      parts: [{ partId: 'part_1', name: 'Alpha', kind: 'git', locations: [{ locationId: 'loc_1', machineId: 'hub-node', path: '/home/orbit/alpha', isDefault: true }] }],
+      activeTaskCount: 0,
+      blockedTaskCount: 0,
+      archived: false,
+      updatedAt: 1000,
+    }],
+    activeTasks: [],
+    openInboxItems: [],
+    setup: { currentMachineId: 'hub-node' },
+    machines: [{
+      machineId: 'hub-node',
+      displayAlias: 'hub-node',
+      status: 'online',
+      transportMode: 'local_ws',
+      agents: [
+        { adapter: 'agy', state: 'ready', enabled: true },
+        { adapter: 'codex', state: 'ready', enabled: true },
+      ],
+    }],
+  };
+  const busyPaTimeline = {
+    snapshotSeq: 42,
+    task: {
+      taskId: 'hebi8', projectId: '_pa', title: 'Hebi8', goal: '', requiredCapability: 'chat', preferredAdapter: 'agy',
+      state: 'running', activeAttemptId: 'att_pa_1', openAnnotationCount: 0, deliveryCount: 0, queuedInputCount: 0,
+      workerCount: 0, version: 1, readyVersion: 1, createdAt: Date.now(), updatedAt: Date.now(),
+    },
+    attempts: [{ attemptId: 'att_pa_1', machineId: 'hub-node', adapter: 'agy', state: 'running' }],
+    events: [], pendingInputs: [], inTurnInputs: [], approvals: [], runtimeConfig: {},
+  };
+
+  const createTaskSpy = vi.spyOn(api, 'createTask').mockImplementation(async (projectId) => ({
+    task: { taskId: `tsk_${projectId}` },
+    dispatched: true,
+  }));
+  const getMainSpy = vi.spyOn(api, 'getHebi8Main').mockResolvedValue({ task: busyPaTimeline.task });
+  const getTlSpy = vi.spyOn(api, 'getTaskTimeline').mockResolvedValue(busyPaTimeline);
+  const followupSpy = vi.spyOn(api, 'followup').mockResolvedValue({ mode: 'queue', task: busyPaTimeline.task, dispatched: false });
+
+  voiceCallController.setTestHooks({
+    previewMode: true,
+    transcribeAudio: async () => ({ text: 'Please check my intonation here' }),
+    uploadVoiceAudio: async () => uploadedAtt,
+  });
+
+  // 1. chat mode createTask receives raw-audio WAV attachment.
+  await act(async () => {
+    root.render(createElement(QueryClientProvider, { client: new QueryClient({ defaultOptions: { queries: { retry: false } } }) },
+      createElement(NewThreadPage, { key: 'nt-chat', boot: ntBoot, mode: 'chat', initialMachineId: 'hub-node', initialAdapter: 'agy' })));
+  });
+  await act(async () => host.querySelector('button.voice-call-btn').click());
+  voiceCallController.setRawAudioMode(true);
+  await act(async () => { await feedUtterance(4, EOT_QUIET_FRAMES, VOICE_FRAME, 25); });
+  expect(createTaskSpy).toHaveBeenCalledTimes(1);
+  expect(createTaskSpy.mock.calls[0][0]).toBe('_scratch');
+  expect(createTaskSpy.mock.calls[0][1]).toMatchObject({
+    goal: 'Please check my intonation here',
+    voiceMode: true,
+    attachments: [uploadedAtt],
+  });
+  voiceCallController.stop(false);
+
+  // 2. project mode createTask receives raw-audio WAV attachment.
+  createTaskSpy.mockClear();
+  await act(async () => {
+    root.render(createElement(QueryClientProvider, { client: new QueryClient({ defaultOptions: { queries: { retry: false } } }) },
+      createElement(NewThreadPage, { key: 'nt-proj', boot: ntBoot, mode: 'project', initialProjectId: 'proj_1', initialMachineId: 'hub-node', initialAdapter: 'agy' })));
+  });
+  await act(async () => host.querySelector('button.voice-call-btn').click());
+  await act(async () => { await feedUtterance(4, EOT_QUIET_FRAMES, VOICE_FRAME, 25); });
+  expect(createTaskSpy).toHaveBeenCalledTimes(1);
+  expect(createTaskSpy.mock.calls[0][0]).toBe('proj_1');
+  expect(createTaskSpy.mock.calls[0][1]).toMatchObject({
+    goal: 'Please check my intonation here',
+    voiceMode: true,
+    attachments: [uploadedAtt],
+  });
+  voiceCallController.stop(false);
+
+  // 3. busy PA mode (unchanged runtime) disables inject and sends mode:'queue' + attachments (never drops WAV on inject!).
+  await act(async () => {
+    root.render(createElement(QueryClientProvider, { client: new QueryClient({ defaultOptions: { queries: { retry: false } } }) },
+      createElement(NewThreadPage, { key: 'nt-pa-agy', boot: ntBoot, mode: 'pa', initialMachineId: 'hub-node', initialAdapter: 'agy' })));
+  });
+  await act(async () => host.querySelector('button.voice-call-btn').click());
+  await act(async () => { await feedUtterance(4, EOT_QUIET_FRAMES, VOICE_FRAME, 25); });
+  expect(followupSpy).toHaveBeenCalledTimes(1);
+  expect(followupSpy.mock.calls[0][0]).toBe('hebi8');
+  expect(followupSpy.mock.calls[0][1]).toMatchObject({
+    message: 'Please check my intonation here',
+    mode: 'queue',
+    voiceMode: true,
+    attachments: [uploadedAtt],
+  });
+  voiceCallController.stop(false);
+
+  // 4. busy PA mode (changed adapter) sends mode:'steer' + attachments.
+  followupSpy.mockClear();
+  await act(async () => {
+    root.render(createElement(QueryClientProvider, { client: new QueryClient({ defaultOptions: { queries: { retry: false } } }) },
+      createElement(NewThreadPage, { key: 'nt-pa-codex', boot: ntBoot, mode: 'pa', initialMachineId: 'hub-node', initialAdapter: 'codex' })));
+  });
+  await act(async () => host.querySelector('button.voice-call-btn').click());
+  await act(async () => { await feedUtterance(4, EOT_QUIET_FRAMES, VOICE_FRAME, 25); });
+  expect(followupSpy).toHaveBeenCalledTimes(1);
+  expect(followupSpy.mock.calls[0][1]).toMatchObject({
+    message: 'Please check my intonation here',
+    mode: 'steer',
+    voiceMode: true,
+    adapter: 'codex',
+    attachments: [uploadedAtt],
+  });
+
+  createTaskSpy.mockRestore();
+  getMainSpy.mockRestore();
+  getTlSpy.mockRestore();
+  followupSpy.mockRestore();
+
+  // 5. Standby release gaps:
+  // 5a. setRawAudioMode(true) MUST release standby even when target.isBusy() === true (e.g. open prewarm / 45s bus_read standby).
+  voiceCallController.resetForTests();
+  const hBusy = createVoiceCallHarness();
+  const unregBusy = voiceCallController.registerTarget({
+    scopeKey: 'call:raw-busy',
+    taskId: 'tsk_raw_busy',
+    isBusy: () => true,
+    onSubmitUtterance: () => {},
+  });
+  await voiceCallController.start('call:raw-busy', [], 1);
+  voiceCallController.setRawAudioMode(true);
+  expect(hBusy.interruptCalls).toEqual([
+    { taskId: 'tsk_raw_busy', req: { eventId: '', heardBody: '', releaseStandby: true } },
+  ]);
+  voiceCallController.stop(false);
+  unregBusy();
+
+  // 5b. Explicit setInputMode('ptt') after prefix while inflightPrewarm is still pending forces releaseStandby once prewarm settles!
+  voiceCallController.resetForTests();
+  let resolvePrewarm = null;
+  let asrCall = 0;
+  const hForce = createVoiceCallHarness({
+    prewarmVoiceTask: () => new Promise((resolve) => {
+      resolvePrewarm = () => resolve({ ok: true, prewarmed: true });
+    }),
+    transcribeAudio: async () => {
+      asrCall += 1;
+      return { text: '帮我检查一下今天的语音延迟配置情况' };
+    },
+  });
+  const unregForce = voiceCallController.registerTarget({
+    scopeKey: 'call:force-rel',
+    taskId: 'tsk_force_rel',
+    isBusy: () => false,
+    onSubmitUtterance: async () => {},
+  });
+  await voiceCallController.start('call:force-rel', [], 1);
+  feedFrames(QUIET_FRAME, 4);
+  feedFrames(VOICE_FRAME, 4); // >= 150ms triggers inflightPrewarm
+  expect(typeof resolvePrewarm).toBe('function');
+  feedFrames(QUIET_FRAME, CLAUSE_QUIET_FRAMES); // 440ms clause triggers speculative prefix
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Switch input mode while call is still active, !muted, !rawAudioMode, and prewarm is STILL in-flight.
+  voiceCallController.setInputMode('ptt');
+  expect(hForce.interruptCalls).toEqual([]);
+  resolvePrewarm?.();
+  await new Promise((r) => setTimeout(r, 15));
+  expect(hForce.interruptCalls).toEqual([
+    { taskId: 'tsk_force_rel', req: { eventId: '', heardBody: '', releaseStandby: true } },
+  ]);
+  voiceCallController.stop(false);
+  unregForce();
+
+  // 5c. Tail ASR failure (cancelSpeculativeGate) while inflightPrewarm is still pending forces releaseStandby!
+  voiceCallController.resetForTests();
+  let resolvePrewarm2 = null;
+  let asrCall2 = 0;
+  const hForceTail = createVoiceCallHarness({
+    prewarmVoiceTask: () => new Promise((resolve) => {
+      resolvePrewarm2 = () => resolve({ ok: true, prewarmed: true });
+    }),
+    transcribeAudio: async () => {
+      asrCall2 += 1;
+      if (asrCall2 === 1) return { text: '帮我检查一下今天的语音延迟配置情况' };
+      throw new Error('tail ASR timeout');
+    },
+  });
+  const unregForceTail = voiceCallController.registerTarget({
+    scopeKey: 'call:force-tail',
+    taskId: 'tsk_force_tail',
+    isBusy: () => false,
+    onSubmitUtterance: async () => {},
+  });
+  await voiceCallController.start('call:force-tail', [], 1);
+  feedFrames(QUIET_FRAME, 4);
+  feedFrames(VOICE_FRAME, 4);
+  expect(typeof resolvePrewarm2).toBe('function');
+  feedFrames(QUIET_FRAME, CLAUSE_QUIET_FRAMES);
+  await new Promise((r) => setTimeout(r, 15));
+  feedFrames(VOICE_FRAME, 4);
+  feedFrames(QUIET_FRAME, EOT_QUIET_FRAMES);
+  await new Promise((r) => setTimeout(r, 20));
+  expect(hForceTail.interruptCalls).toEqual([]);
+  resolvePrewarm2?.();
+  await new Promise((r) => setTimeout(r, 15));
+  expect(hForceTail.interruptCalls).toEqual([
+    { taskId: 'tsk_force_tail', req: { eventId: '', heardBody: '', releaseStandby: true } },
+  ]);
+  voiceCallController.stop(false);
+  unregForceTail();
 });

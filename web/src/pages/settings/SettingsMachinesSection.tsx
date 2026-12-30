@@ -14,7 +14,7 @@ import { WorkbenchIcon } from '../../components/WorkbenchIcon';
 import type { ArmStatusResponse, HubHostView, MachineRole, MachineView } from '../../generated/protocol';
 import { agentDisplayName } from '../../components/AgentAuthCard';
 import { DeviceRoleIcon } from '../../components/DeviceRoleIcon';
-import { api, canOpenHostSetup, errMsg, getHubOrigin } from '../../lib/api';
+import { api, canOpenHostSetup, errMsg, getHubOrigin, openExternalBrowserUrl } from '../../lib/api';
 import { cleanMachineName } from '../../lib/format';
 import { useImeGuard } from '../../lib/ime';
 import { navigate, paths } from '../../lib/router';
@@ -22,17 +22,6 @@ import { resolveMachineLatency } from '../../lib/v41';
 import { toast, useResting } from '../../store/useWorkbenchStore';
 import { HubHostRow } from './HubHostRow';
 import { MachineMcpBlock } from './MachineMcpBlock';
-
-function openSystemBrowserBlank(url: string) {
-  const a = document.createElement('a');
-  a.href = url;
-  a.target = '_blank';
-  a.rel = 'noopener noreferrer';
-  a.style.display = 'none';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-}
 
 function isBareIPv4OrIPv6Host(hostname: string): boolean {
   const h = hostname.trim().replace(/^\[|\]$/g, '');
@@ -209,7 +198,7 @@ export function SettingsMachinesSection({
     try {
       if (!isPreview && canOpenHostSetup()) {
         const { setupUrl } = await api.createArmSetupLink();
-        openSystemBrowserBlank(setupUrl);
+        openExternalBrowserUrl(setupUrl);
         toast('已在系统浏览器打开 Passkey 绑定页，验证后自动同步');
         return;
       }
@@ -241,12 +230,12 @@ export function SettingsMachinesSection({
             toast('WebAuthn Passkey 需要 HTTPS 域名（如 Tailscale Serve *.ts.net）或 localhost，不支持局域网裸 IP', 'err');
             return;
           }
-          openSystemBrowserBlank(candidateUrl);
+          openExternalBrowserUrl(candidateUrl);
           toast('已在系统浏览器打开 Passkey 提权确认页');
           return;
         }
         const created = await api.createArmRequest({ machineId });
-        openSystemBrowserBlank(created.approveUrl);
+        openExternalBrowserUrl(created.approveUrl);
         await loadArmStatus();
         toast('已在系统浏览器打开 Passkey 提权确认页');
         return;

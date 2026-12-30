@@ -8,8 +8,10 @@ import { expect, test, vi } from 'vitest';
 import type { AgentProbe, BootstrapResponse, GlobalAgentDefaultView, MachineView } from '../src/generated/protocol';
 import { App } from '../src/App';
 import { AgentList } from '../src/components/AgentList';
-import { api, setStoredClientToken } from '../src/lib/api';
+import { MachinesPopover } from '../src/components/MachinesPopover';
+import { api, canOpenHostSetup, isDesktopShell, isIosShell, openExternalBrowserUrl, setStoredClientToken } from '../src/lib/api';
 import { parseHash, paths, replaceHash } from '../src/lib/router';
+import { OnboardingPage } from '../src/pages/OnboardingPage';
 import { SettingsPage } from '../src/pages/SettingsPage';
 import { SettingsAgentsSection } from '../src/pages/settings/SettingsAgentsSection';
 import { createPreviewApi } from '../src/preview/api';
@@ -1183,6 +1185,142 @@ test('settings floating modal preserves underlying route, supports ⌘,/Esc/back
     globalThis.fetch = origFetch;
     globalThis.WebSocket = origWS;
     window.localStorage.clear();
+    vi.restoreAllMocks();
+  }
+});
+
+test('iOS shell routes external Passkey links via orbitIos postMessage and exposes Hub setup controls in MachinesPopover and OnboardingPage', async () => {
+  (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const origFetch = globalThis.fetch;
+  forbidLiveFetch();
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const postMessage = vi.fn();
+  const origIosFlag = window.__ORBIT_IOS_SHELL__;
+  const origWebkit = window.webkit;
+
+  try {
+    window.__ORBIT_IOS_SHELL__ = true;
+    window.webkit = { messageHandlers: { orbitIos: { postMessage } } };
+
+    expect(isIosShell()).toBe(true);
+    expect(isDesktopShell()).toBe(false);
+    expect(canOpenHostSetup()).toBe(true);
+
+    // 1. Direct helper posts { type: 'openExternal', url } on iOS shell instead of popup-blocked <a target="_blank">.
+    openExternalBrowserUrl('https://orbit.example.ts.net/arm/req_direct');
+    expect(postMessage).toHaveBeenCalledWith({
+      type: 'openExternal',
+      url: 'https://orbit.example.ts.net/arm/req_direct',
+    });
+
+    // 2. SettingsMachinesSection async Passkey enroll routes via orbitIos openExternal message handler.
+    postMessage.mockClear();
+    const hubMachine = makeMachine({
+      machineId: 'hub-node',
+      displayName: 'Hub Node',
+      role: 'full',
+      transportMode: 'local_ws',
+      runnerCapabilities: ['agents.v1'],
+      agents: [{ adapter: 'agy', state: 'ready', enabled: true }],
+    });
+    vi.spyOn(api, 'getArmStatus').mockResolvedValue({ passkeyEnrolled: false, rpId: 'orbit.example.ts.net' });
+    vi.spyOn(api, 'createArmSetupLink').mockResolvedValue({
+      setupUrl: 'https://orbit.example.ts.net/arm/setup_ios_1',
+      expiresAt: Date.now() + 60_000,
+    });
+    await renderMachinesSection({
+      container,
+      root,
+      machines: [hubMachine],
+      actualHubMachineId: 'hub-node',
+      effectiveLocalId: 'hub-node',
+    });
+    const enrollBtn = findButton(container, '注册 Passkey');
+    expect(enrollBtn).toBeDefined();
+    expect((enrollBtn as HTMLButtonElement).disabled).toBe(false);
+    await clickEl(enrollBtn!, 15);
+    expect(postMessage).toHaveBeenCalledWith({
+      type: 'openExternal',
+      url: 'https://orbit.example.ts.net/arm/setup_ios_1',
+    });
+
+    // 3. MachinesPopover exposes 切换网络 (openSetup) on iOS shell while keeping desktop updater off.
+    postMessage.mockClear();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(MachinesPopover, {
+            machines: [hubMachine],
+            defaultWorkspaceName: 'Orbit LAN',
+            currentMachineId: 'hub-node',
+          }),
+        ),
+      );
+      await flush(15);
+    });
+    const switchNetBtn = findButton(container, '切换网络');
+    expect(switchNetBtn).toBeDefined();
+    await clickEl(switchNetBtn!, 10);
+    expect(postMessage).toHaveBeenCalledWith({ type: 'openSetup' });
+
+    // 4. OnboardingPage exposes 切换到已有 Hebi8/Orbit 网络 on iOS shell.
+    postMessage.mockClear();
+    const onbBoot: BootstrapResponse = {
+      workspaceName: 'Orbit LAN',
+      projects: [],
+      machines: [hubMachine],
+      openInboxItems: [],
+      activeTasks: [],
+      paThreads: [],
+      paState: { paId: 'hebi8', focusPointers: [], lastReadEventSeq: 0, updatedAt: Date.now() },
+      setup: { currentMachineId: 'hub-node', activeDutyMachineId: 'hub-node' },
+      snapshotSeq: 1,
+    };
+    await act(async () => {
+      root.render(
+        createElement(QueryClientProvider, { client: qc }, createElement(OnboardingPage, { boot: onbBoot })),
+      );
+      await flush(15);
+    });
+    const onbSwitchBtn = findButton(container, '切换到已有 Hebi8/Orbit 网络');
+    expect(onbSwitchBtn).toBeDefined();
+    await clickEl(onbSwitchBtn!, 10);
+    expect(postMessage).toHaveBeenCalledWith({ type: 'openSetup' });
+
+    // 5. Plain web browser hides Hub setup buttons and falls back to <a target="_blank"> click.
+    delete window.__ORBIT_IOS_SHELL__;
+    delete window.webkit;
+    expect(canOpenHostSetup()).toBe(false);
+    const clickedAnchors: Array<{ href: string; target: string; rel: string }> = [];
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      clickedAnchors.push({ href: this.href, target: this.target, rel: this.rel });
+    });
+    openExternalBrowserUrl('https://orbit.example.ts.net/arm/req_web');
+    expect(clickedAnchors).toEqual([
+      { href: 'https://orbit.example.ts.net/arm/req_web', target: '_blank', rel: 'noopener noreferrer' },
+    ]);
+    anchorClickSpy.mockRestore();
+
+    await act(async () => {
+      root.render(
+        createElement(QueryClientProvider, { client: qc }, createElement(OnboardingPage, { boot: onbBoot })),
+      );
+      await flush(10);
+    });
+    expect(findButton(container, '切换到已有 Hebi8/Orbit 网络')).toBeUndefined();
+  } finally {
+    if (origIosFlag === undefined) delete window.__ORBIT_IOS_SHELL__;
+    else window.__ORBIT_IOS_SHELL__ = origIosFlag;
+    if (origWebkit === undefined) delete window.webkit;
+    else window.webkit = origWebkit;
+    act(() => root.unmount());
+    container.remove();
+    globalThis.fetch = origFetch;
     vi.restoreAllMocks();
   }
 });

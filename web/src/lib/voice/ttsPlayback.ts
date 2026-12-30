@@ -127,17 +127,17 @@ export class VoiceTtsPlayback {
 
   enqueueIncomingReply(item: QueuedSpeechItem): void {
     if (this.host.isUserCaptureOrTranscribeActive()) {
-      this.deferredReplies = this.deferredReplies.filter((q) => q.phase === 'final_answer');
+      this.deferredReplies = this.deferredReplies.filter((q) => !q.ephemeral && q.phase !== 'commentary');
       this.deferredReplies.push(item);
       return;
     }
     if (this.speechRunning || this.speechQueue.length > 0) {
-      this.speechQueue = this.speechQueue.filter((q) => !q.ephemeral && q.phase === 'final_answer');
+      this.speechQueue = this.speechQueue.filter((q) => !q.ephemeral && q.phase !== 'commentary');
       if (this.speechRunning && this.activePlayback) {
         if (this.activePlayback.ephemeral) {
           this.activePlayback.skipRemainingSentences = true;
           this.activePlayback.abortCtrl.abort();
-        } else if (this.activePlayback.phase !== 'final_answer') {
+        } else if (this.activePlayback.phase === 'commentary') {
           this.activePlayback.skipRemainingSentences = true;
           if (!this.activePlayback.currentChunkStarted) {
             this.activePlayback.abortCtrl.abort();
@@ -372,7 +372,7 @@ export class VoiceTtsPlayback {
 
     if (this.host.isCallActive() && this.host.isUserCaptureOrTranscribeActive()) {
       if (!item.ephemeral) {
-        this.deferredReplies = this.deferredReplies.filter((q) => q.phase === 'final_answer');
+        this.deferredReplies = this.deferredReplies.filter((q) => !q.ephemeral && q.phase !== 'commentary');
         this.deferredReplies.push(item);
       }
       return;
@@ -419,7 +419,7 @@ export class VoiceTtsPlayback {
           if (i === 0) {
             if (this.host.isCallActive() && this.host.isUserCaptureOrTranscribeActive()) {
               if (!item.ephemeral) {
-                this.deferredReplies = this.deferredReplies.filter((q) => q.phase === 'final_answer');
+                this.deferredReplies = this.deferredReplies.filter((q) => !q.ephemeral && q.phase !== 'commentary');
                 this.deferredReplies.push(item);
               }
               return;
@@ -522,7 +522,7 @@ export class VoiceTtsPlayback {
 
         if (i === 0 && this.host.isCallActive() && this.host.isUserCaptureOrTranscribeActive()) {
           if (!item.ephemeral) {
-            this.deferredReplies = this.deferredReplies.filter((q) => q.phase === 'final_answer');
+            this.deferredReplies = this.deferredReplies.filter((q) => !q.ephemeral && q.phase !== 'commentary');
             this.deferredReplies.push(item);
           }
           return;

@@ -64,7 +64,11 @@ export function extractBusReplyCandidates(
       const existing = byRootId.get(rootId);
       if (existing) {
         existing.text = speakableBody;
-        existing.spoken = text ? validSpoken : undefined;
+        if (isNonInterruptible) {
+          existing.spoken = text ? validSpoken : undefined;
+        } else if (spoken !== undefined) {
+          existing.spoken = validSpoken;
+        }
         if (phase) existing.phase = phase;
         existing.edited = true;
         existing.interrupted = interrupted;

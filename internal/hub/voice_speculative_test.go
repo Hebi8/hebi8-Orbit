@@ -98,18 +98,23 @@ func callDelegateBusSayAsync(s *Server, taskID, attemptID, body string) <-chan *
 
 func waitBusSayWaiting(t *testing.T, s *Server, taskID string) {
 	t.Helper()
+	waitBusSayWaiters(t, s, taskID, 1)
+}
+
+func waitBusSayWaiters(t *testing.T, s *Server, taskID string, want int) {
+	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		s.voiceSpec.mu.Lock()
 		g := s.voiceSpec.gates[taskID]
-		waiting := g != nil && g.busSayWaiting
+		waiting := g != nil && g.busSayWaiting && g.busSayWaiters >= want
 		s.voiceSpec.mu.Unlock()
 		if waiting {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for bus_say to park on speculative gate for %s", taskID)
+	t.Fatalf("timed out waiting for %d bus_say waiter(s) to park on speculative gate for %s", want, taskID)
 }
 
 func drainAgyInTurn(t *testing.T, s *Server, taskID, attemptID, leaseToken string) []string {
@@ -873,5 +878,128 @@ func TestVoiceSpeculative_RawAudioPromptDecorationKeepsCleanTimeline(t *testing.
 	}
 	if !strings.Contains(df.Prompt, decorated) || len(df.Attachments) != 1 || df.Attachments[0].MimeType != "audio/wav" {
 		t.Fatalf("expected dispatch frame to carry decorated raw-audio cue and audio attachment, got atts=%+v prompt=%q", df.Attachments, df.Prompt)
+	}
+}
+
+func TestVoiceSpeculative_ConcurrentBusSayWaitersNeverLeakPreTailDraft(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s, taskID, attID, leaseTok, doJSON := setupVoiceSpeculativeFixture(t)
+
+	// 1. Two concurrent bus_say calls park on the same open speculative gate; a non-trivial tail commits.
+	//    Waiter 1 consumes tailInputID and gets held_for_tail_check; Waiter 2 MUST ALSO get
+	//    held_for_tail_check (tail_already_consumed=true) instead of delivering its stale pre-tail draft!
+	pw := doJSON(http.MethodPost, "/api/tasks/"+taskID+"/followup", `{
+		"message":"帮我排查一下今天的生产部署状态",
+		"mode":"inject",
+		"voiceMode":true,
+		"voiceStream":{"utteranceId":"utt_conc_sub","stage":"prefix"}
+	}`, nil)
+	if pw.Code != http.StatusAccepted {
+		t.Fatalf("prefix status=%d body=%s", pw.Code, pw.Body.String())
+	}
+	_ = drainAgyInTurn(t, s, taskID, attID, leaseTok)
+
+	sayCh1 := callDelegateBusSayAsync(s, taskID, attID, "第一个未核对推测草稿。")
+	sayCh2 := callDelegateBusSayAsync(s, taskID, attID, "第二个未核对推测草稿。")
+	waitBusSayWaiters(t, s, taskID, 2)
+
+	cw := doJSON(http.MethodPost, "/api/tasks/"+taskID+"/followup", `{
+		"message":"不对，只看数据库迁移日志",
+		"mode":"inject",
+		"voiceMode":true,
+		"voiceStream":{"utteranceId":"utt_conc_sub","stage":"commit"}
+	}`, nil)
+	if cw.Code != http.StatusAccepted {
+		t.Fatalf("substantive commit status=%d body=%s", cw.Code, cw.Body.String())
+	}
+
+	readResp := func(ch <-chan *httptest.ResponseRecorder, label string) map[string]any {
+		t.Helper()
+		select {
+		case w := <-ch:
+			var m map[string]any
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &m) != nil {
+				t.Fatalf("%s status=%d body=%s", label, w.Code, w.Body.String())
+			}
+			return m
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s", label)
+			return nil
+		}
+	}
+	r1 := readResp(sayCh1, "waiter 1")
+	r2 := readResp(sayCh2, "waiter 2")
+
+	alreadyConsumedCount := 0
+	for idx, r := range []map[string]any{r1, r2} {
+		if r["delivered"] != "held_for_tail_check" ||
+			r["utterance_id"] != "utt_conc_sub" ||
+			r["voice_tail"] != "不对，只看数据库迁移日志" ||
+			strings.TrimSpace(r["instruction"].(string)) == "" {
+			t.Fatalf("waiter %d expected held_for_tail_check, got %+v", idx+1, r)
+		}
+		if r["tail_already_consumed"] == true {
+			alreadyConsumedCount++
+		}
+	}
+	if alreadyConsumedCount != 1 {
+		t.Fatalf("expected exactly one waiter with tail_already_consumed=true, got r1=%+v r2=%+v", r1, r2)
+	}
+
+	rawEvs, err := s.store.ListAttemptRawEvents(ctx, attID, 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range rawEvs {
+		if ev.Kind == protocol.EventACPMessageBatch && ev.Payload["source"] == "bus_say" {
+			txt, _ := ev.Payload["text"].(string)
+			if strings.Contains(txt, "未核对推测草稿") {
+				t.Fatalf("stale concurrent pre-tail draft leaked to timeline: %+v", ev)
+			}
+		}
+	}
+	if dup := drainAgyInTurn(t, s, taskID, attID, leaseTok); len(dup) != 0 {
+		t.Fatalf("expected tailInputID consumed once with zero duplicate drain, got %+v", dup)
+	}
+	reconciledW := <-callDelegateBusSayAsync(s, taskID, attID, "收到，数据库迁移日志一切正常。")
+	if reconciledW.Code != http.StatusOK || !strings.Contains(reconciledW.Body.String(), `"delivered":"user"`) {
+		t.Fatalf("expected subsequent reconciled bus_say to deliver cleanly, got %d %s", reconciledW.Code, reconciledW.Body.String())
+	}
+
+	// 2. Concurrent parked waiters on a trivial tail both deliver cleanly.
+	pwTriv := doJSON(http.MethodPost, "/api/tasks/"+taskID+"/followup", `{
+		"message":"再顺便核对一下定时任务状态",
+		"mode":"inject",
+		"voiceMode":true,
+		"voiceStream":{"utteranceId":"utt_conc_triv","stage":"prefix"}
+	}`, nil)
+	if pwTriv.Code != http.StatusAccepted {
+		t.Fatalf("trivial prefix status=%d body=%s", pwTriv.Code, pwTriv.Body.String())
+	}
+	_ = drainAgyInTurn(t, s, taskID, attID, leaseTok)
+
+	trivCh1 := callDelegateBusSayAsync(s, taskID, attID, "定时任务都在正常运行。")
+	trivCh2 := callDelegateBusSayAsync(s, taskID, attID, "没有积压告警。")
+	waitBusSayWaiters(t, s, taskID, 2)
+
+	cwTriv := doJSON(http.MethodPost, "/api/tasks/"+taskID+"/followup", `{
+		"message":"",
+		"mode":"inject",
+		"voiceMode":true,
+		"voiceStream":{"utteranceId":"utt_conc_triv","stage":"commit"}
+	}`, nil)
+	if cwTriv.Code != http.StatusOK {
+		t.Fatalf("trivial commit status=%d body=%s", cwTriv.Code, cwTriv.Body.String())
+	}
+	for idx, ch := range []<-chan *httptest.ResponseRecorder{trivCh1, trivCh2} {
+		select {
+		case w := <-ch:
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"delivered":"user"`) {
+				t.Fatalf("trivial waiter %d expected delivered=user, got %d %s", idx+1, w.Code, w.Body.String())
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for trivial waiter %d", idx+1)
+		}
 	}
 }

@@ -180,6 +180,32 @@ export function openDesktopSetup(target?: { origin?: string; hostName?: string; 
   window.location.href = qs ? `orbit-desktop://setup?${qs}` : 'orbit-desktop://setup';
 }
 
+export function openExternalBrowserUrl(url: string) {
+  const trimmed = url.trim();
+  if (!trimmed) return;
+  let resolved = trimmed;
+  try {
+    if (typeof window !== 'undefined' && window.location?.href) {
+      resolved = new URL(trimmed, window.location.href).toString();
+    }
+  } catch {
+    // Keep original trimmed URL when window.location is unavailable or non-hierarchical.
+  }
+  if (isIosShell() && typeof window.webkit?.messageHandlers?.orbitIos?.postMessage === 'function') {
+    window.webkit.messageHandlers.orbitIos.postMessage({ type: 'openExternal', url: resolved });
+    return;
+  }
+  if (typeof document === 'undefined') return;
+  const a = document.createElement('a');
+  a.href = resolved;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;

@@ -97,19 +97,42 @@ struct OrbitWebView: UIViewRepresentable {
         var lastRetryToken = 0
         var seedErrorActive = false
         private var micObservation: NSKeyValueObservation?
+        private var pendingMicCheckTask: Task<Void, Never>?
         private var pendingPanelFallbacks: [UUID: () -> Void] = [:]
         private weak var activeAlert: UIAlertController?
 
         init(_ parent: OrbitWebView) { self.parent = parent }
 
+        private func cancelPendingMicCheck() {
+            pendingMicCheckTask?.cancel()
+            pendingMicCheckTask = nil
+        }
+
+        private func schedulePendingMicCheck(for webView: WKWebView) {
+            cancelPendingMicCheck()
+            pendingMicCheckTask = Task { @MainActor [weak self, weak webView] in
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard !Task.isCancelled else { return }
+                self?.pendingMicCheckTask = nil
+                if let webView, webView.microphoneCaptureState != WKMediaCaptureState.none {
+                    return
+                }
+                AudioSessionCoordinator.shared.endWebMediaCapture()
+            }
+        }
+
         func observeMicCapture(on webView: WKWebView) {
-            micObservation = webView.observe(\.microphoneCaptureState, options: [.old, .new]) { _, change in
+            micObservation = webView.observe(\.microphoneCaptureState, options: [.old, .new]) { [weak self] _, change in
                 let oldState = change.oldValue ?? .none
                 let newState = change.newValue ?? .none
-                Task { @MainActor in
+                Task { @MainActor [weak self] in
                     if newState == .active {
+                        self?.cancelPendingMicCheck()
                         AudioSessionCoordinator.shared.prepareForWebMediaCapture()
+                    } else if newState != .none {
+                        self?.cancelPendingMicCheck()
                     } else if oldState != .none && newState == .none {
+                        self?.cancelPendingMicCheck()
                         AudioSessionCoordinator.shared.endWebMediaCapture()
                     }
                 }
@@ -117,6 +140,7 @@ struct OrbitWebView: UIViewRepresentable {
         }
 
         func cleanup() {
+            cancelPendingMicCheck()
             micObservation?.invalidate()
             micObservation = nil
             if let alert = activeAlert, alert.presentingViewController != nil { alert.dismiss(animated: false) }
@@ -135,6 +159,13 @@ struct OrbitWebView: UIViewRepresentable {
             switch type {
             case "openSetup":
                 parent.onOpenSetup(body["origin"] as? String)
+            case "openExternal":
+                if let raw = (body["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   let url = URL(string: raw),
+                   let scheme = url.scheme?.lowercased(),
+                   scheme == "http" || scheme == "https" {
+                    UIApplication.shared.open(url)
+                }
             case "tokenSeeded":
                 seedErrorActive = false
                 controller.removeAllUserScripts()
@@ -164,6 +195,7 @@ struct OrbitWebView: UIViewRepresentable {
             }
             if type == .microphone || type == .cameraAndMicrophone {
                 AudioSessionCoordinator.shared.prepareForWebMediaCapture()
+                schedulePendingMicCheck(for: webView)
             }
             decisionHandler(.grant)
         }
@@ -228,13 +260,17 @@ struct OrbitWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             seedErrorActive = false
-            if webView.microphoneCaptureState == .none { AudioSessionCoordinator.shared.endWebMediaCapture() }
+            if webView.microphoneCaptureState == .none {
+                cancelPendingMicCheck()
+                AudioSessionCoordinator.shared.endWebMediaCapture()
+            }
         }
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { if !seedErrorActive { parent.onLoadError(nil) } }
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { if !seedErrorActive { parent.onLoadError(nil) } }
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { reportError(error) }
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { reportError(error) }
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            cancelPendingMicCheck()
             AudioSessionCoordinator.shared.endWebMediaCapture()
             webView.reload()
         }

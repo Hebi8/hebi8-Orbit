@@ -237,7 +237,7 @@ class VoiceCallController {
   private activeCaptureInterrupt: CapturedUtteranceInterrupt | null = null;
   private activeCaptureMode: VoiceCallInputMode | null = null;
   private prewarmIssuedForTurn = false;
-  private inflightPrewarm: { taskId: string; promise: Promise<unknown>; releaseScheduled: boolean } | null = null;
+  private inflightPrewarm: { taskId: string; promise: Promise<unknown>; releaseScheduled: boolean; forceRelease: boolean } | null = null;
   private pttPrewarmTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Bus reply deduplication for active Voice Call session
@@ -285,7 +285,7 @@ class VoiceCallController {
       startThinkingPulse: (gen) => this.startThinkingPulseTimer(gen),
       playEphemeralBackchannel: (text, lang) =>
         this.playback.enqueueEphemeralSpeech({ text, lang, taskId: this.snapshot.taskId }),
-      cancelSpeculativeGate: () => this.releaseStandbyIfBound(this.snapshot.taskId),
+      cancelSpeculativeGate: () => this.releaseStandbyIfBound(this.snapshot.taskId, true),
       advanceBaselineSeq: (nextSeq) => {
         const clean = Math.max(0, nextSeq);
         if (clean > this.baselineReplySeq) this.baselineReplySeq = clean;
@@ -484,7 +484,7 @@ class VoiceCallController {
     }
   }
 
-  private releaseStandbyIfBound(taskId: string | null): void {
+  private releaseStandbyIfBound(taskId: string | null, force = false): void {
     if (!taskId) return;
     const wasPreview = this.isPreviewMode();
     const interruptFn = this.hooks.interruptVoiceSay;
@@ -497,10 +497,11 @@ class VoiceCallController {
     };
     const inflight = this.inflightPrewarm;
     if (inflight && inflight.taskId === taskId) {
+      if (force) inflight.forceRelease = true;
       if (inflight.releaseScheduled) return;
       inflight.releaseScheduled = true;
       void inflight.promise.finally(() => {
-        if (this.snapshot.active && this.snapshot.taskId === taskId && !this.snapshot.muted && !this.snapshot.rawAudioMode) {
+        if (!inflight.forceRelease && this.snapshot.active && this.snapshot.taskId === taskId && !this.snapshot.muted && !this.snapshot.rawAudioMode) {
           return;
         }
         sendRelease();
@@ -539,7 +540,7 @@ class VoiceCallController {
           this.inflightPrewarm = null;
         }
       });
-    this.inflightPrewarm = { taskId, promise, releaseScheduled: false };
+    this.inflightPrewarm = { taskId, promise, releaseScheduled: false, forceRelease: false };
   }
 
   private triggerEndpointWarmup(): void {
@@ -601,8 +602,8 @@ class VoiceCallController {
       this.prewarmIssuedForTurn = false;
       const target = this.snapshot.scopeKey ? this.targets.get(this.snapshot.scopeKey) : undefined;
       const taskId = target?.taskId ?? this.snapshot.taskId;
-      if (taskId && (!target || !target.isBusy())) {
-        this.releaseStandbyIfBound(taskId);
+      if (taskId) {
+        this.releaseStandbyIfBound(taskId, true);
       }
     }
   }
@@ -626,7 +627,7 @@ class VoiceCallController {
         : this.snapshot.phase;
     this.setSnapshot({ inputMode: mode, pttPressed: false, liveTranscript: '', phase: nextPhase });
     if (hadPrefix) {
-      this.releaseStandbyIfBound(this.snapshot.taskId);
+      this.releaseStandbyIfBound(this.snapshot.taskId, true);
     }
     this.playback.flushDeferredReplies();
   }

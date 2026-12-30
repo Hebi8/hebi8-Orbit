@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ArrowLeftRight, SlidersHorizontal } from 'lucide-react';
 import type { HubHostView, MachineView } from '../generated/protocol';
-import { api, errMsg, isDesktopShell, openDesktopSetup } from '../lib/api';
+import { api, canOpenHostSetup, errMsg, isDesktopShell, openDesktopSetup } from '../lib/api';
 import { cleanMachineName, humanResourceLabel } from '../lib/format';
 import { resolveEffectiveLocalMachineId, resolveStoredOrServerLocalMachineId } from '../lib/ide';
 import { useImeGuard } from '../lib/ime';
@@ -248,7 +248,7 @@ export function MachinesPopover({
                 可更新至 {formatVersionTag(summary.latestTag)}
               </button>
             )}
-            {isDesktopShell() && (
+            {canOpenHostSetup() && (
               <button
                 type="button"
                 className="ws-settings-btn"

@@ -21,6 +21,8 @@ import type {
   PromptAttachment,
   SessionAdapter,
   TaskTimelineResponse,
+  VoiceInterruptNote,
+  VoiceStreamNote,
 } from '../generated/protocol';
 import { DeviceRoleIcon } from '../components/DeviceRoleIcon';
 import { GitZshBadge } from '../components/GitZshBadge';
@@ -400,12 +402,14 @@ export function NewThreadPage({
     setPrefs((prev) => updateComposerPrefs(prev, activeAdapterId, { mode: next }));
 
   const submit = useMutation({
-    onMutate: (vars?: { voiceMessage?: string; voiceMode?: boolean; voiceCallGen?: number }) =>
+    onMutate: (vars?: { voiceMessage?: string; voiceMode?: boolean; voiceCallGen?: number; voiceAttachments?: PromptAttachment[] }) =>
       vars?.voiceMode ? null : composerDrafts.get('new-thread'),
-    mutationFn: async (vars?: { voiceMessage?: string; voiceMode?: boolean; voiceCallGen?: number }) => {
+    mutationFn: async (vars?: { voiceMessage?: string; voiceMode?: boolean; voiceCallGen?: number; voiceAttachments?: PromptAttachment[] }) => {
       const goal = (vars?.voiceMessage ?? text).trim();
       const isVoice = Boolean(vars?.voiceMode);
       const voiceCallGen = vars?.voiceCallGen;
+      const effectiveVoiceAttachments = isVoice ? (vars?.voiceAttachments ?? []) : [];
+      const effectiveAttachments = isVoice ? effectiveVoiceAttachments : attachments;
       if (isVoice && !voiceCallController.isCallGenActive(voiceCallGen)) {
         return { kind: 'cancelled' as const };
       }
@@ -427,7 +431,7 @@ export function NewThreadPage({
       }
       if (permMode && isFullBypassMode(permMode)) req.explicitFullPermission = true;
       if (Object.keys(cfg).length > 0) req.config = cfg;
-      if (!isVoice && attachments.length > 0) req.attachments = attachments;
+      if (effectiveAttachments.length > 0) req.attachments = effectiveAttachments;
       if (refIds.length > 0) req.referencedTaskIds = refIds;
 
       setPrefs((prev) => updateComposerPrefs(prev, effectiveAdapter, { model, effort, mode: permMode }));
@@ -493,19 +497,19 @@ export function NewThreadPage({
             effectivePermMode !== curMode &&
             !(curMode === '' && (!permMode || effectivePermMode === defaultMode));
 
-          const canInjectPA =
-            refIds.length === 0 &&
-            (isVoice || attachments.length === 0) &&
-            !machineChanged &&
-            !adapterChanged &&
-            !modelChanged &&
-            !effortChanged &&
-            !modeChanged;
+          const runtimeOrRefChanged =
+            refIds.length > 0 ||
+            machineChanged ||
+            adapterChanged ||
+            modelChanged ||
+            effortChanged ||
+            modeChanged;
+          const canInjectPA = !runtimeOrRefChanged && effectiveAttachments.length === 0;
           if (canInjectPA) {
             paMode = 'inject';
             omitUnchangedRuntime = true;
           } else if (isVoice) {
-            paMode = 'steer';
+            paMode = runtimeOrRefChanged ? 'steer' : 'queue';
           }
         }
         const res = await api.followup(taskId, {
@@ -516,7 +520,7 @@ export function NewThreadPage({
           adapter: omitUnchangedRuntime ? undefined : effectiveAdapter,
           config: omitUnchangedRuntime ? undefined : (Object.keys(cfg).length > 0 ? cfg : undefined),
           explicitFullPermission: omitUnchangedRuntime ? undefined : req.explicitFullPermission,
-          attachments: !isVoice && attachments.length > 0 ? attachments : undefined,
+          attachments: effectiveAttachments.length > 0 ? effectiveAttachments : undefined,
           referencedTaskIds: refIds.length > 0 ? refIds : undefined,
         });
         return {
@@ -613,13 +617,25 @@ export function NewThreadPage({
   const send = () => {
     if (canSend) submit.mutate(undefined);
   };
-  const sendVoice = async (utterance: string, callGen: number): Promise<void> => {
+  const sendVoice = async (
+    utterance: string,
+    callGen: number,
+    _voiceInterrupt?: VoiceInterruptNote,
+    _voiceStream?: VoiceStreamNote,
+    voiceAttachments?: PromptAttachment[],
+  ): Promise<void> => {
     const clean = utterance.trim();
-    if (!clean || !ready || resting || hasLegacy || submit.isPending || !machineHasReadyAgent || (m === 'project' && !pid)) {
+    const hasVoiceAttachments = Boolean(voiceAttachments && voiceAttachments.length > 0);
+    if ((!clean && !hasVoiceAttachments) || !ready || resting || hasLegacy || submit.isPending || !machineHasReadyAgent || (m === 'project' && !pid)) {
       return;
     }
     if (!voiceCallController.isCallGenActive(callGen)) return;
-    await submit.mutateAsync({ voiceMessage: clean, voiceMode: true, voiceCallGen: callGen });
+    await submit.mutateAsync({
+      voiceMessage: clean,
+      voiceMode: true,
+      voiceCallGen: callGen,
+      voiceAttachments: hasVoiceAttachments ? voiceAttachments : undefined,
+    });
   };
   const copy = MODE_COPY[m];
 

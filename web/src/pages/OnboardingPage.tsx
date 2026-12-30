@@ -8,7 +8,7 @@ import { ProjectDirPicker } from '../components/AddProjectModal';
 import { DeviceRoleIcon } from '../components/DeviceRoleIcon';
 import { BrandMark, BrandWordmark } from '../components/Icons';
 import { PairDialog } from '../components/PairDialog';
-import { api, errMsg, isDesktopShell, openDesktopSetup } from '../lib/api';
+import { api, canOpenHostSetup, errMsg, openDesktopSetup } from '../lib/api';
 import { SCRATCH_PROJECT_ID, cleanMachineName, isVirtualProject } from '../lib/format';
 import { resolveEffectiveLocalMachineId, resolveStoredOrServerLocalMachineId } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
@@ -24,7 +24,7 @@ export function OnboardingPage({ boot }: { boot: BootstrapResponse }) {
   const [finishing, setFinishing] = useState(false);
   const [probingAll, setProbingAll] = useState(false);
   const autoProbedRef = useRef(false);
-  const inDesktop = isDesktopShell();
+  const canSwitchHost = canOpenHostSetup();
   const storedLocalId = useWorkbenchStore((s) => s.localMachineId);
   const storedLocalSource = useWorkbenchStore((s) => s.localMachineIdSource);
   const effectiveLocalId = resolveEffectiveLocalMachineId(
@@ -265,7 +265,7 @@ export function OnboardingPage({ boot }: { boot: BootstrapResponse }) {
               <button type="button" className="onb-link" onClick={() => setPairOpen(true)}>
                 <WorkbenchIcon name="Laptop" size={13} /> 接入其他机器到当前网络
               </button>
-              {inDesktop && (
+              {canSwitchHost && (
                 <button type="button" className="onb-link" onClick={() => openDesktopSetup()}>
                   <ArrowLeftRight size={13} strokeWidth={1.6} /> 切换到已有 Hebi8/Orbit 网络
                 </button>
